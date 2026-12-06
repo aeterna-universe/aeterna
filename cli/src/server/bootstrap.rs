@@ -737,15 +737,36 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     let event_sourcing = graph_runtime
         .as_ref()
         .and_then(|r| r.event_log.clone().zip(r.projector.clone()));
-    if let Some((_, projector)) = &event_sourcing {
-        let pool = worker_pool.clone();
+    if let Some((event_log, projector)) = &event_sourcing {
+        let tenant_store = state.tenant_store.clone();
+        let event_log = event_log.clone();
+        let running = projector.clone();
         spawn_graph_projector_discovery(
             projector.clone(),
             GRAPH_PROJECTOR_DISCOVERY_INTERVAL,
             state.shutdown_tx.subscribe(),
             move || {
-                let pool = pool.clone();
-                async move { list_graph_event_tenants(&pool).await }
+                let tenant_store = tenant_store.clone();
+                let event_log = event_log.clone();
+                let running = running.clone();
+                async move {
+                    let tenants = tenant_store
+                        .list_tenants(false)
+                        .await
+                        .context("Failed to list tenants")?
+                        .into_iter()
+                        .map(|t| t.id.as_str().to_string())
+                        .collect();
+                    Ok(tenants_with_graph_events(
+                        tenants,
+                        |t| running.is_running(t),
+                        |t| {
+                            let event_log = event_log.clone();
+                            async move { event_log.head_seq(&t).await.map_err(anyhow::Error::from) }
+                        },
+                    )
+                    .await)
+                }
             },
         );
     }
@@ -967,7 +988,12 @@ fn create_graph_store(
             GraphProjector::new(
                 event_log.clone(),
                 graph.db_handle(),
-                ProjectorConfig::default(),
+                ProjectorConfig {
+                    poll_interval: std::time::Duration::from_millis(
+                        config.providers.graph.projector_poll_interval_ms,
+                    ),
+                    ..ProjectorConfig::default()
+                },
             )
             .context("Failed to initialise the graph projector")?,
         );
@@ -1025,12 +1051,38 @@ where
     })
 }
 
-/// Tenants that have at least one graph event.
-async fn list_graph_event_tenants(pool: &sqlx::PgPool) -> anyhow::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT DISTINCT tenant_id FROM graph_events")
-        .fetch_all(pool)
-        .await
-        .context("Failed to list tenants with graph events")
+/// Tenants among `tenants` (from the tenants table, like the other
+/// scheduled per-tenant jobs) whose projector is not running yet and that
+/// have at least one graph event.
+///
+/// Replaces `SELECT DISTINCT tenant_id FROM graph_events`, which scanned the
+/// whole, never-truncated log on every pod every 30 s and returned nothing
+/// under the NOBYPASSRLS application role (`graph_events` has RLS). Each
+/// probe is a tenant-scoped `MAX(seq)` on the `(tenant_id, seq)` index, and
+/// only for tenants not already projected. A failed probe is logged and the
+/// tenant is retried on the next round.
+async fn tenants_with_graph_events<R, H, Fut>(
+    tenants: Vec<String>,
+    is_running: R,
+    head_seq: H,
+) -> Vec<String>
+where
+    R: Fn(&str) -> bool,
+    H: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<i64>>,
+{
+    let mut out = Vec::new();
+    for tenant in tenants {
+        if is_running(&tenant) {
+            continue;
+        }
+        match head_seq(tenant.clone()).await {
+            Ok(seq) if seq > 0 => out.push(tenant),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(tenant_id = %tenant, error = %e, "graph event probe failed"),
+        }
+    }
+    out
 }
 
 fn build_governance_engine(
@@ -1830,6 +1882,42 @@ mod tests {
             .err()
             .expect("must fail without a pool");
         assert!(err.to_string().contains("event_sourcing_enabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn discovery_probes_only_new_tenants_and_keeps_those_with_events() {
+        use std::sync::Mutex;
+        let probed = Arc::new(Mutex::new(Vec::new()));
+        let p = probed.clone();
+        let found = tenants_with_graph_events(
+            vec![
+                "running".into(),
+                "empty".into(),
+                "busy".into(),
+                "broken".into(),
+            ],
+            |t| t == "running",
+            move |t: String| {
+                p.lock().expect("lock").push(t.clone());
+                async move {
+                    match t.as_str() {
+                        "busy" => Ok(7),
+                        "broken" => Err(anyhow::anyhow!("db down")),
+                        _ => Ok(0),
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(found, vec!["busy".to_string()]);
+        assert_eq!(
+            *probed.lock().expect("lock"),
+            vec![
+                "empty".to_string(),
+                "busy".to_string(),
+                "broken".to_string()
+            ]
+        );
     }
 
     #[tokio::test]

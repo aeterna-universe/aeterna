@@ -156,6 +156,14 @@ impl GraphEventLog {
             return Err(GraphEventLogError::MissingTenant);
         }
 
+        // `graph_events` has RLS on `app.tenant_id`: read inside a
+        // transaction that sets it, as `append_batch` does, so the query
+        // also returns rows under the NOBYPASSRLS application role.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
         let rows = sqlx::query(
             r#"
             SELECT id, tenant_id, seq, kind, payload, created_at
@@ -168,8 +176,9 @@ impl GraphEventLog {
         .bind(tenant_id)
         .bind(from_seq)
         .bind(batch_size)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         let events = rows
             .into_iter()
@@ -186,13 +195,23 @@ impl GraphEventLog {
         Ok(events)
     }
 
-    /// Get the current head seq for a tenant (max seq value).
+    /// Get the current head seq for a tenant (max seq value; 0 when the
+    /// tenant has no events). Runs tenant-scoped like [`Self::tail`].
     pub async fn head_seq(&self, tenant_id: &str) -> Result<i64, GraphEventLogError> {
+        if tenant_id.is_empty() {
+            return Err(GraphEventLogError::MissingTenant);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
         let seq: Option<i64> =
             sqlx::query_scalar("SELECT MAX(seq) FROM graph_events WHERE tenant_id = $1")
                 .bind(tenant_id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
 
         Ok(seq.unwrap_or(0))
     }

@@ -992,6 +992,12 @@ impl GraphProjector {
         Ok(outcome)
     }
 
+    /// `true` when a projector task for `tenant_id` was started.
+    #[must_use]
+    pub fn is_running(&self, tenant_id: &str) -> bool {
+        self.tenants.lock().contains_key(tenant_id)
+    }
+
     pub fn start_tenant(&self, tenant_id: String) {
         let mut tenants = self.tenants.lock();
         if tenants.contains_key(&tenant_id) {

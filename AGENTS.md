@@ -453,6 +453,7 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | Variable                    | Default | Description                     |
 | --------------------------- | ------- | ------------------------------- |
 | `GR_EVENT_SOURCING_ENABLED` | `false` | Enable event-sourced dual-write |
+| `GR_PROJECTOR_POLL_INTERVAL_MS` | `500` | Per-tenant graph projector poll interval (10 to 60000) |
 | `GR_RETRIEVAL_DEFAULT_MODE` | `anchor_intersection` | Default graph retrieval mode (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) |
 | `GR_PPR_ANCHORS` | `10` | Vector hits used as graph seeds (max 50) |
 | `GR_PPR_MAX_HOPS` | `3` | Subgraph hop bound (max 4) |

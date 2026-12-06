@@ -257,6 +257,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "044_consolidation_ledger",
         sql: include_str!("../migrations/044_consolidation_ledger.sql"),
     },
+    EmbeddedMigration {
+        version: 45,
+        name: "045_graph_app_grants",
+        sql: include_str!("../migrations/045_graph_app_grants.sql"),
+    },
 ];
 
 /// Apply every embedded migration in order, transactionally.

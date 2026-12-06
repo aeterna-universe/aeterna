@@ -84,14 +84,19 @@ pub struct TenantPurgeReport {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
-/// Tenant-scoped tables written by the sleep-consolidation feature. A tenant
-/// purge deletes every row of the tenant from each of them. All three have
-/// row-level security on `app.tenant_id`, so the delete runs in a transaction
-/// that sets it.
+/// Tenant-scoped tables written by the sleep-consolidation and graph
+/// features. A tenant purge deletes every row of the tenant from each of
+/// them. Most have row-level security on `app.tenant_id`, so the delete
+/// runs in a transaction that sets it (harmless for the two control-plane
+/// tables without RLS, `graph_link_jobs` and `llm_job_budget`).
+/// `graph_events` holds node properties and linker rationales, i.e. content.
 pub const CONSOLIDATION_TENANT_TABLES: &[&str] = &[
     "memory_trajectory_events",
     "memory_compaction_members",
     "consolidation_ledger",
+    "graph_link_jobs",
+    "llm_job_budget",
+    "graph_events",
 ];
 
 /// `DELETE` statement for one of [`CONSOLIDATION_TENANT_TABLES`]. Static
@@ -105,6 +110,9 @@ fn consolidation_delete_sql(table: &str) -> Option<&'static str> {
             Some("DELETE FROM memory_compaction_members WHERE tenant_id = $1")
         }
         "consolidation_ledger" => Some("DELETE FROM consolidation_ledger WHERE tenant_id = $1"),
+        "graph_link_jobs" => Some("DELETE FROM graph_link_jobs WHERE tenant_id = $1"),
+        "llm_job_budget" => Some("DELETE FROM llm_job_budget WHERE tenant_id = $1"),
+        "graph_events" => Some("DELETE FROM graph_events WHERE tenant_id = $1"),
         _ => None,
     }
 }
@@ -956,6 +964,9 @@ mod tests {
             "memory_trajectory_events",
             "memory_compaction_members",
             "consolidation_ledger",
+            "graph_link_jobs",
+            "llm_job_budget",
+            "graph_events",
         ] {
             assert!(
                 CONSOLIDATION_TENANT_TABLES.contains(&table),

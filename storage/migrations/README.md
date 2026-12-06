@@ -19,6 +19,7 @@ Aeterna does **not** auto-generate down-migrations. If a migration needs to be r
 
 ### Per-migration downgrade notes
 
+- **045_graph_app_grants.sql** -- grants `aeterna_app` access to `graph_link_jobs` (and its sequence), `llm_job_budget` and `graph_events` (and its sequence), guarded like 042-044. Grants only. To revert: `REVOKE ALL ON graph_link_jobs, llm_job_budget, graph_events FROM aeterna_app;` (the linker, the job budget and the event log then fail under the application role).
 - **044_consolidation_ledger.sql** -- adds `consolidation_ledger` (RLS, idempotency ledger of the sleep-consolidation jobs) and `consolidation_cursor` (control plane, no RLS). Both are new and unreferenced by older code. To revert: `DROP TABLE IF EXISTS consolidation_ledger; DROP TABLE IF EXISTS consolidation_cursor;` (jobs would then redo work whose ledger rows are lost; proposal dedup depends on the ledger, so do not revert while proposals are in flight).
 - **043_memory_compaction.sql** -- adds `memory_compaction_members` (RLS). New table. To revert: `DROP TABLE IF EXISTS memory_compaction_members;` (summaries stay but their sources can no longer be un-hidden through `uncompact`; clear `compacted_into` on the sources first).
 - **042_memory_trajectory_events.sql** -- adds `memory_trajectory_events` (RLS). New table. To revert: `DROP TABLE IF EXISTS memory_trajectory_events;` (trajectory history is lost; consolidation jobs find nothing to replay).

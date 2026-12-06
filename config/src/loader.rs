@@ -261,6 +261,8 @@ fn load_graph_from_env() -> anyhow::Result<GraphConfig> {
         snapshot_full_interval_secs: parse_env("GR_SNAPSHOT_FULL_INTERVAL_SECS").unwrap_or(604800),
         snapshot_delta_interval_secs: parse_env("GR_SNAPSHOT_DELTA_INTERVAL_SECS").unwrap_or(300),
         event_sourcing_enabled: parse_env("GR_EVENT_SOURCING_ENABLED").unwrap_or(false),
+        projector_poll_interval_ms: parse_env("GR_PROJECTOR_POLL_INTERVAL_MS")
+            .unwrap_or_else(|_| crate::config::default_graph_projector_poll_interval_ms()),
         contention_alerts: ContentionAlertConfig::default(),
         retrieval: load_graph_retrieval_from_env(),
         ppr: load_graph_ppr_from_env(),
