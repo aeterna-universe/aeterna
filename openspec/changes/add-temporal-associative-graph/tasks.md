@@ -67,12 +67,12 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 ## 8. CLI wiring (CLI owner, after §4 and §6)
 
-- [ ] 8.1 In `cli/src/server/bootstrap.rs::create_graph_store`, when `providers.graph.event_sourcing_enabled` is set, build `GraphEventLog` + `GraphProjector`, call `enable_event_sourcing`, and start projectors for the active tenants. Test: the flag on gives a store with an event log; the flag off gives one without.
-- [ ] 8.2 New `cli/src/server/graph_linker_worker.rs`: the poll loop with `concurrency_per_pod`, owner id `<hostname>:<pid>:<uuid>`, shutdown `watch`, and the refuse-to-start rule (D10) with `graph_linker_worker_enabled`. Tests with `InMemoryGraphLinkQueue` + `MockLinkProposer`: it processes jobs, stops on shutdown, and refuses when event sourcing is off and required.
-- [ ] 8.3 Wire `PgGraphLinkQueue` into `MemoryManager` (`with_link_queue`) and spawn the worker in `bootstrap.rs` when `linker.enabled`.
-- [ ] 8.4 `cli/src/server/memory_api.rs`: optional `graphMode` and `asOf` in `MemorySearchRequest`; graph annotations go into each item's `metadata.graph`. Tests: a bad mode → 400; the default is unchanged.
-- [ ] 8.5 `cli/src/server/lifecycle.rs`: the `graph_link_jobs_gc` daily task (calling `GraphLinkQueue::gc` and `LlmJobBudget::gc_windows`) plus the `graph_linker_queue_depth` sampler. Both use the required-lock variant from `add-sleep-consolidation` §4.1 if it has merged; otherwise add `spawn_task_with_required_lock` here (whichever change lands first owns it; the other reuses it).
-- [ ] 8.6 Replace the hard-coded `valid_relation_types` in `cli/src/commands/knowledge.rs` (both occurrences) with `storage::graph::EdgeRelation::CANONICAL` plus `caused_by`. Test the help/error text.
+- [x] 8.1 In `cli/src/server/bootstrap.rs::create_graph_store`, when `providers.graph.event_sourcing_enabled` is set, build `GraphEventLog` + `GraphProjector`, call `enable_event_sourcing`, and start projectors for the active tenants. Test: the flag on gives a store with an event log; the flag off gives one without.
+- [x] 8.2 New `cli/src/server/graph_linker_worker.rs`: the poll loop with `concurrency_per_pod`, owner id `<hostname>:<pid>:<uuid>`, shutdown `watch`, and the refuse-to-start rule (D10) with `graph_linker_worker_enabled`. Tests with `InMemoryGraphLinkQueue` + `MockLinkProposer`: it processes jobs, stops on shutdown, and refuses when event sourcing is off and required.
+- [x] 8.3 Wire `PgGraphLinkQueue` into `MemoryManager` (`with_link_queue`) and spawn the worker in `bootstrap.rs` when `linker.enabled`.
+- [x] 8.4 `cli/src/server/memory_api.rs`: optional `graphMode` and `asOf` in `MemorySearchRequest`; graph annotations go into each item's `metadata.graph`. Tests: a bad mode → 400; the default is unchanged.
+- [x] 8.5 `cli/src/server/lifecycle.rs`: the `graph_link_jobs_gc` daily task (calling `GraphLinkQueue::gc` and `LlmJobBudget::gc_windows`) plus the `graph_linker_queue_depth` sampler. Both use the required-lock variant from `add-sleep-consolidation` §4.1 if it has merged; otherwise add `spawn_task_with_required_lock` here (whichever change lands first owns it; the other reuses it).
+- [x] 8.6 Replace the hard-coded `valid_relation_types` in `cli/src/commands/knowledge.rs` (both occurrences) with `storage::graph::EdgeRelation::CANONICAL` plus `caused_by`. Test the help/error text.
 
 ## 9. Eval gate
 
