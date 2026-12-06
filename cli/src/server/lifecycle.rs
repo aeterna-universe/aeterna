@@ -205,6 +205,26 @@ impl LifecycleManager {
             task_count += usize::from(scheduled_gc) + usize::from(scheduled_depth);
         }
 
+        // Sleep consolidation (hindsight replay, compaction, reward
+        // proposals). They call LLMs and open PRs, so they are scheduled only
+        // through the lock-required spawner: without Redis no job body runs.
+        // Off unless AETERNA_CONSOLIDATION_ENABLED is set.
+        let consolidation_config = memory::consolidation::ConsolidationConfig::from_env();
+        if consolidation_config.enabled {
+            let deps = super::consolidation_jobs::ConsolidationDeps::from_state(&state);
+            let lock = state
+                .redis_conn
+                .clone()
+                .map(|conn| Arc::new(RedisTaskLock { conn }) as Arc<dyn TaskLock>);
+            task_count += super::consolidation_jobs::register(
+                &self.shutdown_rx,
+                lock,
+                pod_id(),
+                &deps,
+                &consolidation_config,
+            );
+        }
+
         tracing::info!("Lifecycle manager started ({task_count} tasks)");
     }
 
@@ -654,7 +674,69 @@ async fn run_retention_purge(state: &AppState) {
         Err(e) => tracing::warn!(error = %e, "Retention purge: drift results cleanup failed"),
     }
 
+    // 6. Purge trajectory events past AETERNA_TRAJECTORY_RETENTION_DAYS
+    //    (default 90). Recorded regardless of the consolidation switch, so
+    //    purged regardless too.
+    {
+        let retention_days =
+            memory::consolidation::ConsolidationConfig::from_env().trajectory_retention_days;
+        let lister = super::consolidation_jobs::PgTenantLister::new(state.tenant_store.clone());
+        let store = storage::trajectory_store::PgTrajectoryStore::new(state.postgres.clone());
+        let deleted = purge_trajectory_events(
+            &lister,
+            &store,
+            retention_days,
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+        if deleted > 0 {
+            tracing::info!(
+                count = deleted,
+                days = retention_days,
+                "Retention purge: removed old trajectory events"
+            );
+        }
+    }
+
     tracing::info!("Retention purge cycle completed");
+}
+
+/// Delete trajectory events older than `retention_days` for every tenant.
+/// A tenant that fails is logged and skipped. Returns the number of deleted
+/// events. Pure over its inputs so it can run on in-memory stores.
+async fn purge_trajectory_events(
+    tenants: &dyn super::consolidation_jobs::TenantLister,
+    store: &dyn storage::trajectory_store::TrajectoryRetention,
+    retention_days: u32,
+    now_epoch_secs: i64,
+) -> u64 {
+    let tenant_ids = match tenants.tenant_ids().await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(error = %e, "Retention purge: trajectory cleanup cannot list tenants");
+            return 0;
+        }
+    };
+    let cutoff = now_epoch_secs - i64::from(retention_days) * 86_400;
+    let mut total = 0;
+    for tenant_id in tenant_ids {
+        let ctx = match memory::consolidation::system_context(&tenant_id) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                tracing::warn!(error = %e, "Retention purge: skipping tenant with invalid id");
+                continue;
+            }
+        };
+        match store.purge_older_than(&ctx, cutoff).await {
+            Ok(n) => total += n,
+            Err(e) => tracing::warn!(
+                tenant_id = %tenant_id,
+                error = %e,
+                "Retention purge: trajectory cleanup failed for tenant"
+            ),
+        }
+    }
+    total
 }
 
 /// Run importance decay on all memory layers.
@@ -1242,6 +1324,7 @@ mod tests {
 
     // ----- required-lock ticks (design D1) -----------------------------------
 
+    use super::super::consolidation_jobs::TenantLister;
     use memory::consolidation::JobDeadline;
     use std::sync::Mutex as StdMutex;
 
@@ -1466,5 +1549,116 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ----- trajectory retention (task 4.5) -----------------------------------
+
+    struct FixedTenantList(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl TenantLister for FixedTenantList {
+        async fn tenant_ids(&self) -> anyhow::Result<Vec<String>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct BrokenTenantList;
+
+    #[async_trait::async_trait]
+    impl TenantLister for BrokenTenantList {
+        async fn tenant_ids(&self) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("database unavailable")
+        }
+    }
+
+    fn trajectory_at(tenant: &str, at: i64) -> storage::trajectory_store::TrajectoryRecord {
+        storage::trajectory_store::TrajectoryRecord {
+            tenant_id: tenant.to_string(),
+            user_id: "u".to_string(),
+            agent_id: None,
+            episode_id: "e".to_string(),
+            memory_id: "m".to_string(),
+            layer: mk_core::types::MemoryLayer::Project,
+            operation: mk_core::types::MemoryOperation::Retrieve,
+            reward: None,
+            query_text: None,
+            reasoning: None,
+            created_at: at,
+        }
+    }
+
+    /// Store whose purge fails for one tenant.
+    struct FlakyRetention {
+        inner: storage::trajectory_store::InMemoryTrajectoryStore,
+        failing_tenant: String,
+    }
+
+    #[async_trait::async_trait]
+    impl storage::trajectory_store::TrajectoryRetention for FlakyRetention {
+        async fn purge_older_than(
+            &self,
+            ctx: &mk_core::types::TenantContext,
+            cutoff: i64,
+        ) -> Result<u64, storage::trajectory_store::TrajectoryError> {
+            if ctx.tenant_id.as_str() == self.failing_tenant {
+                return Err(storage::trajectory_store::TrajectoryError::InvalidRecord(
+                    "boom".to_string(),
+                ));
+            }
+            self.inner.purge_older_than(ctx, cutoff).await
+        }
+    }
+
+    #[tokio::test]
+    async fn trajectory_purge_deletes_events_older_than_the_retention_window() {
+        use storage::trajectory_store::{InMemoryTrajectoryStore, TrajectoryStore};
+        let now = 1_800_000_000_i64;
+        let day = 86_400_i64;
+        let store = InMemoryTrajectoryStore::new();
+        for tenant in ["t1", "t2"] {
+            let ctx = memory::consolidation::system_context(tenant).expect("ctx");
+            for age_days in [10, 89, 91, 200] {
+                store
+                    .record(&ctx, trajectory_at(tenant, now - age_days * day))
+                    .await
+                    .expect("record");
+            }
+        }
+        let tenants = FixedTenantList(vec!["t1".to_string(), "t2".to_string()]);
+        let deleted = purge_trajectory_events(&tenants, &store, 90, now).await;
+        assert_eq!(deleted, 4, "the 91 and 200 day old events of both tenants");
+        for tenant in ["t1", "t2"] {
+            let ctx = memory::consolidation::system_context(tenant).expect("ctx");
+            assert_eq!(store.operation_count(&ctx).await.expect("count"), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn trajectory_purge_continues_after_a_failing_tenant() {
+        use storage::trajectory_store::TrajectoryStore;
+        let now = 1_800_000_000_i64;
+        let store = FlakyRetention {
+            inner: storage::trajectory_store::InMemoryTrajectoryStore::new(),
+            failing_tenant: "t-bad".to_string(),
+        };
+        for tenant in ["t-bad", "t-ok"] {
+            let ctx = memory::consolidation::system_context(tenant).expect("ctx");
+            store
+                .inner
+                .record(&ctx, trajectory_at(tenant, now - 200 * 86_400))
+                .await
+                .expect("record");
+        }
+        let tenants = FixedTenantList(vec!["t-bad".to_string(), "t-ok".to_string()]);
+        assert_eq!(purge_trajectory_events(&tenants, &store, 90, now).await, 1);
+    }
+
+    #[tokio::test]
+    async fn trajectory_purge_without_a_tenant_list_deletes_nothing() {
+        let store = storage::trajectory_store::InMemoryTrajectoryStore::new();
+        assert_eq!(
+            purge_trajectory_events(&BrokenTenantList, &store, 90, 1_800_000_000).await,
+            0
+        );
     }
 }
