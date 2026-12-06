@@ -162,7 +162,20 @@ impl QdrantProvider {
                     })),
                 });
 
-            self.client.create_collection(request).await?;
+            // Another caller (a concurrent request on this pod, the linker
+            // worker, or another replica) may create the collection between
+            // the check above and this call. Losing that race is success.
+            if let Err(e) = self.client.create_collection(request).await {
+                if self
+                    .client
+                    .collection_exists(self.collection_name.clone())
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
 
         Ok(())

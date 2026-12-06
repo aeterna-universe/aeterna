@@ -298,3 +298,26 @@ async fn a_rejected_write_is_reported_not_silently_dropped() {
     );
     assert!(p.get(c, "bad-dim").await.expect("get").is_none());
 }
+
+/// Regression (e2e_product scenario 1): the first search after startup
+/// failed with "Collection ... already exists" because the linker worker
+/// created the same lazily-created collection concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker (Qdrant)"]
+async fn concurrent_first_use_of_a_collection_does_not_fail() {
+    let fx = testing::qdrant()
+        .await
+        .expect("requires Docker (Qdrant fixture)");
+    let name = testing::unique_id("race_provider");
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let client = Qdrant::new(QdrantConfig::from_url(fx.grpc_url())).expect("qdrant client");
+        let p = QdrantProvider::new(client, name.clone(), DIM);
+        tasks.push(tokio::spawn(async move { p.ensure_collection().await }));
+    }
+    for t in tasks {
+        t.await
+            .expect("join")
+            .unwrap_or_else(|e| panic!("concurrent ensure_collection failed: {e}"));
+    }
+}
