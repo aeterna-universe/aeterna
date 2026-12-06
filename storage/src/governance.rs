@@ -645,7 +645,14 @@ impl GovernanceStorage {
         project_id: Option<Uuid>,
     ) -> Result<GovernanceConfig, sqlx::Error> {
         let row: ConfigRow =
-            sqlx::query_as("SELECT * FROM get_effective_governance_config($1, $2, $3, $4)")
+            // The function's id column is `config_id`; `ConfigRow` reads `id`.
+            sqlx::query_as(
+                "SELECT config_id AS id, scope_level, approval_mode, min_approvers, \
+                 timeout_hours, auto_approve_low_risk, escalation_enabled, \
+                 escalation_timeout_hours, escalation_contact, policy_settings, \
+                 knowledge_settings, memory_settings \
+                 FROM get_effective_governance_config($1, $2, $3, $4)",
+            )
                 .bind(tenant_id)
                 .bind(org_id)
                 .bind(team_id)
@@ -797,6 +804,8 @@ impl GovernanceStorage {
             r#"
             SELECT * FROM approval_requests
             WHERE status = 'pending'
+              -- an applied request awaits nothing, whatever its status
+              AND applied_at IS NULL
               AND ($1::text IS NULL OR request_type = $1)
               AND ($2::uuid IS NULL OR tenant_id = $2)
               AND ($3::uuid IS NULL OR org_id = $3)
