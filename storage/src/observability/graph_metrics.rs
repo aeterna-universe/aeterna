@@ -54,3 +54,9 @@ pub fn record_ppr_fallback(reason: &'static str) {
 pub fn record_ppr_iterations(iterations: u32) {
     metrics::histogram!("graph_ppr_iterations").record(f64::from(iterations));
 }
+
+/// Outcome of the bounded wait of a tenant's first graph read on a pod for
+/// its projector: `caught_up`, `timeout` or `error`.
+pub fn record_first_read_catch_up(outcome: &'static str) {
+    metrics::counter!("graph_first_read_catch_up_total", "outcome" => outcome).increment(1);
+}
