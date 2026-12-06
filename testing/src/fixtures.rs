@@ -41,23 +41,29 @@ pub async fn postgres() -> Option<&'static PostgresFixture> {
             // any `VECTOR(N)` columns. Semantic vectors live in Qdrant
             // (see `memory::backends::qdrant`); Postgres stores only
             // memory/knowledge *metadata* + tenant/RLS scoping.
+            // Pin the major version production runs (PostgreSQL 16); the
+            // module's default tag is an end-of-life 11.x image. The login
+            // role is `aeterna` because migration 025 attaches default
+            // privileges `FOR ROLE aeterna` (the table-owning role of a
+            // real deployment) and fails if that role does not exist.
             let container_result = Postgres::default()
                 .with_db_name("testdb")
-                .with_user("testuser")
+                .with_user("aeterna")
                 .with_password("testpass")
+                .with_tag("16-alpine")
                 .start()
                 .await;
 
             let container = match container_result {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!("Failed to start PostgreSQL container: {:?}", e);
+                    eprintln!("Failed to start PostgreSQL container: {:?}", e);
                     return None;
                 }
             };
 
             let port = container.get_host_port_ipv4(5432).await.ok()?;
-            let url = format!("postgres://testuser:testpass@localhost:{}/testdb", port);
+            let url = format!("postgres://aeterna:testpass@localhost:{}/testdb", port);
             tracing::info!("PostgreSQL fixture started on port {}", port);
 
             // Bring the database up to the same schema version that runs
@@ -92,25 +98,25 @@ pub async fn postgres() -> Option<&'static PostgresFixture> {
             let pool = match PgPoolOptions::new().max_connections(2).connect(&url).await {
                 Ok(p) => p,
                 Err(e) => {
-                    tracing::warn!("Failed to open setup pool on fixture DB: {e:?}");
+                    eprintln!("Failed to open setup pool on fixture DB: {e:?}");
                     return None;
                 }
             };
             let backend = match PostgresBackend::new(&url).await {
                 Ok(b) => b,
                 Err(e) => {
-                    tracing::warn!("Failed to construct setup PostgresBackend: {e:?}");
+                    eprintln!("Failed to construct setup PostgresBackend: {e:?}");
                     pool.close().await;
                     return None;
                 }
             };
             if let Err(e) = backend.initialize_schema().await {
-                tracing::warn!("initialize_schema on fixture failed: {e:?}");
+                eprintln!("initialize_schema on fixture failed: {e:?}");
                 pool.close().await;
                 return None;
             }
             if let Err(e) = db_migrations::apply_all(&pool).await {
-                tracing::warn!("apply_all migrations on fixture failed: {e:?}");
+                eprintln!("apply_all migrations on fixture failed: {e:?}");
                 pool.close().await;
                 return None;
             }
@@ -139,19 +145,19 @@ static REDIS: OnceCell<Option<RedisFixture>> = OnceCell::const_new();
 pub async fn redis() -> Option<&'static RedisFixture> {
     REDIS
         .get_or_init(|| async {
-            match Redis::default().start().await {
+            match Redis::default().with_tag("7-alpine").start().await {
                 Ok(container) => {
                     let port = match container.get_host_port_ipv4(6379).await {
                         Ok(p) => p,
                         Err(e) => {
-                            tracing::warn!("Failed to get Redis port: {:?}", e);
+                            eprintln!("Failed to get Redis port: {:?}", e);
                             return None;
                         }
                     };
                     let url = format!("redis://localhost:{}", port);
 
                     if let Err(e) = verify_redis_connection(&url).await {
-                        tracing::warn!("Redis connection verification failed: {:?}", e);
+                        eprintln!("Redis connection verification failed: {:?}", e);
                         return None;
                     }
 
@@ -159,7 +165,7 @@ pub async fn redis() -> Option<&'static RedisFixture> {
                     Some(RedisFixture { container, url })
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to start Redis container: {:?}", e);
+                    eprintln!("Failed to start Redis container: {:?}", e);
                     None
                 }
             }
@@ -202,7 +208,7 @@ static QDRANT: OnceCell<Option<QdrantFixture>> = OnceCell::const_new();
 pub async fn qdrant() -> Option<&'static QdrantFixture> {
     QDRANT
         .get_or_init(|| async {
-            let container_result = GenericImage::new("qdrant/qdrant", "latest")
+            let container_result = GenericImage::new("qdrant/qdrant", "v1.12.4")
                 .with_exposed_port(ContainerPort::Tcp(6333))
                 .with_exposed_port(ContainerPort::Tcp(6334))
                 // Wait for gRPC to be ready (appears after HTTP)
@@ -228,7 +234,7 @@ pub async fn qdrant() -> Option<&'static QdrantFixture> {
                     );
 
                     if let Err(e) = verify_qdrant_connection(&http_url).await {
-                        tracing::warn!("Qdrant connection verification failed: {:?}", e);
+                        eprintln!("Qdrant connection verification failed: {:?}", e);
                         return None;
                     }
 
@@ -239,7 +245,7 @@ pub async fn qdrant() -> Option<&'static QdrantFixture> {
                     })
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to start Qdrant container: {:?}", e);
+                    eprintln!("Failed to start Qdrant container: {:?}", e);
                     None
                 }
             }
@@ -314,7 +320,7 @@ pub async fn minio() -> Option<&'static MinioFixture> {
                     })
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to start MinIO container: {:?}", e);
+                    eprintln!("Failed to start MinIO container: {:?}", e);
                     None
                 }
             }
