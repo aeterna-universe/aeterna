@@ -42,11 +42,9 @@ fn make_config_with_cold_start(
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (MinIO)"]
 async fn test_persist_and_load_s3_roundtrip() {
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping MinIO test: Docker not available");
-        return;
-    };
+    let minio_fixture = minio().await.expect("requires Docker (MinIO)");
     let config = make_config(minio_fixture.endpoint(), "test-graphs");
 
     let store = DuckDbGraphStore::new(config.clone()).expect("Failed to create store");
@@ -103,11 +101,9 @@ async fn test_persist_and_load_s3_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (MinIO)"]
 async fn test_s3_checksum_verification() {
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping MinIO test: Docker not available");
-        return;
-    };
+    let minio_fixture = minio().await.expect("requires Docker (MinIO)");
     let config = make_config(minio_fixture.endpoint(), "checksum-test");
 
     let store = DuckDbGraphStore::new(config.clone()).expect("Failed to create store");
@@ -143,11 +139,9 @@ async fn test_s3_not_configured_error() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (MinIO)"]
 async fn test_multi_tenant_s3_isolation() {
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping MinIO test: Docker not available");
-        return;
-    };
+    let minio_fixture = minio().await.expect("requires Docker (MinIO)");
     let config = make_config(minio_fixture.endpoint(), "multi-tenant");
 
     let store = DuckDbGraphStore::new(config.clone()).expect("Failed to create store");
@@ -197,11 +191,9 @@ async fn test_multi_tenant_s3_isolation() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (MinIO)"]
 async fn test_s3_partition_fetch_error_trigger() {
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping MinIO test: Docker not available");
-        return;
-    };
+    let minio_fixture = minio().await.expect("requires Docker (MinIO)");
     let cold_start = ColdStartConfig {
         lazy_loading_enabled: true,
         budget_ms: 5000,
@@ -248,11 +240,9 @@ async fn test_s3_partition_fetch_error_trigger() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (MinIO)"]
 async fn test_s3_partition_not_found_graceful_handling() {
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping MinIO test: Docker not available");
-        return;
-    };
+    let minio_fixture = minio().await.expect("requires Docker (MinIO)");
     let cold_start = ColdStartConfig {
         lazy_loading_enabled: true,
         budget_ms: 5000,
@@ -292,11 +282,9 @@ async fn test_s3_partition_not_found_graceful_handling() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (MinIO)"]
 async fn test_s3_partition_budget_exhaustion_defers_remaining() {
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping MinIO test: Docker not available");
-        return;
-    };
+    let minio_fixture = minio().await.expect("requires Docker (MinIO)");
     let cold_start = ColdStartConfig {
         lazy_loading_enabled: true,
         budget_ms: 1,

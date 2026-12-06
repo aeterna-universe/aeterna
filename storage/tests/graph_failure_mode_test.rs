@@ -62,11 +62,11 @@ async fn test_duckdb_file_deleted_detection() {
 
 /// 12.1 variant: GraphEventLog validates empty tenant_id.
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_event_log_rejects_empty_tenant() {
-    let Some(fx) = testing::postgres().await else {
-        eprintln!("Skipping: Postgres not available");
-        return;
-    };
+    let fx = testing::postgres()
+        .await
+        .expect("requires Docker (Postgres)");
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .connect(fx.url())

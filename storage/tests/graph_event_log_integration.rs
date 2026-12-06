@@ -20,11 +20,9 @@ async fn fixture_pool() -> Option<sqlx::PgPool> {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_100_concurrent_appenders_monotonic_seq() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let tenant = testing::unique_id("concurrent-tenant");
     let log = Arc::new(GraphEventLog::new(pool));
@@ -78,11 +76,9 @@ async fn test_100_concurrent_appenders_monotonic_seq() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_tenant_isolation_between_event_logs() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let log = Arc::new(GraphEventLog::new(pool));
     let tenant_a = testing::unique_id("tenant-a");
@@ -124,11 +120,9 @@ async fn test_tenant_isolation_between_event_logs() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_tail_pagination() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let log = GraphEventLog::new(pool);
     let tenant = testing::unique_id("tail-page");
@@ -160,11 +154,9 @@ async fn test_tail_pagination() {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_empty_tenant_returns_zero() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let log = GraphEventLog::new(pool);
     let tenant = testing::unique_id("empty-tenant");
