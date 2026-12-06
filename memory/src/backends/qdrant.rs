@@ -16,6 +16,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::providers::qdrant::point_id_for;
+
+/// Payload field holding the caller's record id. Qdrant accepts only UUIDs
+/// and integers as point ids, so a non-UUID record id is stored under a
+/// derived UUIDv5 point id (see [`point_id_for`]) and read back from here.
+const RECORD_ID_KEY: &str = "_record_id";
+
 pub struct QdrantBackend {
     client: Arc<Qdrant>,
     config: QdrantConfig,
@@ -96,8 +103,10 @@ impl QdrantBackend {
             }
         }
 
+        payload.insert(RECORD_ID_KEY.to_string(), record.id.clone().into());
+
         PointStruct {
-            id: Some(PointId::from(record.id.clone())),
+            id: Some(point_id_for(&record.id)),
             vectors: Some(record.vector.clone().into()),
             payload,
         }
@@ -110,7 +119,7 @@ impl QdrantBackend {
         vectors: Option<qdrant_client::qdrant::VectorsOutput>,
         score: Option<f32>,
     ) -> VectorRecord {
-        let id_str = match id.point_id_options {
+        let point_id = match id.point_id_options {
             Some(PointIdOptions::Uuid(u)) => u,
             Some(PointIdOptions::Num(n)) => n.to_string(),
             None => String::new(),
@@ -121,6 +130,12 @@ impl QdrantBackend {
             let json_value: serde_json::Value = value.into();
             metadata.insert(key, json_value);
         }
+        // Points written before the record id was stored carry only the
+        // point id.
+        let id_str = match metadata.remove(RECORD_ID_KEY) {
+            Some(serde_json::Value::String(record_id)) => record_id,
+            _ => point_id,
+        };
 
         if let Some(s) = score {
             metadata.insert("_score".to_string(), serde_json::json!(s));
@@ -245,7 +260,7 @@ impl VectorBackend for QdrantBackend {
         self.ensure_collection(tenant_id).await?;
 
         let collection_name = self.collection_name(tenant_id);
-        let point_ids: Vec<PointId> = ids.into_iter().map(PointId::from).collect();
+        let point_ids: Vec<PointId> = ids.iter().map(|id| point_id_for(id)).collect();
         let count = point_ids.len();
 
         use qdrant_client::qdrant::DeletePointsBuilder;
@@ -264,7 +279,7 @@ impl VectorBackend for QdrantBackend {
 
         let collection_name = self.collection_name(tenant_id);
 
-        let request = GetPointsBuilder::new(&collection_name, vec![PointId::from(id.to_string())])
+        let request = GetPointsBuilder::new(&collection_name, vec![point_id_for(id)])
             .with_payload(true)
             .with_vectors(true);
 
@@ -326,5 +341,26 @@ mod tests {
         assert!(point.vectors.is_some());
         assert!(point.payload.contains_key("key"));
         assert!(point.payload.contains_key("count"));
+    }
+
+    #[test]
+    fn non_uuid_record_ids_use_a_uuid_point_id_and_read_back_unchanged() {
+        let backend = QdrantBackend {
+            client: Arc::new(Qdrant::from_url("http://localhost:6334").build().unwrap()),
+            config: QdrantConfig::default(),
+            embedding_dimension: 3,
+        };
+        let record = VectorRecord::new("vec-1", vec![0.1, 0.2, 0.3], HashMap::new());
+        let point = backend.record_to_point(&record);
+        let point_id = point.id.clone().unwrap();
+        let Some(PointIdOptions::Uuid(uuid)) = point_id.point_id_options.clone() else {
+            panic!("expected a uuid point id, got {point_id:?}");
+        };
+        assert!(uuid::Uuid::parse_str(&uuid).is_ok());
+        assert_eq!(point_id, point_id_for("vec-1"));
+
+        let back = backend.point_to_record(point_id, point.payload, None, None);
+        assert_eq!(back.id, "vec-1");
+        assert!(!back.metadata.contains_key(RECORD_ID_KEY));
     }
 }
