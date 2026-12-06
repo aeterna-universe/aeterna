@@ -129,12 +129,13 @@ async fn test_assign_multiple_teams_to_project() {
         .unwrap();
     assignments.sort();
 
-    assert_eq!(assignments.len(), 2);
-    assert_eq!(
-        assignments[0],
-        (team2_id.clone(), "contributor".to_string())
-    );
-    assert_eq!(assignments[1], (team_id.clone(), "owner".to_string()));
+    // Both sides sorted: the order of the generated ids is not fixed.
+    let mut expected = vec![
+        (team_id.clone(), "owner".to_string()),
+        (team2_id.clone(), "contributor".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(assignments, expected);
 }
 
 #[tokio::test]
