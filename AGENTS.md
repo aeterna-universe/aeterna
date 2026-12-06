@@ -478,6 +478,14 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `GR_LINKER_CONCURRENCY` | `2` | Link jobs per pod at once |
 | `GR_LINKER_MAX_INFLIGHT_PER_TENANT` | `2` | Leased link jobs per tenant |
 | `GR_LINKER_BARRIER_TIMEOUT_MS` | `2000` | Projector barrier wait before a job is deferred |
+| `AETERNA_LLM_PROVIDER` | `none` | Platform LLM provider: `openai`, `google`, `bedrock`, `anthropic` (alias `claude`), `none` |
+| `AETERNA_EMBEDDING_PROVIDER` | value of `AETERNA_LLM_PROVIDER` | Platform embedding provider: `openai`, `google`, `bedrock`, `none`; required when the LLM provider is `anthropic` |
+| `ANTHROPIC_API_KEY` | (none) | API key of the `anthropic` LLM provider (secret) |
+| `AETERNA_ANTHROPIC_MODEL` | `claude-haiku-5-5` | Model of the `anthropic` LLM provider |
+| `AETERNA_ANTHROPIC_MAX_TOKENS` | `4096` | `max_tokens` per Anthropic call (thinking counts toward it) |
+| `AETERNA_ANTHROPIC_EFFORT` | `low` | `output_config.effort` of Anthropic calls; empty = model default |
+| `AETERNA_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic API base URL override (gateways, test stubs) |
+| `AETERNA_OPENAI_EMBEDDING_DIMENSION` | table by model, else `1536` | Vector size of an OpenAI-compatible embedding endpoint (e.g. `384` for `BAAI/bge-small-en-v1.5`) |
 | `AETERNA_CONSOLIDATION_ENABLED` | `false` | Master switch for the consolidation job schedules |
 | `AETERNA_CONSOLIDATION_DEADLINE_FRACTION` | `0.8` | Share of the interval a consolidation run may use |
 | `AETERNA_CONSOLIDATION_LEASE_SECS` | `600` | Consolidation ledger lease length |

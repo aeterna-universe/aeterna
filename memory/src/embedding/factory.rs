@@ -57,19 +57,40 @@ pub struct OpenAiEmbeddingConfig {
     /// Optional override for the OpenAI-compatible API base URL. See
     /// [`crate::llm::factory::OpenAiLlmConfig::base_url`] for context.
     pub base_url: Option<String>,
+    /// Vector size the endpoint returns (`AETERNA_OPENAI_EMBEDDING_DIMENSION`).
+    /// Needed for OpenAI-compatible servers whose model the service does not
+    /// know (for example a local `bge-small-en-v1.5` server returns 384);
+    /// `None` keeps the built-in table (1536 for unknown models). It sizes
+    /// the Qdrant collections; it is not sent to the endpoint.
+    #[serde(default)]
+    pub dimension: Option<usize>,
 }
 
 impl OpenAiEmbeddingConfig {
     pub fn from_env() -> Result<Self, EmbeddingFactoryError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Same as [`Self::from_env`] with an injectable variable lookup.
+    pub fn from_lookup(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, EmbeddingFactoryError> {
+        let dimension = match get("AETERNA_OPENAI_EMBEDDING_DIMENSION").filter(|v| !v.is_empty()) {
+            Some(v) => Some(v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                EmbeddingFactoryError::Configuration(format!(
+                    "AETERNA_OPENAI_EMBEDDING_DIMENSION must be a positive integer, got {v:?}"
+                ))
+            })?),
+            None => None,
+        };
         Ok(Self {
-            model: std::env::var("AETERNA_OPENAI_EMBEDDING_MODEL")
-                .unwrap_or_else(|_| "text-embedding-3-small".to_string()),
-            api_key: std::env::var("OPENAI_API_KEY").map_err(|_| {
+            model: get("AETERNA_OPENAI_EMBEDDING_MODEL")
+                .unwrap_or_else(|| "text-embedding-3-small".to_string()),
+            api_key: get("OPENAI_API_KEY").ok_or_else(|| {
                 EmbeddingFactoryError::Configuration("OPENAI_API_KEY not set".into())
             })?,
-            base_url: std::env::var("AETERNA_OPENAI_BASE_URL")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            base_url: get("AETERNA_OPENAI_BASE_URL").filter(|s| !s.is_empty()),
+            dimension,
         })
     }
 }
@@ -130,14 +151,35 @@ pub struct EmbeddingProviderConfig {
 
 impl EmbeddingProviderConfig {
     pub fn from_env() -> Result<Self, EmbeddingFactoryError> {
-        let provider_type = std::env::var("AETERNA_LLM_PROVIDER")
-            .unwrap_or_else(|_| "none".to_string())
-            .parse()?;
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Provider selection: `AETERNA_EMBEDDING_PROVIDER` when set, otherwise
+    /// `AETERNA_LLM_PROVIDER` (the historical behaviour, one provider for
+    /// both). An LLM-only provider (`anthropic`) needs an explicit
+    /// `AETERNA_EMBEDDING_PROVIDER`.
+    pub fn from_lookup(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, EmbeddingFactoryError> {
+        let provider_type: EmbeddingProviderType =
+            match get("AETERNA_EMBEDDING_PROVIDER").filter(|v| !v.trim().is_empty()) {
+                Some(explicit) => explicit.parse()?,
+                None => {
+                    let llm = get("AETERNA_LLM_PROVIDER").unwrap_or_else(|| "none".to_string());
+                    if matches!(llm.to_lowercase().as_str(), "anthropic" | "claude") {
+                        return Err(EmbeddingFactoryError::Configuration(format!(
+                            "AETERNA_LLM_PROVIDER={llm} has no embedding API; set \
+                             AETERNA_EMBEDDING_PROVIDER (openai, google, bedrock or none)"
+                        )));
+                    }
+                    llm.parse()?
+                }
+            };
 
         Ok(Self {
             provider_type,
             openai: matches!(provider_type, EmbeddingProviderType::Openai)
-                .then(OpenAiEmbeddingConfig::from_env)
+                .then(|| OpenAiEmbeddingConfig::from_lookup(&get))
                 .transpose()?,
             google: matches!(provider_type, EmbeddingProviderType::Google)
                 .then(GoogleEmbeddingConfig::from_env)
@@ -177,11 +219,14 @@ pub fn create_embedding_service(
 
             #[cfg(feature = "embedding-integration")]
             {
-                let service = super::openai::OpenAIEmbeddingService::new(
+                let mut service = super::openai::OpenAIEmbeddingService::new(
                     openai.api_key,
                     &openai.model,
                     openai.base_url.as_deref(),
                 );
+                if let Some(dimension) = openai.dimension {
+                    service = service.with_dimension(dimension);
+                }
                 Ok(Some(Arc::new(service)))
             }
 
@@ -260,6 +305,86 @@ mod tests {
             "none".parse::<EmbeddingProviderType>().unwrap(),
             EmbeddingProviderType::None
         );
+    }
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn embedding_provider_defaults_to_the_llm_provider() {
+        let cfg = EmbeddingProviderConfig::from_lookup(lookup(&[
+            ("AETERNA_LLM_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "sk"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.provider_type, EmbeddingProviderType::Openai);
+        let none = EmbeddingProviderConfig::from_lookup(lookup(&[])).unwrap();
+        assert_eq!(none.provider_type, EmbeddingProviderType::None);
+    }
+
+    #[test]
+    fn explicit_embedding_provider_wins_over_the_llm_provider() {
+        let cfg = EmbeddingProviderConfig::from_lookup(lookup(&[
+            ("AETERNA_LLM_PROVIDER", "anthropic"),
+            ("AETERNA_EMBEDDING_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "unused"),
+            ("AETERNA_OPENAI_BASE_URL", "http://127.0.0.1:8081/v1"),
+            ("AETERNA_OPENAI_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5"),
+            ("AETERNA_OPENAI_EMBEDDING_DIMENSION", "384"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.provider_type, EmbeddingProviderType::Openai);
+        let openai = cfg.openai.expect("openai config");
+        assert_eq!(openai.dimension, Some(384));
+        assert_eq!(openai.base_url.as_deref(), Some("http://127.0.0.1:8081/v1"));
+        assert_eq!(openai.model, "BAAI/bge-small-en-v1.5");
+    }
+
+    #[test]
+    fn an_llm_only_provider_needs_an_explicit_embedding_provider() {
+        let err =
+            EmbeddingProviderConfig::from_lookup(lookup(&[("AETERNA_LLM_PROVIDER", "anthropic")]))
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("AETERNA_EMBEDDING_PROVIDER"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn invalid_embedding_dimension_is_rejected() {
+        let err = OpenAiEmbeddingConfig::from_lookup(lookup(&[
+            ("OPENAI_API_KEY", "sk"),
+            ("AETERNA_OPENAI_EMBEDDING_DIMENSION", "zero"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("AETERNA_OPENAI_EMBEDDING_DIMENSION")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "embedding-integration")]
+    fn configured_dimension_sizes_the_openai_service() {
+        let service = create_embedding_service(EmbeddingProviderConfig {
+            provider_type: EmbeddingProviderType::Openai,
+            openai: Some(OpenAiEmbeddingConfig {
+                model: "BAAI/bge-small-en-v1.5".into(),
+                api_key: "unused".into(),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                dimension: Some(384),
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+        .expect("service");
+        assert_eq!(service.dimension(), 384);
     }
 
     #[test]

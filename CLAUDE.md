@@ -328,7 +328,7 @@ Managed by `TenantProviderRegistry` in `memory/src/provider_registry.rs`:
 
 | Config Key           | Purpose                                      |
 | -------------------- | -------------------------------------------- |
-| `llm_provider`       | Provider type: `openai`, `google`, `bedrock` |
+| `llm_provider`       | Provider type: `openai`, `google`, `bedrock`, `anthropic` |
 | `llm_model`          | Model identifier                             |
 | `llm_api_key`        | Secret logical name for API key              |
 | `embedding_provider` | Embedding provider type                      |

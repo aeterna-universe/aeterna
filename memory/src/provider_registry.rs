@@ -19,13 +19,13 @@ use crate::embedding::factory::{
     OpenAiEmbeddingConfig, create_embedding_service,
 };
 use crate::llm::factory::{
-    BedrockLlmConfig, GoogleLlmConfig, LlmProviderConfig, LlmProviderType, OpenAiLlmConfig,
-    create_llm_service,
+    AnthropicLlmConfig, BedrockLlmConfig, GoogleLlmConfig, LlmProviderConfig, LlmProviderType,
+    OpenAiLlmConfig, create_llm_service,
 };
 
 /// Well-known tenant config field names for LLM provider configuration.
 pub mod config_keys {
-    /// LLM provider type (`openai`, `google`, `bedrock`).
+    /// LLM provider type (`openai`, `google`, `bedrock`, `anthropic`).
     pub const LLM_PROVIDER: &str = "llm_provider";
     /// LLM model identifier.
     pub const LLM_MODEL: &str = "llm_model";
@@ -678,6 +678,34 @@ impl TenantProviderRegistry {
                     ..Default::default()
                 }
             }
+            "anthropic" | "claude" => {
+                let api_key_bytes = config_provider
+                    .get_secret_bytes(tenant_id, config_keys::LLM_API_KEY)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to read LLM API key: {e:?}"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Tenant LLM API key secret '{}' not set",
+                            config_keys::LLM_API_KEY
+                        )
+                    })?;
+                let api_key = String::from_utf8(api_key_bytes.expose().to_vec())
+                    .map_err(|_| anyhow::anyhow!("LLM API key is not valid UTF-8"))?;
+                LlmProviderConfig {
+                    provider_type: LlmProviderType::Anthropic,
+                    anthropic: Some(AnthropicLlmConfig {
+                        api_key,
+                        // Empty: the provider default model.
+                        model,
+                        // Like OpenAI, tenant-configured providers always use
+                        // the public endpoint; only env config overrides it.
+                        base_url: None,
+                        max_tokens: None,
+                        effort: None,
+                    }),
+                    ..Default::default()
+                }
+            }
             _ => return Err(anyhow::anyhow!("Unknown LLM provider: {provider}")),
         };
 
@@ -727,6 +755,7 @@ impl TenantProviderRegistry {
                         // OpenAI endpoint; only env-based config plumbs an
                         // override (used by the e2e suite + self-hosted users).
                         base_url: None,
+                        dimension: None,
                     }),
                     ..Default::default()
                 }
@@ -1177,6 +1206,45 @@ mod tests {
         registry.invalidate_tenant(&tenant_id);
         let key = tenant_id.as_str().to_string();
         assert!(registry.tenant_llm_cache.get(&key).is_none());
+    }
+
+    #[cfg(feature = "anthropic-provider")]
+    #[tokio::test]
+    async fn anthropic_llm_is_built_from_tenant_config_and_secret() {
+        let registry = TenantProviderRegistry::new(None, None);
+        let tenant_id = test_tenant_id();
+        let config = make_config_doc(
+            &tenant_id,
+            vec![
+                (config_keys::LLM_PROVIDER, "anthropic"),
+                (config_keys::LLM_MODEL, "claude-haiku-5-5"),
+            ],
+        );
+        let provider = MockConfigProvider::new()
+            .with_config(config)
+            .with_secret(config_keys::LLM_API_KEY, "sk-ant-test");
+        assert!(
+            registry
+                .get_llm_service(&tenant_id, &provider)
+                .await
+                .is_some(),
+            "should build the Anthropic LLM service"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_llm_without_secret_falls_back_to_platform_default() {
+        let registry = TenantProviderRegistry::new(None, None);
+        let tenant_id = test_tenant_id();
+        let config = make_config_doc(&tenant_id, vec![(config_keys::LLM_PROVIDER, "claude")]);
+        let provider = MockConfigProvider::new().with_config(config);
+        assert!(
+            registry
+                .get_llm_service(&tenant_id, &provider)
+                .await
+                .is_none(),
+            "missing secret must not build a service"
+        );
     }
 
     #[test]

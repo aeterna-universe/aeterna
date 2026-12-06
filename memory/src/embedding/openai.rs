@@ -43,6 +43,15 @@ impl OpenAIEmbeddingService {
         }
     }
 
+    /// Declare the vector size the endpoint returns, for models the
+    /// built-in table does not know (OpenAI-compatible servers). Nothing is
+    /// sent to the endpoint; the value sizes the vector store.
+    #[must_use]
+    pub fn with_dimension(mut self, dimension: usize) -> Self {
+        self.dimension = dimension;
+        self
+    }
+
     pub fn with_redis(mut self, redis: Arc<RwLock<RedisStorage>>) -> Self {
         self.redis = Some(redis);
         self
