@@ -35,5 +35,6 @@ pub mod secret_resolver;
 pub mod secret_resolvers;
 pub mod telemetry;
 pub mod trainer;
+pub mod trajectory;
 pub mod video_memory;
 pub mod working;
