@@ -1708,12 +1708,11 @@ async fn s6_expand_compacted_returns_the_replaced_memories() {
     );
 }
 
-/// Gap: `POST /memory/add` accepts a `metadata` object and drops it
-/// (`memory_api::add_handler` never passes it on), so a client cannot attach
-/// a `session_id` (the episode key consolidation documents) or any tag.
+/// `POST /memory/add` stores the caller's `metadata` and returns it on
+/// search; reserved keys used internally are rejected with 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker (Postgres, Redis, Qdrant); product gap: memory add silently drops the request's metadata"]
-async fn gap_add_keeps_client_metadata() {
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s1_add_keeps_client_metadata() {
     let env = Env::new("s1_metadata").await;
     let server = env.server("server", &ServerOpts::default()).await;
     let admin = Api::new(&server, ADMIN_LOGIN);
@@ -1736,6 +1735,24 @@ async fn gap_add_keeps_client_metadata() {
             json!({"query": "billing card payments", "limit": 1}),
         )
         .await;
+    let mut rejected = Vec::new();
+    for key in ["compacted_into", "kind", "tenant_id"] {
+        let (status, body) = admin
+            .post(
+                "/memory/add",
+                Some("tenant-a"),
+                json!({
+                    "content": "forged entry",
+                    "layer": "project",
+                    "metadata": {key: "tenant-b"}
+                }),
+            )
+            .await;
+        rejected.push((key, status, body));
+    }
+    let forged = admin
+        .search("tenant-a", json!({"query": "forged entry", "limit": 5}))
+        .await;
     drop(server);
     env.teardown().await;
     let meta = &items.first().expect("hit")["metadata"];
@@ -1743,6 +1760,15 @@ async fn gap_add_keeps_client_metadata() {
         meta["session_id"],
         json!("s-42"),
         "metadata dropped: {meta}"
+    );
+    assert_eq!(meta["source"], json!("e2e"), "{meta}");
+    for (key, status, body) in rejected {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {body}");
+        assert_eq!(body["error"], json!("reserved_metadata_key"), "{body}");
+    }
+    assert!(
+        forged.iter().all(|i| i["content"] != json!("forged entry")),
+        "a rejected add was stored: {forged:#?}"
     );
 }
 

@@ -266,7 +266,15 @@ async fn add_handler(
         Err(message) => return error_response(StatusCode::BAD_REQUEST, "invalid_layer", message),
     };
 
-    match state.memory_manager.add(ctx, &req.content, layer).await {
+    if let Err(response) = check_add_metadata(&req.metadata) {
+        return response;
+    }
+
+    match state
+        .memory_manager
+        .add_with_metadata(ctx, &req.content, layer, req.metadata.into_iter().collect())
+        .await
+    {
         Ok(memory_id) => (
             StatusCode::OK,
             Json(MemoryAddResponse {
@@ -427,6 +435,25 @@ async fn delete_handler(
             )
         }
     }
+}
+
+/// `400 reserved_metadata_key` when the caller's metadata sets a key the
+/// system writes itself (`memory::providers::RESERVED_METADATA_KEYS`).
+fn check_add_metadata(
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), axum::response::Response> {
+    let reserved = memory::providers::reserved_metadata_keys(metadata.keys());
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    Err(error_response(
+        StatusCode::BAD_REQUEST,
+        "reserved_metadata_key",
+        &format!(
+            "metadata key(s) reserved for internal use: {}",
+            reserved.join(", ")
+        ),
+    ))
 }
 
 /// Per-request search options from the parsed request.
@@ -684,6 +711,21 @@ mod tests {
             "fallback",
         ] {
             assert!(graph.get(key).is_some(), "missing metadata.graph.{key}");
+        }
+    }
+
+    #[test]
+    fn add_metadata_with_reserved_keys_is_a_400() {
+        let ok: MemoryAddRequest = serde_json::from_str(
+            r#"{"content": "c", "layer": "project", "metadata": {"session_id": "s", "source": "x"}}"#,
+        )
+        .expect("body");
+        assert!(check_add_metadata(&ok.metadata).is_ok());
+        for key in memory::providers::RESERVED_METADATA_KEYS {
+            let mut metadata = serde_json::Map::new();
+            metadata.insert(key.to_string(), serde_json::json!("forged"));
+            let response = check_add_metadata(&metadata).expect_err(key);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
         }
     }
 

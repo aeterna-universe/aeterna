@@ -422,6 +422,30 @@ impl MemoryManager {
         content: &str,
         layer: MemoryLayer,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.add_with_metadata(ctx, content, layer, HashMap::new())
+            .await
+    }
+
+    /// [`MemoryManager::add`] with caller metadata stored on the memory. A
+    /// `session_id` key groups the memory's trajectory events into that
+    /// session's episode.
+    ///
+    /// # Errors
+    /// A key of [`crate::providers::RESERVED_METADATA_KEYS`] in `metadata`
+    /// ("reserved metadata key"), a denied `memory:add` permission, or an
+    /// embedding or provider failure.
+    #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    pub async fn add_with_metadata(
+        &self,
+        ctx: TenantContext,
+        content: &str,
+        layer: MemoryLayer,
+        metadata: HashMap<String, serde_json::Value>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let reserved = crate::providers::reserved_metadata_keys(metadata.keys());
+        if !reserved.is_empty() {
+            return Err(format!("reserved metadata key(s): {}", reserved.join(", ")).into());
+        }
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(&ctx, "memory:add", layer.to_string().as_str())
@@ -444,6 +468,7 @@ impl MemoryManager {
             layer,
             created_at: chrono::Utc::now().timestamp(),
             updated_at: chrono::Utc::now().timestamp(),
+            metadata,
             ..Default::default()
         };
 
@@ -2315,6 +2340,62 @@ pub mod tests {
         assert!((0..100).all(|_| optimization_sampled(1)));
         let fired = (0..20_000).filter(|_| optimization_sampled(100)).count();
         assert!((100..=320).contains(&fired), "fired {fired} times");
+    }
+
+    /// G3: caller metadata is stored with the memory, a `session_id` keys
+    /// the trajectory episode, and reserved keys are refused.
+    #[tokio::test]
+    async fn add_with_metadata_keeps_caller_metadata_and_refuses_reserved_keys() {
+        let m = manager_with_provider().await;
+        let meta = HashMap::from([
+            (
+                crate::trajectory::SESSION_ID_KEY.to_string(),
+                serde_json::json!("s-42"),
+            ),
+            ("source".to_string(), serde_json::json!("e2e")),
+        ]);
+        let id = m
+            .add_with_metadata(test_ctx(), "remember", MemoryLayer::Project, meta)
+            .await
+            .expect("add");
+        let stored = m
+            .get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(stored.metadata["session_id"], serde_json::json!("s-42"));
+        assert_eq!(stored.metadata["source"], serde_json::json!("e2e"));
+        let records = m
+            .trajectory_store()
+            .for_memory(&test_ctx(), &id, 10)
+            .await
+            .expect("trajectory");
+        assert_eq!(records[0].episode_id, "session:s-42");
+
+        for key in crate::providers::RESERVED_METADATA_KEYS {
+            let meta = HashMap::from([(key.to_string(), serde_json::json!("x"))]);
+            let err = m
+                .add_with_metadata(test_ctx(), "forged", MemoryLayer::Project, meta)
+                .await
+                .expect_err(key);
+            assert!(err.to_string().contains("reserved"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn reserved_metadata_keys_lists_the_offending_keys_sorted() {
+        let meta = serde_json::json!({
+            "tenant_id": "tenant-b", "kind": "summary", "source": "ok", "compacted_into": "x"
+        });
+        let map = meta.as_object().expect("object");
+        assert_eq!(
+            crate::providers::reserved_metadata_keys(map.keys()),
+            vec!["compacted_into", "kind", "tenant_id"]
+        );
+        let ok = serde_json::json!({"session_id": "s", "source": "e2e"});
+        assert!(
+            crate::providers::reserved_metadata_keys(ok.as_object().expect("o").keys()).is_empty()
+        );
     }
 
     #[tokio::test]
