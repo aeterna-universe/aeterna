@@ -366,3 +366,12 @@ Differences between the sections above and the code as implemented for tasks §1
 - **Dependencies.** `memory` now uses the workspace `sqlx` (the unused optional `sqlx 0.8` entry was removed) and `futures-util`.
 - **Known replica race (not fixed).** Marking a source (`get`, set `compacted_into`, provider `update`) is a read-modify-write of the whole entry, as is `record_reward`. A reward recorded on a source while the compaction job marks it can lose either the importance update or the mark; a lost mark leaves the source visible next to its summary until `uncompact` or a source delete. Fixing it needs a partial-update (payload patch) operation on `MemoryProviderAdapter`.
 
+
+### CLI lifecycle (`cli/src/server/lifecycle.rs`, `consolidation_jobs.rs`, `memory_api.rs`, `bootstrap.rs`)
+
+- **Lock spawner.** `spawn_task_with_required_lock` keeps its signature (the graph tasks use it); `spawn_task_with_required_lock_and_deadline` adds the `JobDeadline` argument. Both use `run_required_lock_tick` over a `TaskLock` trait (Redis in production). Without Redis the loop still ticks and only increments `lifecycle_task_skipped_total{reason="no_lock"}`; the body never runs. A Redis error is a skip with `reason="lock_error"` (a third value beyond D9). The lock value is the pod id (`graph_linker_worker::owner_id`).
+- **Task names** are `hindsight_replay`, `memory_compaction`, `reward_proposal_drafting`. The same pod id is the ledger lease owner.
+- **Extra env flag** `AETERNA_REWARD_PROPOSAL_BASE_BRANCH` (default `main`): branch the proposal pull requests target.
+- **Always on, independent of `AETERNA_CONSOLIDATION_ENABLED`:** the Postgres trajectory store, the episode window, compaction support (zoom-in, uncompact, summary cleanup on source delete) and the trajectory retention purge. Only the three job schedules follow the flags.
+- **`uncompact` permission.** `MemoryManager::uncompact` checks `memory:add` on the summary's layer (after the membership lookup, so an unknown summary is a plain 404). The endpoint maps 403, 404, 409 (cluster in progress), 501 (compaction not configured).
+- **Retention.** `TrajectoryRetention::purge_older_than` (storage) runs per tenant inside a tenant-scoped transaction, because the table has RLS.
