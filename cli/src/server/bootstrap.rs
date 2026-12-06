@@ -21,13 +21,14 @@ use memory::embedding::create_embedding_service_from_env;
 use memory::llm::create_llm_service_from_env;
 use memory::manager::MemoryManager;
 use memory::provider_registry::TenantProviderRegistry;
+use memory::providers::qdrant::QdrantProvider;
 use memory::reasoning::{DefaultReflectiveReasoner, ReflectiveReasoner};
 use mk_core::secret::SecretReference;
 use mk_core::traits::{AuthorizationService, GitProviderConnectionRegistry};
 use mk_core::types::{
     DEFAULT_TENANT_SLUG, GitProviderConnection, GitProviderKind, INSTANCE_SCOPE_TENANT_ID,
-    PROVIDER_GITHUB, ReasoningStrategy, ReasoningTrace, Role, RoleIdentifier, TenantContext,
-    TenantId, UserId,
+    MemoryLayer, PROVIDER_GITHUB, ReasoningStrategy, ReasoningTrace, Role, RoleIdentifier,
+    TenantContext, TenantId, UserId,
 };
 use serde::Deserialize;
 use storage::git_provider_connection_store::{
@@ -452,6 +453,8 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         .with_auth_service(auth_for_memory)
         .with_provider_registry(provider_registry.clone());
 
+    let platform_embedding_dimension = platform_embedding.as_ref().map(|e| e.dimension());
+
     if let Some(embedding_service) = platform_embedding {
         memory_manager = memory_manager.with_embedding_service(embedding_service.clone());
     }
@@ -476,6 +479,59 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         if config.providers.graph.linker.enabled {
             memory_manager = memory_manager
                 .with_link_queue(Arc::new(PgGraphLinkQueue::new(postgres.pool().clone())));
+        }
+    }
+
+    {
+        let host = std::env::var("QD_HOST")
+            .ok()
+            .filter(|h| !h.trim().is_empty());
+        match (host, platform_embedding_dimension) {
+            (Some(host), Some(dim)) => {
+                let url =
+                    qdrant_grpc_endpoint(&host, std::env::var("QD_GRPC_PORT").ok().as_deref());
+                let api_key = std::env::var("AETERNA_VECTOR_STORE_API_KEY")
+                    .ok()
+                    .filter(|k| !k.is_empty());
+                match register_qdrant_providers(
+                    &memory_manager,
+                    &config.providers.qdrant.collection,
+                    &url,
+                    api_key,
+                    dim,
+                )
+                .await
+                {
+                    Ok(plan) => {
+                        tracing::info!(
+                            qdrant_host = %host,
+                            dimension = dim,
+                            layers = ?plan.qdrant.iter().map(|(l, _)| l).collect::<Vec<_>>(),
+                            "Registered Qdrant memory providers"
+                        );
+                        for (layer, backend) in &plan.unregistered {
+                            tracing::warn!(
+                                ?layer,
+                                intended_backend = backend,
+                                "No memory provider for layer: backend not implemented; \
+                                 add/search on this layer will fail"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Qdrant memory providers not registered");
+                    }
+                }
+            }
+            (host, dim) => {
+                tracing::warn!(
+                    qdrant_host_set = host.is_some(),
+                    platform_embedding_dimension = ?dim,
+                    "No memory providers registered: set QD_HOST and configure a platform \
+                     embedding provider (its dimension sizes the Qdrant collections); \
+                     memory add/search will fail for every layer"
+                );
+            }
         }
     }
 
@@ -812,6 +868,80 @@ impl RuntimeFeatures {
             reflective: feature_enabled("AETERNA_FEATURE_REFLECTIVE", true),
         }
     }
+}
+
+/// Memory layers known to the manager, fastest/narrowest first.
+const MEMORY_LAYERS: [MemoryLayer; 7] = [
+    MemoryLayer::Agent,
+    MemoryLayer::Session,
+    MemoryLayer::User,
+    MemoryLayer::Project,
+    MemoryLayer::Team,
+    MemoryLayer::Org,
+    MemoryLayer::Tenant,
+];
+
+/// Outcome of mapping memory layers to storage backends.
+#[derive(Debug, PartialEq, Eq)]
+struct LayerProviderPlan {
+    /// Layers served by Qdrant, each with its own collection.
+    qdrant: Vec<(MemoryLayer, String)>,
+    /// Layers with no backend implemented, with the intended backend.
+    unregistered: Vec<(MemoryLayer, &'static str)>,
+}
+
+/// Decides which backend serves each layer (pure; no I/O).
+///
+/// Qdrant holds one collection per layer (`{base}_{layer}`): the provider's
+/// search filters on tenant only, so sharing one collection across layers
+/// would return every hit once per layer. `Session` is intended for Redis
+/// (see CLAUDE.md), for which no provider exists yet, so it stays unregistered.
+fn plan_layer_providers(base_collection: &str) -> LayerProviderPlan {
+    let mut plan = LayerProviderPlan {
+        qdrant: Vec::new(),
+        unregistered: Vec::new(),
+    };
+    for layer in MEMORY_LAYERS {
+        match layer {
+            MemoryLayer::Session => plan.unregistered.push((layer, "redis")),
+            _ => plan.qdrant.push((
+                layer,
+                format!("{base_collection}_{}", layer.to_string().to_lowercase()),
+            )),
+        }
+    }
+    plan
+}
+
+/// gRPC endpoint of Qdrant. `QD_PORT` is the REST port, but the Rust client
+/// speaks gRPC, so the port comes from `QD_GRPC_PORT` (default 6334).
+fn qdrant_grpc_endpoint(host: &str, grpc_port: Option<&str>) -> String {
+    let port = grpc_port
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .unwrap_or(6334);
+    format!("http://{host}:{port}")
+}
+
+/// Registers a `QdrantProvider` for each Qdrant-backed layer.
+///
+/// Clients connect lazily and collections are created on first use, so this
+/// succeeds while Qdrant is down.
+async fn register_qdrant_providers(
+    manager: &MemoryManager,
+    base_collection: &str,
+    url: &str,
+    api_key: Option<String>,
+    dimension: usize,
+) -> anyhow::Result<LayerProviderPlan> {
+    let plan = plan_layer_providers(base_collection);
+    for (layer, collection) in &plan.qdrant {
+        let provider =
+            QdrantProvider::from_url(url, api_key.clone(), collection.clone(), dimension)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .with_context(|| format!("building Qdrant provider for layer {layer:?}"))?;
+        manager.register_provider(*layer, Arc::new(provider)).await;
+    }
+    Ok(plan)
 }
 
 fn feature_enabled(key: &str, default: bool) -> bool {
@@ -1694,6 +1824,92 @@ mod tests {
 
     fn remove_env<K: AsRef<str>>(key: K) {
         unsafe { std::env::remove_var(key.as_ref()) }
+    }
+
+    #[test]
+    fn layer_plan_registers_qdrant_layers_with_distinct_collections() {
+        let plan = plan_layer_providers("mem");
+        let layers: Vec<_> = plan.qdrant.iter().map(|(l, _)| *l).collect();
+        for l in [
+            MemoryLayer::Agent,
+            MemoryLayer::User,
+            MemoryLayer::Project,
+            MemoryLayer::Team,
+            MemoryLayer::Org,
+            MemoryLayer::Tenant,
+        ] {
+            assert!(layers.contains(&l), "{l:?} should be Qdrant-backed");
+        }
+        // Search does not filter on layer, so layers must not share a
+        // collection or one hit would be returned once per layer.
+        let mut names: Vec<_> = plan.qdrant.iter().map(|(_, c)| c.clone()).collect();
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n);
+        assert!(names.iter().all(|c| c.starts_with("mem_")));
+    }
+
+    #[test]
+    fn layer_plan_leaves_redis_intended_session_unregistered() {
+        let plan = plan_layer_providers("mem");
+        assert!(plan.qdrant.iter().all(|(l, _)| *l != MemoryLayer::Session));
+        assert_eq!(
+            plan.unregistered
+                .iter()
+                .map(|(l, _)| *l)
+                .collect::<Vec<_>>(),
+            vec![MemoryLayer::Session]
+        );
+        assert_eq!(
+            plan.qdrant.len() + plan.unregistered.len(),
+            MEMORY_LAYERS.len()
+        );
+    }
+
+    #[test]
+    fn qdrant_endpoint_uses_grpc_port_default_and_override() {
+        assert_eq!(qdrant_grpc_endpoint("qd", None), "http://qd:6334");
+        assert_eq!(qdrant_grpc_endpoint("qd", Some("7334")), "http://qd:7334");
+        assert_eq!(qdrant_grpc_endpoint("qd", Some("junk")), "http://qd:6334");
+    }
+
+    #[tokio::test]
+    async fn register_layer_providers_registers_only_planned_layers() {
+        let manager = MemoryManager::new();
+        let plan = register_qdrant_providers(&manager, "mem", "http://127.0.0.1:6334", None, 8)
+            .await
+            .expect("client builds lazily");
+        for (layer, _) in &plan.qdrant {
+            assert!(manager.has_provider(*layer).await);
+        }
+        assert!(!manager.has_provider(MemoryLayer::Session).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (Qdrant)"]
+    async fn registered_providers_round_trip_against_live_qdrant() {
+        // Run with QD_TEST_URL=http://<host>:6334 pointing at a Qdrant instance.
+        let url = std::env::var("QD_TEST_URL").expect("QD_TEST_URL must be set");
+        let manager = MemoryManager::new().with_embedding_service(Arc::new(
+            memory::embedding::mock::MockEmbeddingService::new(8),
+        ));
+        register_qdrant_providers(&manager, "bootstrap_it", &url, None, 8)
+            .await
+            .expect("register");
+        let ctx = TenantContext::new(
+            TenantId::new("bootstrap-it".to_string()).expect("tenant id"),
+            UserId::new("bootstrap-it".to_string()).expect("user id"),
+        );
+        let id = manager
+            .add(ctx.clone(), "hello", MemoryLayer::Project)
+            .await
+            .expect("add");
+        let hits = manager
+            .search(ctx, "hello", 5, 0.0, std::collections::HashMap::new())
+            .await
+            .expect("search");
+        assert!(hits.iter().any(|h| h.id == id));
     }
 
     #[test]

@@ -114,6 +114,30 @@ impl QdrantProvider {
         }
     }
 
+    /// Builds a provider from a Qdrant gRPC endpoint URL.
+    ///
+    /// The client connects lazily, so this succeeds while Qdrant is down; the
+    /// collection is created on first use (`ensure_collection`).
+    ///
+    /// # Errors
+    /// Returns an error if the URL is not a valid endpoint.
+    pub fn from_url(
+        url: &str,
+        api_key: Option<String>,
+        collection_name: String,
+        embedding_dimension: usize,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut builder = Qdrant::from_url(url);
+        if let Some(key) = api_key {
+            builder = builder.api_key(key);
+        }
+        Ok(Self::new(
+            builder.build()?,
+            collection_name,
+            embedding_dimension,
+        ))
+    }
+
     pub async fn ensure_collection(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let collections_list = self.client.list_collections().await?;
         let collection_exists = collections_list
@@ -539,6 +563,13 @@ mod tests {
 
     use qdrant_client::qdrant::vectors_output::VectorsOptions;
     use qdrant_client::qdrant::{VectorOutput, VectorsOutput};
+
+    #[test]
+    fn from_url_builds_without_a_live_server() {
+        assert!(
+            QdrantProvider::from_url("http://127.0.0.1:6334", None, "c".to_string(), 3).is_ok()
+        );
+    }
 
     fn setup_provider() -> QdrantProvider {
         let client = Qdrant::from_url("http://localhost:6334").build().unwrap();
