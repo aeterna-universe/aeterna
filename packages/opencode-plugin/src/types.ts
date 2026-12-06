@@ -551,6 +551,10 @@ export interface GraphEdge {
   target: string;
   relation: string;
   weight?: number;
+  /** RFC3339 time the relationship became true (valid time). */
+  validFrom?: string;
+  /** RFC3339 time the relationship stopped being true; absent/null while valid. */
+  invalidAt?: string | null;
   properties?: Record<string, unknown>;
 }
 
