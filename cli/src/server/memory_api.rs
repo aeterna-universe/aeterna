@@ -21,6 +21,15 @@ pub struct MemorySearchRequest {
     pub filters: serde_json::Map<String, serde_json::Value>,
     #[serde(rename = "contextSummary")]
     pub context_summary: Option<String>,
+    /// Graph retrieval mode: `off`, `fixed_depth`, `anchor_intersection` or
+    /// `ppr`. Omitted: the configured default
+    /// (`providers.graph.retrieval.default_mode`).
+    #[serde(rename = "graphMode", default)]
+    pub graph_mode: Option<String>,
+    /// Valid-time instant (RFC 3339) at which graph edges are evaluated.
+    /// Omitted: now.
+    #[serde(rename = "asOf", default)]
+    pub as_of: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,15 +166,23 @@ async fn search_handler(
         Err(response) => return response,
     };
 
+    let (graph_mode, as_of) =
+        match parse_graph_params(req.graph_mode.as_deref(), req.as_of.as_deref()) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+
     match state
         .memory_manager
-        .search_text_with_reasoning(
+        .search_text_with_graph(
             ctx,
             &req.query,
             req.limit,
             req.threshold,
             req.filters.into_iter().collect::<HashMap<_, _>>(),
             req.context_summary.as_deref(),
+            graph_mode,
+            as_of,
         )
         .await
     {
@@ -402,6 +419,42 @@ async fn delete_handler(
     }
 }
 
+type GraphParams = (
+    Option<memory::graph_retrieval::GraphRetrievalMode>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// Parse the optional `graphMode` / `asOf` search parameters. Both omitted
+/// yields `(None, None)`, which leaves search behaviour exactly as before.
+/// An unknown mode or an `asOf` that is not RFC 3339 is a 400.
+fn parse_graph_params(
+    graph_mode: Option<&str>,
+    as_of: Option<&str>,
+) -> Result<GraphParams, axum::response::Response> {
+    let mode = graph_mode
+        .map(str::parse::<memory::graph_retrieval::GraphRetrievalMode>)
+        .transpose()
+        .map_err(|e| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_graph_mode",
+                &e.to_string(),
+            )
+        })?;
+    let as_of = as_of
+        .map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .map_err(|e| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_as_of",
+                &format!("asOf must be an RFC 3339 timestamp: {e}"),
+            )
+        })?
+        .map(|t| t.with_timezone(&chrono::Utc));
+    Ok((mode, as_of))
+}
+
 fn parse_memory_layer(layer: &str) -> Result<mk_core::types::MemoryLayer, &'static str> {
     match layer.to_lowercase().as_str() {
         "agent" => Ok(mk_core::types::MemoryLayer::Agent),
@@ -442,4 +495,106 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memory::graph_retrieval::GraphRetrievalMode;
+
+    #[test]
+    fn legacy_search_request_without_graph_fields_deserializes_unchanged() {
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q", "limit": 3}"#).expect("legacy body");
+        assert_eq!(req.limit, 3);
+        assert!(req.graph_mode.is_none());
+        assert!(req.as_of.is_none());
+    }
+
+    #[test]
+    fn search_request_reads_camel_case_graph_fields() {
+        let req: MemorySearchRequest = serde_json::from_str(
+            r#"{"query": "q", "graphMode": "ppr", "asOf": "2025-01-02T03:04:05Z"}"#,
+        )
+        .expect("body");
+        assert_eq!(req.graph_mode.as_deref(), Some("ppr"));
+        assert_eq!(req.as_of.as_deref(), Some("2025-01-02T03:04:05Z"));
+    }
+
+    #[test]
+    fn omitted_graph_params_leave_the_default_behaviour() {
+        let (mode, as_of) = parse_graph_params(None, None).expect("ok");
+        assert!(mode.is_none(), "None means: use the configured default");
+        assert!(as_of.is_none());
+    }
+
+    #[test]
+    fn every_documented_mode_parses() {
+        for (raw, expected) in [
+            ("off", GraphRetrievalMode::Off),
+            ("fixed_depth", GraphRetrievalMode::FixedDepth),
+            (
+                "anchor_intersection",
+                GraphRetrievalMode::AnchorIntersection,
+            ),
+            ("ppr", GraphRetrievalMode::Ppr),
+        ] {
+            let (mode, _) = parse_graph_params(Some(raw), None).expect(raw);
+            assert_eq!(mode, Some(expected));
+        }
+    }
+
+    #[test]
+    fn as_of_is_normalised_to_utc() {
+        let (_, as_of) = parse_graph_params(None, Some("2025-01-02T04:04:05+01:00")).expect("ok");
+        assert_eq!(
+            as_of.expect("as_of").to_rfc3339(),
+            "2025-01-02T03:04:05+00:00"
+        );
+    }
+
+    #[test]
+    fn invalid_mode_is_a_400() {
+        let response = parse_graph_params(Some("bogus"), None).expect_err("must reject");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn invalid_as_of_is_a_400() {
+        let response = parse_graph_params(None, Some("yesterday")).expect_err("must reject");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn graph_annotations_are_serialised_under_metadata_graph() {
+        let mut entry = mk_core::types::MemoryEntry::default();
+        entry.metadata.insert(
+            "graph".to_string(),
+            serde_json::json!({
+                "mode": "anchor_intersection",
+                "score": 0.5,
+                "viaGraph": false,
+                "supersededBy": [],
+                "conflictsWith": [],
+                "fallback": null,
+            }),
+        );
+        let json = serde_json::to_value(MemorySearchResponse {
+            total: 1,
+            items: vec![entry],
+            reasoning: None,
+        })
+        .expect("serialise");
+        let graph = &json["items"][0]["metadata"]["graph"];
+        for key in [
+            "mode",
+            "score",
+            "viaGraph",
+            "supersededBy",
+            "conflictsWith",
+            "fallback",
+        ] {
+            assert!(graph.get(key).is_some(), "missing metadata.graph.{key}");
+        }
+    }
 }
