@@ -30,8 +30,13 @@ pub struct MemorySearchRequest {
     /// Omitted: now.
     #[serde(rename = "asOf", default)]
     pub as_of: Option<String>,
-    /// Expand every compaction summary in the results into the memories it
-    /// replaced (zoom-in), not only the low-scoring ones. Default `false`.
+    /// `true`: replace every compaction summary in the results by all the
+    /// memories it replaced (up to `AETERNA_ZOOM_IN_MAX_SOURCES`, best first,
+    /// tagged `metadata.expanded_from`), whatever their score; the list is
+    /// then cut to `limit`. A summary stays only if its sources cannot be
+    /// loaded within `AETERNA_ZOOM_IN_TIMEOUT_MS`. Default `false`: only
+    /// summaries scoring below `AETERNA_ZOOM_IN_THRESHOLD` are zoomed, and
+    /// only into sources that score at least as well as the summary.
     #[serde(rename = "expandCompacted", default)]
     pub expand_compacted: bool,
 }

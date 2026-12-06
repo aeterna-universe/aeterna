@@ -32,11 +32,15 @@ Periodic compaction SHALL summarise clusters of old, low-importance, highly simi
 - **THEN** exactly one summary with id `cmp_<cluster_key>` SHALL exist and all sources SHALL be marked
 
 ### Requirement: Compaction Zoom-In Retrieval
-When a search result is a compaction summary whose score is below the zoom-in threshold, or the request asks to expand compacted memories, the system SHALL load the summary's sources, score them against the query, and return sources that score at least as well as the summary in its place, tagged `expanded_from`. Zoom-in SHALL be bounded by a source cap and a timeout.
+When a search result is a compaction summary whose score is below the zoom-in threshold, the system SHALL load the summary's sources, score them against the query, and return sources that score at least as well as the summary in its place, tagged `expanded_from`. When the request asks to expand compacted memories (`expandCompacted: true`), the system SHALL replace every summary in the results by all of its sources, tagged `expanded_from`, whatever their score. Zoom-in SHALL be bounded by a source cap, the request limit and a timeout.
 
 #### Scenario: Low-confidence summary expanded
 - **WHEN** summary C scores 0.4, below the 0.6 threshold, and its source S2 scores 0.7 against the query
 - **THEN** the results SHALL contain S2 with `metadata.expanded_from = C`
+
+#### Scenario: Explicit expansion of a well-scoring summary
+- **WHEN** summary C scores 0.9 for a broad query and the request sets `expandCompacted: true`
+- **THEN** the results SHALL contain every source of C (up to the source cap and the request limit) with `metadata.expanded_from = C`, and SHALL NOT contain C
 
 #### Scenario: Zoom-in timeout
 - **WHEN** fetching sources exceeds the zoom-in timeout

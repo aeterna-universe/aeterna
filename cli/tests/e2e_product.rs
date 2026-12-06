@@ -1653,21 +1653,29 @@ async fn s6_failed_agent_episode_followed_by_project_activity_is_replayed() {
     assert!(replayed, "the failed agent episode was never replayed");
 }
 
-/// Gap between the API doc and the implementation: `expandCompacted` is
-/// documented on the search request as "expand every compaction summary in
-/// the results into the memories it replaced", but zoom-in only inserts
-/// sources that out-score the summary. A summary that covers its sources
-/// well (the usual case for a broad query) is returned unexpanded.
+/// `expandCompacted: true` replaces every compaction summary by all of the
+/// memories it replaced, also for a broad query where the summary scores at
+/// least as well as each source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker (Postgres, Redis, Qdrant); product gap: expandCompacted only returns sources that score at least as well as the summary, so a broad query gets the summary back unexpanded"]
-async fn gap_expand_compacted_returns_the_replaced_memories() {
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s6_expand_compacted_returns_the_replaced_memories() {
     let env = Env::new("s6_expand").await;
     let server = env.server("server", &consolidation_opts(false)).await;
     let admin = Api::new(&server, ADMIN_LOGIN);
     admin.create_tenant("tenant-a").await;
     let cluster = seed_cluster(&admin).await;
-    eventually("a compaction summary", Duration::from_secs(60), || async {
-        (env.stub.count(PromptKind::Summary) >= 1).then_some(())
+    // Wait until default search returns the summary instead of the sources.
+    let summary_id = eventually("the summary in search", Duration::from_secs(60), || {
+        let admin = admin.clone();
+        async move {
+            let items = admin
+                .search("tenant-a", json!({"query": BACKUP_QUERY, "limit": 5}))
+                .await;
+            items
+                .iter()
+                .find(|i| i["metadata"]["kind"] == json!("summary"))
+                .and_then(|i| i["id"].as_str().map(str::to_string))
+        }
     })
     .await;
     let expanded = admin
@@ -1676,15 +1684,26 @@ async fn gap_expand_compacted_returns_the_replaced_memories() {
             json!({"query": BACKUP_QUERY, "limit": 5, "expandCompacted": true}),
         )
         .await;
+    drop(server);
+    env.teardown().await;
     let missing: Vec<&String> = cluster
         .iter()
         .filter(|id| find(&expanded, id).is_none())
         .collect();
-    drop(server);
-    env.teardown().await;
     assert!(
         missing.is_empty(),
         "expandCompacted lacks {missing:?}: {:?}",
+        ids(&expanded)
+    );
+    for id in &cluster {
+        assert_eq!(
+            find(&expanded, id).expect("source")["metadata"]["expanded_from"],
+            json!(summary_id)
+        );
+    }
+    assert!(
+        find(&expanded, &summary_id).is_none(),
+        "the summary survived an explicit expansion: {:?}",
         ids(&expanded)
     );
 }
