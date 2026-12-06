@@ -1,0 +1,327 @@
+## Context
+
+Facts below were read from the code. Items marked *(inferred)* were not verified by execution.
+
+- `LifecycleManager::spawn_task_with_lock` (`cli/src/server/lifecycle.rs`) runs `SET aeterna:lifecycle:{name} 1 NX EX <interval_secs>` and never releases the lock, so a task runs at most once per interval across replicas. When `redis_conn` is `None`, the task runs **unlocked on every replica**.
+- `run_importance_decay` updates `memory_entries.importance_score` in Postgres. `memory_entries` has `id, tenant_id, content, memory_layer, properties, importance_score, device_id, created_at, updated_at, deleted_at, last_accessed_at` (BIGINT epoch seconds).
+- The only `MemoryProviderAdapter` impl is `memory/src/providers/qdrant.rs`. Its `search` ignores `filters` except for a fixed layer condition. The server bootstrap registers no layer providers *(inferred from grep: `register_provider` is only called in tests, `tools` and `sync`)*. This change uses the `MemoryManager` API and does not assume a particular backend.
+- `MemoryManager::record_reward` averages the reward into `importance_score` and records an in-process trajectory event. `MemoryTrajectoryEvent { operation, entry_id, reward, reasoning, timestamp }` and `RewardSignal { reward_type, score ∈ [-1, 1], .. }` live in `mk_core`.
+- `CompressionManager::compress` builds `MemoryEntry { id: "compressed_<uuid>", metadata.compressed_from, .. }` and its caller discards it.
+- `ColdTierManager` (`memory/src/cold_tier.rs`) archives JSON batches to S3. Its index is an in-process `RwLock`, and `restore_entries` can only restore a whole tenant (there is no per-id lookup). It is not wired into the server.
+- `HindsightNoteGenerator<C: LlmClient>` (knowledge) generates a `HindsightNote` from an `ErrorSignature` plus `Vec<Resolution>`. `PostgresBackend::create_hindsight_note` stores it. `hindsight_notes.error_signature_id` has an FK to `error_signatures`. No production adapter exists from `mk_core::LlmService` to `knowledge::LlmClient` (only test mocks).
+- `PrProposalStorage::propose` derives the branch from `GovernanceBranch::new("propose", slug)`, which appends `%Y%m%d`. `list_open_prs(Some("governance/"))` exists.
+- `sync/src/presence.rs::PresenceTracker` is a `DashMap<ClientId, ClientPresence>` with no tenant field. No server module references it *(inferred from grep)*.
+
+## Goals / Non-Goals
+
+**Goals:** periodic, replica-safe, idempotent, budgeted consolidation jobs on the existing `LifecycleManager`; durable trajectories; reversible compaction with zoom-in; deduplicated proposals that require human approval.
+
+**Non-goals:** a new daemon; idle-window scheduling; S3 cold-tier offload of compacted sources; automatic merging of knowledge PRs; model training of any kind.
+
+## Decisions
+
+### D1. Scheduling: interval plus a required distributed lock, no idle trigger
+A new `LifecycleManager::spawn_task_with_required_lock(name, interval, deadline_fraction, shutdown_rx, redis_conn, task_fn)`:
+- If `redis_conn` is `None`, it does not run the task. It logs `warn!` once per process per task and increments `lifecycle_task_skipped_total{task, reason="no_lock"}` on every tick.
+- On a tick it acquires `SET aeterna:lifecycle:{name} <pod_id> NX EX <interval_secs>`. The value identifies the holder for debugging. Ticks where acquisition fails are counted as `reason="held_elsewhere"`.
+- It passes the task a `JobDeadline` (`Instant::now() + interval × deadline_fraction`, where `deadline_fraction = 0.8`). Jobs check it between tenants and between items, stop cleanly when it passes, and resume next run from a cursor (D7).
+
+Rejected alternatives:
+- **Idle-window triggering via `PresenceTracker`.** Presence is per replica, keyed by client and not tenant, and the server never instantiates it. Making it tenant-aware and replica-global means a new Redis presence subsystem. Episode closure (D3) already avoids touching live sessions.
+- **Reusing `spawn_task_with_lock` as-is.** It runs unlocked without Redis, which would multiply LLM calls and PRs by the replica count.
+- **Postgres advisory locks.** They are session-scoped; holding a pooled connection for a whole job run is fragile. Redis is already the lifecycle lock substrate.
+
+### D2. Durable trajectories (prerequisite)
+`memory/src/trajectory.rs`:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryRecord {
+    pub tenant_id: String, pub user_id: String, pub agent_id: Option<String>,
+    pub episode_id: String, pub memory_id: String, pub layer: MemoryLayer,
+    pub operation: MemoryOperation, pub reward: Option<RewardSignal>,
+    pub query_text: Option<String>,      // truncated to 2 000 chars
+    pub reasoning: Option<String>, pub created_at: i64,
+}
+#[async_trait]
+pub trait TrajectoryStore: Send + Sync {
+    async fn record(&self, ctx: &TenantContext, rec: TrajectoryRecord) -> Result<(), TrajectoryError>;
+    async fn for_memory(&self, ctx: &TenantContext, memory_id: &str, limit: usize) -> Result<Vec<TrajectoryRecord>, TrajectoryError>;
+    async fn operation_count(&self, ctx: &TenantContext) -> Result<u64, TrajectoryError>;
+    /// Episodes in `layers` whose last event is older than `closed_before` and newer than `since`.
+    async fn closed_episodes(&self, ctx: &TenantContext, layers: &[MemoryLayer], since: i64,
+                             closed_before: i64, limit: usize) -> Result<Vec<EpisodeSummary>, TrajectoryError>;
+    async fn episode(&self, ctx: &TenantContext, episode_id: &str) -> Result<Vec<TrajectoryRecord>, TrajectoryError>;
+    async fn reward_stats(&self, ctx: &TenantContext, memory_id: &str, since: i64) -> Result<RewardStats, TrajectoryError>;
+}
+pub struct EpisodeSummary { pub episode_id: String, pub layer: MemoryLayer, pub events: u32,
+                            pub negative_rewards: u32, pub reward_sum: f32, pub last_event_at: i64 }
+pub struct RewardStats { pub positive: u32, pub negative: u32, pub mean: f32 }
+pub struct InMemoryTrajectoryStore { .. }   // tests / single-process dev only
+```
+
+`PgTrajectoryStore` lives in `storage/src/trajectory_store.rs` and uses `PostgresBackend::with_tenant_context`. Because of the dependency direction (memory depends on storage), the trait is defined in `storage` and re-exported by `memory::trajectory`.
+
+**Episode id rule** (deterministic, computed in `MemoryManager::record_trajectory`):
+1. If the memory entry's metadata has a string `session_id`, use `"session:" + session_id`.
+2. Otherwise, if `ctx.agent_id` is `Some(a)`, use `"agent:" + a + ":" + floor(created_at / episode_window_secs)`.
+3. Otherwise, use `"user:" + user_id + ":" + floor(created_at / episode_window_secs)`.
+
+The default `episode_window_secs` is 3600. *(Inferred:* clients do not send a session id today, so rules 2 and 3 are heuristics. The rule lives in one function, `episode_id_for(ctx, entry, ts)`, so it can be changed in one place.)
+
+`MemoryManager` replaces `trajectories: Arc<RwLock<HashMap<..>>>` with `trajectory_store: Arc<dyn TrajectoryStore>`. The default is `InMemoryTrajectoryStore`; the server wires the Postgres store. `get_operation_count`, `get_trajectories`, `PruningManager::new` and `CompressionManager::new` take the store. A recording failure is logged and counted (`memory_trajectory_record_failures_total`) and never fails the user operation.
+
+DDL (`storage/migrations/042_memory_trajectory_events.sql`):
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_trajectory_events (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    agent_id     TEXT,
+    episode_id   TEXT NOT NULL,
+    memory_id    TEXT NOT NULL,
+    memory_layer TEXT NOT NULL,
+    operation    TEXT NOT NULL,
+    reward_type  TEXT,
+    reward_score REAL CHECK (reward_score IS NULL OR (reward_score >= -1 AND reward_score <= 1)),
+    query_text   TEXT,
+    reasoning    TEXT,
+    created_at   BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mte_tenant_episode ON memory_trajectory_events (tenant_id, episode_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mte_tenant_memory  ON memory_trajectory_events (tenant_id, memory_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mte_tenant_layer_time ON memory_trajectory_events (tenant_id, memory_layer, created_at);
+ALTER TABLE memory_trajectory_events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY mte_tenant_isolation ON memory_trajectory_events FOR ALL
+    USING (tenant_id = current_setting('app.tenant_id', true)::text);
+```
+
+Retention: the existing daily `retention_purge` deletes rows older than `AETERNA_TRAJECTORY_RETENTION_DAYS` (default 90).
+
+### D3. Job 1: `hindsight_replay` (interval 1 h)
+For each tenant, using the round-robin cursor (D7), and stopping at the deadline:
+1. `closed_episodes(layers = [Session, Agent], since = now − 7 d, closed_before = now − episode_idle_secs (1800), limit = 50)`.
+2. **Failed** means `negative_rewards >= 2` **or** `reward_sum <= −0.5`.
+3. Skip the episode if the ledger (D6) already has `(tenant, 'hindsight_replay', episode_id)` in a terminal state.
+4. Insert a ledger row with `status = 'running'` and a lease, or skip it if another holder's lease is live.
+5. `try_consume(tenant, "hindsight_replay", limit = 20/h)`. If it returns `false`, release the ledger row (delete the `running` row) and stop processing this tenant.
+6. Build the `HindsightNoteRequest` with `knowledge::hindsight::replay::request_from_episode(&[TrajectoryRecord], &HashMap<String, MemoryEntry>)`:
+   - `ErrorSignature { error_type: "memory_episode_failure", message_pattern: <negative-reward queries + reward reasoning, joined, ≤ 2 000 chars>, context_patterns: <sorted distinct reward_type names>, stack_patterns: [], embedding: None }`
+   - `resolutions`: one per memory in the same episode that received a positive reward **after** the first negative reward (description is the memory content, ≤ 500 chars). The list may be empty.
+   - `tags: ["replay", layer, reward types…]`
+7. Generate the note with `HindsightNoteGenerator<LlmServiceClient>`, where `LlmServiceClient` is the new adapter from `Arc<dyn LlmService>` to `LlmClient` in `knowledge/src/context_architect/llm_adapter.rs` and is resolved per tenant through `TenantProviderRegistry`.
+8. Upsert the `error_signatures` row (`id = "replay:" + hex(sha256(tenant ‖ episode_id))[..24]`), then `create_hindsight_note` (`note.id = "replay-note:" + same hash`).
+9. Write the corrective memory to `MemoryLayer::Project` with `id = "corrective:" + same hash`, `content = note.content`, `importance_score = 0.6` and `metadata = {kind:"corrective", source_episode, hindsight_note_id, failed_memory_ids:[..]}`. Writing with a deterministic id means the provider `add` overwrites, so a retry is idempotent.
+10. Set the ledger row to `status = 'done'` with `result_ref = corrective memory id`.
+
+If the tenant has no LLM, the ledger row is set to `status = 'skipped'` with reason `llm_not_configured`. On an LLM error, the row is set to `status = 'failed'` with `attempts + 1`. The episode is retried on later runs until `attempts >= 3`, when it becomes `dead`.
+
+### D4. Job 2: `memory_compaction` (interval 24 h), reversible
+
+**Candidate selection** (per tenant, per layer in `[Session, Agent, User, Project]`): memories with `created_at < now − 7 d`, `importance_score < 0.5`, no `compacted_into`, and not themselves summaries. They are clustered greedily: seeds are taken in `(created_at, id)` order, and each seed's same-layer vector neighbours with `similarity >= 0.85` join its cluster. A cluster must have between 3 and 20 members, and each memory joins at most one cluster per run. At most 50 clusters are processed per tenant per run.
+
+**Steps per cluster** (cluster key = `hex(sha256(tenant ‖ layer ‖ sorted member ids))[..32]`):
+1. Insert a ledger row `(tenant, 'compaction', cluster_key)`, `status = 'running'`.
+2. Consume a budget unit (`"compaction"`, 30/h).
+3. `CompressionManager::compress` builds the summary. The id becomes deterministic: `"cmp_" + cluster_key` (a change from the random uuid). Its metadata gains `compressed_from` (existing), `compaction_version: 1`, `source_layer`, and `kind: "summary"`. The summary is embedded and stored with `provider.add` in the same layer.
+4. `memory_compaction_members` rows are inserted with `ON CONFLICT DO NOTHING`.
+5. Each source is marked with `metadata.compacted_into = summary_id` via `provider.update`.
+6. The ledger row is set to `status = 'done'`.
+
+If the process crashes between steps, the next run sees the ledger row (`running` with an expired lease, or `failed`) and re-executes. Every step is idempotent.
+
+**Sources are retained, not deleted and not moved to cold tier.** They stay in the layer store, hidden from default search. The Qdrant provider's search adds `Condition::is_empty("compacted_into")` to its `must` filter, unless `filters["include_compacted"] == true`. Decay can still lower their importance; nothing archives or purges them because they are compacted. Cold tier was rejected for now: `ColdTierManager` has no per-id lookup (zoom-in would download a tenant's whole archive), its index lives in process memory, and it is not wired into the server. A follow-up can add a Postgres pointer table `(tenant_id, memory_id, s3_key)` and then offload sources older than N days.
+
+DDL (`storage/migrations/043_memory_compaction.sql`):
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_compaction_members (
+    tenant_id    TEXT NOT NULL,
+    summary_id   TEXT NOT NULL,
+    source_id    TEXT NOT NULL,
+    source_layer TEXT NOT NULL,
+    position     INTEGER NOT NULL,
+    created_at   BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, summary_id, source_id),
+    UNIQUE (tenant_id, source_id)
+);
+ALTER TABLE memory_compaction_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY mcm_tenant_isolation ON memory_compaction_members FOR ALL
+    USING (tenant_id = current_setting('app.tenant_id', true)::text);
+```
+
+**Zoom-in retrieval** (`memory/src/consolidation/compaction.rs::ZoomIn`, called from `MemoryManager::search_text_with_reasoning` after ranking):
+- Trigger: a result has `metadata.kind == "summary"` **and** (its `metadata.score` < `zoom_in_threshold` (0.6) **or** the request sets `expand_compacted = true`).
+- Action: load the members (`CompactionStore::members(ctx, summary_id)`, one indexed query). Fetch up to `zoom_in_max_sources` (10) sources with `provider.get` concurrently. Score each source against the query embedding with cosine similarity, using the stored vector, or re-embedding if it is absent. Insert sources that score ≥ the summary's score in place of the summary, ordered by score. Each inserted source gets `metadata.expanded_from = summary_id`. The summary stays in the list only if no source beats it.
+- Bound: `zoom_in_timeout_ms` (50). On timeout the summary is returned unchanged and `memory_zoom_in_total{outcome="timeout"}` is incremented.
+
+**Reversal:** `MemoryManager::uncompact(ctx, summary_id)` clears `compacted_into` on every member, deletes the member rows and the summary, and sets the ledger row to `status = 'reverted'`. A reverted cluster key is never compacted again.
+
+**GDPR and deletion:** deleting a source memory, through `delete_from_layer` or the tenant cascade, must call `CompactionStore::on_source_deleted`. That deletes the summary, because it contains derived content, clears `compacted_into` on the remaining members, and deletes the membership rows. `storage/src/cascade.rs` deletes `memory_compaction_members` for the tenant.
+
+`trigger_autonomous_optimization` no longer calls `CompressionManager`. Compaction runs only from the lifecycle job.
+
+### D5. Job 3: `reward_proposal_drafting` (interval 6 h)
+**Candidates** (per tenant, through `ProposalCandidateSource`; the default impl reads `memory_entries` under `with_tenant_context`):
+
+```sql
+SELECT id, content, memory_layer, importance_score FROM memory_entries
+WHERE tenant_id = $1 AND memory_layer IN ('team','org') AND deleted_at IS NULL
+  AND importance_score >= $2 ORDER BY importance_score DESC, id LIMIT $3
+```
+
+The defaults are a threshold of 0.85 and a limit of 20. *(Inferred:* this assumes `memory_entries` reflects the importance that `record_reward` writes through the provider. If that does not hold for a deployment, the trait lets the source change without touching the job.) Each candidate must also have `reward_stats(since = now − 30 d)` with `positive >= 3` and `negative == 0`, and no ledger row for `(tenant, 'reward_proposal', memory_id)` in any state. A memory is proposed at most once, ever.
+
+**Steps:**
+1. Insert the ledger row (`status = 'running'`, `subject_key = memory_id`) together with the **branch name decided now**: `governance/propose-memory-<sanitised memory id>-<yyyymmdd>`, stored in `result_ref`. If the insert conflicts, skip.
+2. Resolve the tenant git provider: `TenantRepositoryResolver::resolve_git_provider(tenant)`, a new accessor that returns the binding's provider. If there is none, delete the ledger row (so the memory can be proposed once a provider exists), increment `consolidation_proposals_total{outcome="no_provider"}`, and continue.
+3. Render a deterministic markdown draft (no LLM): title, memory content, layer, importance, reward evidence (counts and the latest 5 reward reasonings, ≤ 300 chars each), and source memory id. The path is `memory-proposals/<memory_id>.md`. The knowledge layer is `Team` for team memories and `Org` for org memories. `KnowledgeType::Pattern`, `KnowledgeStatus::Proposed`.
+4. `PrProposalStorage::propose_on_branch(branch_name, tenant_id, layer, path, content, message)`, a new idempotent method: if the branch already exists it is reused; if the file content is identical the commit is skipped.
+5. `PrProposalStorage::submit_once(&proposal, title, description)`, also new: it checks `list_open_prs` for an open PR whose head is the branch and reuses it if found.
+6. Set the ledger row to `status = 'proposed'` with `pr_number`.
+
+Human approval is the PR review and merge. The job never merges and never writes `KnowledgeStatus::Accepted`. When the PR is closed without merging, the existing governance webhook flow *(inferred: `PR Lifecycle Governance Events`)* may set the ledger row to `rejected`. Either way the memory is never re-proposed.
+
+Rejected alternatives:
+- **Routing through `HindsightPromoter::promote`.** It writes `KnowledgeStatus::Proposed` directly into the repository via `KnowledgeRepository::store`, not as a PR, and its threshold semantics (`success_count`) belong to resolutions. The governance PR path is what gives human approval.
+- **Deduplicating by branch name or open PRs only.** The branch name embeds a date, and closed PRs disappear from `list_open_prs`. Only a durable ledger gives "never twice".
+- **LLM-polished drafts.** These add cost and nondeterminism. They can be added later behind the same ledger.
+
+### D6. Consolidation ledger and cursor (`storage/migrations/044_consolidation_ledger.sql`)
+
+```sql
+CREATE TABLE IF NOT EXISTS consolidation_ledger (
+    tenant_id        TEXT NOT NULL,
+    job_kind         TEXT NOT NULL CHECK (job_kind IN ('hindsight_replay','compaction','reward_proposal')),
+    subject_key      TEXT NOT NULL,          -- episode_id | cluster_key | memory_id
+    status           TEXT NOT NULL CHECK (status IN ('running','done','skipped','failed','dead','proposed','rejected','reverted')),
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    lease_owner      TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    result_ref       TEXT,                   -- corrective memory id | summary id | branch name
+    pr_number        BIGINT,
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, job_kind, subject_key)
+);
+CREATE INDEX IF NOT EXISTS idx_consolidation_ledger_status ON consolidation_ledger (job_kind, status, updated_at);
+ALTER TABLE consolidation_ledger ENABLE ROW LEVEL SECURITY;
+CREATE POLICY consolidation_ledger_tenant_isolation ON consolidation_ledger FOR ALL
+    USING (tenant_id = current_setting('app.tenant_id', true)::text);
+
+CREATE TABLE IF NOT EXISTS consolidation_cursor (   -- control plane, no RLS: holds tenant ids only
+    job_kind        TEXT PRIMARY KEY,
+    last_tenant_id  TEXT,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+Ledger access is tenant-scoped (`with_tenant_context`) because jobs iterate tenant by tenant. `try_begin` is an upsert. It inserts `running`, or takes over a `running` row whose lease has expired, or takes over a `failed` row whose `attempts < max_attempts`. Otherwise it returns `AlreadyHandled`.
+
+```rust
+// storage/src/consolidation_store.rs
+pub enum BeginOutcome { Started { attempt: u32 }, AlreadyHandled(LedgerStatus), LeasedElsewhere }
+#[async_trait]
+pub trait ConsolidationLedger: Send + Sync {
+    async fn try_begin(&self, ctx: &TenantContext, kind: JobKind, subject: &str, owner: &str,
+                       lease: Duration, max_attempts: u32, result_ref: Option<&str>) -> Result<BeginOutcome, LedgerError>;
+    async fn finish(&self, ctx: &TenantContext, kind: JobKind, subject: &str, owner: &str,
+                    status: LedgerStatus, result_ref: Option<&str>, pr_number: Option<i64>, error: Option<&str>) -> Result<(), LedgerError>;
+    async fn abandon(&self, ctx: &TenantContext, kind: JobKind, subject: &str, owner: &str) -> Result<(), LedgerError>; // deletes a 'running' row
+    async fn get(&self, ctx: &TenantContext, kind: JobKind, subject: &str) -> Result<Option<LedgerRow>, LedgerError>;
+}
+#[async_trait]
+pub trait CompactionStore: Send + Sync {
+    async fn add_members(&self, ctx: &TenantContext, summary_id: &str, members: &[(String, MemoryLayer)]) -> Result<(), LedgerError>;
+    async fn members(&self, ctx: &TenantContext, summary_id: &str) -> Result<Vec<(String, MemoryLayer)>, LedgerError>;
+    async fn summary_of(&self, ctx: &TenantContext, source_id: &str) -> Result<Option<String>, LedgerError>;
+    async fn remove_summary(&self, ctx: &TenantContext, summary_id: &str) -> Result<Vec<(String, MemoryLayer)>, LedgerError>;
+}
+#[async_trait]
+pub trait ConsolidationCursor: Send + Sync {
+    async fn tenants_from_cursor(&self, kind: JobKind, all: &[String]) -> Result<Vec<String>, LedgerError>; // rotate after last
+    async fn advance(&self, kind: JobKind, tenant_id: &str) -> Result<(), LedgerError>;
+}
+```
+
+Postgres implementations live in `storage/src/consolidation_store.rs`, with in-memory implementations for tests.
+
+### D7. Job orchestration (`memory/src/consolidation/mod.rs`, `cli/src/server/consolidation_jobs.rs`)
+
+```rust
+pub struct JobDeadline(Instant);
+impl JobDeadline { pub fn expired(&self) -> bool; }
+pub struct JobReport { pub tenants_visited: u32, pub items_done: u32, pub items_skipped: u32,
+                       pub items_failed: u32, pub budget_exhausted_tenants: u32, pub deadline_hit: bool }
+#[async_trait]
+pub trait ConsolidationJob: Send + Sync {
+    fn kind(&self) -> JobKind;
+    async fn run_for_tenant(&self, ctx: &TenantContext, deadline: &JobDeadline) -> Result<TenantReport, ConsolidationError>;
+}
+pub struct HindsightReplayJob { .. }     // memory/src/consolidation/replay.rs
+pub struct CompactionJob { .. }          // memory/src/consolidation/compaction.rs
+pub struct RewardProposalJob { .. }      // memory/src/consolidation/proposals.rs
+/// Drives one job across tenants in cursor order until the deadline expires.
+pub async fn run_job(job: &dyn ConsolidationJob, tenants: Vec<String>, cursor: &dyn ConsolidationCursor,
+                     deadline: JobDeadline) -> JobReport;
+```
+
+`cli/src/server/consolidation_jobs.rs` builds the three jobs from `AppState` and registers them with `spawn_task_with_required_lock`. Each tenant gets a system context `TenantContext::new(tenant, UserId("system:consolidation"))`. A failure in one tenant is logged and counted, and the job moves on to the next tenant.
+
+### D8. Configuration (env, `ConsolidationConfig::from_env()` in `memory/src/consolidation/mod.rs`, following `DecayConfig`)
+
+| Key (env) | Default |
+| --- | --- |
+| `AETERNA_CONSOLIDATION_ENABLED` | `false` (master switch) |
+| `AETERNA_HINDSIGHT_REPLAY_ENABLED` / `_INTERVAL_SECS` | `true` / 3600 |
+| `AETERNA_HINDSIGHT_REPLAY_EPISODE_IDLE_SECS` | 1800 |
+| `AETERNA_HINDSIGHT_REPLAY_LOOKBACK_SECS` | 604800 |
+| `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE` / `_MAX_REWARD_SUM` | 2 / -0.5 |
+| `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR` | 20 |
+| `AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER` | `project` |
+| `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` | 3600 |
+| `AETERNA_TRAJECTORY_RETENTION_DAYS` | 90 |
+| `AETERNA_COMPACTION_ENABLED` / `_INTERVAL_SECS` | `true` / 86400 |
+| `AETERNA_COMPACTION_MIN_AGE_SECS` | 604800 |
+| `AETERNA_COMPACTION_MAX_IMPORTANCE` | 0.5 |
+| `AETERNA_COMPACTION_SIMILARITY` | 0.85 |
+| `AETERNA_COMPACTION_MIN_CLUSTER` / `_MAX_CLUSTER` | 3 / 20 |
+| `AETERNA_COMPACTION_MAX_CLUSTERS_PER_TENANT` | 50 |
+| `AETERNA_COMPACTION_LLM_CALLS_PER_HOUR` | 30 |
+| `AETERNA_ZOOM_IN_THRESHOLD` / `_MAX_SOURCES` / `_TIMEOUT_MS` | 0.6 / 10 / 50 |
+| `AETERNA_REWARD_PROPOSAL_ENABLED` / `_INTERVAL_SECS` | `true` / 21600 |
+| `AETERNA_REWARD_PROPOSAL_MIN_IMPORTANCE` | 0.85 |
+| `AETERNA_REWARD_PROPOSAL_MIN_POSITIVE` | 3 |
+| `AETERNA_REWARD_PROPOSAL_LOOKBACK_SECS` | 2592000 |
+| `AETERNA_REWARD_PROPOSAL_MAX_PER_TENANT` | 20 |
+| `AETERNA_CONSOLIDATION_DEADLINE_FRACTION` | 0.8 |
+| `AETERNA_CONSOLIDATION_LEASE_SECS` | 600 |
+
+### D9. Metrics
+`lifecycle_task_skipped_total{task, reason=no_lock|held_elsewhere}`, `lifecycle_task_duration_seconds{task}`, `lifecycle_task_deadline_hit_total{task}`, `consolidation_items_total{job, outcome=done|skipped|failed|dead|already_handled}`, `consolidation_budget_exhausted_total{job}`, `consolidation_proposals_total{outcome=proposed|no_provider|provider_error}`, `memory_compaction_sources_hidden_total`, `memory_zoom_in_total{outcome=expanded|kept_summary|timeout|error}`, `memory_zoom_in_latency_ms`, `memory_trajectory_record_failures_total`. No `tenant_id` labels.
+
+## Multi-Replica Behaviour
+
+| Concern | Mechanism |
+| --- | --- |
+| A job runs on more than one replica | The Redis `SET NX EX interval` lock is required. Without Redis the job does not run. |
+| A run overlaps the next interval | The run stops at `0.8 × interval`. The lock TTL equals the interval. |
+| The lock holder crashes mid-run | The lock expires at the end of the interval. Ledger `running` rows have a lease (600 s) and are taken over on a later run. All steps are idempotent (deterministic ids, `ON CONFLICT DO NOTHING`, PR reuse). |
+| The same item is handled twice | `consolidation_ledger` primary key plus `try_begin`. Proposals are never retried after `proposed`, `rejected` or `done`. |
+| Budget | `llm_job_budget` (Postgres, atomic). |
+| Zoom-in on any replica | Membership is in Postgres and sources come from the shared layer store. There is no in-process state. |
+| Trajectories | Postgres with RLS. The in-memory store is for tests and dev only. |
+
+## Failure Modes
+
+| Failure | Behaviour |
+| --- | --- |
+| Redis down | All three jobs skip, with a metric. User traffic is unaffected. |
+| Postgres down | Jobs fail at the first ledger call, log, and stop. Trajectory recording fails are counted; user operations still succeed. Zoom-in fails, so the summary is returned unchanged. |
+| LLM missing | Replay marks the episode `skipped`. Compaction skips the cluster (ledger `skipped`, retried only if the cluster key changes). |
+| LLM error | Ledger `failed`, retried up to 3 attempts, then `dead`. |
+| Git provider error | The proposal ledger row is set to `failed` with `attempts + 1`; the next run retries on the same stored branch name. `dead` after 3 attempts. |
+| Source memory deleted after compaction | `on_source_deleted` removes the summary and un-hides the remaining sources. |
+| Episode still active | The 30-minute idle rule excludes it. |
