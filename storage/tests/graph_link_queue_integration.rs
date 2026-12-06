@@ -12,7 +12,19 @@ use storage::graph_link_queue::{
     GraphLinkQueue, JobStatus, LlmJobBudget, PgGraphLinkQueue, QueueError,
 };
 
-async fn fixture() -> (sqlx::PgPool, Arc<PgGraphLinkQueue>) {
+/// `claim` is global across tenants by design, and every test shares one
+/// database: a test whose claimer leases another test's jobs (and then
+/// ignores them because they belong to a different tenant) would starve
+/// that test for the lease duration. Tests in this binary therefore run
+/// one at a time; the guard is held for the whole test body.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn fixture() -> (
+    tokio::sync::MutexGuard<'static, ()>,
+    sqlx::PgPool,
+    Arc<PgGraphLinkQueue>,
+) {
+    let guard = SERIAL.lock().await;
     let fx = testing::postgres()
         .await
         .expect("Docker / Postgres fixture required");
@@ -22,13 +34,13 @@ async fn fixture() -> (sqlx::PgPool, Arc<PgGraphLinkQueue>) {
         .await
         .expect("pool");
     let q = Arc::new(PgGraphLinkQueue::new(pool.clone()));
-    (pool, q)
+    (guard, pool, q)
 }
 
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn three_concurrent_claimers_process_each_job_exactly_once() {
-    let (pool, q) = fixture().await;
+    let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-tenant");
     for i in 0..100 {
         assert!(
@@ -90,7 +102,7 @@ async fn three_concurrent_claimers_process_each_job_exactly_once() {
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn expired_lease_is_reclaimed_and_stale_owner_cannot_overwrite() {
-    let (pool, q) = fixture().await;
+    let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-lease");
     q.enqueue(&tenant, "mem-a", MemoryLayer::User)
         .await
@@ -150,7 +162,7 @@ async fn expired_lease_is_reclaimed_and_stale_owner_cannot_overwrite() {
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn fail_backs_off_then_dies_and_defer_keeps_attempts() {
-    let (pool, q) = fixture().await;
+    let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-fail");
     q.enqueue(&tenant, "mem-f", MemoryLayer::Team)
         .await
@@ -206,7 +218,7 @@ async fn fail_backs_off_then_dies_and_defer_keeps_attempts() {
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn budget_allows_exactly_n_under_ten_concurrent_callers() {
-    let (_pool, q) = fixture().await;
+    let (_serial, _pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-budget");
     const LIMIT: u32 = 25;
     let mut handles = Vec::new();
@@ -237,7 +249,7 @@ async fn budget_allows_exactly_n_under_ten_concurrent_callers() {
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn concurrent_claimers_never_exceed_the_per_tenant_cap() {
-    let (pool, q) = fixture().await;
+    let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-cap");
     for i in 0..30 {
         q.enqueue(&tenant, &format!("mem-{i}"), MemoryLayer::User)
@@ -270,7 +282,7 @@ async fn concurrent_claimers_never_exceed_the_per_tenant_cap() {
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn crashed_leases_count_attempts_until_dead() {
-    let (pool, q) = fixture().await;
+    let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-poison");
     q.enqueue(&tenant, "poison", MemoryLayer::User)
         .await
@@ -314,7 +326,7 @@ async fn crashed_leases_count_attempts_until_dead() {
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers Postgres)"]
 async fn zero_budget_never_grants_and_windows_are_collected() {
-    let (_pool, q) = fixture().await;
+    let (_serial, _pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-zero");
     assert!(!q.try_consume(&tenant, "graph_linker", 0).await.unwrap());
     assert!(q.try_consume(&tenant, "graph_linker", 1).await.unwrap());
