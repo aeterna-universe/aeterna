@@ -1165,6 +1165,83 @@ async fn s3_linker_links_and_graph_search_recalls() {
     env.teardown().await;
 }
 
+/// Scenario 3 with the configured default graph mode (`graphMode` omitted,
+/// i.e. `anchor_intersection`) instead of `ppr`: does the default mode bring
+/// back the linked memory that vector-only search misses?
+///
+/// Observed answer: no. The linked memory is reached from one anchor only;
+/// with more than one vector anchor (here four: the anchor and three
+/// distractors) design D19 makes a node reached by a single anchor
+/// ineligible, so its graph score is 0 and the default result equals the
+/// vector top-k. Which mode is the default is a product decision; this test
+/// documents the behaviour and is not forced green.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant); product decision pending: the default mode anchor_intersection only surfaces nodes reached by two or more vector anchors, so a memory linked to a single anchor is not recalled (ppr recalls it)"]
+async fn gap_default_graph_mode_recalls_the_linked_memory() {
+    let env = Env::new("s3_default_mode").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    let plain = admin.search("tenant-a", graph_search("off", None)).await;
+    assert!(find(&plain, &linked).is_none(), "{:?}", ids(&plain));
+    // ppr finds it (scenario 3); wait for that so the projector has caught up
+    // before the default mode is judged.
+    eventually(
+        "ppr to surface the linked memory",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin.search("tenant-a", graph_search("ppr", None)).await;
+                find(&items, &linked).is_some().then_some(())
+            }
+        },
+    )
+    .await;
+
+    let summary = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} {} graph={}",
+                    if i["id"] == json!(anchor) {
+                        "ANCHOR"
+                    } else if i["id"] == json!(linked) {
+                        "LINKED"
+                    } else {
+                        "other"
+                    },
+                    i["content"].as_str().unwrap_or(""),
+                    i["metadata"]["graph"]
+                )
+            })
+            .collect()
+    };
+    let omitted = admin
+        .search("tenant-a", json!({"query": QUERY, "limit": 4}))
+        .await;
+    let explicit = admin
+        .search("tenant-a", graph_search("anchor_intersection", None))
+        .await;
+    eprintln!("default (omitted): {:#?}", summary(&omitted));
+    eprintln!("anchor_intersection: {:#?}", summary(&explicit));
+    drop(server);
+    env.teardown().await;
+    for (name, items) in [("omitted", &omitted), ("anchor_intersection", &explicit)] {
+        assert!(
+            find(items, &linked).is_some(),
+            "{name}: the default graph mode does not recall the linked memory: {:#?}",
+            summary(items)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scenario 4: time travel
 // ---------------------------------------------------------------------------
