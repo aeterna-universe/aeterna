@@ -7,6 +7,10 @@ use crate::reasoning_cache::{InMemoryReasoningCacheBackend, ReasoningCache};
 use crate::rlm::ComplexityRouter;
 use crate::rlm::RlmExecutor;
 use crate::telemetry::MemoryTelemetry;
+use crate::trajectory::{
+    DEFAULT_EPISODE_WINDOW_SECS, InMemoryTrajectoryStore, TrajectoryRecord, TrajectoryStore,
+    episode_id_for,
+};
 use mk_core::traits::MemoryProviderAdapter;
 use mk_core::traits::{AuthorizationService, EmbeddingService};
 use mk_core::types::{MemoryEntry, MemoryLayer, ReasoningStrategy, ReasoningTrace, TenantContext};
@@ -80,7 +84,8 @@ pub struct MemoryManager {
     >,
     telemetry: Arc<MemoryTelemetry>,
     config: config::MemoryConfig,
-    trajectories: Arc<RwLock<HashMap<String, Vec<mk_core::types::MemoryTrajectoryEvent>>>>,
+    trajectory_store: Arc<dyn TrajectoryStore>,
+    episode_window_secs: i64,
     graph_store: Option<
         Arc<
             dyn storage::graph::GraphStore<Error = Box<dyn std::error::Error + Send + Sync>>
@@ -122,7 +127,8 @@ impl MemoryManager {
             auth_service: None,
             telemetry: Arc::new(MemoryTelemetry::new()),
             config: config::MemoryConfig::default(),
-            trajectories: Arc::new(RwLock::new(HashMap::new())),
+            trajectory_store: Arc::new(InMemoryTrajectoryStore::new()),
+            episode_window_secs: DEFAULT_EPISODE_WINDOW_SECS,
             graph_store: None,
             llm_service: None,
             reasoner: None,
@@ -147,6 +153,27 @@ impl MemoryManager {
     ) -> Self {
         self.graph_store = Some(graph_store);
         self
+    }
+
+    /// Use `store` for trajectory events instead of the default
+    /// [`InMemoryTrajectoryStore`]. Multi-replica deployments must pass a
+    /// shared store (`PgTrajectoryStore`); the in-memory default is for tests
+    /// and single-process development only.
+    pub fn with_trajectory_store(mut self, store: Arc<dyn TrajectoryStore>) -> Self {
+        self.trajectory_store = store;
+        self
+    }
+
+    /// Length of the time bucket of the agent and user episode rules
+    /// (`AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS`, default 3600).
+    pub fn with_episode_window_secs(mut self, secs: i64) -> Self {
+        self.episode_window_secs = secs.max(1);
+        self
+    }
+
+    /// The trajectory store this manager records into.
+    pub fn trajectory_store(&self) -> Arc<dyn TrajectoryStore> {
+        self.trajectory_store.clone()
     }
 
     /// Attach the durable link-job queue. After a successful
@@ -389,15 +416,17 @@ impl MemoryManager {
         self.record_trajectory(
             &ctx,
             mk_core::types::MemoryOperation::Add,
-            entry.id.clone(),
-            None,
+            &entry.id,
+            layer,
+            &entry.metadata,
             None,
         )
         .await;
 
-        if self.config.optimization_trigger_count > 0 {
-            let count = self.get_operation_count(&ctx).await;
-            if count % self.config.optimization_trigger_count == 0 {
+        if self.config.optimization_trigger_count > 0
+            && let Some(count) = self.get_operation_count(&ctx).await
+        {
+            if count % self.config.optimization_trigger_count as u64 == 0 {
                 self.trigger_autonomous_optimization(ctx.clone(), layer)
                     .await?;
             }
@@ -848,32 +877,76 @@ impl MemoryManager {
         None
     }
 
+    /// Append a trajectory event to the shared store. Never fails the
+    /// caller: an error is logged and counted in
+    /// `memory_trajectory_record_failures_total`. The reward's reasoning is
+    /// stored as the event's `reasoning` (the store keeps only the reward
+    /// type and score as columns).
     async fn record_trajectory(
         &self,
         ctx: &TenantContext,
         operation: mk_core::types::MemoryOperation,
-        entry_id: String,
+        entry_id: &str,
+        layer: MemoryLayer,
+        entry_metadata: &HashMap<String, serde_json::Value>,
         reward: Option<mk_core::types::RewardSignal>,
-        reasoning: Option<String>,
     ) {
-        let mut trajectories = self.trajectories.write().await;
-        let user_id = ctx.user_id.to_string();
-        let event = mk_core::types::MemoryTrajectoryEvent {
+        let now = chrono::Utc::now().timestamp();
+        let record = TrajectoryRecord {
+            tenant_id: ctx.tenant_id.to_string(),
+            user_id: ctx.user_id.to_string(),
+            agent_id: ctx.agent_id.clone(),
+            episode_id: episode_id_for(ctx, entry_metadata, now, self.episode_window_secs),
+            memory_id: entry_id.to_string(),
+            layer,
             operation,
-            entry_id,
+            reasoning: reward.as_ref().and_then(|r| r.reasoning.clone()),
             reward,
-            reasoning,
-            timestamp: chrono::Utc::now().timestamp(),
+            query_text: None,
+            created_at: now,
         };
-        trajectories.entry(user_id).or_default().push(event);
+        if let Err(e) = self.trajectory_store.record(ctx, record).await {
+            metrics::counter!("memory_trajectory_record_failures_total").increment(1);
+            tracing::warn!(memory_id = %entry_id, error = %e, "trajectory record failed");
+        }
     }
 
-    async fn get_operation_count(&self, ctx: &TenantContext) -> usize {
-        let trajectories = self.trajectories.read().await;
-        trajectories
-            .get(&ctx.user_id.to_string())
-            .map(|v| v.len())
-            .unwrap_or(0)
+    /// Number of trajectory events of the tenant, or `None` when the store
+    /// cannot answer (the caller then skips count-based triggers).
+    async fn get_operation_count(&self, ctx: &TenantContext) -> Option<u64> {
+        match self.trajectory_store.operation_count(ctx).await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!(error = %e, "trajectory operation count failed");
+                None
+            }
+        }
+    }
+
+    /// A second manager sharing every component of this one.
+    fn share(&self) -> MemoryManager {
+        MemoryManager {
+            providers: self.providers.clone(),
+            embedding_service: self.embedding_service.clone(),
+            _governance_service: self._governance_service.clone(),
+            knowledge_manager: self.knowledge_manager.clone(),
+            auth_service: self.auth_service.clone(),
+            telemetry: self.telemetry.clone(),
+            config: self.config.clone(),
+            trajectory_store: self.trajectory_store.clone(),
+            episode_window_secs: self.episode_window_secs,
+            graph_store: self.graph_store.clone(),
+            llm_service: self.llm_service.clone(),
+            reasoner: self.reasoner.clone(),
+            reasoning_cache: self.reasoning_cache.clone(),
+            circuit_breaker: self.circuit_breaker.clone(),
+            rlm_router: self.rlm_router.clone(),
+            rlm_executor: self.rlm_executor.clone(),
+            provider_registry: self.provider_registry.clone(),
+            link_queue: self.link_queue.clone(),
+            graph_retrieval: self.graph_retrieval.clone(),
+            ppr_config: self.ppr_config.clone(),
+        }
     }
 
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
@@ -883,30 +956,10 @@ impl MemoryManager {
         layer: MemoryLayer,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use crate::promotion::PromotionService;
-        use crate::pruning::{CompressionManager, PruningManager};
+        use crate::pruning::PruningManager;
 
         let promotion_service = PromotionService::new(
-            Arc::new(MemoryManager {
-                providers: self.providers.clone(),
-                embedding_service: self.embedding_service.clone(),
-                _governance_service: self._governance_service.clone(),
-                knowledge_manager: self.knowledge_manager.clone(),
-                auth_service: self.auth_service.clone(),
-                telemetry: self.telemetry.clone(),
-                config: self.config.clone(),
-                trajectories: self.trajectories.clone(),
-                graph_store: self.graph_store.clone(),
-                llm_service: self.llm_service.clone(),
-                reasoner: self.reasoner.clone(),
-                reasoning_cache: self.reasoning_cache.clone(),
-                circuit_breaker: self.circuit_breaker.clone(),
-                rlm_router: self.rlm_router.clone(),
-                rlm_executor: self.rlm_executor.clone(),
-                provider_registry: self.provider_registry.clone(),
-                link_queue: self.link_queue.clone(),
-                graph_retrieval: self.graph_retrieval.clone(),
-                ppr_config: self.ppr_config.clone(),
-            }),
+            Arc::new(self.share()),
             self.knowledge_manager
                 .clone()
                 .ok_or("Knowledge manager not configured")?,
@@ -914,14 +967,9 @@ impl MemoryManager {
 
         promotion_service.optimize_layer(layer).await?;
 
-        if let Some(llm) = self.resolve_llm_service(&ctx).await {
-            let compression_manager =
-                CompressionManager::new(llm.clone(), self.trajectories.clone());
-            let memories = self.list_all_from_layer(ctx.clone(), layer).await?;
-            compression_manager.compress(&ctx, &memories).await?;
-        }
-
-        let pruning_manager = PruningManager::new(self.trajectories.clone());
+        // Compaction is not done here: it runs only from the periodic
+        // consolidation job (`crate::consolidation::compaction`).
+        let pruning_manager = PruningManager::new(self.trajectory_store.clone());
         let _ = pruning_manager.prune(&ctx, layer).await;
 
         Ok(())
@@ -987,16 +1035,31 @@ impl MemoryManager {
         Ok((trace.refined_query.clone(), trace, adjusted_limit))
     }
 
-    #[tracing::instrument(skip_all)]
+    /// The most recent trajectory events (at most 1000) of `memory_id`,
+    /// oldest first, read from the shared trajectory store. A store error is
+    /// logged and yields an empty list.
+    #[tracing::instrument(skip_all, fields(memory_id))]
     pub async fn get_trajectories(
         &self,
         ctx: &TenantContext,
+        memory_id: &str,
     ) -> Vec<mk_core::types::MemoryTrajectoryEvent> {
-        let trajectories = self.trajectories.read().await;
-        trajectories
-            .get(&ctx.user_id.to_string())
-            .cloned()
-            .unwrap_or_default()
+        match self.trajectory_store.for_memory(ctx, memory_id, 1000).await {
+            Ok(records) => records
+                .into_iter()
+                .map(|r| mk_core::types::MemoryTrajectoryEvent {
+                    operation: r.operation,
+                    entry_id: r.memory_id,
+                    reward: r.reward,
+                    reasoning: r.reasoning,
+                    timestamp: r.created_at,
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "trajectory read failed");
+                Vec::new()
+            }
+        }
     }
 
     #[tracing::instrument(skip_all)]
@@ -1031,6 +1094,7 @@ impl MemoryManager {
             .get_from_layer(ctx.clone(), layer, memory_id)
             .await?
             .ok_or_else(|| format!("Memory {} not found in layer {:?}", memory_id, layer))?;
+        let episode_metadata = entry.metadata.clone();
 
         let current_score = entry.importance_score.unwrap_or(0.5);
         let reward_score = reward.score;
@@ -1051,9 +1115,10 @@ impl MemoryManager {
         self.record_trajectory(
             &ctx,
             mk_core::types::MemoryOperation::Retrieve,
-            memory_id.to_string(),
+            memory_id,
+            layer,
+            &episode_metadata,
             Some(reward),
-            None,
         )
         .await;
 
@@ -1078,27 +1143,7 @@ impl MemoryManager {
         use crate::promotion::PromotionService;
 
         let promotion_service = PromotionService::new(
-            Arc::new(MemoryManager {
-                providers: self.providers.clone(),
-                embedding_service: self.embedding_service.clone(),
-                _governance_service: self._governance_service.clone(),
-                knowledge_manager: self.knowledge_manager.clone(),
-                auth_service: self.auth_service.clone(),
-                telemetry: self.telemetry.clone(),
-                config: self.config.clone(),
-                trajectories: self.trajectories.clone(),
-                graph_store: self.graph_store.clone(),
-                llm_service: self.llm_service.clone(),
-                reasoner: self.reasoner.clone(),
-                reasoning_cache: self.reasoning_cache.clone(),
-                circuit_breaker: self.circuit_breaker.clone(),
-                rlm_router: self.rlm_router.clone(),
-                rlm_executor: self.rlm_executor.clone(),
-                provider_registry: self.provider_registry.clone(),
-                link_queue: self.link_queue.clone(),
-                graph_retrieval: self.graph_retrieval.clone(),
-                ppr_config: self.ppr_config.clone(),
-            }),
+            Arc::new(self.share()),
             self.knowledge_manager
                 .clone()
                 .ok_or("Knowledge manager not configured")?,
@@ -1666,5 +1711,186 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(off.len(), 1);
+    }
+
+    // ----- durable trajectories (add-sleep-consolidation 3.2) -----
+
+    struct FailingTrajectoryStore;
+
+    #[async_trait]
+    impl TrajectoryStore for FailingTrajectoryStore {
+        async fn record(
+            &self,
+            _: &TenantContext,
+            _: TrajectoryRecord,
+        ) -> Result<(), crate::trajectory::TrajectoryError> {
+            Err(crate::trajectory::TrajectoryError::InvalidRecord(
+                "store down".to_string(),
+            ))
+        }
+        async fn for_memory(
+            &self,
+            _: &TenantContext,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<TrajectoryRecord>, crate::trajectory::TrajectoryError> {
+            Err(crate::trajectory::TrajectoryError::InvalidRecord(
+                "store down".to_string(),
+            ))
+        }
+        async fn operation_count(
+            &self,
+            _: &TenantContext,
+        ) -> Result<u64, crate::trajectory::TrajectoryError> {
+            Err(crate::trajectory::TrajectoryError::InvalidRecord(
+                "store down".to_string(),
+            ))
+        }
+        async fn closed_episodes(
+            &self,
+            _: &TenantContext,
+            _: &[MemoryLayer],
+            _: i64,
+            _: i64,
+            _: usize,
+        ) -> Result<Vec<crate::trajectory::EpisodeSummary>, crate::trajectory::TrajectoryError>
+        {
+            Ok(Vec::new())
+        }
+        async fn episode(
+            &self,
+            _: &TenantContext,
+            _: &str,
+        ) -> Result<Vec<TrajectoryRecord>, crate::trajectory::TrajectoryError> {
+            Ok(Vec::new())
+        }
+        async fn reward_stats(
+            &self,
+            _: &TenantContext,
+            _: &str,
+            _: i64,
+        ) -> Result<crate::trajectory::RewardStats, crate::trajectory::TrajectoryError> {
+            Ok(crate::trajectory::RewardStats::default())
+        }
+    }
+
+    fn helpful(score: f32, reasoning: &str) -> mk_core::types::RewardSignal {
+        mk_core::types::RewardSignal {
+            reward_type: mk_core::types::RewardType::Helpful,
+            score,
+            reasoning: Some(reasoning.to_string()),
+            agent_id: None,
+            timestamp: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn reward_recorded_through_one_manager_is_visible_through_another() {
+        let store: Arc<dyn TrajectoryStore> = Arc::new(InMemoryTrajectoryStore::new());
+        let provider = Arc::new(crate::providers::MockProvider::new());
+        let replica_a = MemoryManager::new().with_trajectory_store(store.clone());
+        let replica_b = MemoryManager::new().with_trajectory_store(store.clone());
+        replica_a
+            .register_provider(MemoryLayer::Project, provider.clone())
+            .await;
+        replica_b
+            .register_provider(MemoryLayer::Project, provider)
+            .await;
+        let mut entry = graph_entry("m1", "hit", None);
+        entry
+            .metadata
+            .insert("session_id".to_string(), serde_json::json!("s1"));
+        replica_a
+            .add_to_layer(test_ctx(), MemoryLayer::Project, entry)
+            .await
+            .unwrap();
+
+        replica_a
+            .record_reward(
+                test_ctx(),
+                MemoryLayer::Project,
+                "m1",
+                helpful(0.8, "great"),
+            )
+            .await
+            .unwrap();
+
+        let stats = replica_b
+            .trajectory_store()
+            .reward_stats(&test_ctx(), "m1", 0)
+            .await
+            .unwrap();
+        assert_eq!(stats.positive, 1);
+        let events = replica_b.get_trajectories(&test_ctx(), "m1").await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].reasoning.as_deref(), Some("great"));
+        let records = store.for_memory(&test_ctx(), "m1", 10).await.unwrap();
+        assert_eq!(records[0].episode_id, "session:s1");
+        assert_eq!(records[0].layer, MemoryLayer::Project);
+    }
+
+    #[test]
+    fn recording_failure_is_counted_and_does_not_fail_the_operation() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let m = manager_with_provider()
+                    .await
+                    .with_trajectory_store(Arc::new(FailingTrajectoryStore));
+                m.add_to_layer(
+                    test_ctx(),
+                    MemoryLayer::Project,
+                    graph_entry("m1", "hit", None),
+                )
+                .await
+                .unwrap();
+                m.record_reward(test_ctx(), MemoryLayer::Project, "m1", helpful(1.0, "ok"))
+                    .await
+                    .expect("reward must succeed when the trajectory store is down");
+                let stored = m
+                    .get_from_layer(test_ctx(), MemoryLayer::Project, "m1")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(stored.importance_score.unwrap() > 0.5);
+                assert!(m.add(test_ctx(), "x", MemoryLayer::Project).await.is_ok());
+            });
+        });
+        let failures: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, _, _, _)| k.key().name() == "memory_trajectory_record_failures_total")
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(failures, 2);
+    }
+
+    #[tokio::test]
+    async fn add_records_an_add_event_per_tenant() {
+        let m = manager_with_provider().await;
+        let id = m
+            .add(test_ctx(), "remember", MemoryLayer::Project)
+            .await
+            .unwrap();
+        let events = m.get_trajectories(&test_ctx(), &id).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].operation, mk_core::types::MemoryOperation::Add);
+        assert_eq!(
+            m.trajectory_store()
+                .operation_count(&test_ctx())
+                .await
+                .unwrap(),
+            1
+        );
     }
 }
