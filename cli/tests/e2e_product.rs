@@ -1483,10 +1483,6 @@ async fn s6_consolidation_hindsight_and_reversible_compaction() {
     assert_eq!(notes, 1, "hindsight notes in Postgres");
 
     // Compaction: one summary replaces the three sources in default search.
-    // (Seeded only now: an episode is classified by the layer of its last
-    // event, so project-layer activity by the same user in the same window
-    // would hide the agent-layer failure from replay; see the ignored test
-    // `gap_failed_agent_episode_followed_by_project_activity_is_replayed`.)
     let cluster = seed_cluster(&admin).await;
     eventually("a compaction summary", Duration::from_secs(60), || async {
         (env.stub.count(PromptKind::Summary) >= 1).then_some(())
@@ -1630,13 +1626,13 @@ async fn s6_consolidation_does_not_run_without_redis() {
     env.teardown().await;
 }
 
-/// Design gap: without a client session id every event of a user in the
-/// same hour forms one episode, and the episode counts as an agent/session
-/// episode only if its *last* event is in those layers. A failed agent
-/// episode followed by any project-layer write is never replayed.
+/// Without a client session id every event of a user in the same hour forms
+/// one episode. A failed agent episode followed by a project-layer write in
+/// that window is still replayed: replay selects episodes with any event in
+/// the agent/session layers (formerly: only when the *last* event was).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker (Postgres, Redis, Qdrant); product gap: an episode is classified by the layer of its last event, so later project-layer activity in the same hour hides a failed agent episode from hindsight replay"]
-async fn gap_failed_agent_episode_followed_by_project_activity_is_replayed() {
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s6_failed_agent_episode_followed_by_project_activity_is_replayed() {
     let env = Env::new("s6_episode_layers").await;
     let server = env.server("server", &consolidation_opts(false)).await;
     let admin = Api::new(&server, ADMIN_LOGIN);
