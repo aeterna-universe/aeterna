@@ -124,6 +124,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/memory/add", post(add_handler))
         .route("/memory/list", post(list_handler))
         .route("/memory/feedback", post(feedback_handler))
+        .route("/memory/link-status", get(link_status_handler))
         .route("/memory/{id}", delete(delete_handler))
         .route("/memory/{id}/uncompact", post(uncompact_handler))
         .with_state(state)
@@ -158,6 +159,11 @@ async fn discovery_handler() -> impl IntoResponse {
                 path: "/api/v1/memory/feedback",
                 method: "POST",
                 description: "Record memory feedback",
+            },
+            EndpointInfo {
+                path: "/api/v1/memory/link-status",
+                method: "GET",
+                description: "Graph-linker job counts for the caller's tenant",
             },
             EndpointInfo {
                 path: "/api/v1/memory/{id}",
@@ -294,6 +300,57 @@ async fn add_handler(
             )
         }
     }
+}
+
+/// `GET /api/v1/memory/link-status`: the caller's tenant's graph-linker
+/// jobs by status. Clients use `open == 0 && total >= memories added` to know
+/// that linking of what they wrote has finished (enqueue is asynchronous, so
+/// `total` can lag the adds briefly).
+async fn link_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    use storage::graph_link_queue::{GraphLinkQueue, PgGraphLinkQueue};
+
+    let ctx = match tenant_context_from_request(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let enabled = state.config.providers.graph.linker.enabled;
+    let queue = PgGraphLinkQueue::new(state.postgres.pool().clone());
+    match queue.tenant_status_counts(ctx.tenant_id.as_str()).await {
+        Ok(counts) => (
+            StatusCode::OK,
+            Json(link_status_body(enabled, ctx.tenant_id.as_str(), counts)),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "link status query failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "link_status_failed",
+                &err.to_string(),
+            )
+        }
+    }
+}
+
+fn link_status_body(
+    linker_enabled: bool,
+    tenant_id: &str,
+    counts: storage::graph_link_queue::LinkStatusCounts,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "linkerEnabled": linker_enabled,
+        "pending": counts.pending,
+        "leased": counts.leased,
+        "done": counts.done,
+        "skipped": counts.skipped,
+        "dead": counts.dead,
+        "open": counts.open(),
+        "total": counts.total(),
+    })
 }
 
 async fn list_handler(
@@ -626,6 +683,26 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 mod tests {
     use super::*;
     use memory::graph_retrieval::GraphRetrievalMode;
+
+    #[test]
+    fn link_status_body_reports_counts_open_and_total() {
+        let body = link_status_body(
+            true,
+            "t-1",
+            storage::graph_link_queue::LinkStatusCounts {
+                pending: 2,
+                leased: 1,
+                done: 5,
+                skipped: 1,
+                dead: 0,
+            },
+        );
+        assert_eq!(body["tenantId"], "t-1");
+        assert_eq!(body["linkerEnabled"], true);
+        assert_eq!(body["open"], 3);
+        assert_eq!(body["total"], 9);
+        assert_eq!(body["done"], 5);
+    }
 
     #[test]
     fn legacy_search_request_without_graph_fields_deserializes_unchanged() {

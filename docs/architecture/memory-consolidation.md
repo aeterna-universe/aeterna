@@ -322,6 +322,7 @@ Metric labels never carry `tenant_id`.
 | `lifecycle_task_deadline_hit_total{task}`                       | Counter   | Runs stopped by the job deadline                                         |
 | `consolidation_items_total{job, outcome}`                       | Counter   | Items by outcome: `done`, `skipped`, `failed`, `already_handled`         |
 | `consolidation_budget_exhausted_total{job}`                     | Counter   | Items stopped by the LLM budget                                          |
+| `consolidation_runs_total{job, complete}`                       | Counter   | Runs; `complete="true"` when every tenant was visited before the deadline |
 | `consolidation_proposals_total{outcome}`                        | Counter   | Proposals: `proposed`, `no_provider`, `provider_error`                   |
 | `memory_compaction_sources_hidden_total`                        | Counter   | Sources marked as compacted                                              |
 | `memory_zoom_in_total{outcome}`                                 | Counter   | Zoom-in: `expanded`, `kept_summary`, `timeout`, `error`                  |

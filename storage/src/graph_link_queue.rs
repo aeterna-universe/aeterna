@@ -100,6 +100,40 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
+/// Number of a tenant's link jobs in each status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LinkStatusCounts {
+    pub pending: u64,
+    pub leased: u64,
+    pub done: u64,
+    pub skipped: u64,
+    pub dead: u64,
+}
+
+impl LinkStatusCounts {
+    /// Jobs not finished yet (`pending` + `leased`).
+    #[must_use]
+    pub fn open(&self) -> u64 {
+        self.pending + self.leased
+    }
+
+    /// All jobs, finished or not.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.open() + self.done + self.skipped + self.dead
+    }
+
+    fn add(&mut self, status: JobStatus, n: u64) {
+        match status {
+            JobStatus::Pending => self.pending += n,
+            JobStatus::Leased => self.leased += n,
+            JobStatus::Done => self.done += n,
+            JobStatus::Skipped => self.skipped += n,
+            JobStatus::Dead => self.dead += n,
+        }
+    }
+}
+
 /// A claimed (or inspected) link job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinkJob {
@@ -169,6 +203,15 @@ pub trait GraphLinkQueue: Send + Sync {
     /// Number of jobs in `pending` status (all tenants, due or not). Feeds the
     /// `graph_linker_queue_depth` gauge.
     async fn pending_count(&self) -> Result<u64, QueueError>;
+
+    /// Job counts per status for one tenant (every linker version). Done,
+    /// skipped and dead jobs are counted until `gc` removes them.
+    async fn tenant_status_counts(&self, tenant_id: &str) -> Result<LinkStatusCounts, QueueError> {
+        let _ = tenant_id;
+        Err(QueueError::InvalidArgument(
+            "tenant_status_counts is not supported by this queue".to_string(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -504,6 +547,15 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
             .filter(|j| j.status == JobStatus::Pending)
             .count() as u64)
     }
+
+    async fn tenant_status_counts(&self, tenant_id: &str) -> Result<LinkStatusCounts, QueueError> {
+        let st = self.state.lock();
+        let mut counts = LinkStatusCounts::default();
+        for job in st.jobs.iter().filter(|j| j.tenant_id == tenant_id) {
+            counts.add(job.status, 1);
+        }
+        Ok(counts)
+    }
 }
 
 #[async_trait]
@@ -803,6 +855,22 @@ impl GraphLinkQueue for PgGraphLinkQueue {
                 .await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
+
+    async fn tenant_status_counts(&self, tenant_id: &str) -> Result<LinkStatusCounts, QueueError> {
+        let rows = sqlx::query(
+            "SELECT status, count(*) AS n FROM graph_link_jobs WHERE tenant_id = $1 GROUP BY status",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut counts = LinkStatusCounts::default();
+        for row in rows {
+            let status: String = row.try_get("status")?;
+            let n: i64 = row.try_get("n")?;
+            counts.add(JobStatus::parse(&status)?, u64::try_from(n).unwrap_or(0));
+        }
+        Ok(counts)
+    }
 }
 
 #[async_trait]
@@ -861,6 +929,37 @@ mod tests {
     }
 
     const LEASE: Duration = Duration::from_mins(1);
+
+    #[tokio::test]
+    async fn tenant_status_counts_are_per_tenant_and_per_status() {
+        let (_c, q) = TestClock::new();
+        for m in ["m1", "m2", "m3"] {
+            q.enqueue("t1", m, MemoryLayer::Project).await.unwrap();
+        }
+        q.enqueue("t2", "m1", MemoryLayer::Project).await.unwrap();
+        let leased = q.claim("w1", LEASE, 2, 10, 5).await.unwrap();
+        q.complete(leased[0].id, "w1", JobStatus::Done)
+            .await
+            .unwrap();
+        let t1 = q.tenant_status_counts("t1").await.unwrap();
+        assert_eq!(
+            t1,
+            LinkStatusCounts {
+                pending: 1,
+                leased: 1,
+                done: 1,
+                skipped: 0,
+                dead: 0
+            }
+        );
+        assert_eq!(t1.open(), 2);
+        assert_eq!(t1.total(), 3);
+        assert_eq!(q.tenant_status_counts("t2").await.unwrap().total(), 1);
+        assert_eq!(
+            q.tenant_status_counts("nobody").await.unwrap(),
+            LinkStatusCounts::default()
+        );
+    }
 
     #[tokio::test]
     async fn enqueue_is_idempotent() {
