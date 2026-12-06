@@ -34,6 +34,16 @@ fn ts_field(raw: Option<String>) -> Option<String> {
     })
 }
 
+/// Properties hashed in canonical form ([`crate::graph::canonical_json`]), so
+/// rows written before canonical storage (or by another writer's key order)
+/// hash the same. Unparseable text is hashed as stored.
+fn canonical_props(raw: Option<String>) -> Option<String> {
+    raw.map(|v| match serde_json::from_str::<serde_json::Value>(&v) {
+        Ok(json) => crate::graph::canonical_json(&json),
+        Err(_) => v,
+    })
+}
+
 /// Weight as 17 significant digits, so drift in the last bit changes the digest.
 fn weight_field(w: f64) -> String {
     format!("{w:.16e}")
@@ -62,6 +72,7 @@ pub fn compute_digest(conn: &Connection, tenant_id: &str) -> Result<[u8; 32], Ve
         hasher.update([FIELD_SEP]);
         for i in 0..4 {
             let v: Option<String> = row.get(i)?;
+            let v = if i == 2 { canonical_props(v) } else { v };
             put(&mut hasher, v.as_deref());
         }
         hasher.update([RECORD_SEP]);
@@ -79,6 +90,7 @@ pub fn compute_digest(conn: &Connection, tenant_id: &str) -> Result<[u8; 32], Ve
         hasher.update([FIELD_SEP]);
         for i in 0..5 {
             let v: Option<String> = row.get(i)?;
+            let v = if i == 4 { canonical_props(v) } else { v };
             put(&mut hasher, v.as_deref());
         }
         let weight: f64 = row.get(5)?;
@@ -280,5 +292,29 @@ mod tests {
     fn test_weight_field_has_17_significant_digits() {
         assert_eq!(weight_field(0.1), "1.0000000000000001e-1");
         assert_eq!(weight_field(1.0), "1.0000000000000000e0");
+    }
+
+    #[test]
+    fn test_digest_ignores_property_key_order_and_number_form() {
+        let conn = setup_test_db();
+        conn.execute(
+            "INSERT INTO memory_nodes (id, label, properties, tenant_id) \
+             VALUES ('n1', 'l', '{\"zeta\":1,\"alpha\":2.0}', 't1')",
+            [],
+        )
+        .unwrap();
+        let writer_order = compute_digest_hex(&conn, "t1").unwrap();
+        conn.execute(
+            "UPDATE memory_nodes SET properties = '{\"alpha\":2,\"zeta\":1}'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(writer_order, compute_digest_hex(&conn, "t1").unwrap());
+        conn.execute(
+            "UPDATE memory_nodes SET properties = '{\"alpha\":3,\"zeta\":1}'",
+            [],
+        )
+        .unwrap();
+        assert_ne!(writer_order, compute_digest_hex(&conn, "t1").unwrap());
     }
 }

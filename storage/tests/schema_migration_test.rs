@@ -244,20 +244,20 @@ fn edge_rows(store: &DuckDbGraphStore) -> Vec<EdgeRow> {
 }
 
 #[test]
-fn test_fresh_store_reports_version_2() {
+fn test_fresh_store_reports_version_3() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
-    assert_eq!(store.get_current_schema_version().unwrap(), 2);
+    assert_eq!(store.get_current_schema_version().unwrap(), 3);
     let versions: Vec<i32> = store
         .get_migration_history()
         .unwrap()
         .iter()
         .map(|r| r.version)
         .collect();
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
 }
 
 #[tokio::test]
-async fn test_v1_file_upgrades_to_v2_and_reopen_is_noop() {
+async fn test_v1_file_upgrades_to_v3_and_reopen_is_noop() {
     use storage::graph::{GraphStore, TemporalFilter};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.duckdb");
@@ -271,7 +271,7 @@ async fn test_v1_file_upgrades_to_v2_and_reopen_is_noop() {
     };
 
     let store = DuckDbGraphStore::new(config.clone()).unwrap();
-    assert_eq!(store.get_current_schema_version().unwrap(), 2);
+    assert_eq!(store.get_current_schema_version().unwrap(), 3);
     let rows = edge_rows(&store);
     assert_eq!(rows.len(), 4);
 
@@ -337,10 +337,54 @@ async fn test_v1_file_upgrades_to_v2_and_reopen_is_noop() {
         .unwrap();
     assert_eq!(n.len(), 2);
 
+    // v3: identity is (tenant_id, id) on every graph table.
+    {
+        let handle = store.db_handle();
+        let conn = handle.lock();
+        for table in ["memory_nodes", "memory_edges", "entities", "entity_edges"] {
+            let pk: String = conn
+                .query_row(
+                    "SELECT CAST(constraint_column_names AS VARCHAR) FROM duckdb_constraints() \
+                     WHERE table_name = ? AND constraint_type = 'PRIMARY KEY'",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pk, "[tenant_id, id]", "{table}");
+        }
+        let change_seq: i64 = conn
+            .query_row(
+                "SELECT change_seq FROM memory_edges WHERE id = 'e4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(change_seq, 4, "change_seq starts at the row's seq");
+    }
+    // A migrated id can now be reused by another tenant.
+    let ctx2 = mk_core::types::TenantContext::new(
+        mk_core::types::TenantId::new("t2".to_string()).unwrap(),
+        mk_core::types::UserId::new("u".to_string()).unwrap(),
+    );
+    store
+        .add_node(
+            ctx2,
+            storage::graph::GraphNode {
+                id: "a".into(),
+                label: "Other".into(),
+                properties: serde_json::json!({}),
+                tenant_id: "t2".into(),
+                memory_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let rows = edge_rows(&store);
+
     drop(store);
     let reopened = DuckDbGraphStore::new(config).unwrap();
-    assert_eq!(reopened.get_current_schema_version().unwrap(), 2);
-    assert_eq!(reopened.get_migration_history().unwrap().len(), 2);
+    assert_eq!(reopened.get_current_schema_version().unwrap(), 3);
+    assert_eq!(reopened.get_migration_history().unwrap().len(), 3);
     assert_eq!(
         edge_rows(&reopened),
         rows,

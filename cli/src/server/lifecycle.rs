@@ -269,7 +269,7 @@ async fn run_retention_purge(state: &AppState) {
     if let Some(ref graph) = state.graph_store {
         let cutoff =
             chrono::Utc::now() - chrono::Duration::days(i64::from(config.soft_delete_days));
-        match graph.cleanup_deleted(cutoff) {
+        match graph.cleanup_deleted(cutoff).await {
             Ok(count) => {
                 if count > 0 {
                     tracing::info!(

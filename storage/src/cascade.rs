@@ -170,7 +170,7 @@ impl CascadeDeleter {
                         continue;
                     }
                 };
-                match graph.soft_delete_nodes_by_source_memory_id(ctx, id) {
+                match graph.soft_delete_nodes_by_source_memory_id(ctx, id).await {
                     Ok(n) => report.graph_deleted += n as u64,
                     Err(e) => report.record_error(format!("Graph delete {id}: {e}")),
                 }

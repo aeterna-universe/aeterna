@@ -450,10 +450,10 @@ fn node(id: &str, label: &str, tenant: &str) -> GraphNode {
     }
 }
 
-/// Node ids are a global key: another tenant must not be able to overwrite a
-/// node it does not own by reusing its id.
+/// Identity is `(tenant_id, id)` (D19): two tenants can use the same node id
+/// independently, and neither sees or modifies the other's row.
 #[tokio::test]
-async fn test_tenant_isolation_node_id_reuse_cannot_overwrite_other_tenant() {
+async fn test_tenant_isolation_same_node_id_is_independent_per_tenant() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx_a = test_tenant_context("tenant-a");
     let ctx_b = test_tenant_context("tenant-b");
@@ -479,79 +479,73 @@ async fn test_tenant_isolation_node_id_reuse_cannot_overwrite_other_tenant() {
         .await
         .unwrap();
 
-    let hijack = store
-        .add_node(ctx_b.clone(), node("shared", "Hijacked", "tenant-b"))
-        .await;
-    assert!(hijack.is_err(), "upsert across tenants must be refused");
-
-    let seen = store
-        .get_neighbors(ctx_a.clone(), "leaf", TemporalFilter::current())
-        .await
-        .unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].1.label, "Original");
-    assert_eq!(seen[0].1.tenant_id, "tenant-a");
-    assert!(
-        store
-            .search_nodes(ctx_b, "Hijacked", 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn test_tenant_isolation_edge_id_reuse_cannot_overwrite_other_tenant() {
-    let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
-    let ctx_a = test_tenant_context("tenant-a");
-    let ctx_b = test_tenant_context("tenant-b");
-    for (id, t, c) in [
-        ("a1", "tenant-a", &ctx_a),
-        ("a2", "tenant-a", &ctx_a),
-        ("b1", "tenant-b", &ctx_b),
-        ("b2", "tenant-b", &ctx_b),
-    ] {
-        store.add_node(c.clone(), node(id, "N", t)).await.unwrap();
-    }
     store
-        .add_edge(
-            ctx_a.clone(),
-            GraphEdge::new(
-                "e-shared",
-                "a1",
-                "a2",
-                "references".parse().unwrap(),
-                "tenant-a",
-            ),
-        )
+        .add_node(ctx_b.clone(), node("shared", "Other", "tenant-b"))
+        .await
+        .expect("tenant B owns its own `shared`");
+    store
+        .add_node(ctx_b.clone(), node("leaf", "LeafB", "tenant-b"))
         .await
         .unwrap();
-    let hijack = store
+    store
         .add_edge(
             ctx_b.clone(),
             GraphEdge::new(
-                "e-shared",
-                "b1",
-                "b2",
-                "supersedes".parse().unwrap(),
+                "e-a",
+                "leaf",
+                "shared",
+                "references".parse().unwrap(),
                 "tenant-b",
             ),
         )
-        .await;
-    assert!(
-        hijack.is_err(),
-        "edge upsert across tenants must be refused"
-    );
-    let seen = store
-        .get_neighbors(ctx_a, "a1", TemporalFilter::current())
+        .await
+        .expect("tenant B owns its own `e-a`");
+
+    let seen_a = store
+        .get_neighbors(ctx_a.clone(), "leaf", TemporalFilter::current())
         .await
         .unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].0.relation.as_str(), "references");
-    assert_eq!(seen[0].0.target_id, "a2");
+    assert_eq!(seen_a.len(), 1);
+    assert_eq!(seen_a[0].1.label, "Original");
+    assert_eq!(seen_a[0].0.relation.as_str(), "related_to");
+    let seen_b = store
+        .get_neighbors(ctx_b.clone(), "leaf", TemporalFilter::current())
+        .await
+        .unwrap();
+    assert_eq!(seen_b.len(), 1);
+    assert_eq!(seen_b[0].1.label, "Other");
+    assert_eq!(seen_b[0].0.relation.as_str(), "references");
     assert!(
         store
-            .get_neighbors(ctx_b, "b1", TemporalFilter::current())
+            .search_nodes(ctx_a.clone(), "Other", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_nodes(ctx_b.clone(), "Original", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Deleting B's row leaves A's row alone.
+    store
+        .soft_delete_node(ctx_b.clone(), "shared")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .search_nodes(ctx_a, "Original", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .search_nodes(ctx_b, "Other", 10)
             .await
             .unwrap()
             .is_empty()
@@ -559,7 +553,7 @@ async fn test_tenant_isolation_edge_id_reuse_cannot_overwrite_other_tenant() {
 }
 
 #[tokio::test]
-async fn test_tenant_isolation_atomic_batch_cannot_overwrite_other_tenant() {
+async fn test_tenant_isolation_atomic_batch_with_same_ids_is_independent() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx_a = test_tenant_context("tenant-a");
     let ctx_b = test_tenant_context("tenant-b");
@@ -567,19 +561,38 @@ async fn test_tenant_isolation_atomic_batch_cannot_overwrite_other_tenant() {
         .add_node(ctx_a.clone(), node("shared", "Original", "tenant-a"))
         .await
         .unwrap();
-    let res = store.add_nodes_and_edges_atomic(
-        &ctx_b,
-        "tenant-b",
-        vec![node("shared", "Hijacked", "tenant-b")],
-        vec![],
+    store
+        .add_nodes_and_edges_atomic(
+            &ctx_b,
+            "tenant-b",
+            vec![node("shared", "Batch", "tenant-b")],
+            vec![],
+        )
+        .await
+        .expect("same id in another tenant is a different row");
+    assert_eq!(
+        store
+            .search_nodes(ctx_a.clone(), "Original", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
-    assert!(matches!(res, Err(GraphError::TenantViolation(_))));
-    let found = store.search_nodes(ctx_a, "Original", 10).await.unwrap();
-    assert_eq!(found.len(), 1);
+    assert!(
+        store
+            .search_nodes(ctx_a, "Batch", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.search_nodes(ctx_b, "Batch", 10).await.unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
-async fn test_tenant_isolation_entity_upsert_cannot_overwrite_other_tenant() {
+async fn test_tenant_isolation_same_entity_ids_are_independent() {
     use storage::graph_duckdb::{Entity, EntityEdge};
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx_a = test_tenant_context("tenant-a");
@@ -611,38 +624,190 @@ async fn test_tenant_isolation_entity_upsert_cannot_overwrite_other_tenant() {
             vec![eedge("tenant-a", "self")],
         )
         .unwrap();
-    let r1 = store.add_entities_atomic(
-        &ctx_b,
-        "tenant-b",
-        vec![entity("Mallory", "tenant-b")],
-        vec![],
-    );
-    assert!(matches!(r1, Err(GraphError::TenantViolation(_))));
-    let r2 = store.add_entities_atomic(
-        &ctx_b,
-        "tenant-b",
-        vec![],
-        vec![eedge("tenant-b", "hijack")],
-    );
-    assert!(matches!(r2, Err(GraphError::TenantViolation(_))));
-    let name: String = store
-        .db_handle()
-        .lock()
-        .query_row(
-            "SELECT name FROM entities WHERE id = 'ent-shared'",
-            [],
-            |r| r.get(0),
+    store
+        .add_entities_atomic(
+            &ctx_b,
+            "tenant-b",
+            vec![entity("Mallory", "tenant-b")],
+            vec![eedge("tenant-b", "other")],
         )
         .unwrap();
-    assert_eq!(name, "Alice");
-    let rel: String = store
-        .db_handle()
-        .lock()
-        .query_row(
-            "SELECT relation FROM entity_edges WHERE id = 'eedge-shared'",
-            [],
-            |r| r.get(0),
+    let conn = store.db_handle();
+    let conn = conn.lock();
+    let names: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT tenant_id, name FROM entities WHERE id = 'ent-shared' ORDER BY 1")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        names,
+        vec![
+            ("tenant-a".to_string(), "Alice".to_string()),
+            ("tenant-b".to_string(), "Mallory".to_string())
+        ]
+    );
+    let rels: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT tenant_id, relation FROM entity_edges WHERE id = 'eedge-shared' ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rels,
+        vec![
+            ("tenant-a".to_string(), "self".to_string()),
+            ("tenant-b".to_string(), "other".to_string())
+        ]
+    );
+}
+
+/// An entity edge must connect entities of the caller's tenant (#8): ids that
+/// exist only in another tenant (or nowhere) are refused and nothing is written.
+#[tokio::test]
+async fn test_entity_edge_endpoints_must_belong_to_tenant() {
+    use storage::graph_duckdb::{Entity, EntityEdge};
+    let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let ctx_a = test_tenant_context("tenant-a");
+    let ctx_b = test_tenant_context("tenant-b");
+    store
+        .add_entities_atomic(
+            &ctx_a,
+            "tenant-a",
+            vec![Entity {
+                id: "only-in-a".to_string(),
+                name: "A".to_string(),
+                entity_type: "Person".to_string(),
+                properties: serde_json::json!({}),
+                tenant_id: "tenant-a".to_string(),
+                created_at: chrono::Utc::now(),
+                deleted_at: None,
+            }],
+            vec![],
         )
         .unwrap();
-    assert_eq!(rel, "self");
+    let res = store.add_entities_atomic(
+        &ctx_b,
+        "tenant-b",
+        vec![],
+        vec![EntityEdge {
+            id: "eb".to_string(),
+            source_entity_id: "only-in-a".to_string(),
+            target_entity_id: "only-in-a".to_string(),
+            relation: "knows".to_string(),
+            properties: serde_json::json!({}),
+            tenant_id: "tenant-b".to_string(),
+            created_at: chrono::Utc::now(),
+            deleted_at: None,
+        }],
+    );
+    assert!(
+        matches!(res, Err(GraphError::ReferentialIntegrity(_))),
+        "{res:?}"
+    );
+    let n: i64 = store
+        .db_handle()
+        .lock()
+        .query_row("SELECT COUNT(*) FROM entity_edges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+/// Two pods apply tenant A's and tenant B's logs in opposite orders. Both
+/// logs create a node with the same id. With `(tenant_id, id)` identity both
+/// pods end with both rows and identical per-tenant digests (#3).
+#[test]
+fn test_two_pods_apply_same_id_from_two_tenants_in_any_order() {
+    use chrono::TimeZone;
+    use storage::graph_event_log::GraphEvent;
+    use storage::graph_projector::{ApplyOutcome, GraphProjector};
+    use storage::graph_verify::compute_digest_hex;
+
+    let at = chrono::Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+    let ev = |tenant: &str, seq: i64, kind: &str, payload: serde_json::Value| GraphEvent {
+        id: seq,
+        tenant_id: tenant.to_string(),
+        seq,
+        kind: kind.to_string(),
+        payload,
+        created_at: at,
+    };
+    let add_node = |tenant: &str, seq: i64, label: &str| {
+        ev(
+            tenant,
+            seq,
+            "add_node",
+            serde_json::json!({"v": 2, "id": "shared", "label": label, "properties": {"t": tenant},
+                   "tenant_id": tenant, "memory_id": null,
+                   "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z"}),
+        )
+    };
+    let a_log = vec![
+        add_node("tenant-a", 1, "A1"),
+        add_node("tenant-a", 2, "A2"),
+        ev(
+            "tenant-a",
+            3,
+            "soft_delete_node",
+            serde_json::json!({"v": 2, "tenant_id": "tenant-a", "node_id": "shared",
+                   "deleted_at": "2025-01-02T00:00:00Z"}),
+        ),
+    ];
+    let b_log = vec![add_node("tenant-b", 1, "B1"), add_node("tenant-b", 2, "B2")];
+
+    let pod1 = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let pod2 = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    {
+        let h = pod1.db_handle();
+        let conn = h.lock();
+        for e in a_log.iter().chain(b_log.iter()) {
+            let out = GraphProjector::apply_event(&conn, e).unwrap();
+            assert!(matches!(out, ApplyOutcome::Applied { .. }), "{out:?}");
+        }
+    }
+    {
+        let h = pod2.db_handle();
+        let conn = h.lock();
+        // Interleave B first, then A.
+        for e in b_log.iter().chain(a_log.iter()) {
+            let out = GraphProjector::apply_event(&conn, e).unwrap();
+            assert!(matches!(out, ApplyOutcome::Applied { .. }), "{out:?}");
+        }
+    }
+    for tenant in ["tenant-a", "tenant-b"] {
+        let d1 = compute_digest_hex(&pod1.db_handle().lock(), tenant).unwrap();
+        let d2 = compute_digest_hex(&pod2.db_handle().lock(), tenant).unwrap();
+        assert_eq!(d1, d2, "digest of {tenant} differs between pods");
+    }
+    for pod in [&pod1, &pod2] {
+        let h = pod.db_handle();
+        let conn = h.lock();
+        let rows: Vec<(String, String, bool)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT tenant_id, label, deleted_at IS NOT NULL FROM memory_nodes \
+                     WHERE id = 'shared' ORDER BY tenant_id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("tenant-a".to_string(), "A2".to_string(), true),
+                ("tenant-b".to_string(), "B2".to_string(), false)
+            ]
+        );
+    }
 }

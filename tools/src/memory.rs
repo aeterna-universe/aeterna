@@ -1223,12 +1223,12 @@ fn parse_as_of(
     match as_of {
         None => Ok(storage::graph::TemporalFilter::current()),
         Some(raw) => {
-            let at = chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
-                format!("Invalid asOf '{raw}': expected an RFC3339 timestamp ({e})")
-            })?;
-            Ok(storage::graph::TemporalFilter::as_of(
-                at.with_timezone(&chrono::Utc),
-            ))
+            let at = chrono::DateTime::parse_from_rfc3339(raw)
+                .map_err(|e| format!("Invalid asOf '{raw}': expected an RFC3339 timestamp ({e})"))?
+                .with_timezone(&chrono::Utc);
+            storage::graph::validate_graph_ts("asOf", at)
+                .map_err(|e| format!("Invalid asOf '{raw}': {e}"))?;
+            Ok(storage::graph::TemporalFilter::as_of(at))
         }
     }
 }
@@ -2761,6 +2761,19 @@ mod tests {
                 .await
                 .expect_err("invalid asOf");
             assert!(err.to_string().contains("asOf"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn out_of_range_as_of_is_a_tool_error() {
+            let store = seeded().await;
+            let neighbors = GraphNeighborsTool::new(store);
+            let err = neighbors
+                .call(params(
+                    json!({"nodeId": "b", "asOf": "0000-01-01T00:00:00Z"}),
+                ))
+                .await
+                .expect_err("year 0 asOf");
+            assert!(err.to_string().contains("supported range"), "{err}");
         }
 
         #[tokio::test]

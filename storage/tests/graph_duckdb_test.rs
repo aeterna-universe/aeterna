@@ -404,7 +404,7 @@ async fn test_duckdb_soft_delete_and_cleanup() {
         .await
         .unwrap();
 
-    store.soft_delete_node(ctx.clone(), node_id).unwrap();
+    store.soft_delete_node(ctx.clone(), node_id).await.unwrap();
 
     let neighbors: Vec<_> = store
         .get_neighbors(ctx.clone(), node_id, TemporalFilter::current())
@@ -413,7 +413,7 @@ async fn test_duckdb_soft_delete_and_cleanup() {
     assert!(neighbors.is_empty());
 
     let older_than = Utc::now() + chrono::Duration::hours(1);
-    let deleted = store.cleanup_deleted(older_than).unwrap();
+    let deleted = store.cleanup_deleted(older_than).await.unwrap();
     assert!(deleted >= 2);
 }
 
@@ -452,6 +452,7 @@ async fn test_duckdb_atomic_operations() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, tenant_str, nodes, edges)
+        .await
         .unwrap();
 
     let stats = store.get_stats(ctx, TemporalFilter::current()).unwrap();
@@ -1020,6 +1021,7 @@ async fn test_duckdb_tenant_isolation_atomic() {
 
     store
         .add_nodes_and_edges_atomic(&ctx1, tenant1, nodes1, vec![])
+        .await
         .unwrap();
 
     let tenant2 = "tenant2";
@@ -1036,7 +1038,9 @@ async fn test_duckdb_tenant_isolation_atomic() {
         memory_id: None,
     }];
 
-    let result = store.add_nodes_and_edges_atomic(&ctx2, tenant2, nodes2, vec![]);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx2, tenant2, nodes2, vec![])
+        .await;
     assert!(result.is_err());
 
     let stats2 = store.get_stats(ctx2, TemporalFilter::current()).unwrap();
@@ -1053,7 +1057,7 @@ async fn test_duckdb_soft_delete_node_not_found() {
         UserId::from_str("user-1").unwrap(),
     );
 
-    let result = store.soft_delete_node(ctx, "non-existent");
+    let result = store.soft_delete_node(ctx, "non-existent").await;
     assert!(result.is_err());
     match result {
         Err(storage::graph_duckdb::GraphError::NodeNotFound(_)) => {}

@@ -43,11 +43,9 @@ fn count_edges(conn: &Connection, tenant_id: &str) -> i64 {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_projector_replays_events_into_duckdb() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let tenant = testing::unique_id("proj-replay");
     let event_log = Arc::new(GraphEventLog::new(pool));
@@ -76,7 +74,7 @@ async fn test_projector_replays_events_into_duckdb() {
         checkpoint_interval: Duration::from_secs(1),
     };
     let projector =
-        Arc::new(GraphProjector::new(Arc::clone(&event_log), Arc::clone(&writer), config).unwrap());
+        Arc::new(GraphProjector::new(event_log.clone(), Arc::clone(&writer), config).unwrap());
 
     projector.start_tenant(tenant.clone());
 
@@ -93,11 +91,9 @@ async fn test_projector_replays_events_into_duckdb() {
 /// 8.6: Kill projector, append more events, restart — projector must
 /// resume from checkpoint and converge.
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_projector_kill_restart_recovery() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let tenant = testing::unique_id("proj-recovery");
     let event_log = Arc::new(GraphEventLog::new(pool));
@@ -124,7 +120,7 @@ async fn test_projector_kill_restart_recovery() {
         checkpoint_interval: Duration::from_millis(50), // fast checkpoint for test
     };
     let projector = Arc::new(
-        GraphProjector::new(Arc::clone(&event_log), Arc::clone(&writer), config.clone()).unwrap(),
+        GraphProjector::new(event_log.clone(), Arc::clone(&writer), config.clone()).unwrap(),
     );
     projector.start_tenant(tenant.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -150,7 +146,7 @@ async fn test_projector_kill_restart_recovery() {
 
     // Restart: new projector on same DuckDB (has checkpoint)
     let projector2 =
-        Arc::new(GraphProjector::new(Arc::clone(&event_log), Arc::clone(&writer), config).unwrap());
+        Arc::new(GraphProjector::new(event_log.clone(), Arc::clone(&writer), config).unwrap());
     projector2.start_tenant(tenant.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -163,11 +159,9 @@ async fn test_projector_kill_restart_recovery() {
 
 /// 12.2: When projector lag exceeds threshold, is_ready() returns false.
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_projector_lag_exceeds_threshold_not_ready() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let tenant = testing::unique_id("proj-lag");
     let event_log = Arc::new(GraphEventLog::new(pool));
@@ -191,10 +185,10 @@ async fn test_projector_lag_exceeds_threshold_not_ready() {
         poll_interval: Duration::from_mins(10), // will never poll during this test
         batch_size: 100,
         lag_threshold: 5, // low threshold
-        checkpoint_interval: Duration::from_secs(600),
+        checkpoint_interval: Duration::from_mins(10),
     };
     let projector =
-        Arc::new(GraphProjector::new(Arc::clone(&event_log), Arc::clone(&writer), config).unwrap());
+        Arc::new(GraphProjector::new(event_log.clone(), Arc::clone(&writer), config).unwrap());
     projector.start_tenant(tenant.clone());
 
     // Projector hasn't polled yet — lag = 20, threshold = 5 → not ready
@@ -208,11 +202,9 @@ async fn test_projector_lag_exceeds_threshold_not_ready() {
 
 /// Edges + soft deletes flow through the projector correctly.
 #[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
 async fn test_projector_handles_edges_and_soft_deletes() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Docker / Postgres not available");
-        return;
-    };
+    let pool = fixture_pool().await.expect("requires Docker (Postgres)");
 
     let tenant = testing::unique_id("proj-edge-del");
     let event_log = Arc::new(GraphEventLog::new(pool));
@@ -253,7 +245,7 @@ async fn test_projector_handles_edges_and_soft_deletes() {
         checkpoint_interval: Duration::from_secs(10),
     };
     let projector =
-        Arc::new(GraphProjector::new(Arc::clone(&event_log), Arc::clone(&writer), config).unwrap());
+        Arc::new(GraphProjector::new(event_log.clone(), Arc::clone(&writer), config).unwrap());
     projector.start_tenant(tenant.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
 

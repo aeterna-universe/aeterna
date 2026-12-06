@@ -330,6 +330,106 @@ pub fn deterministic_edge_id(
 // Timestamps
 // ---------------------------------------------------------------------------
 
+/// Earliest timestamp accepted by graph writes: `0001-01-01T00:00:00Z`.
+/// Timestamps are inlined as `TIMESTAMP` literals (`%Y-%m-%d ...`) and
+/// carried as RFC 3339 in events; both need a four-digit, non-negative year.
+pub const MIN_GRAPH_TS_SECS: i64 = -62_135_596_800;
+/// Latest timestamp accepted by graph writes: `9999-12-31T23:59:59.999999Z`.
+pub const MAX_GRAPH_TS_SECS: i64 = 253_402_300_799;
+
+/// `[MIN_GRAPH_TS_SECS, MAX_GRAPH_TS_SECS]` as timestamps.
+#[must_use]
+pub fn graph_ts_range() -> (DateTime<Utc>, DateTime<Utc>) {
+    let min =
+        DateTime::<Utc>::from_timestamp(MIN_GRAPH_TS_SECS, 0).unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let max = DateTime::<Utc>::from_timestamp(MAX_GRAPH_TS_SECS, 999_999_000)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    (min, max)
+}
+
+/// Reject a timestamp outside the range that storage, the event log and the
+/// digest can represent (years 1 to 9999). Used at the write boundary.
+///
+/// # Errors
+/// A message naming `field` when `ts` is out of range.
+///
+/// ```
+/// use chrono::{TimeZone, Utc};
+/// use storage::graph::validate_graph_ts;
+/// assert!(validate_graph_ts("valid_from", Utc::now()).is_ok());
+/// let far = Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap();
+/// assert!(validate_graph_ts("valid_from", far).is_err());
+/// ```
+pub fn validate_graph_ts(field: &str, ts: DateTime<Utc>) -> Result<(), String> {
+    let (min, max) = graph_ts_range();
+    if ts < min || ts > max {
+        return Err(format!(
+            "{field} {ts} is outside the supported range 0001-01-01..9999-12-31"
+        ));
+    }
+    Ok(())
+}
+
+/// Clamp a read-side timestamp (an "as of" filter) into the supported range.
+/// No stored row can lie outside it, so clamping does not change results.
+#[must_use]
+pub fn clamp_graph_ts(ts: DateTime<Utc>) -> DateTime<Utc> {
+    let (min, max) = graph_ts_range();
+    ts.clamp(min, max)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON
+// ---------------------------------------------------------------------------
+
+/// Canonical JSON text for graph properties: object keys sorted (recursively,
+/// independent of serde_json's `preserve_order` feature, which is enabled in
+/// this workspace), integral floats within `±2^53` written as integers (a JSONB
+/// round trip may turn `1.0` into `1`), other numbers in serde_json's
+/// shortest round-trip form. Two semantically equal values yield identical
+/// text, so stored properties and digests do not depend on key order or on
+/// which pod decoded the event.
+///
+/// ```
+/// use serde_json::json;
+/// use storage::graph::canonical_json;
+/// assert_eq!(
+///     canonical_json(&json!({"b": 1, "a": {"y": 2.0, "x": [1.5]}})),
+///     r#"{"a":{"x":[1.5],"y":2},"b":1}"#
+/// );
+/// ```
+#[must_use]
+pub fn canonical_json(value: &Value) -> String {
+    canonicalize_json(value).to_string()
+}
+
+/// The canonical form of `value` (see [`canonical_json`]).
+#[must_use]
+pub fn canonicalize_json(value: &Value) -> Value {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    out.insert(k.clone(), canonicalize_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Number(n) if n.is_f64() => match n.as_f64() {
+            Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_EXACT => {
+                Value::Number(serde_json::Number::from(f as i64))
+            }
+            _ => value.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
 /// Truncate to the microsecond precision of DuckDB `TIMESTAMP`, so values
 /// round-trip exactly through storage, events and the digest.
 #[must_use]
@@ -443,6 +543,9 @@ impl GraphEdge {
         if self.invalid_at.is_some() {
             return Err("invalid_at must be None on add; use invalidate_edges".to_string());
         }
+        if let Some(v) = self.valid_from {
+            validate_graph_ts("valid_from", v)?;
+        }
         Ok(())
     }
 }
@@ -476,11 +579,23 @@ impl TemporalFilter {
         }
     }
 
+    /// The filter with both instants clamped into the supported range
+    /// (years 1 to 9999). No stored row lies outside it, so the visible set
+    /// is unchanged, and the SQL literals stay well-formed.
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        Self {
+            valid_at: clamp_graph_ts(self.valid_at),
+            known_at: clamp_graph_ts(self.known_at),
+        }
+    }
+
     /// SQL predicate over edge alias `alias` plus its four bind values, in order.
     #[must_use]
     pub fn sql_predicate(&self, alias: &str) -> (String, [String; 4]) {
-        let v = format_sql_ts(self.valid_at);
-        let k = format_sql_ts(self.known_at);
+        let c = self.clamped();
+        let v = format_sql_ts(c.valid_at);
+        let k = format_sql_ts(c.known_at);
         (
             format!(
                 "({a}.valid_from <= CAST(? AS TIMESTAMP) \
@@ -499,8 +614,9 @@ impl TemporalFilter {
     /// row, which dominates large scans such as subgraph loading.
     #[must_use]
     pub fn sql_predicate_inline(&self, alias: &str) -> String {
-        let v = format_sql_ts(self.valid_at);
-        let k = format_sql_ts(self.known_at);
+        let c = self.clamped();
+        let v = format_sql_ts(c.valid_at);
+        let k = format_sql_ts(c.known_at);
         format!(
             "({a}.valid_from <= TIMESTAMP '{v}' \
              AND ({a}.invalid_at IS NULL OR {a}.invalid_at > TIMESTAMP '{v}') \

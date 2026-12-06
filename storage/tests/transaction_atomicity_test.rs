@@ -10,8 +10,8 @@ fn create_test_context(tenant_id: &str) -> TenantContext {
     )
 }
 
-#[test]
-fn test_atomic_nodes_and_edges_success() {
+#[tokio::test]
+async fn test_atomic_nodes_and_edges_success() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx = create_test_context("tenant-1");
     let tenant_id = "tenant-1";
@@ -41,7 +41,9 @@ fn test_atomic_nodes_and_edges_success() {
         tenant_id.to_string(),
     )];
 
-    let result = store.add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, edges);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, edges)
+        .await;
     assert!(result.is_ok(), "Atomic insert should succeed: {:?}", result);
 
     let stats = store
@@ -51,8 +53,8 @@ fn test_atomic_nodes_and_edges_success() {
     assert_eq!(stats.edge_count, 1);
 }
 
-#[test]
-fn test_atomic_rollback_on_tenant_mismatch() {
+#[tokio::test]
+async fn test_atomic_rollback_on_tenant_mismatch() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx = create_test_context("tenant-1");
     let tenant_id = "tenant-1";
@@ -74,7 +76,9 @@ fn test_atomic_rollback_on_tenant_mismatch() {
         },
     ];
 
-    let result = store.add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, vec![]);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, vec![])
+        .await;
     assert!(result.is_err(), "Expected error for tenant violation");
     match result {
         Err(err) => {
@@ -99,8 +103,8 @@ fn test_atomic_rollback_on_tenant_mismatch() {
     );
 }
 
-#[test]
-fn test_atomic_rollback_on_referential_integrity() {
+#[tokio::test]
+async fn test_atomic_rollback_on_referential_integrity() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx = create_test_context("tenant-1");
     let tenant_id = "tenant-1";
@@ -121,7 +125,9 @@ fn test_atomic_rollback_on_referential_integrity() {
         tenant_id.to_string(),
     )];
 
-    let result = store.add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, edges);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, edges)
+        .await;
     assert!(
         result.is_err(),
         "Should fail on missing target node: {:?}",
@@ -284,12 +290,14 @@ fn test_with_transaction_rollback() {
     assert_eq!(stats.node_count, 0, "Transaction should have rolled back");
 }
 
-#[test]
-fn test_atomic_validates_tenant_id() {
+#[tokio::test]
+async fn test_atomic_validates_tenant_id() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx = create_test_context("tenant-1");
 
-    let result = store.add_nodes_and_edges_atomic(&ctx, "", vec![], vec![]);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx, "", vec![], vec![])
+        .await;
     assert!(result.is_err(), "Expected error for empty tenant ID");
     match result {
         Err(err) => {
@@ -308,7 +316,9 @@ fn test_atomic_validates_tenant_id() {
         Ok(_) => panic!("Expected error, got Ok"),
     }
 
-    let result = store.add_nodes_and_edges_atomic(&ctx, "tenant'; DROP TABLE", vec![], vec![]);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx, "tenant'; DROP TABLE", vec![], vec![])
+        .await;
     assert!(
         result.is_err(),
         "Expected error for SQL injection tenant ID"
@@ -331,11 +341,13 @@ fn test_atomic_validates_tenant_id() {
     }
 }
 
-#[test]
-fn test_atomic_empty_batch_succeeds() {
+#[tokio::test]
+async fn test_atomic_empty_batch_succeeds() {
     let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
     let ctx = create_test_context("tenant-1");
 
-    let result = store.add_nodes_and_edges_atomic(&ctx, "tenant-1", vec![], vec![]);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx, "tenant-1", vec![], vec![])
+        .await;
     assert!(result.is_ok(), "Empty batch should succeed");
 }

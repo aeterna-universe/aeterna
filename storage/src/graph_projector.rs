@@ -2,7 +2,7 @@ use crate::graph::{
     EdgeInvalidation, EdgeRelation, MAX_EDGE_WEIGHT, format_sql_ts, parse_sql_ts, truncate_ts,
 };
 use crate::graph_duckdb::{DuckDbGraphStore, GraphError};
-use crate::graph_event_log::{GraphEvent, GraphEventLog, GraphEventLogError};
+use crate::graph_event_log::{GraphEvent, GraphEventLogError, GraphEventStore};
 use crate::observability::graph_metrics;
 use chrono::{DateTime, Utc};
 use duckdb::{Connection, OptionalExt, params};
@@ -76,6 +76,14 @@ pub enum GraphEventPayload {
         edge_id: String,
         deleted_at: DateTime<Utc>,
     },
+    /// Hard-delete the tenant's soft-deleted rows whose `deleted_at` is older
+    /// than `before` (retention purge, design D19/E). Replicated through the
+    /// log so every pod purges the same rows at the same log position; the
+    /// write path never applies it ahead of the projector.
+    PurgeDeleted {
+        tenant_id: String,
+        before: DateTime<Utc>,
+    },
 }
 
 /// Why an event did not change the projection.
@@ -84,8 +92,7 @@ pub enum SkipReason {
     /// The row already carries this or a newer `seq`.
     StaleSeq,
     UnknownKind,
-    /// The payload names another tenant than the log row, or the target row
-    /// belongs to another tenant (D19).
+    /// The payload names another tenant than the log row it was read from.
     TenantMismatch,
     /// Required fields are missing or invalid.
     Malformed,
@@ -144,6 +151,7 @@ impl GraphEventPayload {
             Self::InvalidateEdges { .. } => "invalidate_edges",
             Self::SoftDeleteNode { .. } => "soft_delete_node",
             Self::SoftDeleteEdge { .. } => "soft_delete_edge",
+            Self::PurgeDeleted { .. } => "purge_deleted",
         }
     }
 
@@ -154,7 +162,8 @@ impl GraphEventPayload {
             Self::AddEdge(e) => &e.tenant_id,
             Self::InvalidateEdges { tenant_id, .. }
             | Self::SoftDeleteNode { tenant_id, .. }
-            | Self::SoftDeleteEdge { tenant_id, .. } => tenant_id,
+            | Self::SoftDeleteEdge { tenant_id, .. }
+            | Self::PurgeDeleted { tenant_id, .. } => tenant_id,
         }
     }
 
@@ -196,6 +205,9 @@ impl GraphEventPayload {
             } => json!({
                 "v": PAYLOAD_VERSION, "tenant_id": tenant_id, "edge_id": edge_id,
                 "deleted_at": ts_json(*deleted_at),
+            }),
+            Self::PurgeDeleted { tenant_id, before } => json!({
+                "v": PAYLOAD_VERSION, "tenant_id": tenant_id, "before": ts_json(*before),
             }),
         }
     }
@@ -302,6 +314,15 @@ impl GraphEventPayload {
                 edge_id: d.string("edge_id")?,
                 deleted_at: d.ts("deleted_at")?,
             },
+            "purge_deleted" => {
+                if !d.v2 {
+                    return Err(d.malformed("purge_deleted requires a v2 payload"));
+                }
+                Self::PurgeDeleted {
+                    tenant_id: d.tenant()?,
+                    before: d.ts("before")?,
+                }
+            }
             other => return Err(PayloadError::UnknownKind(other.to_string())),
         };
         Ok(DecodedEvent {
@@ -386,9 +407,13 @@ impl<'a> Decoder<'a> {
     fn opt_ts(&self, field: &str) -> Result<Option<DateTime<Utc>>, PayloadError> {
         match self.payload.get(field).and_then(Value::as_str) {
             None => Ok(None),
-            Some(s) => DateTime::parse_from_rfc3339(s)
-                .map(|t| Some(truncate_ts(t.with_timezone(&Utc))))
-                .map_err(|_| self.malformed(&format!("{field} is not RFC 3339"))),
+            Some(s) => {
+                let t = DateTime::parse_from_rfc3339(s)
+                    .map(|t| truncate_ts(t.with_timezone(&Utc)))
+                    .map_err(|_| self.malformed(&format!("{field} is not RFC 3339")))?;
+                crate::graph::validate_graph_ts(field, t).map_err(|e| self.malformed(&e))?;
+                Ok(Some(t))
+            }
         }
     }
 
@@ -401,33 +426,36 @@ impl<'a> Decoder<'a> {
     }
 }
 
-fn tenant_mismatch(table: &str, id: &str, tenant_id: &str) -> ApplyOutcome {
+fn tenant_mismatch(event_seq: i64, log_tenant: &str) -> ApplyOutcome {
     warn!(
         target: "security_audit",
         action = "BLOCKED",
         event_type = "cross_tenant_apply",
-        tenant_id = %tenant_id,
-        "{table} id {id} is owned by another tenant; event skipped"
+        tenant_id = %log_tenant,
+        "graph event seq {event_seq} names another tenant than its log; event skipped"
     );
     ApplyOutcome::Skipped(SkipReason::TenantMismatch)
 }
 
-/// `(tenant_id, seq, deleted_at)` of an existing row.
+/// `(seq, deleted_at)` of the row `(tenant_id, id)` (design D19: identity is
+/// tenant-scoped, so another tenant's row with the same id is never seen).
 fn existing_row(
     conn: &Connection,
     table: &str,
+    tenant_id: &str,
     id: &str,
-) -> Result<Option<(String, i64, Option<DateTime<Utc>>)>, GraphError> {
-    let row: Option<(String, Option<i64>, Option<String>)> = conn
+) -> Result<Option<(i64, Option<DateTime<Utc>>)>, GraphError> {
+    let row: Option<(Option<i64>, Option<String>)> = conn
         .query_row(
             &format!(
-                "SELECT tenant_id, seq, CAST(deleted_at AS VARCHAR) FROM {table} WHERE id = ?"
+                "SELECT seq, CAST(deleted_at AS VARCHAR) FROM {table} \
+                 WHERE tenant_id = ? AND id = ?"
             ),
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            params![tenant_id, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(row.map(|(t, seq, del)| (t, seq.unwrap_or(0), del.and_then(|d| parse_sql_ts(&d).ok()))))
+    Ok(row.map(|(seq, del)| (seq.unwrap_or(0), del.and_then(|d| parse_sql_ts(&d).ok()))))
 }
 
 fn min_opt(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
@@ -459,7 +487,8 @@ fn opt_sql_ts(ts: Option<DateTime<Utc>>) -> Option<String> {
     ts.map(format_sql_ts)
 }
 
-/// Min-merge `deleted_at` on one row of `table` owned by `tenant_id`.
+/// Min-merge `deleted_at` on the row `(tenant_id, id)` of `table` and raise
+/// its `change_seq` to `seq`. Returns 1 when `deleted_at` changed.
 fn merge_deleted_at(
     conn: &Connection,
     table: &str,
@@ -467,28 +496,32 @@ fn merge_deleted_at(
     tenant_id: &str,
     current: Option<DateTime<Utc>>,
     given: DateTime<Utc>,
+    seq: i64,
 ) -> Result<usize, GraphError> {
     let merged = min_opt(current, Some(given));
-    if merged == current {
-        return Ok(0);
-    }
-    Ok(conn.execute(
+    conn.execute(
         &format!(
-            "UPDATE {table} SET deleted_at = CAST(? AS TIMESTAMP) WHERE id = ? AND tenant_id = ?"
+            "UPDATE {table} SET deleted_at = CAST(? AS TIMESTAMP), \
+             change_seq = GREATEST(change_seq, ?) WHERE tenant_id = ? AND id = ?"
         ),
-        params![opt_sql_ts(merged), id, tenant_id],
-    )?)
+        params![opt_sql_ts(merged), seq, tenant_id, id],
+    )?;
+    Ok(usize::from(merged != current))
 }
 
 /// The single deterministic apply (D8), used by the projector, the local write
-/// path and event replay. Semantics:
+/// path and event replay. Rows are identified by `(tenant_id, id)` (D19), so
+/// events of different tenants never touch each other's rows. Semantics:
 /// - `add_node`/`add_edge`: last writer wins by `seq`; an event whose `seq` is
 ///   not newer than the row's is a `stale_seq` skip. Never touches
 ///   `invalid_at`, `invalidated_by` or `deleted_at` (except that a new edge
 ///   inherits an endpoint's deletion).
 /// - `invalidate_edges`: min-merge of `(invalid_at, invalidated_by)`.
 /// - `soft_delete_*`: min-merge of `deleted_at`, cascading to incident edges.
-/// - A row owned by another tenant is never touched (`tenant_mismatch`).
+/// - `purge_deleted`: hard-deletes the tenant's rows with `deleted_at < before`.
+/// - Every event raises `change_seq` of the rows it touches to its `seq`, so
+///   delta snapshots (`change_seq > since`) carry invalidations and deletes.
+/// - `properties` are stored as [`crate::graph::canonical_json`].
 ///
 /// Only payload timestamps are written; the clock is never read.
 ///
@@ -501,19 +534,17 @@ pub(crate) fn apply_event(
 ) -> Result<ApplyOutcome, GraphError> {
     match event {
         GraphEventPayload::AddNode(n) => {
-            let props = n.properties.to_string();
-            match existing_row(conn, "memory_nodes", &n.id)? {
-                Some((owner, _, _)) if owner != n.tenant_id => {
-                    Ok(tenant_mismatch("memory_nodes", &n.id, &n.tenant_id))
-                }
-                Some((_, row_seq, _)) if row_seq >= seq => {
+            let props = crate::graph::canonical_json(&n.properties);
+            match existing_row(conn, "memory_nodes", &n.tenant_id, &n.id)? {
+                Some((row_seq, _)) if row_seq >= seq => {
                     Ok(ApplyOutcome::Skipped(SkipReason::StaleSeq))
                 }
                 Some(_) => {
                     let rows = conn.execute(
                         "UPDATE memory_nodes SET label = ?, properties = ?, memory_id = ?, \
                          created_at = CAST(? AS TIMESTAMP), updated_at = CAST(? AS TIMESTAMP), \
-                         seq = ? WHERE id = ?",
+                         seq = ?, change_seq = GREATEST(change_seq, ?) \
+                         WHERE tenant_id = ? AND id = ?",
                         params![
                             n.label,
                             props,
@@ -521,6 +552,8 @@ pub(crate) fn apply_event(
                             format_sql_ts(n.created_at),
                             format_sql_ts(n.updated_at),
                             seq,
+                            seq,
+                            n.tenant_id,
                             n.id
                         ],
                     )?;
@@ -529,8 +562,8 @@ pub(crate) fn apply_event(
                 None => {
                     let rows = conn.execute(
                         "INSERT INTO memory_nodes (id, label, properties, tenant_id, memory_id, \
-                         created_at, updated_at, seq) \
-                         VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?)",
+                         created_at, updated_at, seq, change_seq) \
+                         VALUES (?, ?, ?, ?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?)",
                         params![
                             n.id,
                             n.label,
@@ -539,6 +572,7 @@ pub(crate) fn apply_event(
                             n.memory_id,
                             format_sql_ts(n.created_at),
                             format_sql_ts(n.updated_at),
+                            seq,
                             seq
                         ],
                     )?;
@@ -547,21 +581,19 @@ pub(crate) fn apply_event(
             }
         }
         GraphEventPayload::AddEdge(e) => {
-            let props = e.properties.to_string();
+            let props = crate::graph::canonical_json(&e.properties);
             let inherited = endpoint_deleted_at(conn, &e.tenant_id, &e.source_id, &e.target_id)?;
-            match existing_row(conn, "memory_edges", &e.id)? {
-                Some((owner, _, _)) if owner != e.tenant_id => {
-                    Ok(tenant_mismatch("memory_edges", &e.id, &e.tenant_id))
-                }
-                Some((_, row_seq, _)) if row_seq >= seq => {
+            match existing_row(conn, "memory_edges", &e.tenant_id, &e.id)? {
+                Some((row_seq, _)) if row_seq >= seq => {
                     Ok(ApplyOutcome::Skipped(SkipReason::StaleSeq))
                 }
-                Some((_, _, deleted)) => {
+                Some((_, deleted)) => {
                     let rows = conn.execute(
                         "UPDATE memory_edges SET source_id = ?, target_id = ?, relation = ?, \
                          properties = ?, weight = ?, created_at = CAST(? AS TIMESTAMP), \
                          valid_from = CAST(? AS TIMESTAMP), deleted_at = CAST(? AS TIMESTAMP), \
-                         seq = ? WHERE id = ?",
+                         seq = ?, change_seq = GREATEST(change_seq, ?) \
+                         WHERE tenant_id = ? AND id = ?",
                         params![
                             e.source_id,
                             e.target_id,
@@ -572,6 +604,8 @@ pub(crate) fn apply_event(
                             format_sql_ts(e.valid_from),
                             opt_sql_ts(min_opt(deleted, inherited)),
                             seq,
+                            seq,
+                            e.tenant_id,
                             e.id
                         ],
                     )?;
@@ -580,9 +614,9 @@ pub(crate) fn apply_event(
                 None => {
                     let rows = conn.execute(
                         "INSERT INTO memory_edges (id, source_id, target_id, relation, properties, \
-                         tenant_id, weight, created_at, valid_from, deleted_at, seq) \
+                         tenant_id, weight, created_at, valid_from, deleted_at, seq, change_seq) \
                          VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), \
-                         CAST(? AS TIMESTAMP), ?)",
+                         CAST(? AS TIMESTAMP), ?, ?)",
                         params![
                             e.id,
                             e.source_id,
@@ -594,6 +628,7 @@ pub(crate) fn apply_event(
                             format_sql_ts(e.created_at),
                             format_sql_ts(e.valid_from),
                             opt_sql_ts(inherited),
+                            seq,
                             seq
                         ],
                     )?;
@@ -605,7 +640,7 @@ pub(crate) fn apply_event(
             tenant_id,
             invalidation,
         } => {
-            let rows = DuckDbGraphStore::apply_invalidation(conn, tenant_id, invalidation)?;
+            let rows = DuckDbGraphStore::apply_invalidation(conn, tenant_id, invalidation, seq)?;
             Ok(ApplyOutcome::Applied { rows })
         }
         GraphEventPayload::SoftDeleteNode {
@@ -613,13 +648,9 @@ pub(crate) fn apply_event(
             node_id,
             deleted_at,
         } => {
-            let (owner, current) = match existing_row(conn, "memory_nodes", node_id)? {
-                None => return Ok(ApplyOutcome::Applied { rows: 0 }),
-                Some((owner, _, current)) => (owner, current),
+            let Some((_, current)) = existing_row(conn, "memory_nodes", tenant_id, node_id)? else {
+                return Ok(ApplyOutcome::Applied { rows: 0 });
             };
-            if &owner != tenant_id {
-                return Ok(tenant_mismatch("memory_nodes", node_id, tenant_id));
-            }
             let mut rows = merge_deleted_at(
                 conn,
                 "memory_nodes",
@@ -627,6 +658,7 @@ pub(crate) fn apply_event(
                 tenant_id,
                 current,
                 *deleted_at,
+                seq,
             )?;
             let edges: Vec<(String, Option<String>)> = {
                 let mut stmt = conn.prepare(
@@ -647,6 +679,7 @@ pub(crate) fn apply_event(
                     tenant_id,
                     current,
                     *deleted_at,
+                    seq,
                 )?;
             }
             Ok(ApplyOutcome::Applied { rows })
@@ -655,12 +688,9 @@ pub(crate) fn apply_event(
             tenant_id,
             edge_id,
             deleted_at,
-        } => match existing_row(conn, "memory_edges", edge_id)? {
+        } => match existing_row(conn, "memory_edges", tenant_id, edge_id)? {
             None => Ok(ApplyOutcome::Applied { rows: 0 }),
-            Some((owner, _, _)) if &owner != tenant_id => {
-                Ok(tenant_mismatch("memory_edges", edge_id, tenant_id))
-            }
-            Some((_, _, current)) => {
+            Some((_, current)) => {
                 let rows = merge_deleted_at(
                     conn,
                     "memory_edges",
@@ -668,10 +698,69 @@ pub(crate) fn apply_event(
                     tenant_id,
                     current,
                     *deleted_at,
+                    seq,
                 )?;
                 Ok(ApplyOutcome::Applied { rows })
             }
         },
+        GraphEventPayload::PurgeDeleted { tenant_id, before } => {
+            let before = format_sql_ts(*before);
+            let mut rows = 0usize;
+            // Edges before nodes; entities are pod-local (not event-sourced)
+            // but are purged with the same tenant-scoped cutoff.
+            for table in ["memory_edges", "memory_nodes", "entity_edges", "entities"] {
+                rows += conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE tenant_id = ? AND deleted_at IS NOT NULL \
+                         AND deleted_at < CAST(? AS TIMESTAMP)"
+                    ),
+                    params![tenant_id, before],
+                )?;
+            }
+            Ok(ApplyOutcome::Applied { rows })
+        }
+    }
+}
+
+/// Result of [`GraphProjector::apply_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchOutcome {
+    /// New contiguous position (persisted).
+    pub last_applied_seq: i64,
+    pub applied: usize,
+    /// Events skipped because they can never apply.
+    pub skipped_permanent: usize,
+    /// Set when the batch stopped at a transient error (retried later).
+    pub transient_error: Option<String>,
+}
+
+/// Whether an apply error is permanent for that event (retrying the same
+/// event can never succeed), as opposed to transient (I/O, lock contention,
+/// out of memory, catalog/schema problems that an operator or a restart can
+/// fix). Permanent errors are DuckDB constraint, conversion, invalid-input,
+/// out-of-range and type-mismatch errors, and the store's own validation
+/// errors. Unknown errors are treated as transient: stalling is visible
+/// (readiness lag) and loses nothing, while skipping loses the event.
+#[must_use]
+pub fn is_permanent_apply_error(e: &GraphError) -> bool {
+    const PERMANENT_PREFIXES: [&str; 5] = [
+        "Constraint Error",
+        "Conversion Error",
+        "Invalid Input Error",
+        "Out of Range Error",
+        "Mismatch Type Error",
+    ];
+    match e {
+        GraphError::DuckDb(err) => {
+            let msg = err.to_string();
+            PERMANENT_PREFIXES.iter().any(|p| msg.contains(p))
+        }
+        GraphError::InvalidEdge(_)
+        | GraphError::Serialization(_)
+        | GraphError::ReferentialIntegrity(_)
+        | GraphError::TenantViolation(_)
+        | GraphError::InvalidTenantIdFormat(_) => true,
+        _ => false,
     }
 }
 
@@ -700,7 +789,7 @@ struct TenantProjectorState {
 }
 
 pub struct GraphProjector {
-    event_log: Arc<GraphEventLog>,
+    event_log: Arc<dyn GraphEventStore>,
     writer: Arc<Mutex<Connection>>,
     config: ProjectorConfig,
     tenants: Arc<Mutex<HashMap<String, TenantProjectorState>>>,
@@ -710,7 +799,7 @@ pub struct GraphProjector {
 
 impl GraphProjector {
     pub fn new(
-        event_log: Arc<GraphEventLog>,
+        event_log: Arc<dyn GraphEventStore>,
         writer: Arc<Mutex<Connection>>,
         config: ProjectorConfig,
     ) -> Result<Self, ProjectorError> {
@@ -739,25 +828,128 @@ impl GraphProjector {
         Ok(())
     }
 
-    fn load_last_applied_seq(conn: &Connection, tenant_id: &str) -> i64 {
-        conn.query_row(
-            "SELECT last_applied_seq FROM graph_projector_state WHERE tenant_id = ?",
-            params![tenant_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(0)
+    /// The persisted contiguous position of the tenant's projection: every
+    /// event with `seq <= last_applied_seq` has been applied (or skipped as
+    /// permanently bad) on this database. Events above it may also have been
+    /// applied early by the local write path; they are applied again, which
+    /// is idempotent (D8). 0 when the projector never ran for the tenant.
+    ///
+    /// # Errors
+    /// DuckDB errors.
+    pub fn persisted_last_applied_seq(
+        conn: &Connection,
+        tenant_id: &str,
+    ) -> Result<i64, GraphError> {
+        Ok(conn
+            .query_row(
+                "SELECT last_applied_seq FROM graph_projector_state WHERE tenant_id = ?",
+                params![tenant_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0))
     }
 
-    fn save_last_applied_seq(conn: &Connection, tenant_id: &str, seq: i64) {
+    fn load_last_applied_seq(conn: &Connection, tenant_id: &str) -> i64 {
+        Self::persisted_last_applied_seq(conn, tenant_id).unwrap_or(0)
+    }
+
+    /// Persist the contiguous position (see [`Self::persisted_last_applied_seq`]).
+    ///
+    /// # Errors
+    /// DuckDB errors.
+    pub fn save_last_applied_seq(
+        conn: &Connection,
+        tenant_id: &str,
+        seq: i64,
+    ) -> Result<(), GraphError> {
         conn.execute(
             r#"
             INSERT INTO graph_projector_state (tenant_id, last_applied_seq)
             VALUES (?, ?)
-            ON CONFLICT (tenant_id) DO UPDATE SET last_applied_seq = excluded.last_applied_seq
+            ON CONFLICT (tenant_id) DO UPDATE SET last_applied_seq =
+                GREATEST(graph_projector_state.last_applied_seq, excluded.last_applied_seq)
             "#,
             params![tenant_id, seq],
-        )
-        .ok();
+        )?;
+        Ok(())
+    }
+
+    /// Apply a batch of the tenant's events in seq order, starting after
+    /// `from_seq`, and persist the new contiguous position in the same
+    /// critical section (the caller holds the writer lock), so a snapshot
+    /// taken under that lock records a position consistent with its rows.
+    ///
+    /// Each event runs in its own transaction. A **permanent** error (the
+    /// event can never apply: constraint, conversion or invalid-input errors)
+    /// rolls the event back, is logged, counted as
+    /// `graph_projector_apply_skipped_total{reason="apply_error"}` and
+    /// skipped, so one bad event cannot stall the tenant forever. A
+    /// **transient** error (I/O, lock, catalog, out of memory, ...) stops the
+    /// batch before that event; it is retried on the next poll.
+    ///
+    /// `apply` is the per-event apply (normally [`Self::apply_event`]);
+    /// tests inject failures through it.
+    ///
+    /// # Errors
+    /// Only errors persisting the position. Apply errors are reported in
+    /// [`BatchOutcome`].
+    pub fn apply_batch<F>(
+        conn: &Connection,
+        tenant_id: &str,
+        from_seq: i64,
+        events: &[GraphEvent],
+        mut apply: F,
+    ) -> Result<BatchOutcome, GraphError>
+    where
+        F: FnMut(&Connection, &GraphEvent) -> Result<ApplyOutcome, GraphError>,
+    {
+        let mut out = BatchOutcome {
+            last_applied_seq: from_seq,
+            applied: 0,
+            skipped_permanent: 0,
+            transient_error: None,
+        };
+        for event in events {
+            if event.seq <= out.last_applied_seq {
+                continue;
+            }
+            conn.execute_batch("BEGIN TRANSACTION")?;
+            match apply(conn, event) {
+                Ok(_) => {
+                    conn.execute_batch("COMMIT")?;
+                    out.applied += 1;
+                }
+                Err(e) => {
+                    conn.execute_batch("ROLLBACK")?;
+                    if is_permanent_apply_error(&e) {
+                        error!(
+                            tenant_id = %tenant_id,
+                            seq = event.seq,
+                            kind = %event.kind,
+                            error = %e,
+                            "graph event can never apply; skipped"
+                        );
+                        graph_metrics::record_projector_apply_skipped("apply_error");
+                        out.skipped_permanent += 1;
+                    } else {
+                        warn!(
+                            tenant_id = %tenant_id,
+                            seq = event.seq,
+                            error = %e,
+                            "transient error applying graph event; will retry"
+                        );
+                        out.transient_error = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            out.last_applied_seq = event.seq;
+        }
+        if out.last_applied_seq > from_seq {
+            Self::save_last_applied_seq(conn, tenant_id, out.last_applied_seq)?;
+        }
+        Ok(out)
     }
 
     /// Decode a log row and apply it with [`apply_event`]. Unknown kinds,
@@ -791,11 +983,7 @@ impl GraphProjector {
         }
         if decoded.payload.tenant_id() != event.tenant_id {
             graph_metrics::record_projector_apply_skipped(SkipReason::TenantMismatch.as_str());
-            return Ok(tenant_mismatch(
-                "graph_events",
-                &event.seq.to_string(),
-                &event.tenant_id,
-            ));
+            return Ok(tenant_mismatch(event.seq, &event.tenant_id));
         }
         let outcome = apply_event(conn, event.seq, &decoded.payload)?;
         if let ApplyOutcome::Skipped(reason) = outcome {
@@ -821,15 +1009,15 @@ impl GraphProjector {
 
         let handle = tokio::spawn(async move {
             let mut current_seq = initial_seq;
-            let mut events_since_checkpoint = 0u64;
-            let mut last_checkpoint = tokio::time::Instant::now();
 
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             let conn = writer.lock();
-                            Self::save_last_applied_seq(&conn, &tid, current_seq);
+                            if let Err(e) = Self::save_last_applied_seq(&conn, &tid, current_seq) {
+                                warn!("Failed to persist projector position for tenant {}: {}", tid, e);
+                            }
                             info!("Projector for tenant {} shutting down at seq {}", tid, current_seq);
                             break;
                         }
@@ -838,27 +1026,17 @@ impl GraphProjector {
                         match event_log.tail(&tid, current_seq, config.batch_size).await {
                             Ok(events) if !events.is_empty() => {
                                 let conn = writer.lock();
-                                for event in &events {
-                                    if let Err(e) = Self::apply_event(&conn, event) {
-                                        error!("Failed to apply event seq {} for tenant {}: {}", event.seq, tid, e);
-                                        break;
+                                match Self::apply_batch(&conn, &tid, current_seq, &events, Self::apply_event) {
+                                    Ok(batch) => {
+                                        current_seq = batch.last_applied_seq;
+                                        if let Some(state) = tenants_map.lock().get_mut(&tid) {
+                                            state.last_applied_seq = current_seq;
+                                        }
                                     }
-                                    current_seq = event.seq;
-                                    events_since_checkpoint += 1;
-                                }
-
-                                if events_since_checkpoint > 0 {
-                                    if let Some(state) = tenants_map.lock().get_mut(&tid) {
-                                        state.last_applied_seq = current_seq;
+                                    Err(e) => {
+                                        error!("Failed to persist projector position for tenant {}: {}", tid, e);
                                     }
                                 }
-
-                                if last_checkpoint.elapsed() >= config.checkpoint_interval {
-                                    Self::save_last_applied_seq(&conn, &tid, current_seq);
-                                    events_since_checkpoint = 0;
-                                    last_checkpoint = tokio::time::Instant::now();
-                                }
-
                                 debug!("Projector for tenant {} at seq {}", tid, current_seq);
                             }
                             Ok(_) => {}
@@ -1078,6 +1256,10 @@ mod tests {
                 edge_id: "e1".into(),
                 deleted_at: at(4),
             },
+            GraphEventPayload::PurgeDeleted {
+                tenant_id: T.into(),
+                before: at(5),
+            },
         ];
         for p in payloads {
             let back = GraphEventPayload::decode(p.kind(), &p.to_json(), "other", at(59)).unwrap();
@@ -1093,5 +1275,223 @@ mod tests {
         let handle = store.db_handle();
         let outcome = GraphProjector::apply_event(&handle.lock(), &ev).unwrap();
         assert_eq!(outcome, ApplyOutcome::Skipped(SkipReason::Malformed));
+    }
+
+    fn node_event(seq: i64, id: &str) -> GraphEvent {
+        event(
+            seq,
+            "add_node",
+            json!({"v": 2, "id": id, "label": id, "properties": {}, "tenant_id": T,
+                   "memory_id": null, "created_at": "2025-01-01T00:00:01Z",
+                   "updated_at": "2025-01-01T00:00:01Z"}),
+        )
+    }
+
+    fn node_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM memory_nodes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn permanent_apply_error_is_skipped_counted_and_position_advances() {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let handle = store.db_handle();
+        let events = vec![
+            node_event(1, "a"),
+            node_event(2, "poison"),
+            node_event(3, "c"),
+        ];
+        let recorder = DebuggingRecorder::new();
+        let out = metrics::with_local_recorder(&recorder, || {
+            let conn = handle.lock();
+            GraphProjector::apply_batch(&conn, T, 0, &events, |c, ev| {
+                if ev.seq == 2 {
+                    // Partial write, then a permanent failure: must roll back.
+                    GraphProjector::apply_event(c, ev)?;
+                    return Err(GraphError::Serialization("bad payload".into()));
+                }
+                GraphProjector::apply_event(c, ev)
+            })
+            .unwrap()
+        });
+        assert_eq!(out.last_applied_seq, 3);
+        assert_eq!((out.applied, out.skipped_permanent), (2, 1));
+        assert!(out.transient_error.is_none());
+        let conn = handle.lock();
+        assert_eq!(node_count(&conn), 2, "the failed event was rolled back");
+        assert_eq!(
+            GraphProjector::persisted_last_applied_seq(&conn, T).unwrap(),
+            3
+        );
+        assert_eq!(skipped_counts(&recorder).get("apply_error"), Some(&1));
+    }
+
+    #[test]
+    fn transient_apply_error_stops_the_batch_and_is_retried() {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let handle = store.db_handle();
+        let events = vec![node_event(1, "a"), node_event(2, "b"), node_event(3, "c")];
+        let conn = handle.lock();
+        let out = GraphProjector::apply_batch(&conn, T, 0, &events, |c, ev| {
+            if ev.seq == 2 {
+                return Err(GraphError::Io(std::io::Error::other("disk hiccup")));
+            }
+            GraphProjector::apply_event(c, ev)
+        })
+        .unwrap();
+        assert_eq!(out.last_applied_seq, 1);
+        assert!(out.transient_error.is_some());
+        assert_eq!(node_count(&conn), 1);
+        assert_eq!(
+            GraphProjector::persisted_last_applied_seq(&conn, T).unwrap(),
+            1
+        );
+        // Next poll succeeds from the persisted position.
+        let out =
+            GraphProjector::apply_batch(&conn, T, 1, &events, GraphProjector::apply_event).unwrap();
+        assert_eq!((out.last_applied_seq, out.applied), (3, 2));
+        assert_eq!(node_count(&conn), 3);
+    }
+
+    #[test]
+    fn duckdb_errors_are_classified_by_kind() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        let constraint = conn.execute_batch("INSERT INTO t VALUES (1)").unwrap_err();
+        assert!(is_permanent_apply_error(&GraphError::DuckDb(constraint)));
+        let conversion = conn
+            .execute_batch("SELECT CAST('x' AS INTEGER)")
+            .unwrap_err();
+        assert!(is_permanent_apply_error(&GraphError::DuckDb(conversion)));
+        let catalog = conn.execute_batch("SELECT * FROM missing").unwrap_err();
+        assert!(!is_permanent_apply_error(&GraphError::DuckDb(catalog)));
+        assert!(!is_permanent_apply_error(&GraphError::Io(
+            std::io::Error::other("x")
+        )));
+    }
+
+    #[test]
+    fn out_of_range_payload_timestamp_is_malformed() {
+        let mut ev = add_edge_v2(1, "e", "depends_on");
+        ev.payload["valid_from"] = json!("+10000-01-01T00:00:00Z");
+        assert!(matches!(
+            GraphEventPayload::decode(&ev.kind, &ev.payload, T, at(1)),
+            Err(PayloadError::Malformed { .. })
+        ));
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let outcome = GraphProjector::apply_event(&store.db_handle().lock(), &ev).unwrap();
+        assert_eq!(outcome, ApplyOutcome::Skipped(SkipReason::Malformed));
+    }
+
+    /// Purge is applied in log order: add, delete, purge, re-add gives a
+    /// live row whether or not the re-add was applied early (local write)
+    /// before the projector replayed the purge.
+    #[test]
+    fn purge_then_readd_converges_with_early_local_apply() {
+        let del = event(
+            2,
+            "soft_delete_node",
+            json!({"v": 2, "tenant_id": T, "node_id": "n", "deleted_at": "2025-01-01T00:00:02Z"}),
+        );
+        let purge = event(
+            3,
+            "purge_deleted",
+            json!({"v": 2, "tenant_id": T, "before": "2025-06-01T00:00:00Z"}),
+        );
+        let log = vec![node_event(1, "n"), del, purge, node_event(4, "n")];
+
+        let in_order = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let early = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        {
+            let conn = in_order.db_handle();
+            let conn = conn.lock();
+            GraphProjector::apply_batch(&conn, T, 0, &log, GraphProjector::apply_event).unwrap();
+        }
+        {
+            let conn = early.db_handle();
+            let conn = conn.lock();
+            // Local write path applied 1, 2 and the re-add 4 before the
+            // projector caught up; then the projector replays from 0.
+            for i in [0, 1, 3] {
+                GraphProjector::apply_event(&conn, &log[i]).unwrap();
+            }
+            GraphProjector::apply_batch(&conn, T, 0, &log, GraphProjector::apply_event).unwrap();
+        }
+        let live = |s: &DuckDbGraphStore| -> i64 {
+            s.db_handle()
+                .lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_nodes WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!((live(&in_order), live(&early)), (1, 1));
+        let d1 = crate::graph_verify::compute_digest_hex(&in_order.db_handle().lock(), T).unwrap();
+        let d2 = crate::graph_verify::compute_digest_hex(&early.db_handle().lock(), T).unwrap();
+        assert_eq!(d1, d2);
+    }
+
+    /// An invalidation or delete that reaches a pod before the row it targets
+    /// (early local apply) is a no-op there, but the projector replays the
+    /// whole log in order, so the result equals in-order application.
+    #[test]
+    fn early_invalidation_and_delete_converge_after_in_order_replay() {
+        let inv = event(
+            3,
+            "invalidate_edges",
+            json!({"v": 2, "tenant_id": T, "edge_ids": ["e"], "invalid_at": "2025-01-01T00:00:03Z",
+                   "invalidated_by": null}),
+        );
+        let del = event(
+            4,
+            "soft_delete_edge",
+            json!({"v": 2, "tenant_id": T, "edge_id": "e2", "deleted_at": "2025-01-01T00:00:04Z"}),
+        );
+        let log = vec![
+            add_edge_v2(1, "e", "depends_on"),
+            add_edge_v2(2, "e2", "depends_on"),
+            inv,
+            del,
+        ];
+        let in_order = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let early = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        {
+            let h = in_order.db_handle();
+            GraphProjector::apply_batch(&h.lock(), T, 0, &log, GraphProjector::apply_event)
+                .unwrap();
+        }
+        {
+            let h = early.db_handle();
+            let conn = h.lock();
+            GraphProjector::apply_event(&conn, &log[2]).unwrap();
+            GraphProjector::apply_event(&conn, &log[3]).unwrap();
+            GraphProjector::apply_batch(&conn, T, 0, &log, GraphProjector::apply_event).unwrap();
+        }
+        let state = |s: &DuckDbGraphStore| -> Vec<(String, bool, bool)> {
+            let h = s.db_handle();
+            let conn = h.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, invalid_at IS NOT NULL, deleted_at IS NOT NULL \
+                     FROM memory_edges ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            state(&in_order),
+            vec![
+                ("e".to_string(), true, false),
+                ("e2".to_string(), false, true)
+            ]
+        );
+        assert_eq!(state(&in_order), state(&early));
     }
 }

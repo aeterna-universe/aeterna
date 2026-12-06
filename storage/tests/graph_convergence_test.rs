@@ -36,15 +36,12 @@ fn make_config(endpoint: &str, prefix: &str) -> DuckDbGraphConfig {
 /// and replay event log. The resulting DuckDB state on both pods must
 /// produce an identical SHA-256 digest.
 #[tokio::test]
+#[ignore = "requires Docker (Postgres and MinIO)"]
 async fn test_cold_start_snapshot_replay_convergence() {
-    let Some(pool) = fixture_pool().await else {
-        eprintln!("Skipping: Postgres not available");
-        return;
-    };
-    let Some(minio_fixture) = minio().await else {
-        eprintln!("Skipping: MinIO not available");
-        return;
-    };
+    let pool = fixture_pool()
+        .await
+        .expect("requires Docker (Postgres and MinIO)");
+    let minio_fixture = minio().await.expect("requires Docker (Postgres and MinIO)");
 
     let tenant = testing::unique_id("convergence");
     let prefix = testing::unique_id("conv-prefix");
@@ -62,9 +59,9 @@ async fn test_cold_start_snapshot_replay_convergence() {
     };
     let writer_a = store_a.db_handle();
     let projector_a = Arc::new(
-        GraphProjector::new(Arc::clone(&event_log), writer_a, projector_config.clone()).unwrap(),
+        GraphProjector::new(event_log.clone(), writer_a, projector_config.clone()).unwrap(),
     );
-    store_a.enable_event_sourcing(Arc::clone(&event_log), Arc::clone(&projector_a));
+    store_a.enable_event_sourcing(event_log.clone(), Arc::clone(&projector_a));
 
     let ctx = TenantContext::new(
         TenantId::new(tenant.clone()).unwrap(),
@@ -319,8 +316,68 @@ mod apply_order {
         assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
     }
 
+    /// #9: the writer pod stores what the caller sent (insertion order,
+    /// `2.0`); a replica decodes the same event from Postgres JSONB (keys
+    /// reordered, `2`). Stored text and digests must be identical.
+    #[tokio::test]
+    async fn writer_and_jsonb_replica_store_identical_properties() {
+        use mk_core::types::{TenantContext, TenantId, UserId};
+        use storage::graph::{GraphNode, GraphStore};
+        let writer = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let ctx = TenantContext::new(
+            TenantId::new(TENANT.to_string()).unwrap(),
+            UserId::new("u".to_string()).unwrap(),
+        );
+        writer
+            .add_node(
+                ctx,
+                GraphNode {
+                    id: "n".into(),
+                    label: "L".into(),
+                    properties: serde_json::from_str(r#"{"zeta": 1, "alpha": 2.0}"#).unwrap(),
+                    tenant_id: TENANT.into(),
+                    memory_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (created, updated): (String, String) = writer
+            .db_handle()
+            .lock()
+            .query_row(
+                "SELECT strftime(created_at, '%Y-%m-%dT%H:%M:%S.%fZ'), \
+                 strftime(updated_at, '%Y-%m-%dT%H:%M:%S.%fZ') FROM memory_nodes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let jsonb = ev(
+            1,
+            "add_node",
+            json!({"v": 2, "id": "n", "label": "L",
+                   "properties": serde_json::from_str::<Value>(r#"{"alpha": 2, "zeta": 1}"#).unwrap(),
+                   "tenant_id": TENANT, "memory_id": null,
+                   "created_at": created, "updated_at": updated}),
+        );
+        let replica = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        GraphProjector::apply_event(&replica.db_handle().lock(), &jsonb).unwrap();
+        let stored = |s: &DuckDbGraphStore| -> String {
+            s.db_handle()
+                .lock()
+                .query_row("SELECT properties FROM memory_nodes", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(stored(&writer), stored(&replica));
+        assert_eq!(
+            graph_verify::compute_digest_hex(&writer.db_handle().lock(), TENANT).unwrap(),
+            graph_verify::compute_digest_hex(&replica.db_handle().lock(), TENANT).unwrap()
+        );
+    }
+
+    /// Identity is `(tenant_id, id)` (D19): another tenant's event with the
+    /// same id creates its own row and never touches the first tenant's.
     #[test]
-    fn event_for_another_tenant_row_is_skipped() {
+    fn same_id_in_another_tenant_is_an_independent_row() {
         let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
         let handle = store.db_handle();
         let conn = handle.lock();
@@ -328,16 +385,43 @@ mod apply_order {
         let mut foreign = node(2, "shared");
         foreign.tenant_id = "other-tenant".to_string();
         foreign.payload["tenant_id"] = json!("other-tenant");
-        foreign.payload["label"] = json!("hijacked");
+        foreign.payload["label"] = json!("theirs");
         let outcome = GraphProjector::apply_event(&conn, &foreign).unwrap();
-        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
-        let label: String = conn
-            .query_row(
-                "SELECT label FROM memory_nodes WHERE id = 'shared'",
-                [],
-                |r| r.get(0),
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        let labels: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT tenant_id, label FROM memory_nodes WHERE id = 'shared' ORDER BY tenant_id",
             )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(label, "shared");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(
+            labels[1],
+            ("other-tenant".to_string(), "theirs".to_string())
+        );
+        assert_eq!(labels[0].1, "shared");
+    }
+
+    /// A payload whose tenant differs from the log it was read from is
+    /// still refused: it would write into a tenant the log does not own.
+    #[test]
+    fn payload_tenant_differing_from_log_tenant_is_skipped() {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let handle = store.db_handle();
+        let conn = handle.lock();
+        let mut forged = node(1, "n");
+        forged.payload["tenant_id"] = json!("other-tenant");
+        let outcome = GraphProjector::apply_event(&conn, &forged).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_nodes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }
