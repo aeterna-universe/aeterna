@@ -33,6 +33,54 @@ fn set(v: &[&str]) -> HashSet<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// FNV-1a over a canonical rendering of the first `n` nodes, edges and queries.
+fn digest(g: &graph_eval::fixture::TenantGraph, nodes: usize, edges: usize, queries: usize) -> u64 {
+    let mut text = String::new();
+    for n in &g.nodes[..nodes] {
+        text.push_str(&format!("N|{}|{}|{}\n", n.id, n.label, n.properties));
+    }
+    for e in &g.edges[..edges] {
+        text.push_str(&format!(
+            "E|{}|{}|{}|{}|{}\n",
+            e.id, e.source_id, e.target_id, e.relation, e.properties
+        ));
+    }
+    for q in &g.queries[..queries] {
+        let mut rel: Vec<_> = q.relevant.iter().cloned().collect();
+        let mut stale: Vec<_> = q.stale.iter().cloned().collect();
+        rel.sort();
+        stale.sort();
+        text.push_str(&format!(
+            "Q|{}|{}|{:?}|{:?}|{:?}\n",
+            q.id,
+            q.category.as_str(),
+            q.seeds,
+            rel,
+            stale
+        ));
+    }
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Digests of the fixture as generated before the multi-anchor categories
+/// existed (tenant A: first 2096 nodes, 7940 edges, 100 queries; tenant B whole).
+/// The multi-anchor structures must only ever be appended.
+#[test]
+fn legacy_fixture_is_byte_identical() {
+    let f = Fixture::generate(FIXTURE_SEED);
+    assert_eq!(digest(&f.a, 2096, 7940, 100), 0x04ca_bb2e_980c_0317);
+    assert_eq!(
+        digest(&f.b, f.b.nodes.len(), f.b.edges.len(), f.b.queries.len()),
+        0x12e9_c392_3726_aac5
+    );
+    assert_eq!(
+        (f.b.nodes.len(), f.b.edges.len(), f.b.queries.len()),
+        (430, 1288, 20)
+    );
+}
+
 #[test]
 fn fixture_is_deterministic() {
     let a = Fixture::generate(FIXTURE_SEED);
@@ -45,16 +93,16 @@ fn fixture_is_deterministic() {
 fn fixture_shape_and_ground_truth() {
     let f = Fixture::generate(FIXTURE_SEED);
     assert!(
-        (1900..=2300).contains(&f.a.nodes.len()),
+        (2300..=3500).contains(&f.a.nodes.len()),
         "nodes {}",
         f.a.nodes.len()
     );
     assert!(
-        (7000..=9000).contains(&f.a.edges.len()),
+        (8000..=10000).contains(&f.a.edges.len()),
         "edges {}",
         f.a.edges.len()
     );
-    assert_eq!(f.a.queries.len(), 100);
+    assert_eq!(f.a.queries.len(), 160);
 
     let a_ids = f.a.node_ids();
     assert_eq!(a_ids.len(), f.a.nodes.len(), "node ids unique");
@@ -66,12 +114,13 @@ fn fixture_shape_and_ground_truth() {
         assert!(a_ids.contains(&e.source_id) && a_ids.contains(&e.target_id));
     }
 
-    for q in &f.a.queries {
+    for q in f.a.queries.iter().filter(|q| q.seeds.len() == 1) {
         let want = match q.category {
             Category::TwoHop | Category::HubNoise => Some(2),
             Category::ThreeHop => Some(3),
             Category::FourHop => Some(4),
             Category::Superseded => Some(1),
+            _ => unreachable!("multi-anchor queries have several seeds"),
         };
         for rel in &q.relevant {
             assert_eq!(
@@ -99,6 +148,96 @@ fn fixture_shape_and_ground_truth() {
         *deg.entry(e.target_id.as_str()).or_insert(0usize) += 1;
     }
     assert!(deg.values().filter(|d| **d >= 250).count() >= 6);
+}
+
+/// Independent ground-truth check for the multi-anchor categories: BFS from
+/// every seed (hub nodes are not traversable and never answers) must put the
+/// planted answer at exactly `seed_hops[i]` from seed i, and no other
+/// non-seed node may lie within `seed_hops[i]` of every seed.
+#[test]
+fn multi_anchor_ground_truth_is_unique() {
+    use graph_eval::fixture::bfs_distances_avoiding;
+    let f = Fixture::generate(FIXTURE_SEED);
+    let hubs: HashSet<String> =
+        f.a.nodes
+            .iter()
+            .filter(|n| n.label == "Hub")
+            .map(|n| n.id.clone())
+            .collect();
+    let mut per_cat = std::collections::HashMap::new();
+    for q in f.a.queries.iter().filter(|q| q.seeds.len() > 1) {
+        *per_cat.entry(q.category).or_insert(0usize) += 1;
+        let want_seeds = if q.category == Category::MultiAnchor3 {
+            3
+        } else {
+            2
+        };
+        assert_eq!(q.seeds.len(), want_seeds, "{}", q.id);
+        assert_eq!(q.seed_hops.len(), want_seeds);
+        assert_eq!(q.relevant.len(), 1);
+        let dists: Vec<_> = q
+            .seeds
+            .iter()
+            .map(|s| bfs_distances_avoiding(&f.a.edges, s, &hubs))
+            .collect();
+        let answer = q.relevant.iter().next().expect("answer");
+        for (d, &hops) in dists.iter().zip(&q.seed_hops) {
+            assert_eq!(d.get(answer), Some(&hops), "planted distance for {}", q.id);
+        }
+        if q.category == Category::MultiAnchor3 {
+            let mut h = q.seed_hops.clone();
+            h.sort_unstable();
+            assert_eq!(h, vec![1, 2, 3], "mixed distances {}", q.id);
+        } else {
+            assert_eq!(q.seed_hops, vec![2, 2]);
+        }
+        let seeds: HashSet<&String> = q.seeds.iter().collect();
+        let within_all: Vec<&String> =
+            f.a.nodes
+                .iter()
+                .map(|n| &n.id)
+                .filter(|id| !seeds.contains(id) && !hubs.contains(*id))
+                .filter(|id| {
+                    dists
+                        .iter()
+                        .zip(&q.seed_hops)
+                        .all(|(d, &h)| d.get(*id).is_some_and(|x| *x <= h))
+                })
+                .collect();
+        assert_eq!(within_all, vec![answer], "answer not unique for {}", q.id);
+        if q.category == Category::MultiAnchorHub {
+            // Every seed really touches one shared hub.
+            let touched: Vec<HashSet<&String>> = q
+                .seeds
+                .iter()
+                .map(|s| {
+                    f.a.edges
+                        .iter()
+                        .filter(|e| &e.source_id == s && hubs.contains(&e.target_id))
+                        .map(|e| &e.target_id)
+                        .collect()
+                })
+                .collect();
+            assert_eq!(touched[0].len(), 1);
+            assert_eq!(touched[0], touched[1], "shared hub {}", q.id);
+        }
+        // Each seed has its own noise neighbours (4 bg nodes).
+        for s in &q.seeds {
+            let noise =
+                f.a.edges
+                    .iter()
+                    .filter(|e| &e.source_id == s && e.properties["kind"] == "noise")
+                    .count();
+            assert_eq!(noise, 4, "{}", q.id);
+        }
+    }
+    for c in [
+        Category::MultiAnchor2,
+        Category::MultiAnchor3,
+        Category::MultiAnchorHub,
+    ] {
+        assert_eq!(per_cat[&c], 20);
+    }
 }
 
 #[test]
@@ -216,9 +355,57 @@ async fn baseline_retriever_ranks_by_hop_on_tiny_graph() {
     );
 }
 
+/// Multi-seed baseline: nodes reached by more seeds rank first, then smaller
+/// summed hop distance, then id. Single-seed behaviour is covered above.
+#[tokio::test]
+async fn baseline_multi_seed_ranks_by_coverage_then_distance() {
+    use graph_eval::fixture::{FxEdge, FxNode, TenantGraph};
+    let node = |id: &str| FxNode {
+        id: id.into(),
+        label: "N".into(),
+        properties: serde_json::json!({}),
+    };
+    let edge = |i: &str, s: &str, t: &str| FxEdge {
+        id: i.into(),
+        source_id: s.into(),
+        target_id: t.into(),
+        relation: "r".into(),
+        properties: serde_json::json!({}),
+    };
+    // s1 - n1 - both - n2 - s2 ; s1 - solo1 ; s2 - near (near also hangs off n2)
+    let g = TenantGraph {
+        tenant_id: "tiny-multi".into(),
+        nodes: ["s1", "s2", "n1", "n2", "both", "solo1", "near"]
+            .iter()
+            .map(|i| node(i))
+            .collect(),
+        edges: vec![
+            edge("e1", "s1", "n1"),
+            edge("e2", "n1", "both"),
+            edge("e3", "both", "n2"),
+            edge("e4", "n2", "s2"),
+            edge("e5", "s1", "solo1"),
+            edge("e6", "s2", "near"),
+        ],
+        queries: vec![],
+    };
+    let store = runner::new_store().expect("store");
+    runner::load_tenant(&store, &g).await.expect("load");
+    let r = FindRelatedRetriever {
+        store,
+        ctx: runner::ctx("tiny-multi").expect("ctx"),
+        hops: 2,
+    };
+    // both: 2+2 seeds=2; n1: s1@1,s2@3(out of depth) -> 1 seed; n2: 1 seed (s2@1,
+    // s1@3 out of depth). Covered-by-two comes first; then single-seed nodes by
+    // summed distance (dist 1) then id.
+    let out = r.retrieve(&ids(&["s1", "s2"]), 10).expect("retrieve");
+    assert_eq!(out, ids(&["both", "n1", "n2", "near", "solo1"]));
+}
+
 /// Full eval. Prints a markdown table; writes JSON to `$GRAPH_EVAL_JSON_PATH` if set.
 #[tokio::test]
-#[ignore = "full eval: loads ~2k nodes / ~8k edges and runs 300 retrievals"]
+#[ignore = "full eval: loads ~2k nodes / ~8k edges and runs ~160 queries per retriever arm"]
 async fn run_full_eval() {
     let fixture = Fixture::generate(FIXTURE_SEED);
     let store = runner::new_store().expect("store");
@@ -284,8 +471,8 @@ async fn run_full_eval() {
     let invalidated = runner::invalidate_superseded(&store_inv, &fixture.a)
         .await
         .expect("invalidate");
-    for (damping, hops) in [(0.5, 3u8)] {
-        let r = ppr(&store_inv, damping, hops, &fixture.a.tenant_id);
+    {
+        let r = ppr(&store_inv, 0.5, 3, &fixture.a.tenant_id);
         let res = runner::run(&r, &fixture.a);
         reports.push(RetrieverReport {
             name: format!("{} [supersedes->invalidate_edges]", r.name()),

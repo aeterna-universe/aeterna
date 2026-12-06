@@ -28,6 +28,17 @@ pub trait Retriever {
 /// 2. best weight of an edge reaching the node from hop - 1, descending
 ///    (all weights are 1.0 today: the `GraphStore` trait cannot set weight);
 /// 3. node id ascending (content-blind but stable).
+///
+/// Multi-seed adaptation (two or more seeds): `find_related` is run once per
+/// seed (the store API is single-source), hop distances are recovered per seed
+/// as above, then every non-seed candidate is ranked by
+/// (number of seeds that reached it, descending;
+///  sum of its hop distances over those seeds, ascending;
+///  node id ascending).
+/// This is the natural "intersect the neighbourhoods" use of the baseline, so
+/// a node reached by every anchor outranks any node reached by fewer. The
+/// single-seed behaviour is the original ranking above, unchanged. Latency
+/// includes all per-seed calls.
 pub struct FindRelatedRetriever {
     pub store: Arc<DuckDbGraphStore>,
     pub ctx: TenantContext,
@@ -40,6 +51,9 @@ impl Retriever for FindRelatedRetriever {
     }
 
     fn retrieve(&self, seeds: &[String], k: usize) -> Result<Vec<String>, String> {
+        if seeds.len() > 1 {
+            return self.retrieve_multi(seeds, k);
+        }
         let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
         // adjacency: node -> [(neighbour, weight)]
         let mut adj: HashMap<String, Vec<(String, f64)>> = HashMap::new();
@@ -100,6 +114,70 @@ impl Retriever for FindRelatedRetriever {
             .take(k)
             .map(|(_, _, id)| id.to_string())
             .collect())
+    }
+}
+
+impl FindRelatedRetriever {
+    /// Per-seed hop distances (BFS over the rows `find_related` returned).
+    fn seed_distances(&self, seed: &str) -> Result<HashMap<String, usize>, String> {
+        let rows = self
+            .store
+            .find_related(self.ctx.clone(), seed, self.hops, TemporalFilter::current())
+            .map_err(|e| e.to_string())?;
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (edge, _) in &rows {
+            adj.entry(&edge.source_id)
+                .or_default()
+                .push(&edge.target_id);
+            adj.entry(&edge.target_id)
+                .or_default()
+                .push(&edge.source_id);
+        }
+        let mut dist: HashMap<&str, usize> = HashMap::from([(seed, 0)]);
+        let mut queue = VecDeque::from([seed]);
+        while let Some(cur) = queue.pop_front() {
+            let d = dist[cur];
+            if d >= self.hops {
+                continue;
+            }
+            for &n in adj.get(cur).map(Vec::as_slice).unwrap_or(&[]) {
+                if !dist.contains_key(n) {
+                    dist.insert(n, d + 1);
+                    queue.push_back(n);
+                }
+            }
+        }
+        // Only nodes `find_related` actually returned count as reached.
+        let returned: HashSet<&str> = rows.iter().map(|(_, n)| n.id.as_str()).collect();
+        Ok(dist
+            .into_iter()
+            .filter(|(id, _)| returned.contains(id))
+            .map(|(id, d)| (id.to_string(), d))
+            .collect())
+    }
+
+    fn retrieve_multi(&self, seeds: &[String], k: usize) -> Result<Vec<String>, String> {
+        let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+        // node -> (seeds that reached it, summed hop distance)
+        let mut agg: HashMap<String, (usize, usize)> = HashMap::new();
+        for seed in seeds {
+            for (id, d) in self.seed_distances(seed)? {
+                if seed_set.contains(id.as_str()) {
+                    continue;
+                }
+                let e = agg.entry(id).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += d;
+            }
+        }
+        let mut ranked: Vec<(usize, usize, String)> =
+            agg.into_iter().map(|(id, (c, s))| (c, s, id)).collect();
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(ranked.into_iter().take(k).map(|(_, _, id)| id).collect())
     }
 }
 
