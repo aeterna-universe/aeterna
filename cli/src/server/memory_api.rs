@@ -30,6 +30,10 @@ pub struct MemorySearchRequest {
     /// Omitted: now.
     #[serde(rename = "asOf", default)]
     pub as_of: Option<String>,
+    /// Expand every compaction summary in the results into the memories it
+    /// replaced (zoom-in), not only the low-scoring ones. Default `false`.
+    #[serde(rename = "expandCompacted", default)]
+    pub expand_compacted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +118,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/memory/list", post(list_handler))
         .route("/memory/feedback", post(feedback_handler))
         .route("/memory/{id}", delete(delete_handler))
+        .route("/memory/{id}/uncompact", post(uncompact_handler))
         .with_state(state)
 }
 
@@ -172,17 +177,17 @@ async fn search_handler(
             Err(response) => return response,
         };
 
+    let options = search_options(&req, graph_mode, as_of);
     match state
         .memory_manager
-        .search_text_with_graph(
+        .search_text_with_options(
             ctx,
             &req.query,
             req.limit,
             req.threshold,
             req.filters.into_iter().collect::<HashMap<_, _>>(),
             req.context_summary.as_deref(),
-            graph_mode,
-            as_of,
+            options,
         )
         .await
     {
@@ -419,6 +424,85 @@ async fn delete_handler(
     }
 }
 
+/// Per-request search options from the parsed request.
+fn search_options(
+    req: &MemorySearchRequest,
+    graph_mode: Option<memory::graph_retrieval::GraphRetrievalMode>,
+    as_of: Option<chrono::DateTime<chrono::Utc>>,
+) -> memory::manager::SearchOptions {
+    memory::manager::SearchOptions {
+        graph_mode,
+        as_of,
+        expand_compacted: req.expand_compacted,
+    }
+}
+
+/// `POST /memory/{id}/uncompact`: undo a compaction. `id` is the summary id.
+///
+/// Tenant-scoped (the tenant comes from the authenticated context) and
+/// guarded by the `memory:add` permission, which the memory manager checks
+/// against the summary's layer. `200` restores the sources, `404` means the
+/// summary does not exist in this tenant.
+///
+/// The handler body is not unit tested (it needs a Postgres-backed
+/// `AppState`); the logic lives in [`uncompact_response`].
+async fn uncompact_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(summary_id): Path<String>,
+) -> impl IntoResponse {
+    let ctx = match tenant_context_from_request(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    uncompact_response(&state.memory_manager, &ctx, &summary_id).await
+}
+
+/// Status and error code of a failed uncompact, by message (the manager
+/// reports its failures as boxed string errors).
+fn uncompact_error_status(message: &str) -> (StatusCode, &'static str) {
+    if message.contains("Permission denied") {
+        (StatusCode::FORBIDDEN, "permission_denied")
+    } else if message.contains("Compaction is not configured") {
+        (StatusCode::NOT_IMPLEMENTED, "compaction_not_configured")
+    } else if message.contains("in progress") {
+        (StatusCode::CONFLICT, "compaction_in_progress")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "memory_uncompact_failed")
+    }
+}
+
+async fn uncompact_response(
+    memory: &memory::manager::MemoryManager,
+    ctx: &mk_core::types::TenantContext,
+    summary_id: &str,
+) -> axum::response::Response {
+    match memory.uncompact(ctx, summary_id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "summaryId": summary_id,
+                "message": "Compaction reverted; the sources are visible again",
+            })),
+        )
+            .into_response(),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            "summary_not_found",
+            "No compaction summary with this id",
+        ),
+        Err(err) => {
+            let message = err.to_string();
+            let (status, code) = uncompact_error_status(&message);
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                tracing::error!(error = %message, summary_id, "memory uncompact failed");
+            }
+            error_response(status, code, &message)
+        }
+    }
+}
+
 type GraphParams = (
     Option<memory::graph_retrieval::GraphRetrievalMode>,
     Option<chrono::DateTime<chrono::Utc>>,
@@ -595,6 +679,206 @@ mod tests {
             "fallback",
         ] {
             assert!(graph.get(key).is_some(), "missing metadata.graph.{key}");
+        }
+    }
+
+    // ----- expandCompacted and uncompact (task 4.6) --------------------------
+
+    #[test]
+    fn search_request_reads_expand_compacted() {
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q"}"#).expect("legacy body");
+        assert!(!req.expand_compacted, "omitted means false");
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q", "expandCompacted": true}"#).expect("body");
+        assert!(req.expand_compacted);
+    }
+
+    #[test]
+    fn search_options_carry_expand_compacted_and_graph_params() {
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q", "expandCompacted": true}"#).expect("body");
+        let options = search_options(&req, Some(GraphRetrievalMode::Ppr), None);
+        assert!(options.expand_compacted);
+        assert_eq!(options.graph_mode, Some(GraphRetrievalMode::Ppr));
+        let legacy: MemorySearchRequest = serde_json::from_str(r#"{"query": "q"}"#).expect("body");
+        assert!(!search_options(&legacy, None, None).expand_compacted);
+    }
+
+    #[test]
+    fn uncompact_errors_map_to_statuses() {
+        assert_eq!(
+            uncompact_error_status("Permission denied"),
+            (StatusCode::FORBIDDEN, "permission_denied")
+        );
+        assert_eq!(
+            uncompact_error_status("Compaction is not configured"),
+            (StatusCode::NOT_IMPLEMENTED, "compaction_not_configured")
+        );
+        assert_eq!(
+            uncompact_error_status("compaction of this cluster is in progress"),
+            (StatusCode::CONFLICT, "compaction_in_progress")
+        );
+        assert_eq!(
+            uncompact_error_status("database exploded"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "memory_uncompact_failed")
+        );
+    }
+
+    mod uncompact_flow {
+        use super::*;
+        use async_trait::async_trait;
+        use memory::consolidation::compaction::{CompactionJob, cluster_key, summary_id_for};
+        use memory::consolidation::{
+            ConsolidationConfig, ConsolidationJob, DynLlm, JobDeadline, TenantLlmResolver,
+            ZoomInConfig, system_context,
+        };
+        use memory::manager::MemoryManager;
+        use memory::providers::MockProvider;
+        use mk_core::traits::LlmService;
+        use mk_core::types::{MemoryEntry, MemoryLayer, Policy, TenantContext, TenantId};
+        use std::time::Duration;
+        use storage::consolidation_store::{InMemoryCompactionStore, InMemoryConsolidationLedger};
+        use storage::graph_link_queue::InMemoryGraphLinkQueue;
+        use storage::trajectory_store::InMemoryTrajectoryStore;
+
+        struct FixedLlm;
+
+        #[async_trait]
+        impl LlmService for FixedLlm {
+            type Error = Box<dyn std::error::Error + Send + Sync>;
+            async fn generate(&self, _: &str) -> Result<String, Self::Error> {
+                Ok("summary of the cluster".to_string())
+            }
+            async fn analyze_drift(
+                &self,
+                _: &str,
+                _: &[Policy],
+            ) -> Result<mk_core::types::ValidationResult, Self::Error> {
+                Err("unused".into())
+            }
+        }
+
+        struct Resolver;
+
+        #[async_trait]
+        impl TenantLlmResolver for Resolver {
+            async fn resolve_llm(&self, _: &TenantId) -> Option<Arc<DynLlm>> {
+                Some(Arc::new(FixedLlm) as Arc<DynLlm>)
+            }
+        }
+
+        fn ctx() -> TenantContext {
+            system_context("t1").expect("ctx")
+        }
+
+        fn source(id: &str, embedding: [f32; 3]) -> MemoryEntry {
+            let old = chrono::Utc::now().timestamp() - 8 * 86_400;
+            MemoryEntry {
+                id: id.to_string(),
+                content: format!("content of {id}"),
+                embedding: Some(embedding.to_vec()),
+                layer: MemoryLayer::Project,
+                importance_score: Some(0.2),
+                created_at: old,
+                updated_at: old,
+                ..MemoryEntry::default()
+            }
+        }
+
+        async fn visible(memory: &MemoryManager) -> Vec<String> {
+            let mut ids: Vec<String> = memory
+                .search_hierarchical(ctx(), vec![1.0, 0.0, 0.0], 100, HashMap::new())
+                .await
+                .expect("search")
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        /// A manager with compaction support and a compacted cluster of
+        /// `s1..s3`; returns the summary id.
+        async fn compacted() -> (MemoryManager, String) {
+            let store = Arc::new(InMemoryCompactionStore::new());
+            let ledger = Arc::new(InMemoryConsolidationLedger::new());
+            let memory = Arc::new(MemoryManager::new().with_compaction(
+                store.clone(),
+                ledger.clone(),
+                ZoomInConfig::default(),
+            ));
+            memory
+                .register_provider(MemoryLayer::Project, Arc::new(MockProvider::new()))
+                .await;
+            for (id, emb) in [
+                ("s1", [1.0, 0.0, 0.0]),
+                ("s2", [0.99, 0.1, 0.0]),
+                ("s3", [0.98, 0.05, 0.05]),
+            ] {
+                memory
+                    .add_to_layer(ctx(), MemoryLayer::Project, source(id, emb))
+                    .await
+                    .expect("add");
+            }
+            let job = CompactionJob::new(
+                memory.clone(),
+                Arc::new(InMemoryTrajectoryStore::new()),
+                ledger,
+                store,
+                Arc::new(InMemoryGraphLinkQueue::new()),
+                Arc::new(Resolver),
+                &ConsolidationConfig::default(),
+            );
+            job.run_for_tenant(&ctx(), &JobDeadline::after(Duration::from_secs(30)))
+                .await
+                .expect("compact");
+            drop(job);
+            let members: Vec<String> = ["s1", "s2", "s3"].map(String::from).to_vec();
+            let summary = summary_id_for(&cluster_key("t1", MemoryLayer::Project, &members));
+            let manager = Arc::try_unwrap(memory)
+                .ok()
+                .expect("the job is dropped, one owner left");
+            (manager, summary)
+        }
+
+        async fn body_of(response: axum::response::Response) -> serde_json::Value {
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            serde_json::from_slice(&bytes).expect("json")
+        }
+
+        #[tokio::test]
+        async fn unknown_summary_is_a_404() {
+            let (memory, _) = compacted().await;
+            let response = uncompact_response(&memory, &ctx(), "cmp_does_not_exist").await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(body_of(response).await["error"], "summary_not_found");
+        }
+
+        #[tokio::test]
+        async fn existing_summary_is_a_200_and_restores_the_sources() {
+            let (memory, summary) = compacted().await;
+            assert_eq!(visible(&memory).await, vec![summary.clone()]);
+
+            let response = uncompact_response(&memory, &ctx(), &summary).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_of(response).await;
+            assert_eq!(body["success"], true);
+            assert_eq!(body["summaryId"], summary.as_str());
+
+            assert_eq!(visible(&memory).await, vec!["s1", "s2", "s3"]);
+            // Second call: the summary is gone.
+            let again = uncompact_response(&memory, &ctx(), &summary).await;
+            assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn manager_without_compaction_is_a_501() {
+            let memory = MemoryManager::new();
+            let response = uncompact_response(&memory, &ctx(), "cmp_x").await;
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         }
     }
 }
