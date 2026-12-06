@@ -52,18 +52,18 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 ## 6. Memory: linker and graph retrieval (memory owner)
 
-- [ ] 6.1 `memory/src/graph_linker.rs`: `LinkCandidate`, `ProposedLink`, `LinkDirection`, `LinkProposer`, `TenantLlmResolver`, `NeighbourSource`, `ProjectorBarrier`, `LinkerError`, `LinkOutcome`, and `MockLinkProposer` (behind `test-support`). Add `test-support` to `memory/Cargo.toml` if absent.
-- [ ] 6.2 Write the prompt builder and response parser for v1 first as failing tests: candidates are delimited; truncation limits are applied; parsing accepts valid JSON, rejects prose, rejects unknown relations, and drops out-of-set `target_id`s. Then implement `LlmLinkProposer`.
-- [ ] 6.3 `GraphLinker::process` with the D9 flow. Tests using the mocks plus an in-memory `DuckDbGraphStore` (`:memory:`): edges are written with deterministic ids; re-processing gives an identical digest; `supersedes` invalidates the old node's other edges with the right `invalid_at`/`invalidated_by`; budget exhaustion → `Deferred`; a missing memory → `Skipped`; a barrier timeout → `Deferred` with no edges; the cap and confidence filters work.
-- [ ] 6.4 A `NeighbourSource` impl over `MemoryManager` (`memory/src/graph_linker.rs`) that excludes the subject and `compacted_into` entries. Test it with the existing mock providers.
-- [ ] 6.5 `MemoryManager::with_link_queue(Arc<dyn GraphLinkQueue>)`. In `add`, after `provider.add` succeeds, enqueue the job (best effort: never fail `add`, increment the metric on error). Test it in `memory/src/manager.rs`'s tests with `InMemoryGraphLinkQueue`.
-- [ ] 6.6 `memory/src/graph_retrieval.rs`: `GraphRetrievalMode`, `GraphRetriever::rerank` (D13 fusion, penalty, annotations, timeout → fallback, `spawn_blocking`). Tests: a multi-hop fixture where the gold memory is not a vector hit gets ranked into the top `limit`; a superseded memory is demoted and annotated; a timeout returns the anchors unchanged with a `fallback`.
-- [ ] 6.7 Thread `graph_mode` and `as_of` through `MemoryManager::search_text_with_reasoning` (`memory/src/manager.rs`). `None` means use the config default. Fix callers (`cli/src/server/memory_api.rs`, `tools/src/memory.rs`, `sync`) by passing `None` (or coordinate with §7/§8). Test: mode `off` gives results identical to today.
+- [x] 6.1 `memory/src/graph_linker.rs`: `LinkCandidate`, `ProposedLink`, `LinkDirection`, `LinkProposer`, `TenantLlmResolver`, `NeighbourSource`, `ProjectorBarrier`, `LinkerError`, `LinkOutcome`, and `MockLinkProposer` (behind `test-support`). Add `test-support` to `memory/Cargo.toml` if absent.
+- [x] 6.2 Write the prompt builder and response parser for v1 first as failing tests: candidates are delimited; truncation limits are applied; parsing accepts valid JSON, rejects prose, rejects unknown relations, and drops out-of-set `target_id`s. Then implement `LlmLinkProposer`.
+- [x] 6.3 `GraphLinker::process` with the D9 flow. Tests using the mocks plus an in-memory `DuckDbGraphStore` (`:memory:`): edges are written with deterministic ids; re-processing gives an identical digest; `supersedes` invalidates the old node's other edges with the right `invalid_at`/`invalidated_by`; budget exhaustion → `Deferred`; a missing memory → `Skipped`; a barrier timeout → `Deferred` with no edges; the cap and confidence filters work.
+- [x] 6.4 A `NeighbourSource` impl over `MemoryManager` (`memory/src/graph_linker.rs`) that excludes the subject and `compacted_into` entries. Test it with the existing mock providers.
+- [x] 6.5 `MemoryManager::with_link_queue(Arc<dyn GraphLinkQueue>)`. In `add`, after `provider.add` succeeds, enqueue the job (best effort: never fail `add`, increment the metric on error). Test it in `memory/src/manager.rs`'s tests with `InMemoryGraphLinkQueue`.
+- [x] 6.6 `memory/src/graph_retrieval.rs`: `GraphRetrievalMode`, `GraphRetriever::rerank` (D13 fusion, penalty, annotations, timeout → fallback, `spawn_blocking`). Tests: a multi-hop fixture where the gold memory is not a vector hit gets ranked into the top `limit`; a superseded memory is demoted and annotated; a timeout returns the anchors unchanged with a `fallback`.
+- [x] 6.7 Thread `graph_mode` and `as_of` through `MemoryManager::search_text_with_reasoning` (`memory/src/manager.rs`). `None` means use the config default. Fix callers (`cli/src/server/memory_api.rs`, `tools/src/memory.rs`, `sync`) by passing `None` (or coordinate with §7/§8). Test: mode `off` gives results identical to today.
 
 ## 7. Tools (tools owner, after §1)
 
-- [ ] 7.1 Update `GraphNeighborsTool`/`GraphPathTool` in `tools/src/memory.rs` to pass `TemporalFilter`. Add an optional `asOf` (RFC3339) parameter to the `graph_neighbors` and `graph_path` JSON schemas. Output edges include `validFrom`, `invalidAt` and `weight`. Tests: invalid `asOf` → a tool error; the default is current.
-- [ ] 7.2 Update `packages/opencode-plugin/src/types.ts` `GraphEdge` with the optional `validFrom`, `invalidAt` and `weight` fields (type-only change).
+- [x] 7.1 Update `GraphNeighborsTool`/`GraphPathTool` in `tools/src/memory.rs` to pass `TemporalFilter`. Add an optional `asOf` (RFC3339) parameter to the `graph_neighbors` and `graph_path` JSON schemas. Output edges include `validFrom`, `invalidAt` and `weight`. Tests: invalid `asOf` → a tool error; the default is current.
+- [x] 7.2 Update `packages/opencode-plugin/src/types.ts` `GraphEdge` with the optional `validFrom`, `invalidAt` and `weight` fields (type-only change).
 
 ## 8. CLI wiring (CLI owner, after §4 and §6)
 
@@ -78,7 +78,7 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 - [ ] 9.1 Once the external harness under `storage/tests`/`storage/benches` exists, add the arms `ppr`, `ppr_linker_mock` and `ppr_as_of` to it, following design D18. No harness code is specified here.
 - [ ] 9.2 Record the baseline numbers (`vector_only`, `find_related`) and the PPR numbers in `target/eval/graph_retrieval.json`. Attach the summary to the PR description; do not commit the output.
-- [ ] 9.3 Only if every D18 gate passes, flip the default of `providers.graph.retrieval.default_mode` to `ppr` in `config/src/config.rs`/`loader.rs`. Otherwise leave it `off` and record the gap in this file.
+- [ ] 9.3 D20: the default is `anchor_intersection` because PPR failed the D18 gate. Re-run the gate for the intersection arm (add it to the harness); if a condition fails, record the gap here. Flip the default to `ppr` (in `config/src/config.rs`/`loader.rs`) only if PPR later passes.
 
 ## 10. Docs
 

@@ -66,11 +66,16 @@ Before computing the edges to invalidate for a `supersedes` link, the linker SHA
 - **THEN** the job SHALL be deferred with no edges written
 
 ### Requirement: Graph-Augmented Retrieval Modes
-Memory search SHALL accept an optional graph retrieval mode (`off`, `fixed_depth`, `ppr`) and an optional `as_of` time. In `ppr` mode the system SHALL seed Personalized PageRank with the vector hits weighted by similarity, run it over a bounded subgraph under the temporal filter, and fuse the scores as `λ·ppr_norm + (1−λ)·vector_similarity`. Superseded memories SHALL be demoted, and superseded or conflicting memories SHALL be annotated.
+Memory search SHALL accept an optional graph retrieval mode (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) and an optional `as_of` time. The default mode SHALL be `anchor_intersection`: it loads one bounded subgraph around the vector hits, runs a breadth-first search from each anchor in memory, ranks non-anchor nodes by the number of anchors that reach them (descending) then summed hop distance (ascending), and fuses the result with vector similarity; a node reached by a single anchor is eligible only when there is a single anchor. In `ppr` mode the system SHALL seed Personalized PageRank with the vector hits weighted by similarity, run it over a bounded subgraph under the temporal filter, and fuse the scores as `λ·ppr_norm + (1−λ)·vector_similarity`. Superseded memories SHALL be demoted, and superseded or conflicting memories SHALL be annotated.
 
 #### Scenario: Multi-hop memory surfaced
 - **WHEN** a query's gold memory G is two hops from the top vector hit and is not itself a vector hit
 - **THEN** search in `ppr` mode SHALL include G within `limit` results
+
+#### Scenario: Multi-anchor intersection
+- **WHEN** a query has two or more vector anchors and the gold memory G is within the hop limit of every anchor and is not a vector hit
+- **THEN** search in `anchor_intersection` mode SHALL include G within `limit` results
+- **AND** a node reached from only some of the anchors SHALL rank below G or be omitted
 
 #### Scenario: Superseded memory demoted
 - **WHEN** memory O is superseded by N and both are candidates
@@ -81,8 +86,12 @@ Memory search SHALL accept an optional graph retrieval mode (`off`, `fixed_depth
 - **WHEN** search runs in `ppr` mode with `as_of` earlier than the supersession time
 - **THEN** O SHALL NOT be demoted and the edges O had at that time SHALL be traversed
 
-#### Scenario: Default unchanged until gated
-- **WHEN** no graph mode is supplied and the configured default is `off`
+#### Scenario: Default is anchor intersection
+- **WHEN** no graph mode is supplied and the configured default is the shipped default
+- **THEN** search SHALL use `anchor_intersection`
+
+#### Scenario: Off is vector-only
+- **WHEN** the graph mode is `off`, or the configured default is `off` and none is supplied
 - **THEN** results SHALL be identical to vector-only search
 
 ### Requirement: Graph Retrieval Latency Bound
@@ -98,19 +107,20 @@ Graph-augmented retrieval SHALL complete within a configured timeout (default 80
 - **AND** `graph_ppr_fallbacks_total{reason="timeout"}` SHALL increase
 
 ### Requirement: Graph Retrieval Quality Gate
-The project SHALL maintain a deterministic, versioned retrieval-quality evaluation comparing `vector_only`, the `find_related` baseline (hops = 2), `ppr`, `ppr` over mock-linker edges, and `ppr` with `as_of`. The fixture SHALL contain at least 500 memories, 100 multi-hop, 50 single-hop and 30 temporal queries, and SHALL use an offline deterministic embedder. The evaluation SHALL report recall@5, recall@10, MRR@10, stale-fact rate and p95 PPR latency.
+The project SHALL maintain a deterministic, versioned retrieval-quality evaluation comparing `vector_only`, the `find_related` baseline (hops = 2), `anchor_intersection`, `ppr`, `ppr` over mock-linker edges, and `ppr` with `as_of`. The fixture SHALL contain at least 500 memories, 100 multi-hop, 50 single-hop and 30 temporal queries, and SHALL use an offline deterministic embedder. The evaluation SHALL report recall@5, recall@10, MRR@10, stale-fact rate and p95 PPR latency.
 
 #### Scenario: Deterministic results
 - **WHEN** the evaluation is run twice on the same commit
 - **THEN** every reported quality metric SHALL be identical
 
-### Requirement: PPR Default Gate
-The default graph retrieval mode SHALL become `ppr` only when: multi-hop recall@10 beats `find_related` by at least 0.05 absolute; single-hop recall@10 is no more than 0.01 below `vector_only`; stale-fact rate is at most half that of `vector_only`; and p95 PPR latency is at most 60 ms on the 50k-edge fixture.
+### Requirement: Graph Retrieval Default Gate
+`anchor_intersection` is the default graph retrieval mode because personalized PageRank failed this gate (multi-anchor recall@10 of 0.000 against 1.000 for anchor intersection; design D20). `ppr` SHALL become the default only when: multi-hop recall@10 beats `find_related` by at least 0.05 absolute; single-hop recall@10 is no more than 0.01 below `vector_only`; stale-fact rate is at most half that of `vector_only`; and p95 PPR latency is at most 60 ms on the 50k-edge fixture.
 
 #### Scenario: Gate passes
 - **WHEN** every gate condition holds on the recorded evaluation
 - **THEN** the default retrieval mode MAY be switched to `ppr`
+- **AND** until then `ppr` SHALL remain opt-in per request or configuration
 
 #### Scenario: Gate blocks default flip
 - **WHEN** PPR multi-hop recall@10 exceeds the `find_related` baseline by less than 0.05
-- **THEN** the default retrieval mode SHALL remain `off`
+- **THEN** the default retrieval mode SHALL NOT be `ppr`

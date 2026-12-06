@@ -831,10 +831,12 @@ pub struct GraphConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphRetrievalDefaultMode {
-    /// Vector-only retrieval (default until the eval gate passes).
-    #[default]
+    /// Vector-only retrieval.
     Off,
-    /// Personalized-PageRank re-ranking over the memory graph.
+    /// Rank graph nodes by how many vector anchors reach them (default).
+    #[default]
+    AnchorIntersection,
+    /// Personalized-PageRank re-ranking over the memory graph (opt-in).
     Ppr,
 }
 
@@ -846,7 +848,7 @@ impl std::fmt::Display for ParseGraphRetrievalModeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "invalid graph retrieval mode '{}' (expected 'off' or 'ppr')",
+            "invalid graph retrieval mode '{}' (expected 'off', 'anchor_intersection' or 'ppr')",
             self.0
         )
     }
@@ -860,6 +862,7 @@ impl std::str::FromStr for GraphRetrievalDefaultMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
+            "anchor_intersection" | "anchor-intersection" => Ok(Self::AnchorIntersection),
             "ppr" => Ok(Self::Ppr),
             _ => Err(ParseGraphRetrievalModeError(s.to_string())),
         }
@@ -2019,7 +2022,10 @@ mod tests {
     #[test]
     fn graph_retrieval_defaults_match_design_d14() {
         let g = GraphConfig::default();
-        assert_eq!(g.retrieval.default_mode, GraphRetrievalDefaultMode::Off);
+        assert_eq!(
+            g.retrieval.default_mode,
+            GraphRetrievalDefaultMode::AnchorIntersection
+        );
         assert_eq!(g.ppr.anchors, 10);
         assert_eq!(g.ppr.max_hops, 3);
         assert_eq!(g.ppr.max_nodes, 5000);
@@ -2093,6 +2099,10 @@ mod tests {
     fn graph_retrieval_mode_parses() {
         assert_eq!("off".parse(), Ok(GraphRetrievalDefaultMode::Off));
         assert_eq!("PPR".parse(), Ok(GraphRetrievalDefaultMode::Ppr));
+        assert_eq!(
+            "anchor_intersection".parse(),
+            Ok(GraphRetrievalDefaultMode::AnchorIntersection)
+        );
         assert!("auto".parse::<GraphRetrievalDefaultMode>().is_err());
     }
 

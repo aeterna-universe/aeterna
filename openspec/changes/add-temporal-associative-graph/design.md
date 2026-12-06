@@ -434,7 +434,7 @@ Rejected alternatives:
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum GraphRetrievalMode { #[default] Off, FixedDepth, Ppr }
+pub enum GraphRetrievalMode { Off, FixedDepth, #[default] AnchorIntersection, Ppr }  // D20
 pub struct GraphRetriever { graph: Arc<dyn GraphStore<..>>, config: PprConfig }
 impl GraphRetriever {
     /// `anchors`: vector hits (memory_id, layer, similarity in [0,1]). Returns re-ranked hits,
@@ -458,7 +458,7 @@ pub struct MemoryGraphAnnotations { pub superseded_by: Vec<String>, pub conflict
 
 | Key | Env | Default |
 | --- | --- | --- |
-| `providers.graph.retrieval.default_mode` | `GR_RETRIEVAL_DEFAULT_MODE` | `off` (flipped to `ppr` only by task 9.3) |
+| `providers.graph.retrieval.default_mode` | `GR_RETRIEVAL_DEFAULT_MODE` | `anchor_intersection` (D20; `off`, `ppr` selectable) |
 | `providers.graph.ppr.anchors` | `GR_PPR_ANCHORS` | 10 |
 | `providers.graph.ppr.max_hops` | `GR_PPR_MAX_HOPS` | 3 |
 | `providers.graph.ppr.max_nodes` | `GR_PPR_MAX_NODES` | 5000 |
@@ -501,6 +501,18 @@ Another agent is building the harness under `storage/tests/` and `storage/benche
 - Arms: `vector_only`, `find_related` baseline (anchors plus `find_related` with hops = 2), `ppr`, `ppr_linker_mock` (graph edges produced by `MockLinkProposer` from fixture ground truth with 20 % deterministic noise), `ppr_as_of` (temporal subset).
 - Metrics: recall@5, recall@10, MRR@10, stale-fact rate (share of temporal queries whose top-1 result is a superseded memory), and p95 PPR latency on a 50k-edge fixture.
 - Gate for flipping `default_mode` to `ppr`: multi-hop recall@10(ppr) ≥ recall@10(find_related) + 0.05 absolute; single-hop recall@10(ppr) ≥ recall@10(vector_only) − 0.01; stale-fact rate(ppr) ≤ 0.5 × stale-fact rate(vector_only); p95 total PPR latency ≤ 60 ms. Results go to `target/eval/graph_retrieval.json` with `fixture_version` and git sha. They are never committed.
+
+### D20. Default graph retrieval is anchor intersection; PPR is opt-in because it failed the D18 gate
+The first eval run (task 9, harness in `storage/tests/graph_retrieval_eval.rs`, 160 queries) showed that PPR fails the D18 gate. On multi-anchor queries (2-3 vector anchors, the answer reachable from all of them) PPR recall@10 was 0.000 (multi-anchor-2) because the mass each anchor sends to its own 1-hop neighbours outranks the node where the walks converge; the answer lands near rank 16 (recall@20 = 1.000). The multi-seed adaptation of the `find_related` baseline, which ranks nodes by (number of anchors that reach them, summed hop distance), reached recall@10 = 1.000 on multi-anchor-2 and multi-anchor-3 at depth 2-3, but costs one `find_related` call per anchor (p95 276-889 ms), far over the 200 ms budget.
+
+Decision: a new mode `anchor_intersection` is the default (`GraphRetrievalMode::default()` and `providers.graph.retrieval.default_mode`). `ppr` stays implemented and tested as an opt-in mode; `off` and `fixed_depth` are unchanged.
+
+- Load the bounded subgraph once with `load_subgraph` (current-validity or `as_of` filter, `max_hops` from `PprConfig`). Run one BFS per anchor (at most `anchors`) over the in-memory subgraph inside `spawn_blocking`. Do not call `find_related` per anchor.
+- Candidates are all non-anchor nodes within `max_hops` of at least one anchor. Rank by (anchors that reach the node, descending; summed hop distance, ascending; node id). A node reached by one anchor is eligible only when there is exactly one anchor.
+- Fusion: `final = λ·graph_norm + (1−λ)·vec_sim` with `graph_norm = (count + 1/(1+sum_dist)) / (anchors + 1)`, which is monotone in the ranking tuple. Superseded penalty, annotations, the timeout (`timeout_ms`, covering load and BFS), `fallback` reasons and metrics are exactly as D13.
+- `ppr` remains selectable per request (`graphMode`) or by configuration. The D18 gate for flipping the default is now evaluated for `anchor_intersection` (same four conditions, with p95 latency of the intersection arm).
+- Cost: BFS is `O(anchors · (V + E))`, at most 50 · 55 000 operations on the bounds of D12.
+- Known limit: with several anchors where only one is relevant, nodes reachable only from the relevant anchor are not eligible. `ppr` and `fixed_depth` are the opt-ins for that shape of query.
 
 ## Failure Modes
 

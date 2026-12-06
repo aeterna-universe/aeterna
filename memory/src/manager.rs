@@ -1,5 +1,6 @@
 use crate::circuit_breaker::ReasoningCircuitBreaker;
 use crate::governance::GovernanceService;
+use crate::graph_retrieval::{FallbackReason, GraphRetrievalMode, GraphRetriever, ScoredMemoryRef};
 use crate::provider_registry::TenantProviderRegistry;
 use crate::reasoning::ReflectiveReasoner;
 use crate::reasoning_cache::{InMemoryReasoningCacheBackend, ReasoningCache};
@@ -12,6 +13,21 @@ use mk_core::types::{MemoryEntry, MemoryLayer, ReasoningStrategy, ReasoningTrace
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+/// Upper bound on the detached link-job enqueue (see `enqueue_link_job`).
+const LINK_ENQUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Vector similarity of a search hit: the provider's `score` metadata, else
+/// the importance score, else `0`. Clamped to `[0, 1]`.
+fn hit_similarity(e: &MemoryEntry) -> f64 {
+    e.metadata
+        .get("score")
+        .and_then(serde_json::Value::as_f64)
+        .or_else(|| e.importance_score.map(f64::from))
+        .filter(|s| s.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0)
+}
 
 pub type ProviderMap = HashMap<
     MemoryLayer,
@@ -85,6 +101,9 @@ pub struct MemoryManager {
     rlm_router: Arc<ComplexityRouter>,
     rlm_executor: Option<Arc<RlmExecutor>>,
     provider_registry: Option<Arc<TenantProviderRegistry>>,
+    link_queue: Option<Arc<dyn storage::graph_link_queue::GraphLinkQueue>>,
+    graph_retrieval: config::GraphRetrievalConfig,
+    ppr_config: config::PprConfig,
 }
 
 impl Default for MemoryManager {
@@ -112,6 +131,9 @@ impl MemoryManager {
             rlm_router: Arc::new(ComplexityRouter::new(config::RlmConfig::default())),
             rlm_executor: None,
             provider_registry: None,
+            link_queue: None,
+            graph_retrieval: config::GraphRetrievalConfig::default(),
+            ppr_config: config::PprConfig::default(),
         }
     }
 
@@ -124,6 +146,30 @@ impl MemoryManager {
         >,
     ) -> Self {
         self.graph_store = Some(graph_store);
+        self
+    }
+
+    /// Attach the durable link-job queue. After a successful
+    /// [`MemoryManager::add`], a job is enqueued best-effort for the graph
+    /// linker; enqueue failures never fail or delay `add`.
+    pub fn with_link_queue(
+        mut self,
+        queue: Arc<dyn storage::graph_link_queue::GraphLinkQueue>,
+    ) -> Self {
+        self.link_queue = Some(queue);
+        self
+    }
+
+    /// Configure graph-aware retrieval: the default mode for searches that do
+    /// not pass one, and the PPR parameters. Requires a graph store
+    /// ([`MemoryManager::with_graph_store`]) to have any effect.
+    pub fn with_graph_retrieval(
+        mut self,
+        retrieval: config::GraphRetrievalConfig,
+        ppr: config::PprConfig,
+    ) -> Self {
+        self.graph_retrieval = retrieval;
+        self.ppr_config = ppr;
         self
     }
 
@@ -228,7 +274,7 @@ impl MemoryManager {
     /// Uses the per-tenant provider registry when available, falling back to
     /// the singleton `embedding_service`. This enables per-tenant LLM provider
     /// configuration while preserving backward compatibility.
-    async fn resolve_embedding_service(
+    pub(crate) async fn resolve_embedding_service(
         &self,
         ctx: &TenantContext,
     ) -> Option<
@@ -246,7 +292,7 @@ impl MemoryManager {
     ///
     /// Uses the per-tenant provider registry when available, falling back to
     /// the singleton `llm_service`.
-    async fn resolve_llm_service(
+    pub(crate) async fn resolve_llm_service(
         &self,
         ctx: &TenantContext,
     ) -> Option<
@@ -336,6 +382,9 @@ impl MemoryManager {
             .ok_or_else(|| format!("No provider for layer {:?}", layer))?;
 
         provider.add(ctx.clone(), entry.clone()).await?;
+        drop(providers);
+
+        self.enqueue_link_job(&ctx, &entry.id, layer);
 
         self.record_trajectory(
             &ctx,
@@ -372,8 +421,92 @@ impl MemoryManager {
         Ok(results)
     }
 
+    /// Enqueue a graph-link job for a newly added memory. Fire and forget:
+    /// the write happens on a detached task with a hard timeout, so a slow or
+    /// unavailable queue can neither fail nor delay `add`. Failures are
+    /// logged and counted in `graph_linker_enqueue_failures_total`; there is
+    /// no automatic backfill.
+    fn enqueue_link_job(&self, ctx: &TenantContext, memory_id: &str, layer: MemoryLayer) {
+        let Some(queue) = self.link_queue.clone() else {
+            return;
+        };
+        let tenant = ctx.tenant_id.to_string();
+        let memory_id = memory_id.to_string();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(
+                LINK_ENQUEUE_TIMEOUT,
+                queue.enqueue(&tenant, &memory_id, layer),
+            )
+            .await;
+            let error = match result {
+                Ok(Ok(_)) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "enqueue timed out".to_string(),
+            };
+            metrics::counter!("graph_linker_enqueue_failures_total").increment(1);
+            tracing::warn!(memory_id = %memory_id, error = %error, "graph link enqueue failed");
+        });
+    }
+
+    /// Run the configured vector search on every layer provider and return
+    /// the raw hits (no cross-layer sort or truncation), `limit_per_layer`
+    /// per provider. Used by the graph linker's neighbour search.
+    pub(crate) async fn search_vector_layers(
+        &self,
+        ctx: TenantContext,
+        vector: Vec<f32>,
+        limit_per_layer: usize,
+        filters: HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<MemoryEntry>, Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let mut all = Vec::new();
+        for provider in providers.values() {
+            all.extend(
+                provider
+                    .search(
+                        ctx.clone(),
+                        vector.clone(),
+                        limit_per_layer,
+                        filters.clone(),
+                    )
+                    .await?,
+            );
+        }
+        Ok(all)
+    }
+
     #[tracing::instrument(skip_all, fields(limit))]
     pub async fn search_text_with_reasoning(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        query_text: &str,
+        limit: usize,
+        threshold: f32,
+        filters: HashMap<String, serde_json::Value>,
+        context_summary: Option<&str>,
+    ) -> Result<(Vec<MemoryEntry>, Option<ReasoningTrace>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        self.search_text_with_graph(
+            ctx,
+            query_text,
+            limit,
+            threshold,
+            filters,
+            context_summary,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`MemoryManager::search_text_with_reasoning`] with graph-aware
+    /// re-ranking. `graph_mode = None` uses the configured default
+    /// (`providers.graph.retrieval.default_mode`); `as_of` selects the
+    /// valid-time instant for graph edges (default: now). With the mode
+    /// `off` the result is identical to the plain search.
+    #[tracing::instrument(skip_all, fields(limit))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_text_with_graph(
         &self,
         ctx: mk_core::types::TenantContext,
         query_text: &str,
@@ -381,6 +514,8 @@ impl MemoryManager {
         _threshold: f32,
         filters: HashMap<String, serde_json::Value>,
         context_summary: Option<&str>,
+        graph_mode: Option<GraphRetrievalMode>,
+        as_of: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(Vec<MemoryEntry>, Option<ReasoningTrace>), Box<dyn std::error::Error + Send + Sync>>
     {
         let search_query = mk_core::types::SearchQuery {
@@ -575,9 +710,142 @@ impl MemoryManager {
                 .partial_cmp(&a.importance_score.unwrap_or(0.0))
                 .unwrap()
         });
+
+        let mode = graph_mode.unwrap_or_else(|| self.graph_retrieval.default_mode.into());
+        if mode != GraphRetrievalMode::Off && self.graph_store.is_some() && !all_results.is_empty()
+        {
+            let reranked = self
+                .rerank_with_graph(&ctx, &all_results, limit, mode, as_of)
+                .await;
+            if let Some(results) = reranked {
+                return Ok((results, trace));
+            }
+        }
+
         all_results.truncate(limit);
 
         Ok((all_results, trace))
+    }
+
+    /// Graph re-ranking of vector hits. Returns `None` when the graph path is
+    /// unusable (the caller then returns the plain vector order), so a graph
+    /// problem never fails a search.
+    async fn rerank_with_graph(
+        &self,
+        ctx: &TenantContext,
+        hits: &[MemoryEntry],
+        limit: usize,
+        mode: GraphRetrievalMode,
+        as_of: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<Vec<MemoryEntry>> {
+        let graph = self.graph_store.clone()?;
+        let retriever = GraphRetriever::new(graph, self.ppr_config.clone());
+
+        let mut by_id: HashMap<String, (&MemoryEntry, f64)> = HashMap::new();
+        for h in hits {
+            let sim = hit_similarity(h);
+            by_id
+                .entry(h.id.clone())
+                .and_modify(|cur| {
+                    if sim > cur.1 {
+                        *cur = (h, sim);
+                    }
+                })
+                .or_insert((h, sim));
+        }
+        let anchors: Vec<ScoredMemoryRef> = by_id
+            .iter()
+            .map(|(id, (h, sim))| ScoredMemoryRef {
+                memory_id: id.clone(),
+                layer: Some(h.layer),
+                score: *sim,
+            })
+            .collect();
+        let at = as_of.map_or_else(
+            storage::graph::TemporalFilter::current,
+            storage::graph::TemporalFilter::as_of,
+        );
+        // Over-fetch: graph nodes that are not memories (or were deleted) are
+        // dropped during hydration.
+        let reranked = match retriever
+            .rerank(ctx, &anchors, limit.saturating_mul(3).max(limit), mode, at)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "graph rerank rejected; using vector order");
+                return None;
+            }
+        };
+
+        let mut out = Vec::with_capacity(limit);
+        for item in &reranked.items {
+            if out.len() >= limit {
+                break;
+            }
+            let (mut entry, via_graph) = match by_id.get(&item.memory_id) {
+                Some((h, _)) => ((*h).clone(), false),
+                None => match self.hydrate_graph_hit(ctx, item).await {
+                    Some(e) => (e, true),
+                    None => {
+                        metrics::counter!("graph_retrieval_hydration_dropped_total").increment(1);
+                        continue;
+                    }
+                },
+            };
+            let ann = reranked.annotations.get(&item.memory_id);
+            entry.metadata.insert(
+                "graph".to_string(),
+                serde_json::json!({
+                    "mode": mode.as_str(),
+                    "score": item.score,
+                    "viaGraph": via_graph,
+                    "supersededBy": ann.map(|a| a.superseded_by.clone()).unwrap_or_default(),
+                    "conflictsWith": ann.map(|a| a.conflicts_with.clone()).unwrap_or_default(),
+                    "fallback": reranked.fallback.map(FallbackReason::as_str),
+                }),
+            );
+            out.push(entry);
+        }
+        Some(out)
+    }
+
+    /// Load a memory reached only through the graph. Honours the per-layer
+    /// `memory:search` permission; returns `None` if it no longer exists.
+    async fn hydrate_graph_hit(
+        &self,
+        ctx: &TenantContext,
+        item: &ScoredMemoryRef,
+    ) -> Option<MemoryEntry> {
+        let layers: Vec<MemoryLayer> = match item.layer {
+            Some(l) => vec![l],
+            None => vec![
+                MemoryLayer::Project,
+                MemoryLayer::Team,
+                MemoryLayer::Org,
+                MemoryLayer::Tenant,
+                MemoryLayer::Session,
+                MemoryLayer::User,
+                MemoryLayer::Agent,
+            ],
+        };
+        for layer in layers {
+            if let Some(auth) = &self.auth_service
+                && !auth
+                    .check_permission(ctx, "memory:search", layer.to_string().as_str())
+                    .await
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(Some(entry)) = self
+                .get_from_layer(ctx.clone(), layer, &item.memory_id)
+                .await
+            {
+                return Some(entry);
+            }
+        }
+        None
     }
 
     async fn record_trajectory(
@@ -635,6 +903,9 @@ impl MemoryManager {
                 rlm_router: self.rlm_router.clone(),
                 rlm_executor: self.rlm_executor.clone(),
                 provider_registry: self.provider_registry.clone(),
+                link_queue: self.link_queue.clone(),
+                graph_retrieval: self.graph_retrieval.clone(),
+                ppr_config: self.ppr_config.clone(),
             }),
             self.knowledge_manager
                 .clone()
@@ -824,6 +1095,9 @@ impl MemoryManager {
                 rlm_router: self.rlm_router.clone(),
                 rlm_executor: self.rlm_executor.clone(),
                 provider_registry: self.provider_registry.clone(),
+                link_queue: self.link_queue.clone(),
+                graph_retrieval: self.graph_retrieval.clone(),
+                ppr_config: self.ppr_config.clone(),
             }),
             self.knowledge_manager
                 .clone()
@@ -1057,7 +1331,15 @@ impl MemoryManager {
 
 #[cfg(test)]
 pub mod tests {
+    use super::*;
+    use async_trait::async_trait;
     use mk_core::types::{TenantContext, TenantId, UserId};
+    use std::time::Duration;
+    use storage::graph::{EdgeRelation, GraphEdge, GraphNode, GraphStore};
+    use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
+    use storage::graph_link_queue::{
+        GraphLinkQueue, InMemoryGraphLinkQueue, JobStatus, LinkJob, QueueError,
+    };
 
     pub fn test_ctx() -> TenantContext {
         use std::str::FromStr;
@@ -1065,5 +1347,320 @@ pub mod tests {
             TenantId::from_str("test-tenant").unwrap(),
             UserId::from_str("test-user").unwrap(),
         )
+    }
+
+    async fn manager_with_provider() -> MemoryManager {
+        let m = MemoryManager::new().with_embedding_service(Arc::new(
+            crate::embedding::mock::MockEmbeddingService::new(384),
+        ));
+        m.register_provider(
+            MemoryLayer::Project,
+            Arc::new(crate::providers::MockProvider::new()),
+        )
+        .await;
+        m
+    }
+
+    /// Queue whose enqueue fails or never returns.
+    struct StubQueue {
+        hang: bool,
+    }
+
+    #[async_trait]
+    impl GraphLinkQueue for StubQueue {
+        async fn enqueue(&self, _: &str, _: &str, _: MemoryLayer) -> Result<bool, QueueError> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
+            Err(QueueError::InvalidArgument("down".to_string()))
+        }
+        async fn claim(
+            &self,
+            _: &str,
+            _: Duration,
+            _: usize,
+            _: usize,
+        ) -> Result<Vec<LinkJob>, QueueError> {
+            Ok(Vec::new())
+        }
+        async fn complete(&self, _: i64, _: &str, _: JobStatus) -> Result<(), QueueError> {
+            Ok(())
+        }
+        async fn fail(&self, _: i64, _: &str, _: &str, _: u32) -> Result<JobStatus, QueueError> {
+            Ok(JobStatus::Dead)
+        }
+        async fn defer(
+            &self,
+            _: i64,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), QueueError> {
+            Ok(())
+        }
+        async fn gc(&self, _: Duration) -> Result<u64, QueueError> {
+            Ok(0)
+        }
+    }
+
+    async fn wait_for(queue: &InMemoryGraphLinkQueue, n: usize) {
+        for _ in 0..200 {
+            if queue.len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn add_enqueues_a_link_job_best_effort() {
+        let queue = Arc::new(InMemoryGraphLinkQueue::new());
+        let m = manager_with_provider().await.with_link_queue(queue.clone());
+        let id = m
+            .add(test_ctx(), "remember this", MemoryLayer::Project)
+            .await
+            .expect("add succeeds");
+        wait_for(&queue, 1).await;
+        assert_eq!(queue.len(), 1);
+        let claimed = queue
+            .claim("w", Duration::from_secs(30), 5, 5)
+            .await
+            .expect("claim");
+        assert_eq!(claimed[0].memory_id, id);
+        assert_eq!(claimed[0].tenant_id, "test-tenant");
+        assert_eq!(claimed[0].memory_layer, MemoryLayer::Project);
+    }
+
+    #[tokio::test]
+    async fn add_without_a_queue_is_unchanged() {
+        let m = manager_with_provider().await;
+        assert!(m.add(test_ctx(), "x", MemoryLayer::Project).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn add_succeeds_when_the_queue_fails() {
+        let m = manager_with_provider()
+            .await
+            .with_link_queue(Arc::new(StubQueue { hang: false }));
+        let r = m.add(test_ctx(), "x", MemoryLayer::Project).await;
+        assert!(r.is_ok(), "enqueue failure must not fail add: {r:?}");
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn add_is_not_delayed_by_a_hanging_queue() {
+        let m = manager_with_provider()
+            .await
+            .with_link_queue(Arc::new(StubQueue { hang: true }));
+        let r = tokio::time::timeout(
+            Duration::from_secs(1),
+            m.add(test_ctx(), "x", MemoryLayer::Project),
+        )
+        .await;
+        assert!(matches!(r, Ok(Ok(_))), "add must return promptly");
+    }
+
+    fn graph_entry(id: &str, kind: &str, score: Option<f64>) -> MemoryEntry {
+        let mut metadata = HashMap::new();
+        metadata.insert("kind".to_string(), serde_json::json!(kind));
+        if let Some(s) = score {
+            metadata.insert("score".to_string(), serde_json::json!(s));
+        }
+        MemoryEntry {
+            id: id.to_string(),
+            content: format!("content {id}"),
+            layer: MemoryLayer::Project,
+            metadata,
+            ..MemoryEntry::default()
+        }
+    }
+
+    /// Manager with memories `a` (vector hit), `b` and `gold` (graph-only),
+    /// chained a - b - gold in the graph.
+    async fn graph_manager() -> MemoryManager {
+        graph_manager_with_default(config::GraphRetrievalDefaultMode::default()).await
+    }
+
+    async fn graph_manager_with_default(
+        default_mode: config::GraphRetrievalDefaultMode,
+    ) -> MemoryManager {
+        let ctx = test_ctx();
+        let graph = Arc::new(DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap());
+        for id in ["a", "b", "gold"] {
+            graph
+                .add_node(
+                    ctx.clone(),
+                    GraphNode {
+                        id: id.to_string(),
+                        label: "memory".to_string(),
+                        properties: serde_json::json!({"layer": "Project"}),
+                        tenant_id: "test-tenant".to_string(),
+                        memory_id: Some(id.to_string()),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for (i, (s, t)) in [("a", "b"), ("b", "gold")].iter().enumerate() {
+            graph
+                .add_edge(
+                    ctx.clone(),
+                    GraphEdge::new(
+                        format!("e{i}"),
+                        *s,
+                        *t,
+                        EdgeRelation::DependsOn,
+                        "test-tenant",
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let m = manager_with_provider()
+            .await
+            .with_graph_store(graph)
+            .with_graph_retrieval(
+                config::GraphRetrievalConfig { default_mode },
+                test_ppr_config(),
+            );
+        for e in [
+            graph_entry("a", "hit", Some(0.9)),
+            graph_entry("b", "hop", None),
+            graph_entry("gold", "hop", None),
+        ] {
+            m.add_to_layer(ctx.clone(), MemoryLayer::Project, e)
+                .await
+                .unwrap();
+        }
+        m
+    }
+
+    /// Generous timeout so a loaded CI machine does not trigger the fallback.
+    fn test_ppr_config() -> config::PprConfig {
+        config::PprConfig {
+            timeout_ms: 10_000,
+            ..config::PprConfig::default()
+        }
+    }
+
+    fn hit_filter() -> HashMap<String, serde_json::Value> {
+        HashMap::from([("kind".to_string(), serde_json::json!("hit"))])
+    }
+
+    #[tokio::test]
+    async fn graph_mode_off_is_identical_to_the_plain_search() {
+        // "Plain" = a manager with no graph store at all (today's behaviour).
+        let m = graph_manager().await;
+        let plain_manager = manager_with_provider().await;
+        for e in [graph_entry("a", "hit", Some(0.9))] {
+            plain_manager
+                .add_to_layer(test_ctx(), MemoryLayer::Project, e)
+                .await
+                .unwrap();
+        }
+        let plain = plain_manager
+            .search_text_with_reasoning(test_ctx(), "query words here", 5, 0.0, hit_filter(), None)
+            .await
+            .unwrap()
+            .0;
+        let off = m
+            .search_text_with_graph(
+                test_ctx(),
+                "query words here",
+                5,
+                0.0,
+                hit_filter(),
+                None,
+                Some(GraphRetrievalMode::Off),
+                None,
+            )
+            .await
+            .unwrap()
+            .0;
+        let off_default = graph_manager_with_default(config::GraphRetrievalDefaultMode::Off)
+            .await
+            .search_text_with_graph(
+                test_ctx(),
+                "query words here",
+                5,
+                0.0,
+                hit_filter(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain, off);
+        assert_eq!(plain, off_default);
+        assert!(!off[0].metadata.contains_key("graph"));
+    }
+
+    #[tokio::test]
+    async fn anchor_intersection_is_the_default_graph_mode() {
+        let m = graph_manager().await;
+        let (results, _) = m
+            .search_text_with_reasoning(test_ctx(), "query words here", 3, 0.0, hit_filter(), None)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = results.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "gold"]);
+        assert_eq!(results[1].metadata["graph"]["mode"], "anchor_intersection");
+        assert_eq!(results[1].metadata["graph"]["viaGraph"], true);
+    }
+
+    #[tokio::test]
+    async fn graph_mode_ppr_hydrates_graph_only_memories_and_annotates() {
+        let m = graph_manager().await;
+        let (results, _) = m
+            .search_text_with_graph(
+                test_ctx(),
+                "query words here",
+                3,
+                0.0,
+                hit_filter(),
+                None,
+                Some(GraphRetrievalMode::Ppr),
+                None,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = results.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "gold"]);
+        let gold = results.iter().find(|e| e.id == "gold").unwrap();
+        assert_eq!(gold.metadata["graph"]["viaGraph"], true);
+        assert_eq!(gold.metadata["graph"]["mode"], "ppr");
+        assert_eq!(results[0].metadata["graph"]["viaGraph"], false);
+    }
+
+    #[tokio::test]
+    async fn configured_default_mode_applies_when_none_is_given() {
+        let m = graph_manager().await.with_graph_retrieval(
+            config::GraphRetrievalConfig {
+                default_mode: config::GraphRetrievalDefaultMode::Ppr,
+            },
+            test_ppr_config(),
+        );
+        let (results, _) = m
+            .search_text_with_reasoning(test_ctx(), "query words here", 3, 0.0, hit_filter(), None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        // An explicit off still wins over the configured default.
+        let (off, _) = m
+            .search_text_with_graph(
+                test_ctx(),
+                "query words here",
+                3,
+                0.0,
+                hit_filter(),
+                None,
+                Some(GraphRetrievalMode::Off),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(off.len(), 1);
     }
 }
