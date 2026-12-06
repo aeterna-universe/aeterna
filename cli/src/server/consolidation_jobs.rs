@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use memory::consolidation::compaction::CompactionJob;
 use memory::consolidation::proposals::{
-    GitProposalSinkResolver, PgProposalCandidateSource, ProposalCandidateSource,
-    ProposalSinkResolver, RewardProposalJob,
+    GitProposalSinkResolver, ProposalCandidateSource, ProposalSinkResolver,
+    ProviderProposalCandidateSource, RewardProposalJob,
 };
 use memory::consolidation::replay::{HindsightNoteSink, HindsightReplayJob, PgHindsightNoteSink};
 use memory::consolidation::{
@@ -118,7 +118,11 @@ impl ConsolidationDeps {
             budget: Arc::new(PgGraphLinkQueue::new(state.postgres.pool().clone())),
             llm: state.provider_registry.clone(),
             note_sink: Arc::new(PgHindsightNoteSink::new(state.postgres.clone())),
-            candidates: Arc::new(PgProposalCandidateSource::new(state.postgres.clone())),
+            // Provider-backed: rewards update the provider's importance, not
+            // `memory_entries.importance_score`.
+            candidates: Arc::new(ProviderProposalCandidateSource::new(
+                state.memory_manager.clone(),
+            )),
             proposal_sinks: Arc::new(GitProposalSinkResolver::new(
                 state.tenant_repo_resolver.clone(),
                 base_branch,

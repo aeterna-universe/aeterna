@@ -137,6 +137,76 @@ impl ProposalCandidateSource for PgProposalCandidateSource {
     }
 }
 
+/// Candidates read from the memory layer providers (`Team`, `Org`), whose
+/// `importance_score` is the one `MemoryManager::record_reward` updates.
+///
+/// [`PgProposalCandidateSource`] reads `memory_entries.importance_score`,
+/// which rewards never change (only device sync, backup import and decay
+/// write it), so with it the job finds no reward-driven candidate. Hidden
+/// compaction sources and summaries are skipped. Each layer is read page by
+/// page up to [`super::compaction::MAX_SCANNED`] entries.
+pub struct ProviderProposalCandidateSource {
+    memory: Arc<crate::manager::MemoryManager>,
+}
+
+impl ProviderProposalCandidateSource {
+    #[must_use]
+    pub fn new(memory: Arc<crate::manager::MemoryManager>) -> Self {
+        Self { memory }
+    }
+}
+
+#[async_trait]
+impl ProposalCandidateSource for ProviderProposalCandidateSource {
+    async fn candidates(
+        &self,
+        ctx: &TenantContext,
+        min_importance: f32,
+        limit: usize,
+    ) -> Result<Vec<ProposalCandidate>, ConsolidationError> {
+        use super::compaction::{LIST_PAGE_SIZE, MAX_SCANNED, is_summary};
+        let mut out: Vec<ProposalCandidate> = Vec::new();
+        for layer in [MemoryLayer::Team, MemoryLayer::Org] {
+            if !self.memory.has_provider(layer).await {
+                continue;
+            }
+            let (mut cursor, mut scanned) = (None, 0_usize);
+            loop {
+                let (page, next) = self
+                    .memory
+                    .list_page_from_layer(ctx.clone(), layer, LIST_PAGE_SIZE, cursor)
+                    .await
+                    .map_err(ConsolidationError::memory)?;
+                scanned += page.len();
+                out.extend(page.into_iter().filter_map(|e| {
+                    let importance = e.importance_score.filter(|v| v.is_finite())?;
+                    let eligible = e.layer == layer
+                        && importance >= min_importance
+                        && !crate::providers::is_compacted(&e)
+                        && !is_summary(&e);
+                    eligible.then_some(ProposalCandidate {
+                        memory_id: e.id,
+                        content: e.content,
+                        layer,
+                        importance,
+                    })
+                }));
+                match next {
+                    Some(c) if !c.is_empty() && scanned < MAX_SCANNED => cursor = Some(c),
+                    _ => break,
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.importance
+                .total_cmp(&a.importance)
+                .then_with(|| a.memory_id.cmp(&b.memory_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+}
+
 /// Where drafts go: a branch plus at most one open PR per branch. Both
 /// calls must be idempotent for the same branch.
 #[async_trait]
@@ -576,6 +646,61 @@ mod tests {
 
     fn ctx() -> TenantContext {
         super::super::system_context("t1").expect("ctx")
+    }
+
+    /// Review L6: a reward recorded through the manager makes a memory a
+    /// candidate of the provider-backed source.
+    #[tokio::test]
+    async fn provider_candidates_follow_rewards() {
+        use crate::providers::MockProvider;
+        let memory = Arc::new(crate::manager::MemoryManager::new());
+        memory
+            .register_provider(MemoryLayer::Team, Arc::new(MockProvider::new()))
+            .await;
+        for (id, importance) in [("low", 0.7), ("high", 0.95), ("none", f32::NAN)] {
+            let e = mk_core::types::MemoryEntry {
+                id: id.to_string(),
+                content: format!("content {id}"),
+                layer: MemoryLayer::Team,
+                importance_score: importance.is_finite().then_some(importance),
+                ..mk_core::types::MemoryEntry::default()
+            };
+            memory
+                .add_to_layer(ctx(), MemoryLayer::Team, e)
+                .await
+                .expect("add");
+        }
+        let source = ProviderProposalCandidateSource::new(memory.clone());
+        let ids =
+            |v: Vec<ProposalCandidate>| v.into_iter().map(|c| c.memory_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(source.candidates(&ctx(), 0.85, 10).await.expect("c")),
+            vec!["high"]
+        );
+
+        memory
+            .record_reward(
+                ctx(),
+                MemoryLayer::Team,
+                "low",
+                RewardSignal {
+                    reward_type: RewardType::Helpful,
+                    score: 1.0,
+                    reasoning: None,
+                    agent_id: None,
+                    timestamp: NOW,
+                },
+            )
+            .await
+            .expect("reward");
+        assert_eq!(
+            ids(source.candidates(&ctx(), 0.85, 10).await.expect("c")),
+            vec!["high", "low"]
+        );
+        assert_eq!(
+            ids(source.candidates(&ctx(), 0.85, 1).await.expect("c")),
+            vec!["high"]
+        );
     }
 
     struct FixedCandidates(Vec<ProposalCandidate>);
