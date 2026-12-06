@@ -13,6 +13,22 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Search filter: the tenant must match and, unless
+/// `filters["include_compacted"] == true`, the point must not have been
+/// compacted into a summary (`compacted_into` empty). Other filter keys are
+/// not interpreted by this provider.
+pub(crate) fn search_filter(
+    tenant_id: &str,
+    filters: &HashMap<String, Value>,
+) -> qdrant_client::qdrant::Filter {
+    use qdrant_client::qdrant::{Condition, Filter};
+    let mut must = vec![Condition::matches("tenant_id", tenant_id.to_string())];
+    if !super::include_compacted(filters) {
+        must.push(Condition::is_empty(super::COMPACTED_INTO_KEY));
+    }
+    Filter::all(must)
+}
+
 pub struct QdrantProvider {
     client: Arc<Qdrant>,
     collection_name: String,
@@ -73,6 +89,20 @@ impl QdrantProvider {
             && let Some(tid) = tenant_id.as_str()
         {
             payload.insert("tenant_id".to_string(), tid.to_string().into());
+        }
+
+        // Top-level copy so search can filter on it; the authoritative value
+        // stays in the serialised `metadata`.
+        if let Some(summary) = entry
+            .metadata
+            .get(super::COMPACTED_INTO_KEY)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            payload.insert(
+                super::COMPACTED_INTO_KEY.to_string(),
+                summary.to_string().into(),
+            );
         }
 
         payload.insert(
@@ -216,15 +246,12 @@ impl MemoryProviderAdapter for QdrantProvider {
         ctx: mk_core::types::TenantContext,
         query_vector: Vec<f32>,
         limit: usize,
-        _filters: HashMap<String, Value>,
+        filters: HashMap<String, Value>,
     ) -> Result<Vec<MemoryEntry>, Self::Error> {
         self.ensure_collection().await?;
-        use qdrant_client::qdrant::{Condition, Filter, SearchPointsBuilder};
+        use qdrant_client::qdrant::SearchPointsBuilder;
 
-        let filter = Filter::all(vec![Condition::matches(
-            "tenant_id",
-            ctx.tenant_id.as_str().to_string(),
-        )]);
+        let filter = search_filter(ctx.tenant_id.as_str(), &filters);
 
         let request =
             SearchPointsBuilder::new(self.collection_name.clone(), query_vector, limit as u64)
@@ -374,6 +401,75 @@ mod tests {
     fn setup_provider() -> QdrantProvider {
         let client = Qdrant::from_url("http://localhost:6334").build().unwrap();
         QdrantProvider::new(client, "test_collection".to_string(), 3)
+    }
+
+    fn is_empty_keys(filter: &qdrant_client::qdrant::Filter) -> Vec<String> {
+        use qdrant_client::qdrant::condition::ConditionOneOf;
+        filter
+            .must
+            .iter()
+            .filter_map(|c| match &c.condition_one_of {
+                Some(ConditionOneOf::IsEmpty(e)) => Some(e.key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tenant_keys(filter: &qdrant_client::qdrant::Filter) -> Vec<String> {
+        use qdrant_client::qdrant::condition::ConditionOneOf;
+        filter
+            .must
+            .iter()
+            .filter_map(|c| match &c.condition_one_of {
+                Some(ConditionOneOf::Field(f)) => Some(f.key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn default_search_filter_excludes_compacted_entries() {
+        let filter = search_filter("t1", &HashMap::new());
+        assert_eq!(tenant_keys(&filter), vec!["tenant_id".to_string()]);
+        assert_eq!(is_empty_keys(&filter), vec!["compacted_into".to_string()]);
+    }
+
+    #[test]
+    fn include_compacted_true_drops_the_compaction_condition() {
+        let filters = HashMap::from([("include_compacted".to_string(), json!(true))]);
+        let filter = search_filter("t1", &filters);
+        assert_eq!(tenant_keys(&filter), vec!["tenant_id".to_string()]);
+        assert!(is_empty_keys(&filter).is_empty());
+    }
+
+    #[test]
+    fn include_compacted_must_be_boolean_true() {
+        for v in [json!(false), json!("true"), json!(1)] {
+            let filters = HashMap::from([("include_compacted".to_string(), v)]);
+            assert_eq!(
+                is_empty_keys(&search_filter("t1", &filters)),
+                vec!["compacted_into".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn compacted_into_is_copied_to_a_top_level_payload_field() {
+        let provider = setup_provider();
+        let mut entry = MemoryEntry {
+            id: "s1".to_string(),
+            embedding: Some(vec![0.1, 0.2, 0.3]),
+            ..MemoryEntry::default()
+        };
+        let plain = provider.entry_to_point(&entry).unwrap();
+        assert!(!plain.payload.contains_key("compacted_into"));
+
+        entry
+            .metadata
+            .insert("compacted_into".to_string(), json!("cmp_abc"));
+        let point = provider.entry_to_point(&entry).unwrap();
+        let v: Value = point.payload["compacted_into"].clone().into();
+        assert_eq!(v, json!("cmp_abc"));
     }
 
     #[test]
