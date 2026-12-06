@@ -23,6 +23,19 @@ const LINK_ENQUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// Vector similarity of a search hit: the provider's `score` metadata, else
 /// the importance score, else `0`. Clamped to `[0, 1]`.
+/// `true` with probability `1 / every` (never for `every == 0`).
+///
+/// The optimisation trigger of `add` used to count the tenant's trajectory
+/// events (`COUNT(*)` per add) and fire on exact multiples, which cost a
+/// table scan on the hot path and fired erratically with several replicas.
+/// A random sample fires on average once per `every` adds per tenant, needs
+/// no shared counter and no query, and is equally correct on every replica.
+/// The triggered optimisation is not lock-protected (as before); two
+/// replicas may run it at about the same time, which it tolerates.
+fn optimization_sampled(every: usize) -> bool {
+    every > 0 && rand::random_range(0..every) == 0
+}
+
 fn hit_similarity(e: &MemoryEntry) -> f64 {
     e.metadata
         .get("score")
@@ -454,13 +467,14 @@ impl MemoryManager {
         )
         .await;
 
-        if self.config.optimization_trigger_count > 0
-            && let Some(count) = self.get_operation_count(&ctx).await
+        // Best effort: the memory is stored; a failed optimisation must not
+        // turn the add into an error (the trigger is a random sample).
+        if optimization_sampled(self.config.optimization_trigger_count)
+            && let Err(e) = self
+                .trigger_autonomous_optimization(ctx.clone(), layer)
+                .await
         {
-            if count % self.config.optimization_trigger_count as u64 == 0 {
-                self.trigger_autonomous_optimization(ctx.clone(), layer)
-                    .await?;
-            }
+            tracing::warn!(error = %e, "sampled autonomous optimisation failed");
         }
 
         Ok(entry.id)
@@ -814,7 +828,14 @@ impl MemoryManager {
         if mode != GraphRetrievalMode::Off && self.graph_store.is_some() && !all_results.is_empty()
         {
             reranked = self
-                .rerank_with_graph(&ctx, &all_results, limit, mode, as_of)
+                .rerank_with_graph(
+                    &ctx,
+                    &all_results,
+                    limit,
+                    mode,
+                    as_of,
+                    crate::providers::include_compacted(&filters),
+                )
                 .await;
         }
         let mut results = match reranked {
@@ -846,6 +867,7 @@ impl MemoryManager {
         limit: usize,
         mode: GraphRetrievalMode,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
+        include_compacted: bool,
     ) -> Option<Vec<MemoryEntry>> {
         let graph = self.graph_store.clone()?;
         let retriever = GraphRetriever::new(graph, self.ppr_config.clone());
@@ -895,6 +917,12 @@ impl MemoryManager {
             let (mut entry, via_graph) = match by_id.get(&item.memory_id) {
                 Some((h, _)) => ((*h).clone(), false),
                 None => match self.hydrate_graph_hit(ctx, item).await {
+                    // A source hidden behind a compaction summary stays
+                    // hidden, as it is in the vector search.
+                    Some(e) if !include_compacted && crate::providers::is_compacted(&e) => {
+                        metrics::counter!("graph_retrieval_hydration_dropped_total").increment(1);
+                        continue;
+                    }
                     Some(e) => (e, true),
                     None => {
                         metrics::counter!("graph_retrieval_hydration_dropped_total").increment(1);
@@ -988,18 +1016,6 @@ impl MemoryManager {
         if let Err(e) = self.trajectory_store.record(ctx, record).await {
             metrics::counter!("memory_trajectory_record_failures_total").increment(1);
             tracing::warn!(memory_id = %entry_id, error = %e, "trajectory record failed");
-        }
-    }
-
-    /// Number of trajectory events of the tenant, or `None` when the store
-    /// cannot answer (the caller then skips count-based triggers).
-    async fn get_operation_count(&self, ctx: &TenantContext) -> Option<u64> {
-        match self.trajectory_store.operation_count(ctx).await {
-            Ok(n) => Some(n),
-            Err(e) => {
-                tracing::warn!(error = %e, "trajectory operation count failed");
-                None
-            }
         }
     }
 
@@ -1171,7 +1187,7 @@ impl MemoryManager {
         memory_id: &str,
         reward: mk_core::types::RewardSignal,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut entry = self
+        let entry = self
             .get_from_layer(ctx.clone(), layer, memory_id)
             .await?
             .ok_or_else(|| format!("Memory {} not found in layer {:?}", memory_id, layer))?;
@@ -1180,18 +1196,23 @@ impl MemoryManager {
         let current_score = entry.importance_score.unwrap_or(0.5);
         let reward_score = reward.score;
         let new_score = (current_score + reward_score) / 2.0;
-        entry.importance_score = Some(new_score.clamp(0.0, 1.0));
 
-        entry
-            .metadata
-            .insert("reward".to_string(), serde_json::json!(reward.score));
+        // Patch only the reward fields: a whole-entry write would overwrite a
+        // concurrent compaction mark or unmark of this memory.
+        let mut patch = mk_core::types::MemoryPatch::default()
+            .importance(new_score.clamp(0.0, 1.0))
+            .set(
+                crate::providers::REWARD_KEY,
+                serde_json::json!(reward.score),
+            );
         if let Some(reasoning) = &reward.reasoning {
-            entry
-                .metadata
-                .insert("reward_reasoning".to_string(), serde_json::json!(reasoning));
+            patch = patch.set(
+                crate::providers::REWARD_REASONING_KEY,
+                serde_json::json!(reasoning),
+            );
         }
-
-        self.add_to_layer(ctx.clone(), layer, entry).await?;
+        self.patch_in_layer(ctx.clone(), layer, memory_id, patch)
+            .await?;
 
         self.record_trajectory(
             &ctx,
@@ -1462,6 +1483,23 @@ impl MemoryManager {
         provider.update(ctx, entry).await
     }
 
+    /// Change only the fields named in `patch` on memory `id` in `layer`
+    /// (provider `patch`); a missing memory is left alone.
+    #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
+    pub async fn patch_in_layer(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        layer: MemoryLayer,
+        id: &str,
+        patch: mk_core::types::MemoryPatch,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let provider = providers
+            .get(&layer)
+            .ok_or_else(|| format!("No provider for layer {:?}", layer))?;
+        provider.patch(ctx, id, patch).await
+    }
+
     /// `true` when a provider is registered for `layer`.
     pub async fn has_provider(&self, layer: MemoryLayer) -> bool {
         self.providers.read().await.contains_key(&layer)
@@ -1615,6 +1653,23 @@ impl MemoryManager {
             tracing::warn!(memory_id = summary_id, error = %e, "graph cascade failed after summary delete");
         }
         Ok(())
+    }
+
+    /// One page of `layer` (provider `list`): up to `limit` entries after
+    /// `cursor`, and the cursor of the next page (`None` at the end).
+    #[tracing::instrument(skip_all, fields(layer = ?layer, limit))]
+    pub async fn list_page_from_layer(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        layer: MemoryLayer,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<(Vec<MemoryEntry>, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let provider = providers
+            .get(&layer)
+            .ok_or_else(|| format!("No provider for layer {:?}", layer))?;
+        provider.list(ctx, layer, limit, cursor).await
     }
 
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
@@ -1943,6 +1998,46 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn graph_rerank_does_not_return_compacted_sources() {
+        let m = graph_manager().await;
+        let mut b = m
+            .get_from_layer(test_ctx(), MemoryLayer::Project, "b")
+            .await
+            .unwrap()
+            .unwrap();
+        b.metadata.insert(
+            crate::providers::COMPACTED_INTO_KEY.to_string(),
+            serde_json::json!("cmp_x"),
+        );
+        m.update_in_layer(test_ctx(), MemoryLayer::Project, b)
+            .await
+            .unwrap();
+        for mode in [
+            GraphRetrievalMode::AnchorIntersection,
+            GraphRetrievalMode::Ppr,
+        ] {
+            let (results, _) = m
+                .search_text_with_graph(
+                    test_ctx(),
+                    "query words here",
+                    3,
+                    0.0,
+                    hit_filter(),
+                    None,
+                    Some(mode),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ids: Vec<&str> = results.iter().map(|e| e.id.as_str()).collect();
+            assert!(
+                !ids.contains(&"b"),
+                "{mode:?} returned a compacted source: {ids:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn configured_default_mode_applies_when_none_is_given() {
         let m = graph_manager().await.with_graph_retrieval(
             config::GraphRetrievalConfig {
@@ -2132,6 +2227,94 @@ pub mod tests {
             })
             .sum();
         assert_eq!(failures, 2);
+    }
+
+    /// Delegates to an in-memory store and counts `operation_count` calls.
+    struct CountingTrajectoryStore {
+        inner: crate::trajectory::InMemoryTrajectoryStore,
+        counts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TrajectoryStore for CountingTrajectoryStore {
+        async fn record(
+            &self,
+            ctx: &TenantContext,
+            r: TrajectoryRecord,
+        ) -> Result<(), crate::trajectory::TrajectoryError> {
+            self.inner.record(ctx, r).await
+        }
+        async fn for_memory(
+            &self,
+            ctx: &TenantContext,
+            id: &str,
+            limit: usize,
+        ) -> Result<Vec<TrajectoryRecord>, crate::trajectory::TrajectoryError> {
+            self.inner.for_memory(ctx, id, limit).await
+        }
+        async fn operation_count(
+            &self,
+            ctx: &TenantContext,
+        ) -> Result<u64, crate::trajectory::TrajectoryError> {
+            self.counts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.operation_count(ctx).await
+        }
+        async fn closed_episodes(
+            &self,
+            ctx: &TenantContext,
+            layers: &[MemoryLayer],
+            since: i64,
+            closed_before: i64,
+            limit: usize,
+        ) -> Result<Vec<crate::trajectory::EpisodeSummary>, crate::trajectory::TrajectoryError>
+        {
+            self.inner
+                .closed_episodes(ctx, layers, since, closed_before, limit)
+                .await
+        }
+        async fn episode(
+            &self,
+            ctx: &TenantContext,
+            id: &str,
+        ) -> Result<Vec<TrajectoryRecord>, crate::trajectory::TrajectoryError> {
+            self.inner.episode(ctx, id).await
+        }
+        async fn reward_stats(
+            &self,
+            ctx: &TenantContext,
+            id: &str,
+            since: i64,
+        ) -> Result<crate::trajectory::RewardStats, crate::trajectory::TrajectoryError> {
+            self.inner.reward_stats(ctx, id, since).await
+        }
+    }
+
+    /// Review M4: `add` must not count the tenant's trajectory events.
+    #[tokio::test]
+    async fn add_does_not_count_trajectory_events() {
+        let store = Arc::new(CountingTrajectoryStore {
+            inner: crate::trajectory::InMemoryTrajectoryStore::new(),
+            counts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut m = manager_with_provider()
+            .await
+            .with_trajectory_store(store.clone());
+        m.config.optimization_trigger_count = 1_000_000;
+        for _ in 0..3 {
+            m.add(test_ctx(), "remember", MemoryLayer::Project)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.counts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn optimization_sampling_fires_about_once_per_n() {
+        assert!(!optimization_sampled(0));
+        assert!((0..100).all(|_| optimization_sampled(1)));
+        let fired = (0..20_000).filter(|_| optimization_sampled(100)).count();
+        assert!((100..=320).contains(&fired), "fired {fired} times");
     }
 
     #[tokio::test]

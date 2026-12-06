@@ -2,7 +2,7 @@ pub mod qdrant;
 
 use async_trait::async_trait;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -11,6 +11,17 @@ use tokio::sync::RwLock;
 pub const COMPACTED_INTO_KEY: &str = "compacted_into";
 /// Search filter key; `true` returns compacted (hidden) memories too.
 pub const INCLUDE_COMPACTED_FILTER: &str = "include_compacted";
+
+/// Metadata key of the last reward score (`record_reward`).
+pub const REWARD_KEY: &str = "reward";
+/// Metadata key of the last reward reasoning (`record_reward`).
+pub const REWARD_REASONING_KEY: &str = "reward_reasoning";
+
+/// Metadata keys that [`MemoryProviderAdapter::patch`] may change. A
+/// provider that stores metadata as one blob (Qdrant) keeps these keys as
+/// separate, authoritative fields so they can be updated in place.
+pub const PATCHABLE_METADATA_KEYS: [&str; 3] =
+    [COMPACTED_INTO_KEY, REWARD_KEY, REWARD_REASONING_KEY];
 
 /// `true` when `filters["include_compacted"]` is the boolean `true`.
 #[must_use]
@@ -196,6 +207,23 @@ impl MemoryProviderAdapter for MockProvider {
         };
 
         Ok((page, next_cursor))
+    }
+
+    /// Atomic under the store lock, like Qdrant's per-point payload update.
+    async fn patch(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        id: &str,
+        patch: MemoryPatch,
+    ) -> Result<(), Self::Error> {
+        let mut entries = self.entries.write().await;
+        if let Some(entry) = entries.get_mut(id)
+            && entry.metadata.get("tenant_id") == Some(&serde_json::json!(ctx.tenant_id))
+            && patch.matches(entry)
+        {
+            patch.apply_to(entry);
+        }
+        Ok(())
     }
 }
 

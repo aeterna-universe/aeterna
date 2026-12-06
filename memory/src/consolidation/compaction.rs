@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mk_core::types::{MemoryEntry, MemoryLayer, TenantContext};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch, TenantContext};
 use sha2::{Digest, Sha256};
 use storage::consolidation_store::{
     BeginOutcome, CompactionStore, ConsolidationLedger, JobKind, LedgerStatus,
@@ -57,6 +57,13 @@ pub const SUMMARY_ID_PREFIX: &str = "cmp_";
 pub const CLUSTER_KEY_LEN: usize = 32;
 /// Metadata key set on a source returned by zoom-in.
 pub const EXPANDED_FROM_KEY: &str = "expanded_from";
+/// Page size used to read candidates.
+pub const LIST_PAGE_SIZE: usize = 500;
+/// Most eligible memories clustered per layer and run (clustering compares
+/// every pair in process).
+pub const MAX_CANDIDATES: usize = 1_000;
+/// Most memories read per layer and run.
+pub const MAX_SCANNED: usize = 20_000;
 /// Layers the job compacts.
 pub const COMPACTION_LAYERS: [MemoryLayer; 4] = [
     MemoryLayer::Session,
@@ -179,6 +186,37 @@ pub fn greedy_clusters(
     clusters
 }
 
+/// Metadata key holding the owning user of a memory.
+const USER_ID_KEY: &str = "user_id";
+
+fn user_of(e: &MemoryEntry) -> Option<&str> {
+    e.metadata
+        .get(USER_ID_KEY)
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Groups that may be clustered together. `User`-layer memories belong to
+/// one user each, so they are grouped by `metadata.user_id` and a summary
+/// never mixes two users' memories; other layers form one group.
+#[must_use]
+pub fn compaction_groups(
+    layer: MemoryLayer,
+    candidates: Vec<MemoryEntry>,
+) -> Vec<Vec<MemoryEntry>> {
+    if layer != MemoryLayer::User {
+        return vec![candidates];
+    }
+    let mut by_user: std::collections::BTreeMap<Option<String>, Vec<MemoryEntry>> =
+        std::collections::BTreeMap::new();
+    for e in candidates {
+        by_user
+            .entry(user_of(&e).map(str::to_string))
+            .or_default()
+            .push(e);
+    }
+    by_user.into_values().collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClusterOutcome {
     Done,
@@ -257,23 +295,46 @@ impl CompactionJob {
             && !is_summary(e)
     }
 
+    /// Eligible memories of `layer`, read page by page (the provider is
+    /// asked for `layer` only) until the layer ends, [`MAX_CANDIDATES`]
+    /// eligible memories were found or [`MAX_SCANNED`] were read. Ineligible
+    /// memories (hidden sources, summaries, young or important ones) do not
+    /// count against the candidate cap, so they cannot hide the rest of the
+    /// layer.
     async fn candidates(
         &self,
         ctx: &TenantContext,
         layer: MemoryLayer,
     ) -> Result<Vec<MemoryEntry>, ConsolidationError> {
-        let now = (self.clock)().timestamp();
-        match self.memory.list_all_from_layer(ctx.clone(), layer).await {
-            Ok(all) => Ok(all
-                .into_iter()
-                .filter(|e| e.layer == layer && self.is_candidate(e, now))
-                .collect()),
-            Err(e) if !self.memory.has_provider(layer).await => {
-                tracing::debug!(layer = %layer, error = %e, "no provider; layer not compacted");
-                Ok(Vec::new())
-            }
-            Err(e) => Err(ConsolidationError::memory(e)),
+        if !self.memory.has_provider(layer).await {
+            tracing::debug!(layer = %layer, "no provider; layer not compacted");
+            return Ok(Vec::new());
         }
+        let now = (self.clock)().timestamp();
+        let mut out = Vec::new();
+        let mut cursor = None;
+        let mut scanned = 0_usize;
+        loop {
+            let (page, next) = self
+                .memory
+                .list_page_from_layer(ctx.clone(), layer, LIST_PAGE_SIZE, cursor)
+                .await
+                .map_err(ConsolidationError::memory)?;
+            scanned += page.len();
+            out.extend(
+                page.into_iter()
+                    .filter(|e| e.layer == layer && self.is_candidate(e, now)),
+            );
+            if out.len() >= MAX_CANDIDATES || scanned >= MAX_SCANNED {
+                out.truncate(MAX_CANDIDATES);
+                break;
+            }
+            match next {
+                Some(c) if !c.is_empty() => cursor = Some(c),
+                _ => break,
+            }
+        }
+        Ok(out)
     }
 
     async fn compact_cluster(
@@ -370,6 +431,9 @@ impl CompactionJob {
             }
             Err(e) => {
                 tracing::warn!(summary_id = %summary_id, error = %e, "compaction failed");
+                if let Err(cleanup) = self.release_unstored(ctx, layer, &summary_id).await {
+                    tracing::warn!(summary_id = %summary_id, error = %cleanup, "membership cleanup after failed compaction failed");
+                }
                 self.finish(ctx, &key, LedgerStatus::Failed, None, Some(&e.to_string()))
                     .await?;
                 count_item(JobKind::Compaction, "failed");
@@ -404,8 +468,22 @@ impl CompactionJob {
         let membership: Vec<(String, MemoryLayer)> =
             members.iter().map(|m| (m.id.clone(), layer)).collect();
         self.store.add_members(ctx, summary_id, &membership).await?;
+        // A `User`-layer summary belongs to the (single) user of its sources;
+        // providers stamp `user_id` from the context on add.
+        let mut add_ctx = ctx.clone();
+        if layer == MemoryLayer::User
+            && let Some(user) = members
+                .first()
+                .and_then(user_of)
+                .and_then(|u| u.parse::<mk_core::types::UserId>().ok())
+        {
+            summary
+                .metadata
+                .insert(USER_ID_KEY.to_string(), serde_json::json!(user.as_str()));
+            add_ctx.user_id = user;
+        }
         self.memory
-            .add_to_layer(ctx.clone(), layer, summary)
+            .add_to_layer(add_ctx, layer, summary)
             .await
             .map_err(ConsolidationError::memory)?;
         for (id, _) in &membership {
@@ -436,8 +514,12 @@ impl CompactionJob {
                 Some(summary_id),
             )
             .await?;
-        if !matches!(begin, BeginOutcome::Started { .. }) {
-            return Ok(());
+        match begin {
+            BeginOutcome::Started { .. } => {}
+            BeginOutcome::LeasedElsewhere => return Ok(()),
+            BeginOutcome::AlreadyHandled(status) => {
+                return self.repair_finished(ctx, summary_id, status).await;
+            }
         }
         let members = self.store.members(ctx, summary_id).await?;
         let Some((_, layer)) = members.first().cloned() else {
@@ -461,6 +543,81 @@ impl CompactionJob {
             self.store.remove_summary(ctx, summary_id).await?;
             self.abandon(ctx, key).await?;
             tracing::info!(summary_id, "released membership of interrupted compaction");
+        }
+        Ok(())
+    }
+
+    /// Repair of a summary whose ledger row is final, so no lease is taken
+    /// (nothing else works on a final row; each step is idempotent).
+    ///
+    /// * `done`, summary stored: re-mark every source. A mark can be lost
+    ///   (e.g. a whole-entry write by another component racing the patch);
+    ///   without this the source would stay visible next to its summary and
+    ///   block every later cluster that contains it.
+    /// * any final status, summary missing: drop the membership, so the
+    ///   sources become candidates again (a `dead`/`failed` run that never
+    ///   stored its summary, or a summary deleted without its membership).
+    /// * otherwise (e.g. `dead` with the summary stored): left alone.
+    async fn repair_finished(
+        &self,
+        ctx: &TenantContext,
+        summary_id: &str,
+        status: LedgerStatus,
+    ) -> Result<(), ConsolidationError> {
+        if status == LedgerStatus::Reverted {
+            // `uncompact` owns this summary's cleanup.
+            return Ok(());
+        }
+        let members = self.store.members(ctx, summary_id).await?;
+        let Some((_, layer)) = members.first().cloned() else {
+            return Ok(());
+        };
+        let exists = self
+            .memory
+            .get_from_layer(ctx.clone(), layer, summary_id)
+            .await
+            .map_err(ConsolidationError::memory)?
+            .is_some();
+        if exists && status == LedgerStatus::Done {
+            for (id, l) in &members {
+                mark_compacted(&self.memory, ctx, *l, id, summary_id).await?;
+            }
+            tracing::info!(summary_id, "re-marked sources of a finished compaction");
+        } else if !exists {
+            self.store.remove_summary(ctx, summary_id).await?;
+            tracing::info!(
+                summary_id,
+                status = status.as_str(),
+                "released membership of a compaction without summary"
+            );
+        } else {
+            tracing::warn!(
+                summary_id,
+                status = status.as_str(),
+                "finished compaction left as is"
+            );
+        }
+        Ok(())
+    }
+
+    /// After a failed apply: drop the membership when the summary was not
+    /// stored, so a `failed` or `dead` row never leaves sources that block
+    /// later clusters. With the summary stored the membership stays (a retry
+    /// or [`Self::repair`] finishes the marking).
+    async fn release_unstored(
+        &self,
+        ctx: &TenantContext,
+        layer: MemoryLayer,
+        summary_id: &str,
+    ) -> Result<(), ConsolidationError> {
+        let stored = self
+            .memory
+            .get_from_layer(ctx.clone(), layer, summary_id)
+            .await
+            .map_err(ConsolidationError::memory)?
+            .is_some();
+        if !stored {
+            self.store.remove_summary(ctx, summary_id).await?;
         }
         Ok(())
     }
@@ -497,7 +654,8 @@ impl CompactionJob {
 }
 
 /// Set `compacted_into = summary_id` on source `id` (no-op when already set
-/// or when the source no longer exists).
+/// or when the source no longer exists). Only that field is written
+/// (provider `patch`), so a concurrent reward update is not overwritten.
 pub(crate) async fn mark_compacted(
     memory: &MemoryManager,
     ctx: &TenantContext,
@@ -505,7 +663,7 @@ pub(crate) async fn mark_compacted(
     id: &str,
     summary_id: &str,
 ) -> Result<(), ConsolidationError> {
-    let Some(mut entry) = memory
+    let Some(entry) = memory
         .get_from_layer(ctx.clone(), layer, id)
         .await
         .map_err(ConsolidationError::memory)?
@@ -520,12 +678,9 @@ pub(crate) async fn mark_compacted(
     {
         return Ok(());
     }
-    entry.metadata.insert(
-        COMPACTED_INTO_KEY.to_string(),
-        serde_json::json!(summary_id),
-    );
+    let patch = MemoryPatch::default().set(COMPACTED_INTO_KEY, serde_json::json!(summary_id));
     memory
-        .update_in_layer(ctx.clone(), layer, entry)
+        .patch_in_layer(ctx.clone(), layer, id, patch)
         .await
         .map_err(ConsolidationError::memory)?;
     metrics::counter!("memory_compaction_sources_hidden_total").increment(1);
@@ -533,7 +688,9 @@ pub(crate) async fn mark_compacted(
 }
 
 /// Remove `compacted_into` from source `id` when it points at `summary_id`
-/// (no-op otherwise or when the source no longer exists).
+/// (no-op otherwise or when the source no longer exists). A conditional
+/// in-place patch, so neither a concurrent reward update nor a mark for a
+/// different summary is overwritten.
 pub(crate) async fn unmark_compacted(
     memory: &MemoryManager,
     ctx: &TenantContext,
@@ -541,24 +698,11 @@ pub(crate) async fn unmark_compacted(
     id: &str,
     summary_id: &str,
 ) -> Result<(), ConsolidationError> {
-    let Some(mut entry) = memory
-        .get_from_layer(ctx.clone(), layer, id)
-        .await
-        .map_err(ConsolidationError::memory)?
-    else {
-        return Ok(());
-    };
-    if entry
-        .metadata
-        .get(COMPACTED_INTO_KEY)
-        .and_then(serde_json::Value::as_str)
-        != Some(summary_id)
-    {
-        return Ok(());
-    }
-    entry.metadata.remove(COMPACTED_INTO_KEY);
+    let patch = MemoryPatch::default()
+        .remove(COMPACTED_INTO_KEY)
+        .only_if(COMPACTED_INTO_KEY, Some(serde_json::json!(summary_id)));
     memory
-        .update_in_layer(ctx.clone(), layer, entry)
+        .patch_in_layer(ctx.clone(), layer, id, patch)
         .await
         .map_err(ConsolidationError::memory)
 }
@@ -578,12 +722,17 @@ impl ConsolidationJob for CompactionJob {
         let mut processed = 0_usize;
         'layers: for layer in COMPACTION_LAYERS {
             let candidates = self.candidates(ctx, layer).await?;
-            let clusters = greedy_clusters(
-                &candidates,
-                self.config.similarity,
-                self.config.min_cluster,
-                self.config.max_cluster,
-            );
+            let clusters: Vec<Vec<MemoryEntry>> = compaction_groups(layer, candidates)
+                .iter()
+                .flat_map(|group| {
+                    greedy_clusters(
+                        group,
+                        self.config.similarity,
+                        self.config.min_cluster,
+                        self.config.max_cluster,
+                    )
+                })
+                .collect();
             for cluster in clusters {
                 if processed >= self.config.max_clusters_per_tenant {
                     break 'layers;
@@ -867,6 +1016,10 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::with_provider(Arc::new(MockProvider::new())).await
+        }
+
+        async fn with_provider(provider: Arc<DynProvider>) -> Self {
             let time = Arc::new(AtomicI64::new(NOW));
             let t = time.clone();
             let clock: Clock = Arc::new(move || {
@@ -882,7 +1035,7 @@ mod tests {
                 ZoomInConfig::default(),
             );
             memory
-                .register_provider(MemoryLayer::Project, Arc::new(MockProvider::new()))
+                .register_provider(MemoryLayer::Project, provider)
                 .await;
             Self {
                 memory: Arc::new(memory),
@@ -1261,6 +1414,478 @@ mod tests {
                 .is_none()
         );
         assert_eq!(f.llm_calls(), 0);
+    }
+
+    // ----- concurrent writers, repair, failure cleanup (review M1, L1, L5, M3) -----
+
+    type DynProvider = dyn mk_core::traits::MemoryProviderAdapter<Error = Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync;
+
+    struct Gate {
+        id: String,
+        reached: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    /// `MockProvider` whose next `get` of an armed id returns its (then
+    /// stale) value only after the test releases it, and whose `add` fails
+    /// for ids with a given prefix.
+    struct GatedProvider {
+        inner: MockProvider,
+        gate: std::sync::Mutex<Option<Gate>>,
+        fail_add_prefix: Option<&'static str>,
+    }
+
+    impl GatedProvider {
+        fn new(fail_add_prefix: Option<&'static str>) -> Self {
+            Self {
+                inner: MockProvider::new(),
+                gate: std::sync::Mutex::new(None),
+                fail_add_prefix,
+            }
+        }
+
+        /// Arm the gate on `id`; returns (reached, release).
+        fn arm(
+            &self,
+            id: &str,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *self.gate.lock().expect("gate") = Some(Gate {
+                id: id.to_string(),
+                reached: reached_tx,
+                release: release_rx,
+            });
+            (reached_rx, release_tx)
+        }
+    }
+
+    #[async_trait]
+    impl mk_core::traits::MemoryProviderAdapter for GatedProvider {
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+        async fn add(&self, ctx: TenantContext, entry: MemoryEntry) -> Result<String, Self::Error> {
+            if self
+                .fail_add_prefix
+                .is_some_and(|p| entry.id.starts_with(p))
+            {
+                return Err("add rejected".into());
+            }
+            self.inner.add(ctx, entry).await
+        }
+        async fn search(
+            &self,
+            ctx: TenantContext,
+            v: Vec<f32>,
+            limit: usize,
+            filters: HashMap<String, serde_json::Value>,
+        ) -> Result<Vec<MemoryEntry>, Self::Error> {
+            self.inner.search(ctx, v, limit, filters).await
+        }
+        async fn get(
+            &self,
+            ctx: TenantContext,
+            id: &str,
+        ) -> Result<Option<MemoryEntry>, Self::Error> {
+            let value = self.inner.get(ctx, id).await?;
+            let gate = {
+                let mut g = self.gate.lock().expect("gate");
+                if g.as_ref().is_some_and(|g| g.id == id) {
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = gate {
+                let _ = gate.reached.send(());
+                let _ = gate.release.await;
+            }
+            Ok(value)
+        }
+        async fn update(&self, ctx: TenantContext, entry: MemoryEntry) -> Result<(), Self::Error> {
+            self.inner.update(ctx, entry).await
+        }
+        async fn delete(&self, ctx: TenantContext, id: &str) -> Result<(), Self::Error> {
+            self.inner.delete(ctx, id).await
+        }
+        async fn list(
+            &self,
+            ctx: TenantContext,
+            layer: MemoryLayer,
+            limit: usize,
+            cursor: Option<String>,
+        ) -> Result<(Vec<MemoryEntry>, Option<String>), Self::Error> {
+            self.inner.list(ctx, layer, limit, cursor).await
+        }
+        async fn patch(
+            &self,
+            ctx: TenantContext,
+            id: &str,
+            patch: MemoryPatch,
+        ) -> Result<(), Self::Error> {
+            self.inner.patch(ctx, id, patch).await
+        }
+    }
+
+    async fn gated_fixture() -> (Fixture, Arc<GatedProvider>) {
+        let provider = Arc::new(GatedProvider::new(None));
+        let f = Fixture::with_provider(provider.clone()).await;
+        (f, provider)
+    }
+
+    fn reward(score: f32) -> mk_core::types::RewardSignal {
+        mk_core::types::RewardSignal {
+            reward_type: mk_core::types::RewardType::Helpful,
+            score,
+            reasoning: Some("useful".to_string()),
+            agent_id: None,
+            timestamp: NOW,
+        }
+    }
+
+    fn spawn_reward(f: &Fixture, id: &str, score: f32) -> tokio::task::JoinHandle<()> {
+        let memory = f.memory.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            memory
+                .record_reward(ctx(), MemoryLayer::Project, &id, reward(score))
+                .await
+                .expect("reward");
+        })
+    }
+
+    /// Review M1 (a): reward reads, compaction marks, reward writes.
+    #[tokio::test]
+    async fn a_reward_racing_the_mark_does_not_unhide_the_source() {
+        let (f, p) = gated_fixture().await;
+        f.seed(1).await;
+        let (reached, release) = p.arm("s1");
+        let task = spawn_reward(&f, "s1", 1.0);
+        reached.await.expect("reward read");
+        mark_compacted(&f.memory, &ctx(), MemoryLayer::Project, "s1", "cmp_x")
+            .await
+            .expect("mark");
+        release.send(()).expect("release");
+        task.await.expect("join");
+
+        let e = f.get("s1").await.expect("s1");
+        assert_eq!(
+            e.metadata.get(COMPACTED_INTO_KEY),
+            Some(&serde_json::json!("cmp_x"))
+        );
+        assert_eq!(e.importance_score, Some(0.6));
+        assert_eq!(e.metadata.get("reward"), Some(&serde_json::json!(1.0)));
+    }
+
+    /// Review M1 (b): compaction reads, reward writes, compaction marks.
+    #[tokio::test]
+    async fn the_mark_racing_a_reward_keeps_the_importance_update() {
+        let (f, p) = gated_fixture().await;
+        f.seed(1).await;
+        let (reached, release) = p.arm("s1");
+        let memory = f.memory.clone();
+        let mark = tokio::spawn(async move {
+            mark_compacted(&memory, &ctx(), MemoryLayer::Project, "s1", "cmp_x")
+                .await
+                .expect("mark");
+        });
+        reached.await.expect("mark read");
+        f.memory
+            .record_reward(ctx(), MemoryLayer::Project, "s1", reward(1.0))
+            .await
+            .expect("reward");
+        release.send(()).expect("release");
+        mark.await.expect("join");
+
+        let e = f.get("s1").await.expect("s1");
+        assert_eq!(e.importance_score, Some(0.6));
+        assert_eq!(
+            e.metadata.get(COMPACTED_INTO_KEY),
+            Some(&serde_json::json!("cmp_x"))
+        );
+    }
+
+    /// Review M1 (c): reward reads a marked source, uncompact unmarks, reward
+    /// writes.
+    #[tokio::test]
+    async fn a_reward_racing_an_unmark_does_not_hide_the_source_again() {
+        let (f, p) = gated_fixture().await;
+        f.seed(1).await;
+        mark_compacted(&f.memory, &ctx(), MemoryLayer::Project, "s1", "cmp_x")
+            .await
+            .expect("mark");
+        let (reached, release) = p.arm("s1");
+        let task = spawn_reward(&f, "s1", 1.0);
+        reached.await.expect("reward read");
+        unmark_compacted(&f.memory, &ctx(), MemoryLayer::Project, "s1", "cmp_x")
+            .await
+            .expect("unmark");
+        release.send(()).expect("release");
+        task.await.expect("join");
+
+        let e = f.get("s1").await.expect("s1");
+        assert!(
+            !is_compacted(&e),
+            "source must stay visible: {:?}",
+            e.metadata
+        );
+        assert_eq!(e.importance_score, Some(0.6));
+    }
+
+    #[tokio::test]
+    async fn unmark_leaves_a_mark_for_another_summary_alone() {
+        let f = Fixture::new().await;
+        f.seed(1).await;
+        mark_compacted(&f.memory, &ctx(), MemoryLayer::Project, "s1", "cmp_y")
+            .await
+            .expect("mark");
+        unmark_compacted(&f.memory, &ctx(), MemoryLayer::Project, "s1", "cmp_x")
+            .await
+            .expect("unmark");
+        assert_eq!(
+            f.get("s1")
+                .await
+                .expect("s1")
+                .metadata
+                .get(COMPACTED_INTO_KEY),
+            Some(&serde_json::json!("cmp_y"))
+        );
+    }
+
+    /// A lost mark on a finished compaction is restored by the next run
+    /// (repair of a `done` row).
+    #[tokio::test]
+    async fn a_lost_mark_of_a_done_compaction_is_restored() {
+        let f = Fixture::new().await;
+        let members = f.seed(3).await;
+        let summary_id = expected_summary(&members);
+        f.job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run 1");
+
+        // Lose the mark of s1 (e.g. a whole-entry write by another writer).
+        let mut s1 = f.get("s1").await.expect("s1");
+        s1.metadata.remove(COMPACTED_INTO_KEY);
+        f.memory
+            .update_in_layer(ctx(), MemoryLayer::Project, s1)
+            .await
+            .expect("update");
+        // Two new similar memories form a new cluster with s1.
+        for (id, emb) in [("s4", SIMILAR[3]), ("s5", [0.96, 0.05, 0.0])] {
+            f.memory
+                .add_to_layer(ctx(), MemoryLayer::Project, entry(id, emb))
+                .await
+                .expect("add");
+        }
+
+        let r = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run 2");
+        assert_eq!(r.items_skipped, 1);
+        assert_eq!(
+            f.get("s1")
+                .await
+                .expect("s1")
+                .metadata
+                .get(COMPACTED_INTO_KEY),
+            Some(&serde_json::json!(summary_id))
+        );
+        assert_eq!(f.llm_calls(), 1);
+    }
+
+    /// Review L1: a failed apply that never stored the summary leaves no
+    /// membership behind.
+    #[tokio::test]
+    async fn a_failed_summary_write_releases_the_membership() {
+        let provider = Arc::new(GatedProvider::new(Some(SUMMARY_ID_PREFIX)));
+        let f = Fixture::with_provider(provider).await;
+        let members = f.seed(3).await;
+        let summary_id = expected_summary(&members);
+
+        let r = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(r.items_failed, 1);
+        assert!(
+            f.store
+                .members(&ctx(), &summary_id)
+                .await
+                .expect("members")
+                .is_empty()
+        );
+        for m in &members {
+            assert!(
+                f.store
+                    .summary_of(&ctx(), m)
+                    .await
+                    .expect("summary_of")
+                    .is_none()
+            );
+            assert!(!is_compacted(&f.get(m).await.expect("source")));
+        }
+    }
+
+    /// Review L1: membership of a `dead` compaction without a summary (left
+    /// by an older version) is released when a later cluster meets it.
+    #[tokio::test]
+    async fn membership_of_a_dead_compaction_without_summary_is_released() {
+        let f = Fixture::new().await;
+        let members = f.seed(3).await;
+        let key = cluster_key("t1", MemoryLayer::Project, &members);
+        let summary_id = summary_id_for(&key);
+        let tenant = ctx();
+        let begin = |max| {
+            f.ledger.try_begin(
+                &tenant,
+                JobKind::Compaction,
+                &key,
+                "dead-pod",
+                Duration::from_mins(10),
+                max,
+                Some(&summary_id),
+            )
+        };
+        begin(MAX_ATTEMPTS).await.expect("claim");
+        let membership: Vec<(String, MemoryLayer)> = members
+            .iter()
+            .map(|m| (m.clone(), MemoryLayer::Project))
+            .collect();
+        f.store
+            .add_members(&ctx(), &summary_id, &membership)
+            .await
+            .expect("members");
+        f.ledger
+            .finish(
+                &ctx(),
+                JobKind::Compaction,
+                &key,
+                "dead-pod",
+                LedgerStatus::Failed,
+                None,
+                None,
+                Some("boom"),
+            )
+            .await
+            .expect("fail");
+        assert!(matches!(
+            begin(1).await.expect("dead"),
+            BeginOutcome::AlreadyHandled(LedgerStatus::Dead)
+        ));
+        // A fourth memory changes the cluster, which meets the stale membership.
+        f.memory
+            .add_to_layer(ctx(), MemoryLayer::Project, entry("s4", SIMILAR[3]))
+            .await
+            .expect("add");
+
+        f.job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run 1");
+        assert!(
+            f.store
+                .members(&ctx(), &summary_id)
+                .await
+                .expect("members")
+                .is_empty()
+        );
+        // The sources are free again: the next run compacts the new cluster.
+        let r = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run 2");
+        assert_eq!(r.items_done, 1);
+    }
+
+    /// Review L5: `User`-layer memories of different users are never
+    /// compacted into one summary.
+    #[tokio::test]
+    async fn user_layer_clusters_never_mix_users() {
+        let f = Fixture::new().await;
+        f.memory
+            .register_provider(MemoryLayer::User, Arc::new(MockProvider::new()))
+            .await;
+        for (i, emb) in SIMILAR.iter().chain(SIMILAR[..2].iter()).enumerate() {
+            let mut e = entry(&format!("u{i}"), *emb);
+            e.layer = MemoryLayer::User;
+            let user = if i % 2 == 0 { "alice" } else { "bob" };
+            e.metadata
+                .insert("user_id".to_string(), serde_json::json!(user));
+            f.memory
+                .add_to_layer(ctx(), MemoryLayer::User, e)
+                .await
+                .expect("add");
+        }
+        let r = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(r.items_done, 2);
+        for i in 0..6 {
+            let e = f
+                .memory
+                .get_from_layer(ctx(), MemoryLayer::User, &format!("u{i}"))
+                .await
+                .expect("get")
+                .expect("source");
+            let summary = e.metadata[COMPACTED_INTO_KEY]
+                .as_str()
+                .expect("compacted")
+                .to_string();
+            let owners: HashSet<String> = f
+                .store
+                .members(&ctx(), &summary)
+                .await
+                .expect("members")
+                .into_iter()
+                .map(|(id, _)| id)
+                .map(|id| id.trim_start_matches('u').parse::<usize>().expect("n") % 2)
+                .map(|n| n.to_string())
+                .collect();
+            assert_eq!(owners.len(), 1, "summary {summary} mixes users");
+            let s = f
+                .memory
+                .get_from_layer(ctx(), MemoryLayer::User, &summary)
+                .await
+                .expect("get")
+                .expect("summary");
+            assert_eq!(s.metadata["user_id"], e.metadata["user_id"]);
+        }
+    }
+
+    /// Review M3: candidates are read past the first page, and ineligible
+    /// memories do not use up the window.
+    #[tokio::test]
+    async fn candidates_are_read_past_the_first_page() {
+        let f = Fixture::new().await;
+        // More hidden sources than the old single 1000-entry page, all sorting
+        // before the cluster.
+        for i in 0..(MAX_CANDIDATES + 10) {
+            let mut e = entry(&format!("a{i:05}"), [0.0, 0.0, 1.0]);
+            e.metadata
+                .insert(COMPACTED_INTO_KEY.to_string(), serde_json::json!("cmp_old"));
+            f.memory
+                .add_to_layer(ctx(), MemoryLayer::Project, e)
+                .await
+                .expect("add");
+        }
+        f.seed(3).await;
+        let r = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(r.items_done, 1);
     }
 
     // ----- zoom-in (3.8) -----

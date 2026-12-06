@@ -270,6 +270,35 @@ pub trait MemoryProviderAdapter: Send + Sync {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<(Vec<crate::types::MemoryEntry>, Option<String>), Self::Error>;
+
+    /// Change only the fields named in `patch` on entry `id`; a missing
+    /// entry, or one that fails `patch.condition`, is left alone (`Ok`).
+    ///
+    /// Providers whose store can update fields in place should override
+    /// this so that concurrent patches of different fields cannot overwrite
+    /// each other. The default is a read-modify-write through [`get`] and
+    /// [`update`], which is only safe with a single writer per entry.
+    ///
+    /// [`get`]: MemoryProviderAdapter::get
+    /// [`update`]: MemoryProviderAdapter::update
+    async fn patch(
+        &self,
+        ctx: crate::types::TenantContext,
+        id: &str,
+        patch: crate::types::MemoryPatch,
+    ) -> Result<(), Self::Error> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let Some(mut entry) = self.get(ctx.clone(), id).await? else {
+            return Ok(());
+        };
+        if !patch.matches(&entry) {
+            return Ok(());
+        }
+        patch.apply_to(&mut entry);
+        self.update(ctx, entry).await
+    }
 }
 
 #[async_trait]

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch};
 use qdrant_client::{
     Qdrant,
     qdrant::{
@@ -12,6 +12,76 @@ use serde_json::{Value, json};
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Namespace of the UUIDv5 point ids derived from non-UUID memory ids.
+const POINT_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x5f1c_2b8e_9a40_4c6d_8e3f_a7d2_41b0_9c13);
+
+/// Qdrant point id of memory `id`.
+///
+/// Qdrant accepts only UUIDs and unsigned integers as point ids, while
+/// memory ids may be any string (compaction summaries are `cmp_<hex>`,
+/// corrective memories `corrective:<hash>`). An id that parses as a UUID is
+/// sent unchanged; any other id is mapped to `UUIDv5(namespace, id)`, which is
+/// deterministic, so `get` and `delete` find the point `add` wrote. The
+/// logical id is stored in the payload field `id` and is what reads return.
+pub(crate) fn point_id_for(id: &str) -> PointId {
+    if uuid::Uuid::parse_str(id).is_ok() {
+        PointId::from(id.to_string())
+    } else {
+        PointId::from(uuid::Uuid::new_v5(&POINT_ID_NAMESPACE, id.as_bytes()).to_string())
+    }
+}
+
+/// Filter selecting the point of memory `id` of `tenant_id`, optionally
+/// only while the patch condition holds.
+fn patch_filter(
+    tenant_id: &str,
+    id: &str,
+    condition: Option<&(String, Option<Value>)>,
+) -> Result<qdrant_client::qdrant::Filter, Box<dyn std::error::Error + Send + Sync>> {
+    use qdrant_client::qdrant::{Condition, Filter};
+    let mut must = vec![
+        Condition::has_id([point_id_for(id)]),
+        Condition::matches("tenant_id", tenant_id.to_string()),
+    ];
+    match condition {
+        None => {}
+        Some((key, None)) => must.push(Condition::is_empty(key.clone())),
+        Some((key, Some(Value::String(v)))) => {
+            must.push(Condition::matches(key.clone(), v.clone()))
+        }
+        Some((key, Some(_))) => {
+            return Err(format!("patch condition on {key} must be a string or absent").into());
+        }
+    }
+    Ok(Filter::all(must))
+}
+
+/// `list` filter: the tenant and the layer (stored as its JSON string, as
+/// `entry_to_point` writes it).
+pub(crate) fn list_filter(
+    tenant_id: &str,
+    layer: MemoryLayer,
+) -> Result<qdrant_client::qdrant::Filter, serde_json::Error> {
+    use qdrant_client::qdrant::{Condition, Filter};
+    Ok(Filter::all(vec![
+        Condition::matches("tenant_id", tenant_id.to_string()),
+        Condition::matches("layer", serde_json::to_string(&layer)?),
+    ]))
+}
+
+/// Rejects keys a patch cannot change in place.
+fn check_patchable<'a>(
+    keys: impl IntoIterator<Item = &'a String>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for key in keys {
+        if !super::PATCHABLE_METADATA_KEYS.contains(&key.as_str()) {
+            return Err(format!("metadata key {key} cannot be patched").into());
+        }
+    }
+    Ok(())
+}
 
 /// Search filter: the tenant must match and, unless
 /// `filters["include_compacted"] == true`, the point must not have been
@@ -91,18 +161,17 @@ impl QdrantProvider {
             payload.insert("tenant_id".to_string(), tid.to_string().into());
         }
 
-        // Top-level copy so search can filter on it; the authoritative value
-        // stays in the serialised `metadata`.
-        if let Some(summary) = entry
-            .metadata
-            .get(super::COMPACTED_INTO_KEY)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            payload.insert(
-                super::COMPACTED_INTO_KEY.to_string(),
-                summary.to_string().into(),
-            );
+        // Patchable keys live as top-level fields, which are authoritative on
+        // read: `patch` updates them in place (search also filters on
+        // `compacted_into`). The serialised `metadata` does not carry them.
+        let mut metadata = entry.metadata.clone();
+        for key in super::PATCHABLE_METADATA_KEYS {
+            if let Some(v) = metadata.remove(key)
+                && !v.is_null()
+                && v.as_str() != Some("")
+            {
+                payload.insert(key.to_string(), v.into());
+            }
         }
 
         // Compaction selects on importance; without this field every entry
@@ -113,11 +182,11 @@ impl QdrantProvider {
 
         payload.insert(
             "metadata".to_string(),
-            serde_json::to_string(&entry.metadata)?.into(),
+            serde_json::to_string(&metadata)?.into(),
         );
 
         Ok(PointStruct {
-            id: Some(PointId::from(entry.id.clone())),
+            id: Some(point_id_for(&entry.id)),
             vectors: Some(embedding.clone().into()),
             payload,
         })
@@ -142,6 +211,15 @@ impl QdrantProvider {
             .ok_or("Missing metadata in payload")?;
 
         let mut metadata: HashMap<String, Value> = serde_json::from_str(&metadata_str)?;
+        for key in super::PATCHABLE_METADATA_KEYS {
+            metadata.remove(key);
+            if let Some(v) = payload.get(key) {
+                let v: Value = v.clone().into();
+                if !v.is_null() {
+                    metadata.insert(key.to_string(), v);
+                }
+            }
+        }
         metadata.insert("score".to_string(), json!(point.score));
 
         let vector = match point.vectors {
@@ -293,12 +371,9 @@ impl MemoryProviderAdapter for QdrantProvider {
 
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant get point");
 
-        let request = GetPointsBuilder::new(
-            self.collection_name.clone(),
-            vec![PointId::from(id.to_string())],
-        )
-        .with_payload(true)
-        .with_vectors(true);
+        let request = GetPointsBuilder::new(self.collection_name.clone(), vec![point_id_for(id)])
+            .with_payload(true)
+            .with_vectors(true);
 
         let result = self.client.get_points(request).await?;
         if let Some(point) = result.result.into_iter().next() {
@@ -314,6 +389,7 @@ impl MemoryProviderAdapter for QdrantProvider {
 
             if entry.metadata.get("tenant_id").and_then(|t| t.as_str())
                 != Some(ctx.tenant_id.as_str())
+                || entry.id != id
             {
                 return Ok(None);
             }
@@ -347,8 +423,8 @@ impl MemoryProviderAdapter for QdrantProvider {
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant delete point");
 
         use qdrant_client::qdrant::DeletePointsBuilder;
-        let request = DeletePointsBuilder::new(self.collection_name.clone())
-            .points(vec![PointId::from(id.to_string())]);
+        let request =
+            DeletePointsBuilder::new(self.collection_name.clone()).points(vec![point_id_for(id)]);
         self.client.delete_points(request).await?;
         Ok(())
     }
@@ -356,7 +432,7 @@ impl MemoryProviderAdapter for QdrantProvider {
     async fn list(
         &self,
         ctx: mk_core::types::TenantContext,
-        _layer: MemoryLayer,
+        layer: MemoryLayer,
         limit: usize,
         cursor: Option<String>,
     ) -> Result<(Vec<MemoryEntry>, Option<String>), Self::Error> {
@@ -364,11 +440,7 @@ impl MemoryProviderAdapter for QdrantProvider {
 
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant list points");
 
-        use qdrant_client::qdrant::{Condition, Filter};
-        let filter = Filter::all(vec![Condition::matches(
-            "tenant_id",
-            ctx.tenant_id.as_str().to_string(),
-        )]);
+        let filter = list_filter(ctx.tenant_id.as_str(), layer)?;
 
         let scroll_request = qdrant_client::qdrant::ScrollPoints {
             collection_name: self.collection_name.clone(),
@@ -403,6 +475,60 @@ impl MemoryProviderAdapter for QdrantProvider {
             None => String::new(),
         });
         Ok((entries?, next_cursor))
+    }
+
+    /// In-place payload update (`set_payload` / `delete_payload`), each
+    /// atomic per point and leaving every other field untouched. Only
+    /// [`super::PATCHABLE_METADATA_KEYS`] and the importance score can be
+    /// patched; the condition must name one of those keys with a string
+    /// value or `None`. A set and a removal in one patch are two operations,
+    /// each checking the condition.
+    async fn patch(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        id: &str,
+        patch: MemoryPatch,
+    ) -> Result<(), Self::Error> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        check_patchable(
+            patch
+                .set_metadata
+                .keys()
+                .chain(patch.remove_metadata.iter())
+                .chain(patch.condition.iter().map(|(k, _)| k)),
+        )?;
+        self.ensure_collection().await?;
+        let filter = patch_filter(ctx.tenant_id.as_str(), id, patch.condition.as_ref())?;
+
+        if !patch.remove_metadata.is_empty() {
+            use qdrant_client::qdrant::DeletePayloadPointsBuilder;
+            let request = DeletePayloadPointsBuilder::new(
+                self.collection_name.clone(),
+                patch.remove_metadata.clone(),
+            )
+            .points_selector(filter.clone())
+            .wait(true);
+            self.client.delete_payload(request).await?;
+        }
+
+        let mut set: HashMap<String, QdrantValue> = patch
+            .set_metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), QdrantValue::from(v.clone())))
+            .collect();
+        if let Some(score) = patch.importance_score.filter(|v| v.is_finite()) {
+            set.insert("importance_score".to_string(), f64::from(score).into());
+        }
+        if !set.is_empty() {
+            use qdrant_client::qdrant::SetPayloadPointsBuilder;
+            let request = SetPayloadPointsBuilder::new(self.collection_name.clone(), set)
+                .points_selector(filter)
+                .wait(true);
+            self.client.set_payload(request).await?;
+        }
+        Ok(())
     }
 }
 
@@ -441,6 +567,91 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn uuid_of(id: &PointId) -> String {
+        match &id.point_id_options {
+            Some(PointIdOptions::Uuid(u)) => u.clone(),
+            other => panic!("expected a uuid point id, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_uuid_memory_ids_map_to_a_deterministic_uuid_point_id() {
+        let provider = setup_provider();
+        for logical in [
+            "cmp_0123456789abcdef0123456789abcdef",
+            "corrective:abc",
+            "42",
+        ] {
+            let entry = MemoryEntry {
+                id: logical.to_string(),
+                embedding: Some(vec![0.1, 0.2, 0.3]),
+                ..MemoryEntry::default()
+            };
+            let point = provider.entry_to_point(&entry).unwrap();
+            let pid = uuid_of(point.id.as_ref().unwrap());
+            assert!(
+                uuid::Uuid::parse_str(&pid).is_ok(),
+                "{logical} must be sent as a valid uuid, got {pid}"
+            );
+            assert_ne!(pid, logical);
+            // Deterministic: get/delete compute the same point id.
+            assert_eq!(pid, uuid_of(&point_id_for(logical)));
+            // The logical id travels in the payload and is what reads return.
+            let v: Value = point.payload["id"].clone().into();
+            assert_eq!(v, json!(logical));
+        }
+        assert_ne!(
+            uuid_of(&point_id_for("cmp_a")),
+            uuid_of(&point_id_for("cmp_b"))
+        );
+    }
+
+    #[test]
+    fn uuid_memory_ids_are_sent_unchanged() {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(uuid_of(&point_id_for(&id)), id);
+        let provider = setup_provider();
+        let entry = MemoryEntry {
+            id: id.clone(),
+            embedding: Some(vec![0.1, 0.2, 0.3]),
+            ..MemoryEntry::default()
+        };
+        let point = provider.entry_to_point(&entry).unwrap();
+        assert_eq!(uuid_of(point.id.as_ref().unwrap()), id);
+    }
+
+    #[test]
+    fn list_filter_selects_the_tenant_and_the_layer() {
+        use qdrant_client::qdrant::condition::ConditionOneOf;
+        use qdrant_client::qdrant::r#match::MatchValue;
+        let filter = list_filter("t1", MemoryLayer::User).unwrap();
+        let fields: Vec<(String, Option<MatchValue>)> = filter
+            .must
+            .iter()
+            .filter_map(|c| match &c.condition_one_of {
+                Some(ConditionOneOf::Field(f)) => {
+                    Some((f.key.clone(), f.r#match.clone().and_then(|m| m.match_value)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                (
+                    "tenant_id".to_string(),
+                    Some(MatchValue::Keyword("t1".to_string()))
+                ),
+                (
+                    "layer".to_string(),
+                    Some(MatchValue::Keyword(
+                        serde_json::to_string(&MemoryLayer::User).unwrap()
+                    ))
+                ),
+            ]
+        );
     }
 
     #[test]
