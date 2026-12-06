@@ -1,0 +1,102 @@
+//! The retriever abstraction and the `find_related` baseline.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use mk_core::types::TenantContext;
+use storage::graph_duckdb::DuckDbGraphStore;
+
+/// A ranked retriever over a graph. Kept deliberately small so PPR and other
+/// strategies can be dropped in; metrics code never sees anything else.
+pub trait Retriever {
+    fn name(&self) -> String;
+
+    /// Return at most `k` node ids ranked best-first. Seeds are excluded.
+    fn retrieve(&self, seeds: &[String], k: usize) -> Result<Vec<String>, String>;
+}
+
+/// Baseline: `DuckDbGraphStore::find_related` at a fixed hop depth.
+///
+/// `find_related` returns unranked `(edge, node)` rows and does not expose the
+/// recursion depth, so hop distance is recovered by a multi-source BFS over the
+/// returned edges (which always include a shortest path to every returned
+/// node). Deterministic ranking:
+///
+/// 1. hop distance ascending;
+/// 2. best weight of an edge reaching the node from hop - 1, descending
+///    (all weights are 1.0 today: the `GraphStore` trait cannot set weight);
+/// 3. node id ascending (content-blind but stable).
+pub struct FindRelatedRetriever {
+    pub store: Arc<DuckDbGraphStore>,
+    pub ctx: TenantContext,
+    pub hops: usize,
+}
+
+impl Retriever for FindRelatedRetriever {
+    fn name(&self) -> String {
+        format!("find_related(depth={})", self.hops)
+    }
+
+    fn retrieve(&self, seeds: &[String], k: usize) -> Result<Vec<String>, String> {
+        let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+        // adjacency: node -> [(neighbour, weight)]
+        let mut adj: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+        let mut candidates: HashSet<String> = HashSet::new();
+        for seed in seeds {
+            let rows = self
+                .store
+                .find_related(self.ctx.clone(), seed, self.hops)
+                .map_err(|e| e.to_string())?;
+            for (edge, node) in rows {
+                adj.entry(edge.source_id.clone())
+                    .or_default()
+                    .push((edge.target_id.clone(), edge.weight));
+                adj.entry(edge.target_id.clone())
+                    .or_default()
+                    .push((edge.source_id.clone(), edge.weight));
+                candidates.insert(node.id);
+            }
+        }
+
+        let mut dist: HashMap<&str, usize> = seeds.iter().map(|s| (s.as_str(), 0)).collect();
+        let mut queue: VecDeque<&str> = seeds.iter().map(String::as_str).collect();
+        while let Some(cur) = queue.pop_front() {
+            let d = dist[cur];
+            if d >= self.hops {
+                continue;
+            }
+            for (n, _) in adj.get(cur).map(Vec::as_slice).unwrap_or(&[]) {
+                if !dist.contains_key(n.as_str()) {
+                    dist.insert(n.as_str(), d + 1);
+                    queue.push_back(n.as_str());
+                }
+            }
+        }
+
+        let mut ranked: Vec<(usize, f64, &str)> = candidates
+            .iter()
+            .filter(|id| !seed_set.contains(id.as_str()))
+            .filter_map(|id| {
+                let d = *dist.get(id.as_str())?;
+                let best_w = adj
+                    .get(id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|(n, _)| dist.get(n.as_str()).is_some_and(|nd| *nd + 1 == d))
+                    .map(|(_, w)| *w)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                Some((d, best_w, id.as_str()))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        Ok(ranked
+            .into_iter()
+            .take(k)
+            .map(|(_, _, id)| id.to_string())
+            .collect())
+    }
+}
