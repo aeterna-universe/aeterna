@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use memory::consolidation::JobDeadline;
 use memory::decay::DecayConfig;
 use storage::dead_letter::DeadLetterQueue;
 use storage::graph_link_queue::{GraphLinkQueue, LlmJobBudget, PgGraphLinkQueue};
@@ -239,6 +240,10 @@ impl LifecycleManager {
     /// replica (singleton samplers, non-idempotent maintenance). The plain
     /// variant runs tasks unlocked on every replica when Redis is absent,
     /// which is only acceptable for idempotent tasks.
+    ///
+    /// The lock value is this pod's id (debugging aid) and each skipped tick
+    /// increments `lifecycle_task_skipped_total`. For tasks that need a
+    /// deadline see [`Self::spawn_task_with_required_lock_and_deadline`].
     fn spawn_task_with_required_lock<F, Fut>(
         name: &'static str,
         interval: Duration,
@@ -247,19 +252,46 @@ impl LifecycleManager {
         task_fn: F,
     ) -> bool
     where
-        F: Fn() -> Fut + Send + 'static,
+        F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
-        if redis_conn.is_none() {
-            tracing::warn!(
-                task = name,
-                "Lifecycle task not scheduled: it requires a Redis distributed lock and Redis is \
-                 unavailable"
-            );
-            return false;
-        }
-        Self::spawn_task_with_lock(name, interval, shutdown_rx, redis_conn, task_fn);
-        true
+        Self::spawn_task_with_required_lock_and_deadline(
+            name,
+            interval,
+            1.0,
+            shutdown_rx,
+            redis_conn,
+            move |_deadline| task_fn(),
+        )
+    }
+
+    /// [`Self::spawn_task_with_required_lock`] for long-running jobs
+    /// (design D1): the task receives a [`JobDeadline`] of
+    /// `interval x deadline_fraction` and must stop taking new work when it
+    /// expires. The lock TTL equals the interval, so a run never outlives
+    /// its lock.
+    pub(crate) fn spawn_task_with_required_lock_and_deadline<F, Fut>(
+        name: &'static str,
+        interval: Duration,
+        deadline_fraction: f64,
+        shutdown_rx: watch::Receiver<bool>,
+        redis_conn: Option<Arc<redis::aio::ConnectionManager>>,
+        task_fn: F,
+    ) -> bool
+    where
+        F: Fn(JobDeadline) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let lock = redis_conn.map(|conn| Arc::new(RedisTaskLock { conn }) as Arc<dyn TaskLock>);
+        spawn_required_lock_task(
+            name,
+            interval,
+            deadline_fraction,
+            shutdown_rx,
+            lock,
+            pod_id().to_string(),
+            task_fn,
+        )
     }
 
     /// Spawn a periodic task with optional distributed locking via Redis.
@@ -318,6 +350,181 @@ impl LifecycleManager {
             }
         });
     }
+}
+
+/// Counter incremented on every tick a lock-required task does not run.
+pub const SKIPPED_COUNTER: &str = "lifecycle_task_skipped_total";
+/// Histogram of the wall time of a lock-required task body.
+pub const DURATION_HISTOGRAM: &str = "lifecycle_task_duration_seconds";
+
+/// Identifier of this process, used as the lock value and ledger owner.
+pub(crate) fn pod_id() -> &'static str {
+    static POD_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    POD_ID.get_or_init(super::graph_linker_worker::owner_id)
+}
+
+/// Result of one lock attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LockOutcome {
+    Acquired,
+    HeldElsewhere,
+    /// The lock backend failed; treated as "not acquired".
+    Unavailable(String),
+}
+
+/// A distributed lock with a TTL, keyed by task name. Production uses Redis
+/// (`SET key holder NX EX ttl`); tests inject an in-process fake.
+#[async_trait::async_trait]
+pub(crate) trait TaskLock: Send + Sync {
+    async fn try_acquire(&self, name: &str, holder: &str, ttl: Duration) -> LockOutcome;
+}
+
+/// Redis implementation of [`TaskLock`], same key as the plain variant.
+struct RedisTaskLock {
+    conn: Arc<redis::aio::ConnectionManager>,
+}
+
+#[async_trait::async_trait]
+impl TaskLock for RedisTaskLock {
+    async fn try_acquire(&self, name: &str, holder: &str, ttl: Duration) -> LockOutcome {
+        let mut conn = (*self.conn).clone();
+        let acquired: Result<Option<String>, redis::RedisError> = redis::cmd("SET")
+            .arg(format!("aeterna:lifecycle:{name}"))
+            .arg(holder)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl.as_secs().max(1))
+            .query_async(&mut conn)
+            .await;
+        match acquired {
+            Ok(Some(_)) => LockOutcome::Acquired,
+            Ok(None) => LockOutcome::HeldElsewhere,
+            Err(e) => LockOutcome::Unavailable(e.to_string()),
+        }
+    }
+}
+
+/// What one tick of a lock-required task did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TickOutcome {
+    Ran,
+    NoLock,
+    HeldElsewhere,
+    LockError,
+}
+
+fn count_skip(name: &str, reason: &'static str) {
+    metrics::counter!(SKIPPED_COUNTER, "task" => name.to_string(), "reason" => reason).increment(1);
+}
+
+/// One tick of a lock-required task. Without a lock, or when the lock is held
+/// elsewhere or unavailable, the body does **not** run and the skip is
+/// counted; otherwise the body runs with a [`JobDeadline`] of
+/// `interval x deadline_fraction`.
+pub(crate) async fn run_required_lock_tick<F, Fut>(
+    name: &str,
+    holder: &str,
+    interval: Duration,
+    deadline_fraction: f64,
+    lock: Option<&dyn TaskLock>,
+    task_fn: &F,
+) -> TickOutcome
+where
+    F: Fn(JobDeadline) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let Some(lock) = lock else {
+        count_skip(name, "no_lock");
+        return TickOutcome::NoLock;
+    };
+    match lock.try_acquire(name, holder, interval).await {
+        LockOutcome::Acquired => {}
+        LockOutcome::HeldElsewhere => {
+            tracing::debug!(
+                task = name,
+                "Lifecycle task skipped (another replica holds the lock)"
+            );
+            count_skip(name, "held_elsewhere");
+            return TickOutcome::HeldElsewhere;
+        }
+        LockOutcome::Unavailable(error) => {
+            tracing::warn!(task = name, %error, "Lifecycle task skipped (lock backend unavailable)");
+            count_skip(name, "lock_error");
+            return TickOutcome::LockError;
+        }
+    }
+    tracing::debug!(task = name, "Lifecycle task running");
+    let started = std::time::Instant::now();
+    task_fn(JobDeadline::for_interval(interval, deadline_fraction)).await;
+    metrics::histogram!(DURATION_HISTOGRAM, "task" => name.to_string())
+        .record(started.elapsed().as_secs_f64());
+    tracing::debug!(task = name, "Lifecycle task completed");
+    TickOutcome::Ran
+}
+
+/// Warn once per process and task name.
+fn warn_once_no_lock(name: &str) {
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut warned) = WARNED.lock() else {
+        return;
+    };
+    if !warned.iter().any(|w| w == name) {
+        warned.push(name.to_string());
+        tracing::warn!(
+            task = name,
+            "Lifecycle task will not run: it requires a Redis distributed lock and Redis is \
+             unavailable (skips are counted in {SKIPPED_COUNTER})"
+        );
+    }
+}
+
+/// Spawn the loop of a lock-required task. Returns `true` when the task body
+/// is scheduled and `false` when there is no lock: the loop then only counts
+/// skipped ticks, so the body can never run unlocked.
+pub(crate) fn spawn_required_lock_task<F, Fut>(
+    name: &'static str,
+    interval: Duration,
+    deadline_fraction: f64,
+    mut shutdown_rx: watch::Receiver<bool>,
+    lock: Option<Arc<dyn TaskLock>>,
+    holder: String,
+    task_fn: F,
+) -> bool
+where
+    F: Fn(JobDeadline) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let scheduled = lock.is_some();
+    if !scheduled {
+        warn_once_no_lock(name);
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        // Skip the first immediate tick so we don't run on startup.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    run_required_lock_tick(
+                        name,
+                        &holder,
+                        interval,
+                        deadline_fraction,
+                        lock.as_deref(),
+                        &task_fn,
+                    )
+                    .await;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        tracing::info!(task = name, "Lifecycle task shutting down");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    scheduled
 }
 
 impl Default for LifecycleManager {
@@ -1031,5 +1238,233 @@ mod tests {
         // Smoke test — just ensure it doesn't panic with an empty store.
         let state = app_state().await;
         run_retention_purge(&state).await;
+    }
+
+    // ----- required-lock ticks (design D1) -----------------------------------
+
+    use memory::consolidation::JobDeadline;
+    use std::sync::Mutex as StdMutex;
+
+    /// In-process lock for tests only: production uses Redis.
+    #[derive(Default)]
+    struct FakeLock {
+        held: StdMutex<std::collections::HashMap<String, String>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskLock for FakeLock {
+        async fn try_acquire(&self, name: &str, holder: &str, _ttl: Duration) -> LockOutcome {
+            if self.fail {
+                return LockOutcome::Unavailable("redis down".to_string());
+            }
+            let mut held = self.held.lock().expect("lock map");
+            if held.contains_key(name) {
+                LockOutcome::HeldElsewhere
+            } else {
+                held.insert(name.to_string(), holder.to_string());
+                LockOutcome::Acquired
+            }
+        }
+    }
+
+    fn skip_counter(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+        task: &str,
+        reason: &str,
+    ) -> u64 {
+        use metrics_util::debugging::DebugValue;
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| {
+                key.key().name() == SKIPPED_COUNTER
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "task" && l.value() == task)
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == reason)
+            })
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn counting_deadline_task(
+        counter: Arc<std::sync::atomic::AtomicU32>,
+        seen: Arc<StdMutex<Vec<Duration>>>,
+    ) -> impl Fn(JobDeadline) -> std::future::Ready<()> + Send + 'static {
+        move |deadline| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            seen.lock().expect("seen").push(deadline.remaining());
+            std::future::ready(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_without_redis_never_runs_body_and_counts_no_lock() {
+        use metrics_util::debugging::DebuggingRecorder;
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let task = counting_deadline_task(counter.clone(), seen);
+        let outcomes = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                out.push(
+                    run_required_lock_tick(
+                        "t_no_lock",
+                        "pod-a",
+                        Duration::from_mins(1),
+                        0.8,
+                        None,
+                        &task,
+                    )
+                    .await,
+                );
+            }
+            out
+        };
+        assert_eq!(outcomes, vec![TickOutcome::NoLock, TickOutcome::NoLock]);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(skip_counter(&snapshotter, "t_no_lock", "no_lock"), 2);
+    }
+
+    #[tokio::test]
+    async fn tick_with_lock_held_elsewhere_skips_body() {
+        use metrics_util::debugging::DebuggingRecorder;
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let lock = FakeLock::default();
+        lock.held
+            .lock()
+            .expect("lock map")
+            .insert("t_held".to_string(), "other-pod".to_string());
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let task = counting_deadline_task(counter.clone(), Arc::new(StdMutex::new(Vec::new())));
+        let outcome = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            run_required_lock_tick(
+                "t_held",
+                "pod-a",
+                Duration::from_mins(1),
+                0.8,
+                Some(&lock),
+                &task,
+            )
+            .await
+        };
+        assert_eq!(outcome, TickOutcome::HeldElsewhere);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(skip_counter(&snapshotter, "t_held", "held_elsewhere"), 1);
+        // The other holder keeps the lock.
+        assert_eq!(
+            lock.held
+                .lock()
+                .expect("lock map")
+                .get("t_held")
+                .map(String::as_str),
+            Some("other-pod")
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_with_unavailable_lock_backend_skips_body() {
+        let lock = FakeLock {
+            fail: true,
+            ..FakeLock::default()
+        };
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let task = counting_deadline_task(counter.clone(), Arc::new(StdMutex::new(Vec::new())));
+        let outcome = run_required_lock_tick(
+            "t_err",
+            "pod-a",
+            Duration::from_mins(1),
+            0.8,
+            Some(&lock),
+            &task,
+        )
+        .await;
+        assert_eq!(outcome, TickOutcome::LockError);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tick_with_free_lock_runs_body_with_holder_and_deadline() {
+        let lock = FakeLock::default();
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let task = counting_deadline_task(counter.clone(), seen.clone());
+        let interval = Duration::from_secs(100);
+        let outcome =
+            run_required_lock_tick("t_free", "pod-a", interval, 0.8, Some(&lock), &task).await;
+        assert_eq!(outcome, TickOutcome::Ran);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            lock.held
+                .lock()
+                .expect("lock map")
+                .get("t_free")
+                .map(String::as_str),
+            Some("pod-a"),
+            "the lock value names the holder"
+        );
+        let remaining = seen.lock().expect("seen")[0];
+        assert!(
+            remaining <= Duration::from_secs(80) && remaining > Duration::from_secs(70),
+            "deadline is interval x 0.8, got {remaining:?}"
+        );
+        // A second pod's tick in the same interval is refused.
+        let again =
+            run_required_lock_tick("t_free", "pod-b", interval, 0.8, Some(&lock), &task).await;
+        assert_eq!(again, TickOutcome::HeldElsewhere);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn spawned_required_lock_task_without_lock_never_runs_but_ticks_the_metric() {
+        let (_tx, rx) = watch::channel(false);
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let scheduled = spawn_required_lock_task(
+            "t_spawn_no_lock",
+            Duration::from_millis(20),
+            0.8,
+            rx,
+            None,
+            "pod-a".to_string(),
+            counting_deadline_task(counter.clone(), Arc::new(StdMutex::new(Vec::new()))),
+        );
+        assert!(!scheduled);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn spawned_required_lock_task_with_lock_runs_once_per_interval_across_pods() {
+        // Two "pods" share one lock; with a long TTL only one body runs.
+        let (_tx, rx) = watch::channel(false);
+        let lock: Arc<dyn TaskLock> = Arc::new(FakeLock::default());
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        for pod in ["pod-a", "pod-b"] {
+            assert!(spawn_required_lock_task(
+                "t_two_pods",
+                Duration::from_millis(30),
+                0.8,
+                rx.clone(),
+                Some(lock.clone()),
+                pod.to_string(),
+                counting_deadline_task(counter.clone(), Arc::new(StdMutex::new(Vec::new()))),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
