@@ -1475,6 +1475,27 @@ impl MemoryManager {
     }
 
     #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
+    /// Delete `id` from `layer` if it exists in the caller's tenant, as
+    /// [`MemoryManager::delete_from_layer`] does. Returns `false`, deleting
+    /// nothing, when the tenant has no such memory, including when the id
+    /// belongs to another tenant.
+    ///
+    /// # Errors
+    /// No provider for `layer`, or a provider, graph-cascade or compaction
+    /// cleanup failure.
+    pub async fn delete_existing_from_layer(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        layer: MemoryLayer,
+        id: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if self.get_from_layer(ctx.clone(), layer, id).await?.is_none() {
+            return Ok(false);
+        }
+        self.delete_from_layer(ctx, layer, id).await?;
+        Ok(true)
+    }
+
     pub async fn delete_from_layer(
         &self,
         ctx: mk_core::types::TenantContext,
@@ -1878,6 +1899,50 @@ pub mod tests {
             metadata,
             ..MemoryEntry::default()
         }
+    }
+
+    /// Item F: deleting another tenant's id reports "not found" and leaves
+    /// the memory in place.
+    #[tokio::test]
+    async fn delete_existing_reports_foreign_and_unknown_ids_as_missing() {
+        use std::str::FromStr;
+        let m = manager_with_provider().await;
+        let id = m
+            .add(test_ctx(), "tenant memory", MemoryLayer::Project)
+            .await
+            .expect("add");
+        let other = TenantContext::new(
+            TenantId::from_str("tenant-b").expect("tenant"),
+            UserId::from_str("test-user").expect("user"),
+        );
+        assert!(
+            !m.delete_existing_from_layer(other, MemoryLayer::Project, &id)
+                .await
+                .expect("foreign delete")
+        );
+        assert!(
+            m.get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+                .await
+                .expect("get")
+                .is_some(),
+            "the foreign delete removed the memory"
+        );
+        assert!(
+            !m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, "nope")
+                .await
+                .expect("unknown delete")
+        );
+        assert!(
+            m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, &id)
+                .await
+                .expect("own delete")
+        );
+        assert!(
+            m.get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+                .await
+                .expect("get")
+                .is_none()
+        );
     }
 
     /// G4: `threshold` drops vector hits whose similarity is below it.

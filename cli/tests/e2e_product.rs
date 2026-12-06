@@ -1057,7 +1057,11 @@ async fn s2_tenant_isolation() {
             Some(json!({"layer": "project"})),
         )
         .await;
-    eprintln!("tenant-b DELETE of tenant-a id: {status} {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "tenant-b DELETE of a tenant-a id: {body}"
+    );
     let a_after = admin
         .search("tenant-a", json!({"query": QUERY, "limit": 20}))
         .await;

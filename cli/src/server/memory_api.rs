@@ -412,10 +412,17 @@ async fn delete_handler(
 
     match state
         .memory_manager
-        .delete_from_layer(ctx, layer, &memory_id)
+        .delete_existing_from_layer(ctx, layer, &memory_id)
         .await
     {
-        Ok(()) => (
+        // Unknown in this tenant (also: another tenant's id): nothing was
+        // deleted, so do not report success.
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            "memory_not_found",
+            "No memory with this id in this layer",
+        ),
+        Ok(true) => (
             StatusCode::OK,
             Json(MessageResponse {
                 success: true,
