@@ -7,6 +7,7 @@ pub mod audio_memory;
 pub mod backends;
 pub mod circuit_breaker;
 pub mod cold_tier;
+pub mod consolidation;
 pub mod decay;
 pub mod embedding;
 pub mod embedding_cache;
