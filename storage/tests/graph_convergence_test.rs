@@ -84,6 +84,7 @@ async fn test_cold_start_snapshot_replay_convergence() {
                     label: format!("Node-{i}"),
                     properties: serde_json::json!({"idx": i}),
                     tenant_id: tenant.clone(),
+                    memory_id: None,
                 },
             )
             .await

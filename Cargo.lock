@@ -8182,6 +8182,7 @@ dependencies = [
  "mk_core",
  "notify",
  "parking_lot",
+ "proptest",
  "rand 0.8.5",
  "redis",
  "reqwest 0.13.2",

@@ -915,10 +915,13 @@ impl MemoryManager {
         Box<dyn std::error::Error + Send + Sync>,
     > {
         if let Some(store) = &self.graph_store {
-            let neighbors = store.get_neighbors(ctx, node_id).await.map_err(|e| {
-                Box::new(std::io::Error::other(e.to_string()))
-                    as Box<dyn std::error::Error + Send + Sync>
-            })?;
+            let neighbors = store
+                .get_neighbors(ctx, node_id, storage::graph::TemporalFilter::current())
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::other(e.to_string()))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?;
 
             let results = neighbors
                 .into_iter()
@@ -927,7 +930,7 @@ impl MemoryManager {
                         id: edge.id,
                         source_id: edge.source_id,
                         target_id: edge.target_id,
-                        relation_type: edge.relation,
+                        relation_type: edge.relation.to_string(),
                         weight: edge
                             .properties
                             .get("weight")

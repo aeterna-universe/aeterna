@@ -1,4 +1,5 @@
 use mk_core::types::{TenantContext, TenantId, UserId};
+use storage::graph::TemporalFilter;
 use storage::graph::{GraphEdge, GraphNode, GraphStore};
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore, GraphError};
 
@@ -20,11 +21,15 @@ async fn test_tenant_isolation_cross_tenant_node_access() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-a".to_string(),
+        memory_id: None,
     };
 
     store.add_node(ctx_a.clone(), node).await.unwrap();
 
-    let neighbors = store.get_neighbors(ctx_b, "node-1").await.unwrap();
+    let neighbors = store
+        .get_neighbors(ctx_b, "node-1", TemporalFilter::current())
+        .await
+        .unwrap();
     assert!(
         neighbors.is_empty(),
         "Tenant B should not see Tenant A's nodes"
@@ -43,6 +48,7 @@ async fn test_tenant_isolation_cross_tenant_edge_creation_blocked() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-a".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx_a.clone(), node_a).await.unwrap();
 
@@ -51,17 +57,17 @@ async fn test_tenant_isolation_cross_tenant_edge_creation_blocked() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-b".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx_b.clone(), node_b).await.unwrap();
 
-    let edge = GraphEdge {
-        id: "edge-cross".to_string(),
-        source_id: "node-a".to_string(),
-        target_id: "node-b".to_string(),
-        relation: "relates_to".to_string(),
-        properties: serde_json::json!({}),
-        tenant_id: "tenant-a".to_string(),
-    };
+    let edge = GraphEdge::new(
+        "edge-cross".to_string(),
+        "node-a".to_string(),
+        "node-b".to_string(),
+        "relates_to".parse().unwrap(),
+        "tenant-a".to_string(),
+    );
 
     let result = store.add_edge(ctx_a, edge).await;
     assert!(
@@ -91,6 +97,7 @@ async fn test_tenant_id_validation_sql_injection_single_quote() {
             label: "test".to_string(),
             properties: serde_json::json!({}),
             tenant_id: "tenant'; DROP TABLE memory_nodes; --".to_string(),
+            memory_id: None,
         };
 
         let result = store.add_node(ctx, node).await;
@@ -127,6 +134,7 @@ async fn test_tenant_id_validation_sql_injection_double_dash() {
             label: "test".to_string(),
             properties: serde_json::json!({}),
             tenant_id: "tenant--comment".to_string(),
+            memory_id: None,
         };
 
         let result = store.add_node(ctx, node).await;
@@ -163,6 +171,7 @@ async fn test_tenant_id_validation_sql_injection_union() {
             label: "test".to_string(),
             properties: serde_json::json!({}),
             tenant_id: "tenantUNIONSELECT".to_string(),
+            memory_id: None,
         };
 
         let result = store.add_node(ctx, node).await;
@@ -199,6 +208,7 @@ async fn test_tenant_id_validation_sql_injection_semicolon() {
             label: "test".to_string(),
             properties: serde_json::json!({}),
             tenant_id: "tenant;DELETE".to_string(),
+            memory_id: None,
         };
 
         let result = store.add_node(ctx, node).await;
@@ -253,6 +263,7 @@ async fn test_tenant_id_validation_valid_patterns() {
             label: "test".to_string(),
             properties: serde_json::json!({}),
             tenant_id: tenant_id.to_string(),
+            memory_id: None,
         };
 
         let result = store.add_node(ctx, node).await;
@@ -275,6 +286,7 @@ async fn test_tenant_isolation_node_mismatch_rejected() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-b".to_string(),
+        memory_id: None,
     };
 
     let result = store.add_node(ctx, node).await;
@@ -306,24 +318,25 @@ async fn test_tenant_isolation_edge_mismatch_rejected() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-a".to_string(),
+        memory_id: None,
     };
     let node2 = GraphNode {
         id: "node-2".to_string(),
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-a".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx.clone(), node1).await.unwrap();
     store.add_node(ctx.clone(), node2).await.unwrap();
 
-    let edge = GraphEdge {
-        id: "edge-1".to_string(),
-        source_id: "node-1".to_string(),
-        target_id: "node-2".to_string(),
-        relation: "relates_to".to_string(),
-        properties: serde_json::json!({}),
-        tenant_id: "tenant-b".to_string(),
-    };
+    let edge = GraphEdge::new(
+        "edge-1".to_string(),
+        "node-1".to_string(),
+        "node-2".to_string(),
+        "relates_to".parse().unwrap(),
+        "tenant-b".to_string(),
+    );
 
     let result = store.add_edge(ctx, edge).await;
     assert!(
@@ -355,33 +368,38 @@ async fn test_tenant_isolation_find_related_cross_tenant() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-a".to_string(),
+        memory_id: None,
     };
     let node_a2 = GraphNode {
         id: "node-a2".to_string(),
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-a".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx_a.clone(), node_a1).await.unwrap();
     store.add_node(ctx_a.clone(), node_a2).await.unwrap();
 
-    let edge_a = GraphEdge {
-        id: "edge-a".to_string(),
-        source_id: "node-a1".to_string(),
-        target_id: "node-a2".to_string(),
-        relation: "relates_to".to_string(),
-        properties: serde_json::json!({}),
-        tenant_id: "tenant-a".to_string(),
-    };
+    let edge_a = GraphEdge::new(
+        "edge-a".to_string(),
+        "node-a1".to_string(),
+        "node-a2".to_string(),
+        "relates_to".parse().unwrap(),
+        "tenant-a".to_string(),
+    );
     store.add_edge(ctx_a.clone(), edge_a).await.unwrap();
 
-    let related = store.find_related(ctx_b, "node-a1", 2).unwrap();
+    let related = store
+        .find_related(ctx_b, "node-a1", 2, TemporalFilter::current())
+        .unwrap();
     assert!(
         related.is_empty(),
         "Tenant B should not see Tenant A's related nodes"
     );
 
-    let related_a = store.find_related(ctx_a, "node-a1", 2).unwrap();
+    let related_a = store
+        .find_related(ctx_a, "node-a1", 2, TemporalFilter::current())
+        .unwrap();
     assert!(
         !related_a.is_empty(),
         "Tenant A should see its own related nodes"
@@ -401,6 +419,7 @@ async fn test_tenant_isolation_stats_per_tenant() {
             label: "test".to_string(),
             properties: serde_json::json!({}),
             tenant_id: "tenant-a".to_string(),
+            memory_id: None,
         };
         store.add_node(ctx_a.clone(), node).await.unwrap();
     }
@@ -410,12 +429,220 @@ async fn test_tenant_isolation_stats_per_tenant() {
         label: "test".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "tenant-b".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx_b.clone(), node_b).await.unwrap();
 
-    let stats_a = store.get_stats(ctx_a).unwrap();
-    let stats_b = store.get_stats(ctx_b).unwrap();
+    let stats_a = store.get_stats(ctx_a, TemporalFilter::current()).unwrap();
+    let stats_b = store.get_stats(ctx_b, TemporalFilter::current()).unwrap();
 
     assert_eq!(stats_a.node_count, 3, "Tenant A should see 3 nodes");
     assert_eq!(stats_b.node_count, 1, "Tenant B should see 1 node");
+}
+
+fn node(id: &str, label: &str, tenant: &str) -> GraphNode {
+    GraphNode {
+        id: id.to_string(),
+        label: label.to_string(),
+        properties: serde_json::json!({}),
+        tenant_id: tenant.to_string(),
+        memory_id: None,
+    }
+}
+
+/// Node ids are a global key: another tenant must not be able to overwrite a
+/// node it does not own by reusing its id.
+#[tokio::test]
+async fn test_tenant_isolation_node_id_reuse_cannot_overwrite_other_tenant() {
+    let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let ctx_a = test_tenant_context("tenant-a");
+    let ctx_b = test_tenant_context("tenant-b");
+    store
+        .add_node(ctx_a.clone(), node("shared", "Original", "tenant-a"))
+        .await
+        .unwrap();
+    store
+        .add_node(ctx_a.clone(), node("leaf", "Leaf", "tenant-a"))
+        .await
+        .unwrap();
+    store
+        .add_edge(
+            ctx_a.clone(),
+            GraphEdge::new(
+                "e-a",
+                "leaf",
+                "shared",
+                "related_to".parse().unwrap(),
+                "tenant-a",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let hijack = store
+        .add_node(ctx_b.clone(), node("shared", "Hijacked", "tenant-b"))
+        .await;
+    assert!(hijack.is_err(), "upsert across tenants must be refused");
+
+    let seen = store
+        .get_neighbors(ctx_a.clone(), "leaf", TemporalFilter::current())
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1.label, "Original");
+    assert_eq!(seen[0].1.tenant_id, "tenant-a");
+    assert!(
+        store
+            .search_nodes(ctx_b, "Hijacked", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn test_tenant_isolation_edge_id_reuse_cannot_overwrite_other_tenant() {
+    let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let ctx_a = test_tenant_context("tenant-a");
+    let ctx_b = test_tenant_context("tenant-b");
+    for (id, t, c) in [
+        ("a1", "tenant-a", &ctx_a),
+        ("a2", "tenant-a", &ctx_a),
+        ("b1", "tenant-b", &ctx_b),
+        ("b2", "tenant-b", &ctx_b),
+    ] {
+        store.add_node(c.clone(), node(id, "N", t)).await.unwrap();
+    }
+    store
+        .add_edge(
+            ctx_a.clone(),
+            GraphEdge::new(
+                "e-shared",
+                "a1",
+                "a2",
+                "references".parse().unwrap(),
+                "tenant-a",
+            ),
+        )
+        .await
+        .unwrap();
+    let hijack = store
+        .add_edge(
+            ctx_b.clone(),
+            GraphEdge::new(
+                "e-shared",
+                "b1",
+                "b2",
+                "supersedes".parse().unwrap(),
+                "tenant-b",
+            ),
+        )
+        .await;
+    assert!(
+        hijack.is_err(),
+        "edge upsert across tenants must be refused"
+    );
+    let seen = store
+        .get_neighbors(ctx_a, "a1", TemporalFilter::current())
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.relation.as_str(), "references");
+    assert_eq!(seen[0].0.target_id, "a2");
+    assert!(
+        store
+            .get_neighbors(ctx_b, "b1", TemporalFilter::current())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn test_tenant_isolation_atomic_batch_cannot_overwrite_other_tenant() {
+    let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let ctx_a = test_tenant_context("tenant-a");
+    let ctx_b = test_tenant_context("tenant-b");
+    store
+        .add_node(ctx_a.clone(), node("shared", "Original", "tenant-a"))
+        .await
+        .unwrap();
+    let res = store.add_nodes_and_edges_atomic(
+        &ctx_b,
+        "tenant-b",
+        vec![node("shared", "Hijacked", "tenant-b")],
+        vec![],
+    );
+    assert!(matches!(res, Err(GraphError::TenantViolation(_))));
+    let found = store.search_nodes(ctx_a, "Original", 10).await.unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+#[tokio::test]
+async fn test_tenant_isolation_entity_upsert_cannot_overwrite_other_tenant() {
+    use storage::graph_duckdb::{Entity, EntityEdge};
+    let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let ctx_a = test_tenant_context("tenant-a");
+    let ctx_b = test_tenant_context("tenant-b");
+    let entity = |name: &str, t: &str| Entity {
+        id: "ent-shared".to_string(),
+        name: name.to_string(),
+        entity_type: "Person".to_string(),
+        properties: serde_json::json!({}),
+        tenant_id: t.to_string(),
+        created_at: chrono::Utc::now(),
+        deleted_at: None,
+    };
+    let eedge = |t: &str, rel: &str| EntityEdge {
+        id: "eedge-shared".to_string(),
+        source_entity_id: "ent-shared".to_string(),
+        target_entity_id: "ent-shared".to_string(),
+        relation: rel.to_string(),
+        properties: serde_json::json!({}),
+        tenant_id: t.to_string(),
+        created_at: chrono::Utc::now(),
+        deleted_at: None,
+    };
+    store
+        .add_entities_atomic(
+            &ctx_a,
+            "tenant-a",
+            vec![entity("Alice", "tenant-a")],
+            vec![eedge("tenant-a", "self")],
+        )
+        .unwrap();
+    let r1 = store.add_entities_atomic(
+        &ctx_b,
+        "tenant-b",
+        vec![entity("Mallory", "tenant-b")],
+        vec![],
+    );
+    assert!(matches!(r1, Err(GraphError::TenantViolation(_))));
+    let r2 = store.add_entities_atomic(
+        &ctx_b,
+        "tenant-b",
+        vec![],
+        vec![eedge("tenant-b", "hijack")],
+    );
+    assert!(matches!(r2, Err(GraphError::TenantViolation(_))));
+    let name: String = store
+        .db_handle()
+        .lock()
+        .query_row(
+            "SELECT name FROM entities WHERE id = 'ent-shared'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(name, "Alice");
+    let rel: String = store
+        .db_handle()
+        .lock()
+        .query_row(
+            "SELECT relation FROM entity_edges WHERE id = 'eedge-shared'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rel, "self");
 }

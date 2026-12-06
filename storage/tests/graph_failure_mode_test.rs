@@ -1,4 +1,5 @@
 use storage::graph::GraphStore;
+use storage::graph::TemporalFilter;
 use storage::graph_event_log::GraphEventLog;
 
 /// 12.1: When Postgres is unreachable, append returns an error
@@ -45,6 +46,7 @@ async fn test_duckdb_file_deleted_detection() {
         label: "Before".to_string(),
         properties: serde_json::json!({}),
         tenant_id: "file-del-tenant".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx.clone(), node).await.unwrap();
 
@@ -53,7 +55,7 @@ async fn test_duckdb_file_deleted_detection() {
 
     // Operations on the existing connection may still work (OS keeps fd open)
     // or may fail — either way, no panic.
-    let result = store.get_stats(ctx);
+    let result = store.get_stats(ctx, TemporalFilter::current());
     // We don't assert success or failure — just that we don't panic.
     let _ = result;
 }

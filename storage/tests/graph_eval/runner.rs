@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use storage::graph::TemporalFilter;
 
 use mk_core::types::{TenantContext, TenantId, UserId};
 use serde_json::json;
@@ -44,6 +45,7 @@ pub async fn load_tenant(store: &DuckDbGraphStore, graph: &TenantGraph) -> Resul
                     label: n.label.clone(),
                     properties: n.properties.clone(),
                     tenant_id: graph.tenant_id.clone(),
+                    memory_id: None,
                 },
             )
             .await
@@ -54,12 +56,14 @@ pub async fn load_tenant(store: &DuckDbGraphStore, graph: &TenantGraph) -> Resul
             .add_edge(
                 c.clone(),
                 GraphEdge {
-                    id: e.id.clone(),
-                    source_id: e.source_id.clone(),
-                    target_id: e.target_id.clone(),
-                    relation: e.relation.clone(),
                     properties: e.properties.clone(),
-                    tenant_id: graph.tenant_id.clone(),
+                    ..GraphEdge::new(
+                        e.id.clone(),
+                        e.source_id.clone(),
+                        e.target_id.clone(),
+                        e.relation.clone().to_lowercase().parse().unwrap(),
+                        graph.tenant_id.clone(),
+                    )
                 },
             )
             .await
@@ -115,6 +119,7 @@ pub async fn probe_id_collision() -> Result<Vec<String>, String> {
         label: label.to_string(),
         properties: json!({}),
         tenant_id: t.to_string(),
+        memory_id: None,
     };
     let mut notes = Vec::new();
     store
@@ -128,14 +133,7 @@ pub async fn probe_id_collision() -> Result<Vec<String>, String> {
     store
         .add_edge(
             a.clone(),
-            GraphEdge {
-                id: "a-e1".into(),
-                source_id: "a-leaf".into(),
-                target_id: "shared".into(),
-                relation: "r".into(),
-                properties: json!({}),
-                tenant_id: "probe-a".into(),
-            },
+            GraphEdge::new("a-e1", "a-leaf", "shared", "r".parse().unwrap(), "probe-a"),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -153,7 +151,7 @@ pub async fn probe_id_collision() -> Result<Vec<String>, String> {
     ));
 
     let seen: HashSet<String> = store
-        .find_related(a.clone(), "a-leaf", 1)
+        .find_related(a.clone(), "a-leaf", 1, TemporalFilter::current())
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|(_, n)| n.label)
@@ -167,14 +165,7 @@ pub async fn probe_id_collision() -> Result<Vec<String>, String> {
     let b_edge = store
         .add_edge(
             b.clone(),
-            GraphEdge {
-                id: "b-e1".into(),
-                source_id: "b-leaf".into(),
-                target_id: "shared".into(),
-                relation: "r".into(),
-                properties: json!({}),
-                tenant_id: "probe-b".into(),
-            },
+            GraphEdge::new("b-e1", "b-leaf", "shared", "r".parse().unwrap(), "probe-b"),
         )
         .await;
     notes.push(format!(

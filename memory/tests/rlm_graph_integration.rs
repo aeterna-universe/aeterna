@@ -91,6 +91,7 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
                 label: "Memory".to_string(),
                 properties: serde_json::json!({}),
                 tenant_id: ctx.tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await?;
@@ -103,6 +104,7 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
                 label: "target".to_string(),
                 properties: serde_json::json!({}),
                 tenant_id: ctx.tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await?;
@@ -110,14 +112,13 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
     graph_store
         .add_edge(
             ctx.clone(),
-            storage::graph::GraphEdge {
-                id: "edge1".to_string(),
-                source_id: "mem1".to_string(),
-                target_id: "mem2".to_string(),
-                relation: "RELATES_TO".to_string(),
-                properties: serde_json::json!({}),
-                tenant_id: ctx.tenant_id.to_string(),
-            },
+            storage::graph::GraphEdge::new(
+                "edge1".to_string(),
+                "mem1".to_string(),
+                "mem2".to_string(),
+                "relates_to".parse().unwrap(),
+                ctx.tenant_id.to_string(),
+            ),
         )
         .await?;
 
@@ -276,6 +277,7 @@ async fn test_rlm_multi_hop_reward_propagation()
                     label: label.to_string(),
                     properties: serde_json::json!({}),
                     tenant_id: ctx.tenant_id.to_string(),
+                    memory_id: None,
                 },
             )
             .await?;
@@ -284,28 +286,26 @@ async fn test_rlm_multi_hop_reward_propagation()
     graph_store
         .add_edge(
             ctx.clone(),
-            storage::graph::GraphEdge {
-                id: "edge_1_2".to_string(),
-                source_id: "hop1".to_string(),
-                target_id: "hop2".to_string(),
-                relation: "LEADS_TO".to_string(),
-                properties: serde_json::json!({}),
-                tenant_id: ctx.tenant_id.to_string(),
-            },
+            storage::graph::GraphEdge::new(
+                "edge_1_2".to_string(),
+                "hop1".to_string(),
+                "hop2".to_string(),
+                "leads_to".parse().unwrap(),
+                ctx.tenant_id.to_string(),
+            ),
         )
         .await?;
 
     graph_store
         .add_edge(
             ctx.clone(),
-            storage::graph::GraphEdge {
-                id: "edge_2_3".to_string(),
-                source_id: "hop2".to_string(),
-                target_id: "hop3".to_string(),
-                relation: "LEADS_TO".to_string(),
-                properties: serde_json::json!({}),
-                tenant_id: ctx.tenant_id.to_string(),
-            },
+            storage::graph::GraphEdge::new(
+                "edge_2_3".to_string(),
+                "hop2".to_string(),
+                "hop3".to_string(),
+                "leads_to".parse().unwrap(),
+                ctx.tenant_id.to_string(),
+            ),
         )
         .await?;
 

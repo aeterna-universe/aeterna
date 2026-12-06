@@ -1264,7 +1264,10 @@ impl Tool for GraphNeighborsTool {
         let ctx = p.tenant_context.ok_or("Missing tenant context")?;
         let _depth = p.depth.unwrap_or(1);
 
-        let neighbors = self.graph_store.get_neighbors(ctx, &p.node_id).await?;
+        let neighbors = self
+            .graph_store
+            .get_neighbors(ctx, &p.node_id, storage::graph::TemporalFilter::current())
+            .await?;
 
         let results: Vec<Value> = neighbors
             .into_iter()
@@ -1339,7 +1342,13 @@ impl Tool for GraphPathTool {
 
         let path = self
             .graph_store
-            .find_path(ctx, &p.source_id, &p.target_id, max_hops)
+            .find_path(
+                ctx,
+                &p.source_id,
+                &p.target_id,
+                max_hops,
+                storage::graph::TemporalFilter::current(),
+            )
             .await?;
 
         let found = !path.is_empty();

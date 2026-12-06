@@ -1,4 +1,5 @@
 use mk_core::types::{TenantContext, TenantId, UserId};
+use storage::graph::TemporalFilter;
 use storage::graph::{GraphEdge, GraphNode, GraphStore};
 use storage::graph_duckdb::{ColdStartConfig, DuckDbGraphConfig, DuckDbGraphStore, GraphError};
 use testing::minio;
@@ -58,17 +59,20 @@ async fn test_persist_and_load_s3_roundtrip() {
             label: format!("TestNode-{}", i),
             properties: serde_json::json!({"index": i, "data": "test"}),
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         store.add_node(ctx.clone(), node).await.unwrap();
     }
 
     let edge = GraphEdge {
-        id: "edge-1".to_string(),
-        source_id: "node-1".to_string(),
-        target_id: "node-2".to_string(),
-        relation: "CONNECTS".to_string(),
         properties: serde_json::json!({"weight": 1.5}),
-        tenant_id: tenant_id.clone(),
+        ..GraphEdge::new(
+            "edge-1".to_string(),
+            "node-1".to_string(),
+            "node-2".to_string(),
+            "connects".parse().unwrap(),
+            tenant_id.clone(),
+        )
     };
     store.add_edge(ctx.clone(), edge).await.unwrap();
 
@@ -84,11 +88,16 @@ async fn test_persist_and_load_s3_roundtrip() {
         .await
         .unwrap();
 
-    let stats = store2.get_stats(ctx.clone()).unwrap();
+    let stats = store2
+        .get_stats(ctx.clone(), TemporalFilter::current())
+        .unwrap();
     assert_eq!(stats.node_count, 3);
     assert_eq!(stats.edge_count, 1);
 
-    let neighbors = store2.get_neighbors(ctx, "node-1").await.unwrap();
+    let neighbors = store2
+        .get_neighbors(ctx, "node-1", TemporalFilter::current())
+        .await
+        .unwrap();
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].1.id, "node-2");
 }
@@ -110,6 +119,7 @@ async fn test_s3_checksum_verification() {
         label: "ChecksumTest".to_string(),
         properties: serde_json::Value::Null,
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
     store.add_node(ctx, node).await.unwrap();
 
@@ -156,6 +166,7 @@ async fn test_multi_tenant_s3_isolation() {
         label: "Tenant1Data".to_string(),
         properties: serde_json::json!({"secret": "tenant1-only"}),
         tenant_id: "tenant-1".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx1.clone(), node1).await.unwrap();
 
@@ -164,6 +175,7 @@ async fn test_multi_tenant_s3_isolation() {
         label: "Tenant2Data".to_string(),
         properties: serde_json::json!({"secret": "tenant2-only"}),
         tenant_id: "tenant-2".to_string(),
+        memory_id: None,
     };
     store.add_node(ctx2.clone(), node2).await.unwrap();
 
@@ -177,10 +189,10 @@ async fn test_multi_tenant_s3_isolation() {
     let store2 = DuckDbGraphStore::new(config).expect("Failed to create new store");
     store2.load_from_s3("tenant-1", &snapshot1).await.unwrap();
 
-    let stats1 = store2.get_stats(ctx1).unwrap();
+    let stats1 = store2.get_stats(ctx1, TemporalFilter::current()).unwrap();
     assert_eq!(stats1.node_count, 1);
 
-    let stats2 = store2.get_stats(ctx2).unwrap();
+    let stats2 = store2.get_stats(ctx2, TemporalFilter::current()).unwrap();
     assert_eq!(stats2.node_count, 0);
 }
 

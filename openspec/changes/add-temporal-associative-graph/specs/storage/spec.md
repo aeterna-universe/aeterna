@@ -37,6 +37,19 @@ The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2
 - **WHEN** an already-migrated database is opened again
 - **THEN** no migration SHALL run and the migration history SHALL be unchanged
 
+### Requirement: Graph Writes Never Cross Tenants
+Node, edge, entity and entity-edge ids SHALL be unique across tenants. A write through any graph store API, and any replayed graph event, SHALL be refused when the target id already belongs to a different tenant, and SHALL NOT modify that row.
+
+#### Scenario: Cross-tenant id reuse refused
+- **WHEN** tenant A owns node `n1` and tenant B calls `add_node` with id `n1`
+- **THEN** the call SHALL fail with a tenant-violation error
+- **AND** tenant A SHALL still read its own label and properties for `n1`
+- **AND** the same SHALL hold for edges, `add_nodes_and_edges_atomic` and `add_entities_atomic`
+
+#### Scenario: Replayed event cannot cross tenants
+- **WHEN** the projector applies an `add_node` or `add_edge` event whose id belongs to another tenant
+- **THEN** the row SHALL be left unchanged and the event SHALL be counted as skipped with reason `tenant_mismatch`
+
 ### Requirement: Typed Edge Relations
 Memory-graph edges SHALL carry an `EdgeRelation` from the canonical vocabulary `related_to`, `references`, `depends_on`, `promotes_to`, `supersedes`, `specializes`, `conflicts_with`, `caused_by`, or a custom name matching `^[a-z][a-z0-9_]{0,63}$` that does not collide with a canonical name or alias. Storage, events and digests SHALL contain only canonical strings. The CLI SHALL derive its relation list from this vocabulary.
 
@@ -110,8 +123,8 @@ The graph store SHALL provide `load_subgraph(ctx, seeds, bounds, at)`. It SHALL 
 - **AND** two calls with identical inputs SHALL return identical subgraphs
 
 #### Scenario: Tenant isolation
-- **WHEN** tenant A and tenant B have edges between identically named node ids
-- **THEN** `load_subgraph` under tenant A SHALL return only tenant A's edges
+- **WHEN** tenant A and tenant B each have edges, and a seed list names nodes of both tenants
+- **THEN** `load_subgraph` under tenant A SHALL return only tenant A's nodes and edges
 
 ### Requirement: Personalized PageRank Computation
 The storage crate SHALL provide a pure, deterministic `personalized_pagerank` function over a loaded subgraph. The function SHALL treat edges as undirected, scale transitions by `weight × relation multiplier`, return dangling-node mass to the personalization vector, and stop when the L1 change falls below `tolerance` or when `max_iterations` is reached. `conflicts_with` SHALL have multiplier 0 by default. Scores SHALL be non-negative and sum to 1.

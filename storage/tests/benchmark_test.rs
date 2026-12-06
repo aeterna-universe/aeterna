@@ -8,6 +8,7 @@
 use mk_core::types::{TenantContext, TenantId, UserId};
 use serde_json::json;
 use std::time::Instant;
+use storage::graph::{EdgeRelation, TemporalFilter};
 use storage::graph::{GraphEdge, GraphNode, GraphStore};
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
 
@@ -30,18 +31,12 @@ fn create_test_node(id: &str, tenant_id: &str) -> GraphNode {
         label: format!("node-{}", id),
         properties: json!({"key": "value", "index": id}),
         tenant_id: tenant_id.to_string(),
+        memory_id: None,
     }
 }
 
 fn create_test_edge(id: &str, source: &str, target: &str, tenant_id: &str) -> GraphEdge {
-    GraphEdge {
-        id: id.to_string(),
-        source_id: source.to_string(),
-        target_id: target.to_string(),
-        relation: "related_to".to_string(),
-        properties: json!({}),
-        tenant_id: tenant_id.to_string(),
-    }
+    GraphEdge::new(id, source, target, EdgeRelation::RelatedTo, tenant_id)
 }
 
 #[test]
@@ -101,7 +96,9 @@ fn bench_find_related_small_graph() {
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.find_related(ctx.clone(), "s-node-0", 2).unwrap();
+        let _ = store
+            .find_related(ctx.clone(), "s-node-0", 2, TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -147,7 +144,9 @@ fn bench_find_related_medium_graph() {
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.find_related(ctx.clone(), "m-node-50", 3).unwrap();
+        let _ = store
+            .find_related(ctx.clone(), "m-node-50", 3, TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -194,7 +193,13 @@ fn bench_shortest_path() {
 
     for _ in 0..iterations {
         let _ = store
-            .shortest_path(ctx.clone(), "p-node-0", "p-node-50", None)
+            .shortest_path(
+                ctx.clone(),
+                "p-node-0",
+                "p-node-50",
+                None,
+                TemporalFilter::current(),
+            )
             .unwrap();
     }
 
@@ -241,7 +246,9 @@ fn bench_get_stats() {
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.get_stats(ctx.clone()).unwrap();
+        let _ = store
+            .get_stats(ctx.clone(), TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -280,7 +287,7 @@ fn bench_tenant_isolation_query() {
 
     for _ in 0..iterations {
         let ctx = create_tenant_context("tenant-iso-2");
-        let _ = store.get_stats(ctx).unwrap();
+        let _ = store.get_stats(ctx, TemporalFilter::current()).unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -312,7 +319,9 @@ fn bench_index_usage_verification() {
         .unwrap();
 
     let start = Instant::now();
-    let stats = store.get_stats(ctx.clone()).unwrap();
+    let stats = store
+        .get_stats(ctx.clone(), TemporalFilter::current())
+        .unwrap();
     let indexed_query_time = start.elapsed();
 
     assert_eq!(stats.node_count, 1000);
@@ -356,7 +365,7 @@ fn bench_concurrent_reads() {
             thread::spawn(move || {
                 for _ in 0..iterations_per_thread {
                     let ctx = create_tenant_context(&tid);
-                    let _ = store.get_stats(ctx).unwrap();
+                    let _ = store.get_stats(ctx, TemporalFilter::current()).unwrap();
                 }
             })
         })
@@ -487,7 +496,7 @@ fn bench_atomic_transaction() {
         iterations, elapsed, avg_ms
     );
 
-    let stats = store.get_stats(ctx).unwrap();
+    let stats = store.get_stats(ctx, TemporalFilter::current()).unwrap();
     assert_eq!(stats.node_count, 50 * iterations);
     assert_eq!(stats.edge_count, 49 * iterations);
 
@@ -573,7 +582,9 @@ fn bench_large_graph_traversal() {
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.find_related(ctx.clone(), "lg-node-0", 4).unwrap();
+        let _ = store
+            .find_related(ctx.clone(), "lg-node-0", 4, TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -608,18 +619,20 @@ fn bench_phase1_indexed_neighbor_and_label_lookup() {
             },
             properties: json!({"i": i}),
             tenant_id: tenant_id.to_string(),
+            memory_id: None,
         })
         .collect();
 
     // All edges use valid node IDs to pass referential integrity.
     let edges: Vec<GraphEdge> = (0..(node_count - 1))
-        .map(|i| GraphEdge {
-            id: format!("edge-{i}"),
-            source_id: format!("node-{i}"),
-            target_id: format!("node-{}", i + 1),
-            relation: "related_to".to_string(),
-            properties: json!({}),
-            tenant_id: tenant_id.to_string(),
+        .map(|i| {
+            GraphEdge::new(
+                format!("edge-{i}"),
+                format!("node-{i}"),
+                format!("node-{}", i + 1),
+                "related_to".parse().unwrap(),
+                tenant_id.to_string(),
+            )
         })
         .collect();
 
@@ -629,7 +642,12 @@ fn bench_phase1_indexed_neighbor_and_label_lookup() {
 
     let start = Instant::now();
     let related = store
-        .find_related(ctx.clone(), &format!("node-{needle_idx}"), 1)
+        .find_related(
+            ctx.clone(),
+            &format!("node-{needle_idx}"),
+            1,
+            TemporalFilter::current(),
+        )
         .unwrap();
     let neighbor_elapsed = start.elapsed();
 

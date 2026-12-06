@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use storage::graph::TemporalFilter;
 
 use mk_core::types::TenantContext;
 use storage::graph_duckdb::DuckDbGraphStore;
@@ -45,7 +46,7 @@ impl Retriever for FindRelatedRetriever {
         for seed in seeds {
             let rows = self
                 .store
-                .find_related(self.ctx.clone(), seed, self.hops)
+                .find_related(self.ctx.clone(), seed, self.hops, TemporalFilter::current())
                 .map_err(|e| e.to_string())?;
             for (edge, node) in rows {
                 adj.entry(edge.source_id.clone())
