@@ -41,7 +41,7 @@ use super::{
     ReplayConfig, TenantLlmResolver, TenantReport, count_item, default_owner, system_clock,
 };
 use crate::manager::MemoryManager;
-use crate::trajectory::{TrajectoryRecord, TrajectoryStore};
+use crate::trajectory::{FailedEpisodeQuery, TrajectoryRecord, TrajectoryStore};
 
 /// Budget key of this job in `llm_job_budget`.
 pub const REPLAY_BUDGET_KIND: &str = "hindsight_replay";
@@ -176,6 +176,10 @@ impl HindsightNoteSink for PgHindsightNoteSink {
 }
 
 /// What happened to one episode.
+/// Pages of failed episodes read per tenant and run (each page holds
+/// `max_episodes`); the LLM budget usually stops a run first.
+const MAX_EPISODE_PAGES: usize = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpisodeOutcome {
     Done,
@@ -491,34 +495,51 @@ impl ConsolidationJob for HindsightReplayJob {
         deadline: &JobDeadline,
     ) -> Result<TenantReport, ConsolidationError> {
         let now = (self.clock)().timestamp();
-        let episodes = self
-            .trajectories
-            .closed_episodes(
-                ctx,
-                &[MemoryLayer::Session, MemoryLayer::Agent],
-                now - self.config.lookback_secs,
-                now - self.config.episode_idle_secs,
-                self.config.max_episodes,
-            )
-            .await?;
+        // Failed episodes only, filtered by the store before its LIMIT, and
+        // paged with a keyset cursor (review M2): the oldest page no longer
+        // hides newer failures. The Postgres store also leaves out episodes
+        // whose replay is already finished.
+        let mut query = FailedEpisodeQuery {
+            layers: vec![MemoryLayer::Session, MemoryLayer::Agent],
+            since: now - self.config.lookback_secs,
+            closed_before: now - self.config.episode_idle_secs,
+            min_negative: self.config.min_negative,
+            max_reward_sum: self.config.max_reward_sum,
+            after: None,
+            skip_finished_replays: true,
+            limit: self.config.max_episodes.max(1),
+        };
 
         let mut report = TenantReport::default();
-        for ep in episodes {
-            if !self.is_failed(ep.negative_rewards, ep.reward_sum) {
-                continue;
-            }
-            if deadline.expired() {
-                report.deadline_hit = true;
-                break;
-            }
-            match self.replay_episode(ctx, &ep.episode_id).await? {
-                EpisodeOutcome::Done => report.items_done += 1,
-                EpisodeOutcome::Skipped => report.items_skipped += 1,
-                EpisodeOutcome::Failed => report.items_failed += 1,
-                EpisodeOutcome::BudgetExhausted => {
-                    report.budget_exhausted = true;
-                    break;
+        'pages: for _ in 0..MAX_EPISODE_PAGES {
+            let episodes = self
+                .trajectories
+                .failed_closed_episodes(ctx, &query)
+                .await?;
+            let full = episodes.len() >= query.limit;
+            query.after = episodes
+                .last()
+                .map(|e| (e.last_event_at, e.episode_id.clone()));
+            for ep in episodes {
+                if !self.is_failed(ep.negative_rewards, ep.reward_sum) {
+                    continue;
                 }
+                if deadline.expired() {
+                    report.deadline_hit = true;
+                    break 'pages;
+                }
+                match self.replay_episode(ctx, &ep.episode_id).await? {
+                    EpisodeOutcome::Done => report.items_done += 1,
+                    EpisodeOutcome::Skipped => report.items_skipped += 1,
+                    EpisodeOutcome::Failed => report.items_failed += 1,
+                    EpisodeOutcome::BudgetExhausted => {
+                        report.budget_exhausted = true;
+                        break 'pages;
+                    }
+                }
+            }
+            if !full {
+                break;
             }
         }
         Ok(report)
@@ -742,6 +763,30 @@ mod tests {
 
     fn deadline() -> JobDeadline {
         JobDeadline::after(Duration::from_secs(30))
+    }
+
+    /// Review M2: a failed episode newer than the 50 oldest closed episodes
+    /// is still replayed.
+    #[tokio::test]
+    async fn a_failed_episode_behind_many_healthy_ones_is_replayed() {
+        let f = Fixture::new(llm(false)).await;
+        for i in 0..60_i64 {
+            f.event(
+                &format!("session:ok{i:02}"),
+                "m0",
+                NOW - 86_400 + i,
+                Some(0.5),
+            )
+            .await;
+        }
+        f.failed_episode().await;
+        let report = f
+            .job(&ConsolidationConfig::default())
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(report.items_done, 1);
+        assert_eq!(f.llm_calls(), 1);
     }
 
     #[tokio::test]

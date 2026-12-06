@@ -104,6 +104,42 @@ pub struct EpisodeSummary {
     pub last_event_at: i64,
 }
 
+/// Selection of [`TrajectoryStore::failed_closed_episodes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailedEpisodeQuery {
+    /// Layers of the episode's most recent event.
+    pub layers: Vec<MemoryLayer>,
+    /// Inclusive lower bound of `last_event_at` (epoch seconds).
+    pub since: i64,
+    /// Exclusive upper bound of `last_event_at` (epoch seconds).
+    pub closed_before: i64,
+    /// An episode failed when it has at least this many negative rewards ...
+    pub min_negative: u32,
+    /// ... or its reward sum is at most this.
+    pub max_reward_sum: f32,
+    /// Keyset cursor: only episodes ordered after `(last_event_at,
+    /// episode_id)`.
+    pub after: Option<(i64, String)>,
+    /// Hint: leave out episodes whose `hindsight_replay` ledger row is final
+    /// (`done`, `skipped`, `dead`). The Postgres store honours it; the
+    /// in-memory store cannot see the ledger and ignores it, so callers
+    /// must still tolerate finished episodes.
+    pub skip_finished_replays: bool,
+    pub limit: usize,
+}
+
+impl FailedEpisodeQuery {
+    fn is_failed(&self, e: &EpisodeSummary) -> bool {
+        e.negative_rewards >= self.min_negative || e.reward_sum <= self.max_reward_sum
+    }
+
+    fn is_after(&self, e: &EpisodeSummary) -> bool {
+        self.after
+            .as_ref()
+            .is_none_or(|(at, id)| (e.last_event_at, e.episode_id.as_str()) > (*at, id.as_str()))
+    }
+}
+
 /// Reward counts of one memory inside a time window.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct RewardStats {
@@ -143,6 +179,34 @@ pub trait TrajectoryStore: Send + Sync {
         closed_before: i64,
         limit: usize,
     ) -> Result<Vec<EpisodeSummary>, TrajectoryError>;
+
+    /// Closed episodes (as [`Self::closed_episodes`]) that failed and are
+    /// after the query cursor, oldest first, at most `limit`. The failure
+    /// filter and the cursor apply *before* the limit, so old healthy
+    /// episodes never hide newer failed ones.
+    ///
+    /// The default reads every closed episode and filters in process;
+    /// stores override it.
+    async fn failed_closed_episodes(
+        &self,
+        ctx: &TenantContext,
+        query: &FailedEpisodeQuery,
+    ) -> Result<Vec<EpisodeSummary>, TrajectoryError> {
+        let mut out: Vec<EpisodeSummary> = self
+            .closed_episodes(
+                ctx,
+                &query.layers,
+                query.since,
+                query.closed_before,
+                usize::MAX,
+            )
+            .await?
+            .into_iter()
+            .filter(|e| query.is_failed(e) && query.is_after(e))
+            .collect();
+        out.truncate(query.limit);
+        Ok(out)
+    }
 
     /// Every event of an episode, oldest first.
     async fn episode(
@@ -351,6 +415,27 @@ impl TrajectoryStore for InMemoryTrajectoryStore {
         Ok(out)
     }
 
+    async fn failed_closed_episodes(
+        &self,
+        ctx: &TenantContext,
+        query: &FailedEpisodeQuery,
+    ) -> Result<Vec<EpisodeSummary>, TrajectoryError> {
+        let mut out: Vec<EpisodeSummary> = self
+            .closed_episodes(
+                ctx,
+                &query.layers,
+                query.since,
+                query.closed_before,
+                usize::MAX,
+            )
+            .await?
+            .into_iter()
+            .filter(|e| query.is_failed(e) && query.is_after(e))
+            .collect();
+        out.truncate(query.limit);
+        Ok(out)
+    }
+
     async fn episode(
         &self,
         ctx: &TenantContext,
@@ -454,6 +539,31 @@ WHERE last_event_at >= $2 AND last_event_at < $3 AND layer = ANY($4)
 ORDER BY last_event_at, episode_id
 LIMIT $5";
 
+/// [`CLOSED_EPISODES_SQL`] with the failure filter, the keyset cursor and
+/// the finished-replay exclusion applied before the LIMIT.
+const FAILED_EPISODES_SQL: &str = r"
+SELECT episode_id, layer, events, negative, reward_sum, last_event_at FROM (
+    SELECT episode_id,
+           count(*)::bigint                                          AS events,
+           (count(*) FILTER (WHERE reward_score < 0))::bigint        AS negative,
+           COALESCE(sum(reward_score), 0)::float8                    AS reward_sum,
+           max(created_at)                                           AS last_event_at,
+           (array_agg(memory_layer ORDER BY created_at DESC, id DESC))[1] AS layer
+    FROM memory_trajectory_events
+    WHERE tenant_id = $1
+    GROUP BY episode_id
+) ep
+WHERE last_event_at >= $2 AND last_event_at < $3 AND layer = ANY($4)
+  AND (negative >= $5 OR reward_sum <= $6)
+  AND (last_event_at, episode_id) > ($7, $8)
+  AND (NOT $9 OR NOT EXISTS (
+        SELECT 1 FROM consolidation_ledger l
+        WHERE l.tenant_id = $1 AND l.job_kind = 'hindsight_replay'
+          AND l.subject_key = ep.episode_id
+          AND l.status IN ('done', 'skipped', 'dead')))
+ORDER BY last_event_at, episode_id
+LIMIT $10";
+
 const REWARD_STATS_SQL: &str = r"
 SELECT (count(*) FILTER (WHERE reward_score > 0))::bigint AS positive,
        (count(*) FILTER (WHERE reward_score < 0))::bigint AS negative,
@@ -465,6 +575,20 @@ impl PgTrajectoryStore {
     #[must_use]
     pub fn new(backend: std::sync::Arc<PostgresBackend>) -> Self {
         Self { backend }
+    }
+
+    fn row_to_summary(row: &PgRow) -> Result<EpisodeSummary, TrajectoryError> {
+        let layer: String = row.try_get("layer")?;
+        Ok(EpisodeSummary {
+            episode_id: row.try_get("episode_id")?,
+            layer: layer
+                .parse::<MemoryLayer>()
+                .map_err(|_| TrajectoryError::UnknownLayer(layer.clone()))?,
+            events: count_u32(row.try_get("events")?),
+            negative_rewards: count_u32(row.try_get("negative")?),
+            reward_sum: row.try_get::<f64, _>("reward_sum")? as f32,
+            last_event_at: row.try_get("last_event_at")?,
+        })
     }
 
     fn row_to_record(row: &PgRow) -> Result<TrajectoryRecord, TrajectoryError> {
@@ -611,21 +735,40 @@ impl TrajectoryStore for PgTrajectoryStore {
                 })
             })
             .await?;
-        rows.iter()
-            .map(|row| {
-                let layer: String = row.try_get("layer")?;
-                Ok(EpisodeSummary {
-                    episode_id: row.try_get("episode_id")?,
-                    layer: layer
-                        .parse::<MemoryLayer>()
-                        .map_err(|_| TrajectoryError::UnknownLayer(layer.clone()))?,
-                    events: count_u32(row.try_get("events")?),
-                    negative_rewards: count_u32(row.try_get("negative")?),
-                    reward_sum: row.try_get::<f64, _>("reward_sum")? as f32,
-                    last_event_at: row.try_get("last_event_at")?,
+        rows.iter().map(Self::row_to_summary).collect()
+    }
+
+    async fn failed_closed_episodes(
+        &self,
+        ctx: &TenantContext,
+        query: &FailedEpisodeQuery,
+    ) -> Result<Vec<EpisodeSummary>, TrajectoryError> {
+        let tenant = ctx.tenant_id.to_string();
+        let layer_names: Vec<String> = query.layers.iter().map(ToString::to_string).collect();
+        let (after_at, after_id) = query.after.clone().unwrap_or((i64::MIN, String::new()));
+        let query = query.clone();
+        let rows = self
+            .backend
+            .with_tenant_context(ctx, |tx| {
+                Box::pin(async move {
+                    let rows = sqlx::query(FAILED_EPISODES_SQL)
+                        .bind(&tenant)
+                        .bind(query.since)
+                        .bind(query.closed_before)
+                        .bind(&layer_names)
+                        .bind(i64::from(query.min_negative))
+                        .bind(f64::from(query.max_reward_sum))
+                        .bind(after_at)
+                        .bind(&after_id)
+                        .bind(query.skip_finished_replays)
+                        .bind(clamp_limit(query.limit))
+                        .fetch_all(&mut **tx)
+                        .await?;
+                    Ok(rows)
                 })
             })
-            .collect()
+            .await?;
+        rows.iter().map(Self::row_to_summary).collect()
     }
 
     async fn episode(
@@ -797,6 +940,81 @@ mod tests {
     async fn put(store: &InMemoryTrajectoryStore, r: TrajectoryRecord) {
         let c = ctx(&r.tenant_id.clone());
         store.record(&c, r).await.unwrap();
+    }
+
+    /// Review M2: the failure filter and the cursor apply before the limit.
+    #[tokio::test]
+    async fn failed_closed_episodes_filters_before_the_limit_and_pages() {
+        let s = InMemoryTrajectoryStore::new();
+        for i in 0..5 {
+            put(
+                &s,
+                rec(
+                    "t1",
+                    &format!("ok{i}"),
+                    "m",
+                    MemoryLayer::Session,
+                    10 + i,
+                    Some(0.5),
+                ),
+            )
+            .await;
+        }
+        put(
+            &s,
+            rec("t1", "two-neg", "m", MemoryLayer::Session, 100, Some(-0.1)),
+        )
+        .await;
+        put(
+            &s,
+            rec("t1", "two-neg", "m", MemoryLayer::Session, 101, Some(-0.1)),
+        )
+        .await;
+        put(
+            &s,
+            rec("t1", "low-sum", "m", MemoryLayer::Session, 200, Some(-0.9)),
+        )
+        .await;
+        put(
+            &s,
+            rec("t1", "one-neg", "m", MemoryLayer::Session, 300, Some(-0.2)),
+        )
+        .await;
+        let mut q = FailedEpisodeQuery {
+            layers: vec![MemoryLayer::Session],
+            since: 0,
+            closed_before: 1_000,
+            min_negative: 2,
+            max_reward_sum: -0.5,
+            after: None,
+            skip_finished_replays: true,
+            limit: 1,
+        };
+        let ids = |v: Vec<EpisodeSummary>| v.into_iter().map(|e| e.episode_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(s.failed_closed_episodes(&ctx("t1"), &q).await.unwrap()),
+            vec!["two-neg"]
+        );
+        q.after = Some((101, "two-neg".to_string()));
+        assert_eq!(
+            ids(s.failed_closed_episodes(&ctx("t1"), &q).await.unwrap()),
+            vec!["low-sum"]
+        );
+        q.after = Some((200, "low-sum".to_string()));
+        assert!(
+            s.failed_closed_episodes(&ctx("t1"), &q)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Tenant isolation.
+        q.after = None;
+        assert!(
+            s.failed_closed_episodes(&ctx("t2"), &q)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

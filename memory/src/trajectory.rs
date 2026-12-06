@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use mk_core::types::TenantContext;
 
 pub use storage::trajectory_store::{
-    EpisodeSummary, InMemoryTrajectoryStore, MAX_QUERY_TEXT_CHARS, MAX_REASONING_CHARS,
-    PgTrajectoryStore, RewardStats, TrajectoryError, TrajectoryRecord, TrajectoryStore,
+    EpisodeSummary, FailedEpisodeQuery, InMemoryTrajectoryStore, MAX_QUERY_TEXT_CHARS,
+    MAX_REASONING_CHARS, PgTrajectoryStore, RewardStats, TrajectoryError, TrajectoryRecord,
+    TrajectoryStore,
 };
 
 /// Default length of the time bucket used by the agent and user rules.
