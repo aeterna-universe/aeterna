@@ -969,7 +969,8 @@ mod tests {
             "/tmp/aeterna-resolver-test",
             make_test_secret_provider(),
         );
-        let tid = TenantId::new(testing::unique_id("no-binding")).unwrap();
+        // Bindings are keyed by the tenant's UUID (`tenant_id::uuid`).
+        let tid = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
         let provider = resolver
             .resolve_git_provider(&tid)
             .await
