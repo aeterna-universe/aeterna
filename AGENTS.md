@@ -400,7 +400,7 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `graph_traversal_depth`     | Histogram | Traversal depth per query         |
 | `graph_duckdb_lock_wait_ms` | Histogram | Writer lock acquisition latency   |
 | `graph_partition_load_ms`   | Histogram | Cold-start partition load latency |
-| `graph_snapshot_bytes`      | Counter   | Bytes written in snapshot uploads |
+| `graph_snapshot_bytes`      | Histogram | Bytes written in snapshot uploads |
 | `graph_ppr_latency_ms` | Histogram | PPR latency by `phase` (`load`, `iterate`, `total`) |
 | `graph_ppr_subgraph_nodes` | Histogram | Nodes in the loaded PPR subgraph |
 | `graph_ppr_subgraph_edges` | Histogram | Edges in the loaded PPR subgraph |
@@ -452,7 +452,7 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 
 | Variable                    | Default | Description                     |
 | --------------------------- | ------- | ------------------------------- |
-| `GR_EVENT_SOURCING_ENABLED` | `true`  | Enable event-sourced dual-write |
+| `GR_EVENT_SOURCING_ENABLED` | `false` | Enable event-sourced dual-write |
 | `GR_RETRIEVAL_DEFAULT_MODE` | `anchor_intersection` | Default graph retrieval mode (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) |
 | `GR_PPR_ANCHORS` | `10` | Vector hits used as graph seeds (max 50) |
 | `GR_PPR_MAX_HOPS` | `3` | Subgraph hop bound (max 4) |
