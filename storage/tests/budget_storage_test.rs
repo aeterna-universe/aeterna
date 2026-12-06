@@ -265,17 +265,26 @@ async fn test_get_all_layer_usage() {
 
     assert_eq!(usage_map.len(), 3, "Should have usage for 3 layers");
     assert_eq!(
-        usage_map.get("session").copied().unwrap_or(0),
+        usage_map
+            .get(MemoryLayer::Session.display_name())
+            .copied()
+            .unwrap_or(0),
         5000,
         "Session layer usage should match"
     );
     assert_eq!(
-        usage_map.get("project").copied().unwrap_or(0),
+        usage_map
+            .get(MemoryLayer::Project.display_name())
+            .copied()
+            .unwrap_or(0),
         15000,
         "Project layer usage should match"
     );
     assert_eq!(
-        usage_map.get("team").copied().unwrap_or(0),
+        usage_map
+            .get(MemoryLayer::Team.display_name())
+            .copied()
+            .unwrap_or(0),
         25000,
         "Team layer usage should match"
     );
