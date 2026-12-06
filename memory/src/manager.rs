@@ -109,6 +109,20 @@ pub struct MemoryManager {
     link_queue: Option<Arc<dyn storage::graph_link_queue::GraphLinkQueue>>,
     graph_retrieval: config::GraphRetrievalConfig,
     ppr_config: config::PprConfig,
+    compaction: Option<Arc<crate::consolidation::compaction::CompactionSupport>>,
+}
+
+/// Per-request search options of [`MemoryManager::search_text_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    /// Graph re-ranking mode; `None` uses the configured default.
+    pub graph_mode: Option<GraphRetrievalMode>,
+    /// Valid-time instant for graph edges (default: now).
+    pub as_of: Option<chrono::DateTime<chrono::Utc>>,
+    /// Expand every compaction summary in the results into its sources
+    /// (zoom-in), not only the low-scoring ones. Needs
+    /// [`MemoryManager::with_compaction`].
+    pub expand_compacted: bool,
 }
 
 impl Default for MemoryManager {
@@ -140,7 +154,24 @@ impl MemoryManager {
             link_queue: None,
             graph_retrieval: config::GraphRetrievalConfig::default(),
             ppr_config: config::PprConfig::default(),
+            compaction: None,
         }
+    }
+
+    /// Enable compaction support: zoom-in during search, [`Self::uncompact`]
+    /// and the summary cleanup when a source is deleted
+    /// ([`Self::delete_from_layer`]). `store` and `ledger` must be the shared
+    /// (Postgres) stores in a multi-replica deployment.
+    pub fn with_compaction(
+        mut self,
+        store: Arc<dyn storage::consolidation_store::CompactionStore>,
+        ledger: Arc<dyn storage::consolidation_store::ConsolidationLedger>,
+        zoom_in: crate::consolidation::ZoomInConfig,
+    ) -> Self {
+        self.compaction = Some(Arc::new(
+            crate::consolidation::compaction::CompactionSupport::new(store, ledger, zoom_in),
+        ));
+        self
     }
 
     pub fn with_graph_store(
@@ -540,13 +571,49 @@ impl MemoryManager {
         ctx: mk_core::types::TenantContext,
         query_text: &str,
         limit: usize,
-        _threshold: f32,
+        threshold: f32,
         filters: HashMap<String, serde_json::Value>,
         context_summary: Option<&str>,
         graph_mode: Option<GraphRetrievalMode>,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(Vec<MemoryEntry>, Option<ReasoningTrace>), Box<dyn std::error::Error + Send + Sync>>
     {
+        self.search_text_with_options(
+            ctx,
+            query_text,
+            limit,
+            threshold,
+            filters,
+            context_summary,
+            SearchOptions {
+                graph_mode,
+                as_of,
+                expand_compacted: false,
+            },
+        )
+        .await
+    }
+
+    /// The full search: optional reasoning, vector search on every layer,
+    /// optional graph re-ranking and, when compaction is configured,
+    /// zoom-in of compaction summaries (see [`SearchOptions`]).
+    #[tracing::instrument(skip_all, fields(limit))]
+    pub async fn search_text_with_options(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        query_text: &str,
+        limit: usize,
+        _threshold: f32,
+        filters: HashMap<String, serde_json::Value>,
+        context_summary: Option<&str>,
+        options: SearchOptions,
+    ) -> Result<(Vec<MemoryEntry>, Option<ReasoningTrace>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let SearchOptions {
+            graph_mode,
+            as_of,
+            expand_compacted,
+        } = options;
         let search_query = mk_core::types::SearchQuery {
             text: query_text.to_string(),
             target_layers: vec![
@@ -740,20 +807,33 @@ impl MemoryManager {
                 .unwrap()
         });
 
+        drop(providers);
+
         let mode = graph_mode.unwrap_or_else(|| self.graph_retrieval.default_mode.into());
+        let mut reranked = None;
         if mode != GraphRetrievalMode::Off && self.graph_store.is_some() && !all_results.is_empty()
         {
-            let reranked = self
+            reranked = self
                 .rerank_with_graph(&ctx, &all_results, limit, mode, as_of)
                 .await;
-            if let Some(results) = reranked {
-                return Ok((results, trace));
+        }
+        let mut results = match reranked {
+            Some(r) => r,
+            None => {
+                all_results.truncate(limit);
+                all_results
             }
+        };
+
+        if let Some(compaction) = &self.compaction {
+            results = compaction
+                .zoom_in
+                .expand(self, &ctx, results, &vector, expand_compacted)
+                .await;
+            results.truncate(limit);
         }
 
-        all_results.truncate(limit);
-
-        Ok((all_results, trace))
+        Ok((results, trace))
     }
 
     /// Graph re-ranking of vector hits. Returns `None` when the graph path is
@@ -946,6 +1026,7 @@ impl MemoryManager {
             link_queue: self.link_queue.clone(),
             graph_retrieval: self.graph_retrieval.clone(),
             ppr_config: self.ppr_config.clone(),
+            compaction: self.compaction.clone(),
         }
     }
 
@@ -1346,7 +1427,9 @@ impl MemoryManager {
         // Cascade: soft-delete corresponding graph nodes so DuckDB does not
         // retain orphan references to the deleted memory entry.
         if let Some(ref graph) = self.graph_store
-            && let Err(e) = graph.soft_delete_nodes_by_source_memory_id(ctx, id).await
+            && let Err(e) = graph
+                .soft_delete_nodes_by_source_memory_id(ctx.clone(), id)
+                .await
         {
             tracing::warn!(
                 memory_id = id,
@@ -1354,7 +1437,172 @@ impl MemoryManager {
                 "Graph cascade failed after memory delete — orphan graph nodes may remain"
             );
         }
+        drop(providers);
 
+        // Derived content must not outlive its source (GDPR): drop the
+        // compaction summary built from this memory. Retrying the delete
+        // after a failure here converges, because membership is removed last.
+        self.on_source_deleted(&ctx, id).await?;
+
+        Ok(())
+    }
+
+    /// Replace `entry` in `layer` (provider `update`).
+    #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    pub async fn update_in_layer(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        layer: MemoryLayer,
+        entry: MemoryEntry,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let provider = providers
+            .get(&layer)
+            .ok_or_else(|| format!("No provider for layer {:?}", layer))?;
+        provider.update(ctx, entry).await
+    }
+
+    /// `true` when a provider is registered for `layer`.
+    pub async fn has_provider(&self, layer: MemoryLayer) -> bool {
+        self.providers.read().await.contains_key(&layer)
+    }
+
+    /// Undo a compaction: un-hide every source of `summary_id`, delete the
+    /// summary and its membership rows, and mark its ledger row `reverted`
+    /// so the same cluster is never compacted again.
+    ///
+    /// Returns `Ok(false)` when `summary_id` has no membership (unknown or
+    /// already undone). The ledger is updated first, so a compaction run
+    /// holding the cluster makes this fail before anything changes; every
+    /// later step is idempotent and membership is removed last, so a retry
+    /// after a failure converges.
+    #[tracing::instrument(skip_all, fields(summary_id))]
+    pub async fn uncompact(
+        &self,
+        ctx: &TenantContext,
+        summary_id: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        use crate::consolidation::compaction::{cluster_key_of, unmark_compacted};
+        use storage::consolidation_store::{BeginOutcome, JobKind, LedgerStatus};
+
+        let support = self
+            .compaction
+            .as_ref()
+            .ok_or("Compaction is not configured")?;
+        let members = support.store.members(ctx, summary_id).await?;
+        let Some((_, summary_layer)) = members.first().cloned() else {
+            return Ok(false);
+        };
+
+        if let Some(key) = cluster_key_of(summary_id)
+            && !support
+                .ledger
+                .override_status(ctx, JobKind::Compaction, key, LedgerStatus::Reverted)
+                .await?
+        {
+            let owner = format!("uncompact:{}", ctx.user_id.as_str());
+            match support
+                .ledger
+                .try_begin(
+                    ctx,
+                    JobKind::Compaction,
+                    key,
+                    &owner,
+                    std::time::Duration::from_secs(60),
+                    crate::consolidation::MAX_ATTEMPTS,
+                    Some(summary_id),
+                )
+                .await?
+            {
+                BeginOutcome::Started { .. } => {
+                    support
+                        .ledger
+                        .finish(
+                            ctx,
+                            JobKind::Compaction,
+                            key,
+                            &owner,
+                            LedgerStatus::Reverted,
+                            Some(summary_id),
+                            None,
+                            None,
+                        )
+                        .await?;
+                }
+                BeginOutcome::AlreadyHandled(_) => {}
+                BeginOutcome::LeasedElsewhere => {
+                    return Err("compaction of this cluster is in progress".into());
+                }
+            }
+        }
+
+        for (id, layer) in &members {
+            unmark_compacted(self, ctx, *layer, id, summary_id).await?;
+        }
+        self.delete_summary_entry(ctx, summary_layer, summary_id)
+            .await?;
+        support.store.remove_summary(ctx, summary_id).await?;
+        tracing::info!(summary_id, sources = members.len(), "compaction reverted");
+        Ok(true)
+    }
+
+    /// Called after memory `id` was deleted. If `id` was a compaction
+    /// source, the summary derived from it is deleted and the remaining
+    /// sources are un-hidden; if `id` was itself a summary, its sources are
+    /// un-hidden. Membership rows are removed last. No-op without
+    /// compaction support.
+    pub async fn on_source_deleted(
+        &self,
+        ctx: &TenantContext,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::consolidation::compaction::unmark_compacted;
+
+        let Some(support) = &self.compaction else {
+            return Ok(());
+        };
+        let summary_id = match support.store.summary_of(ctx, id).await? {
+            Some(s) => s,
+            None => id.to_string(),
+        };
+        let members = support.store.members(ctx, &summary_id).await?;
+        let Some((_, layer)) = members.first().cloned() else {
+            return Ok(());
+        };
+        for (member, member_layer) in &members {
+            if member != id {
+                unmark_compacted(self, ctx, *member_layer, member, &summary_id).await?;
+            }
+        }
+        if summary_id != id {
+            self.delete_summary_entry(ctx, layer, &summary_id).await?;
+        }
+        support.store.remove_summary(ctx, &summary_id).await?;
+        tracing::info!(memory_id = id, summary_id = %summary_id, "compaction summary removed after source delete");
+        Ok(())
+    }
+
+    /// Delete a summary entry from its layer (and its graph node), without
+    /// the source-deletion hook.
+    async fn delete_summary_entry(
+        &self,
+        ctx: &TenantContext,
+        layer: MemoryLayer,
+        summary_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let provider = providers
+            .get(&layer)
+            .ok_or_else(|| format!("No provider for layer {:?}", layer))?;
+        provider.delete(ctx.clone(), summary_id).await?;
+        drop(providers);
+        if let Some(graph) = &self.graph_store
+            && let Err(e) = graph
+                .soft_delete_nodes_by_source_memory_id(ctx.clone(), summary_id)
+                .await
+        {
+            tracing::warn!(memory_id = summary_id, error = %e, "graph cascade failed after summary delete");
+        }
         Ok(())
     }
 
