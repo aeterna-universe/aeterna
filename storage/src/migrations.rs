@@ -242,6 +242,21 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "041_graph_link_jobs",
         sql: include_str!("../migrations/041_graph_link_jobs.sql"),
     },
+    EmbeddedMigration {
+        version: 42,
+        name: "042_memory_trajectory_events",
+        sql: include_str!("../migrations/042_memory_trajectory_events.sql"),
+    },
+    EmbeddedMigration {
+        version: 43,
+        name: "043_memory_compaction",
+        sql: include_str!("../migrations/043_memory_compaction.sql"),
+    },
+    EmbeddedMigration {
+        version: 44,
+        name: "044_consolidation_ledger",
+        sql: include_str!("../migrations/044_consolidation_ledger.sql"),
+    },
 ];
 
 /// Apply every embedded migration in order, transactionally.
