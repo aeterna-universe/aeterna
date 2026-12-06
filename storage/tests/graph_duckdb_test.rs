@@ -1821,6 +1821,46 @@ mod temporal {
     }
 
     #[tokio::test]
+    async fn add_edge_rejects_invalid_at_and_non_finite_weight() {
+        let t = "temporal-reject";
+        let store = chain_store(t).await;
+        let mut closed = GraphEdge::new("e-closed", "a", "b", EdgeRelation::RelatedTo, t);
+        closed.invalid_at = Some(Utc::now());
+        assert!(store.add_edge(ctx(t), closed).await.is_err());
+        for w in [f64::NAN, f64::INFINITY, -1.0, 2e6] {
+            let mut e = GraphEdge::new("e-w", "a", "b", EdgeRelation::RelatedTo, t);
+            e.weight = w;
+            assert!(store.add_edge(ctx(t), e).await.is_err(), "weight {w}");
+        }
+        let stats = store.get_stats(ctx(t), TemporalFilter::current()).unwrap();
+        assert_eq!(stats.edge_count, 0);
+    }
+
+    #[tokio::test]
+    async fn re_adding_an_edge_refreshes_properties_and_keeps_created_at() {
+        let t = "temporal-readd";
+        let store = chain_store(t).await;
+        let mut e = GraphEdge::new("e-ab", "a", "b", EdgeRelation::RelatedTo, t);
+        e.properties = json!({"v": 1});
+        store.add_edge(ctx(t), e.clone()).await.unwrap();
+        let first = store
+            .get_neighbors(ctx(t), "a", TemporalFilter::current())
+            .await
+            .unwrap();
+        e.properties = json!({"v": 2});
+        e.weight = 0.25;
+        store.add_edge(ctx(t), e).await.unwrap();
+        let second = store
+            .get_neighbors(ctx(t), "a", TemporalFilter::current())
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0.properties, json!({"v": 2}));
+        assert_eq!(second[0].0.weight, 0.25);
+        assert_eq!(second[0].0.valid_from, first[0].0.valid_from);
+    }
+
+    #[tokio::test]
     async fn invalidated_edge_hidden_now_visible_as_of_before() {
         let t = "temporal-1";
         let store = chain_store(t).await;

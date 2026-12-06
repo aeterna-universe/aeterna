@@ -21,3 +21,10 @@ pub fn record_partition_load_ms(ms: f64) {
 pub fn record_snapshot_bytes(bytes: u64) {
     metrics::histogram!("graph_snapshot_bytes").record(bytes as f64);
 }
+
+/// `graph_projector_apply_skipped_total{reason}` (D15). `reason` is one of
+/// `stale_seq`, `unknown_kind`, `invalid_relation`, `tenant_mismatch`,
+/// `malformed`. No tenant label (cardinality).
+pub fn record_projector_apply_skipped(reason: &'static str) {
+    metrics::counter!("graph_projector_apply_skipped_total", "reason" => reason).increment(1);
+}

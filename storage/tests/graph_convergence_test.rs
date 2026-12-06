@@ -1,4 +1,3 @@
-use duckdb::Connection;
 use mk_core::types::{TenantContext, TenantId, UserId};
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
@@ -62,11 +61,9 @@ async fn test_cold_start_snapshot_replay_convergence() {
         checkpoint_interval: Duration::from_secs(10),
     };
     let writer_a = store_a.db_handle();
-    let projector_a = Arc::new(GraphProjector::new(
-        Arc::clone(&event_log),
-        writer_a,
-        projector_config.clone(),
-    ));
+    let projector_a = Arc::new(
+        GraphProjector::new(Arc::clone(&event_log), writer_a, projector_config.clone()).unwrap(),
+    );
     store_a.enable_event_sourcing(Arc::clone(&event_log), Arc::clone(&projector_a));
 
     let ctx = TenantContext::new(
@@ -110,29 +107,13 @@ async fn test_cold_start_snapshot_replay_convergence() {
 /// 11.4: Insert different data into two DuckDB instances → digests diverge.
 #[tokio::test]
 async fn test_divergence_detection() {
-    let conn_a = Connection::open_in_memory().unwrap();
-    let conn_b = Connection::open_in_memory().unwrap();
-
-    for conn in [&conn_a, &conn_b] {
-        conn.execute_batch(
-            r#"
-            CREATE TABLE memory_nodes (
-                id VARCHAR PRIMARY KEY, label VARCHAR NOT NULL,
-                properties VARCHAR DEFAULT '{}', tenant_id VARCHAR NOT NULL,
-                seq BIGINT DEFAULT 0, created_at TIMESTAMP DEFAULT now(),
-                updated_at TIMESTAMP DEFAULT now(), deleted_at TIMESTAMP
-            );
-            CREATE TABLE memory_edges (
-                id VARCHAR PRIMARY KEY, source_id VARCHAR NOT NULL,
-                target_id VARCHAR NOT NULL, relation VARCHAR NOT NULL,
-                properties VARCHAR DEFAULT '{}', tenant_id VARCHAR NOT NULL,
-                seq BIGINT DEFAULT 0, created_at TIMESTAMP DEFAULT now(),
-                deleted_at TIMESTAMP
-            );
-            "#,
-        )
-        .unwrap();
-    }
+    // Digest v2 reads the v2 schema, so use the store's tables.
+    let store_a = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let store_b = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+    let handle_a = store_a.db_handle();
+    let handle_b = store_b.db_handle();
+    let conn_a = handle_a.lock();
+    let conn_b = handle_b.lock();
 
     let tenant = "diverge-test";
 
@@ -170,4 +151,193 @@ async fn test_divergence_detection() {
         result.is_err(),
         "verify_digests_match should return Err on mismatch"
     );
+}
+
+/// Task 2.1 (D8): the same event set applied in two different orders yields
+/// identical digests. Orders respect causality per row (an invalidation or a
+/// soft delete is applied after the add that created the row), which is the
+/// only reordering a per-tenant log plus snapshot replay can produce.
+mod apply_order {
+    use chrono::{DateTime, TimeZone, Utc};
+    use serde_json::{Value, json};
+    use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
+    use storage::graph_event_log::GraphEvent;
+    use storage::graph_projector::{ApplyOutcome, GraphProjector};
+    use storage::graph_verify;
+
+    const TENANT: &str = "conv-tenant";
+
+    fn ts(sec: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2025, 3, 1, 12, 0, sec)
+            .single()
+            .unwrap()
+    }
+
+    fn ev(seq: i64, kind: &str, payload: Value) -> GraphEvent {
+        GraphEvent {
+            id: seq,
+            tenant_id: TENANT.to_string(),
+            seq,
+            kind: kind.to_string(),
+            payload,
+            created_at: ts(seq as u32),
+        }
+    }
+
+    fn node(seq: i64, id: &str) -> GraphEvent {
+        ev(
+            seq,
+            "add_node",
+            json!({"v": 2, "id": id, "label": id, "properties": {}, "tenant_id": TENANT,
+                   "memory_id": null, "created_at": ts(1), "updated_at": ts(1)}),
+        )
+    }
+
+    fn edge(seq: i64, id: &str, s: &str, t: &str, props: Value, weight: f64) -> GraphEvent {
+        ev(
+            seq,
+            "add_edge",
+            json!({"v": 2, "id": id, "source_id": s, "target_id": t, "relation": "depends_on",
+                   "properties": props, "tenant_id": TENANT, "weight": weight,
+                   "created_at": ts(seq as u32), "valid_from": ts(2)}),
+        )
+    }
+
+    fn invalidate(seq: i64, id: &str, at: u32, by: &str) -> GraphEvent {
+        ev(
+            seq,
+            "invalidate_edges",
+            json!({"v": 2, "tenant_id": TENANT, "edge_ids": [id], "invalid_at": ts(at),
+                   "invalidated_by": by}),
+        )
+    }
+
+    fn events() -> Vec<GraphEvent> {
+        vec![
+            node(1, "n1"),
+            node(2, "n2"),
+            node(3, "n3"),
+            node(4, "n4"),
+            edge(5, "e1", "n1", "n2", json!({"v": "a"}), 1.0),
+            edge(6, "e2", "n2", "n3", json!({}), 1.0),
+            edge(7, "e1", "n1", "n2", json!({"v": "b"}), 0.5),
+            invalidate(8, "e2", 40, "x"),
+            invalidate(9, "e2", 30, "y"),
+            ev(
+                10,
+                "soft_delete_node",
+                json!({"v": 2, "tenant_id": TENANT, "node_id": "n4", "deleted_at": ts(50)}),
+            ),
+            edge(11, "e3", "n1", "n4", json!({}), 1.0),
+            // v1 event: no `v`, legacy relation spelling, no timestamps.
+            ev(
+                12,
+                "add_edge",
+                json!({"id": "e4", "source_id": "n1", "target_id": "n3", "relation": "HAS",
+                       "properties": {}, "tenant_id": TENANT}),
+            ),
+        ]
+    }
+
+    fn apply_all(order: &[usize]) -> (DuckDbGraphStore, String) {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let all = events();
+        {
+            let handle = store.db_handle();
+            let conn = handle.lock();
+            for &i in order {
+                GraphProjector::apply_event(&conn, &all[i]).unwrap();
+            }
+        }
+        let digest = graph_verify::compute_digest_hex(&store.db_handle().lock(), TENANT).unwrap();
+        (store, digest)
+    }
+
+    #[test]
+    fn same_events_different_orders_same_digest() {
+        let forward: Vec<usize> = (0..12).collect();
+        // Second add_edge(e1) before the first, later invalidation first,
+        // soft delete of n4 before the edge that touches it, v1 event first.
+        let shuffled = vec![11, 3, 2, 1, 0, 6, 5, 4, 9, 8, 7, 10];
+        let (store_a, digest_a) = apply_all(&forward);
+        let (_store_b, digest_b) = apply_all(&shuffled);
+        assert_eq!(digest_a, digest_b);
+
+        let handle = store_a.db_handle();
+        let conn = handle.lock();
+        let (props, weight): (String, f64) = conn
+            .query_row(
+                "SELECT properties, weight FROM memory_edges WHERE id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&props).unwrap(),
+            json!({"v": "b"})
+        );
+        assert_eq!(weight, 0.5);
+        let (invalid_at, by): (String, String) = conn
+            .query_row(
+                "SELECT CAST(invalid_at AS VARCHAR), invalidated_by FROM memory_edges WHERE id = 'e2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            invalid_at.starts_with("2025-03-01 12:00:30"),
+            "{invalid_at}"
+        );
+        assert_eq!(by, "y");
+        let e3_deleted: bool = conn
+            .query_row(
+                "SELECT deleted_at IS NOT NULL FROM memory_edges WHERE id = 'e3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(e3_deleted, "edge to a deleted node inherits the deletion");
+        let (rel, legacy): (String, String) = conn
+            .query_row(
+                "SELECT relation, properties FROM memory_edges WHERE id = 'e4'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rel, "related_to");
+        assert!(legacy.contains("\"legacy_relation\":\"HAS\""), "{legacy}");
+    }
+
+    #[test]
+    fn replaying_an_older_add_is_a_stale_skip() {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let all = events();
+        let handle = store.db_handle();
+        let conn = handle.lock();
+        GraphProjector::apply_event(&conn, &all[6]).unwrap();
+        let outcome = GraphProjector::apply_event(&conn, &all[4]).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn event_for_another_tenant_row_is_skipped() {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let handle = store.db_handle();
+        let conn = handle.lock();
+        GraphProjector::apply_event(&conn, &node(1, "shared")).unwrap();
+        let mut foreign = node(2, "shared");
+        foreign.tenant_id = "other-tenant".to_string();
+        foreign.payload["tenant_id"] = json!("other-tenant");
+        foreign.payload["label"] = json!("hijacked");
+        let outcome = GraphProjector::apply_event(&conn, &foreign).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+        let label: String = conn
+            .query_row(
+                "SELECT label FROM memory_nodes WHERE id = 'shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(label, "shared");
+    }
 }
