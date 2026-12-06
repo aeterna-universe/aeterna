@@ -105,6 +105,12 @@ impl QdrantProvider {
             );
         }
 
+        // Compaction selects on importance; without this field every entry
+        // reads back as "unknown" and nothing is ever eligible.
+        if let Some(importance) = entry.importance_score.filter(|v| v.is_finite()) {
+            payload.insert("importance_score".to_string(), f64::from(importance).into());
+        }
+
         payload.insert(
             "metadata".to_string(),
             serde_json::to_string(&entry.metadata)?.into(),
@@ -194,10 +200,13 @@ impl QdrantProvider {
             })
             .ok_or("Missing updated_at")?;
 
+        let importance_score =
+            importance_from_payload(payload.get("importance_score").map(|v| v.clone().into()));
+
         Ok(MemoryEntry {
             summaries: std::collections::HashMap::new(),
             context_vector: None,
-            importance_score: None,
+            importance_score,
             id,
             content,
             embedding: Some(vector),
@@ -207,6 +216,13 @@ impl QdrantProvider {
             updated_at,
         })
     }
+}
+
+/// Importance stored in a point payload: a finite number, else `None`
+/// (entries written before the field existed have none).
+fn importance_from_payload(value: Option<Value>) -> Option<f32> {
+    let v = value?.as_f64()? as f32;
+    v.is_finite().then_some(v)
 }
 
 #[async_trait]
@@ -470,6 +486,74 @@ mod tests {
         let point = provider.entry_to_point(&entry).unwrap();
         let v: Value = point.payload["compacted_into"].clone().into();
         assert_eq!(v, json!("cmp_abc"));
+    }
+
+    #[test]
+    fn importance_score_is_persisted_in_the_payload() {
+        let provider = setup_provider();
+        let mut entry = MemoryEntry {
+            id: "s1".to_string(),
+            embedding: Some(vec![0.1, 0.2, 0.3]),
+            importance_score: Some(0.25),
+            ..MemoryEntry::default()
+        };
+        let point = provider.entry_to_point(&entry).unwrap();
+        let v: Value = point.payload["importance_score"].clone().into();
+        assert_eq!(v.as_f64(), Some(0.25));
+
+        // No score: no field (absent means "unknown", not zero).
+        entry.importance_score = None;
+        let point = provider.entry_to_point(&entry).unwrap();
+        assert!(!point.payload.contains_key("importance_score"));
+
+        // A non-finite score is never written.
+        entry.importance_score = Some(f32::NAN);
+        let point = provider.entry_to_point(&entry).unwrap();
+        assert!(!point.payload.contains_key("importance_score"));
+    }
+
+    #[test]
+    fn importance_score_round_trips_through_a_point() {
+        let provider = setup_provider();
+        let entry = MemoryEntry {
+            id: "s1".to_string(),
+            content: "c".to_string(),
+            embedding: Some(vec![0.1, 0.2, 0.3]),
+            importance_score: Some(0.3),
+            created_at: 5,
+            updated_at: 6,
+            ..MemoryEntry::default()
+        };
+        let stored = provider.entry_to_point(&entry).unwrap();
+        let scored = ScoredPoint {
+            id: stored.id,
+            payload: stored.payload,
+            vectors: Some(VectorsOutput {
+                vectors_options: Some(VectorsOptions::Vector(VectorOutput {
+                    vector: Some(qdrant_client::qdrant::vector_output::Vector::Dense(
+                        qdrant_client::qdrant::DenseVector {
+                            data: vec![0.1, 0.2, 0.3],
+                        },
+                    )),
+                    ..Default::default()
+                })),
+            }),
+            score: 0.9,
+            version: 0,
+            order_value: None,
+            shard_key: None,
+        };
+        let back = provider.point_to_entry(scored).unwrap();
+        assert_eq!(back.importance_score, Some(0.3));
+    }
+
+    #[test]
+    fn missing_or_invalid_importance_payload_reads_as_none() {
+        assert_eq!(importance_from_payload(None), None);
+        assert_eq!(importance_from_payload(Some(json!("high"))), None);
+        assert_eq!(importance_from_payload(Some(json!(f64::MAX))), None);
+        assert_eq!(importance_from_payload(Some(json!(0.5))), Some(0.5));
+        assert_eq!(importance_from_payload(Some(json!(1))), Some(1.0));
     }
 
     #[test]
