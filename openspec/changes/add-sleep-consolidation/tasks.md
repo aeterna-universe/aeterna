@@ -11,21 +11,21 @@ Every task is test-first.
 
 ## 1. Storage (storage owner)
 
-- [ ] 1.1 Define the `TrajectoryStore` trait, `TrajectoryRecord`, `EpisodeSummary`, `RewardStats`, `TrajectoryError` and `InMemoryTrajectoryStore` in `storage/src/trajectory_store.rs`. Unit tests on the in-memory impl: `closed_episodes` respects `since`/`closed_before`/layers; `reward_stats` counts by sign; results are tenant-scoped.
-- [ ] 1.2 `storage/migrations/042_memory_trajectory_events.sql` (design D2). Use the next free number if it is taken.
-- [ ] 1.3 `PgTrajectoryStore` using `with_tenant_context`. Testcontainers test `storage/tests/trajectory_store_integration.rs`: tenant B cannot read tenant A's events (RLS); the episode aggregation matches the in-memory impl on the same fixture.
-- [ ] 1.4 Define `ConsolidationLedger`, `CompactionStore`, `ConsolidationCursor`, `JobKind`, `LedgerStatus`, `BeginOutcome`, `LedgerRow` and their in-memory impls in `storage/src/consolidation_store.rs`. Unit tests: `try_begin` state machine (fresh → Started; running with a live lease → LeasedElsewhere; running with an expired lease → Started; failed below max → Started with attempt+1; terminal → AlreadyHandled); the cursor rotates after the last tenant.
-- [ ] 1.5 `storage/migrations/043_memory_compaction.sql` and `044_consolidation_ledger.sql` (design D4/D6).
-- [ ] 1.6 Postgres impls of the three traits. Integration test: 3 concurrent `try_begin` calls on the same subject → exactly one `Started`; the `UNIQUE (tenant_id, source_id)` constraint rejects a second summary for the same source.
-- [ ] 1.7 `storage/src/cascade.rs`: tenant deletion also deletes `memory_trajectory_events`, `memory_compaction_members` and `consolidation_ledger`. Extend the existing cascade test.
-- [ ] 1.8 `storage/src/lib.rs`: module declarations and re-exports.
+- [x] 1.1 Define the `TrajectoryStore` trait, `TrajectoryRecord`, `EpisodeSummary`, `RewardStats`, `TrajectoryError` and `InMemoryTrajectoryStore` in `storage/src/trajectory_store.rs`. Unit tests on the in-memory impl: `closed_episodes` respects `since`/`closed_before`/layers; `reward_stats` counts by sign; results are tenant-scoped.
+- [x] 1.2 `storage/migrations/042_memory_trajectory_events.sql` (design D2). Use the next free number if it is taken. (migration not applied: needs Postgres)
+- [x] 1.3 `PgTrajectoryStore` using `with_tenant_context`. Testcontainers test `storage/tests/trajectory_store_integration.rs`: tenant B cannot read tenant A's events (RLS); the episode aggregation matches the in-memory impl on the same fixture. (integration test not run: needs Postgres)
+- [x] 1.4 Define `ConsolidationLedger`, `CompactionStore`, `ConsolidationCursor`, `JobKind`, `LedgerStatus`, `BeginOutcome`, `LedgerRow` and their in-memory impls in `storage/src/consolidation_store.rs`. Unit tests: `try_begin` state machine (fresh → Started; running with a live lease → LeasedElsewhere; running with an expired lease → Started; failed below max → Started with attempt+1; terminal → AlreadyHandled); the cursor rotates after the last tenant.
+- [x] 1.5 `storage/migrations/043_memory_compaction.sql` and `044_consolidation_ledger.sql` (design D4/D6). (migrations not applied: needs Postgres)
+- [x] 1.6 Postgres impls of the three traits. Integration test: 3 concurrent `try_begin` calls on the same subject → exactly one `Started`; the `UNIQUE (tenant_id, source_id)` constraint rejects a second summary for the same source. (integration test not run: needs Postgres)
+- [x] 1.7 `storage/src/cascade.rs`: tenant deletion also deletes `memory_trajectory_events`, `memory_compaction_members` and `consolidation_ledger`. Extend the existing cascade test. (unit tests run; the integration purge test is not run: needs Postgres)
+- [x] 1.8 `storage/src/lib.rs`: module declarations and re-exports.
 
 ## 2. Knowledge (knowledge owner)
 
-- [ ] 2.1 `knowledge/src/context_architect/llm_adapter.rs`: `LlmServiceClient` wraps `Arc<dyn LlmService<Error = Box<dyn Error + Send + Sync>>>` and implements `LlmClient` (`complete_with_system` concatenates the system and user prompts with a clear separator). Unit test with a recording mock.
-- [ ] 2.2 `knowledge/src/hindsight/replay.rs`: `request_from_episode(records, memories) -> Option<HindsightNoteRequest>` following design D3 step 6. Tests: an episode without negative rewards → `None`; truncation limits; resolutions only from positive rewards after the first negative; the output is deterministic for shuffled input. Register the module in `knowledge/src/hindsight/mod.rs`.
-- [ ] 2.3 `PrProposalStorage::propose_on_branch` and `submit_once` in `knowledge/src/pr_proposal_storage.rs`. Tests with the existing `MockGitProvider`: a second `propose_on_branch` on the same branch does not fail and does not create a duplicate commit; `submit_once` returns the existing open PR instead of creating a second one.
-- [ ] 2.4 `TenantRepositoryResolver::resolve_git_provider(&TenantId) -> Result<Option<Arc<dyn GitProvider>>, RepoResolutionError>` in `knowledge/src/tenant_repo_resolver.rs`. Tests: with a binding → `Some`; without a binding → `Ok(None)`.
+- [x] 2.1 `knowledge/src/context_architect/llm_adapter.rs`: `LlmServiceClient` wraps `Arc<dyn LlmService<Error = Box<dyn Error + Send + Sync>>>` and implements `LlmClient` (`complete_with_system` concatenates the system and user prompts with a clear separator). Unit test with a recording mock.
+- [x] 2.2 `knowledge/src/hindsight/replay.rs`: `request_from_episode(records, memories) -> Option<HindsightNoteRequest>` following design D3 step 6. Tests: an episode without negative rewards → `None`; truncation limits; resolutions only from positive rewards after the first negative; the output is deterministic for shuffled input. Register the module in `knowledge/src/hindsight/mod.rs`.
+- [x] 2.3 `PrProposalStorage::propose_on_branch` and `submit_once` in `knowledge/src/pr_proposal_storage.rs`. Tests with the existing `MockGitProvider`: a second `propose_on_branch` on the same branch does not fail and does not create a duplicate commit; `submit_once` returns the existing open PR instead of creating a second one.
+- [x] 2.4 `TenantRepositoryResolver::resolve_git_provider(&TenantId) -> Result<Option<Arc<dyn GitProvider>>, RepoResolutionError>` in `knowledge/src/tenant_repo_resolver.rs`. Tests: with a binding → `Some`; without a binding → `Ok(None)`. (public-method test against Postgres not run; the binding logic is tested through its database-free helper)
 
 ## 3. Memory (memory owner)
 
