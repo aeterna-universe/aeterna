@@ -26,10 +26,16 @@ const POINT_ID_NAMESPACE: uuid::Uuid =
 /// deterministic, so `get` and `delete` find the point `add` wrote. The
 /// logical id is stored in the payload field `id` and is what reads return.
 pub(crate) fn point_id_for(id: &str) -> PointId {
+    PointId::from(storage_uuid_for(id))
+}
+
+/// `id` itself when it is a UUID, else `UUIDv5(namespace, id)`: the id under
+/// which stores that accept only UUIDs (Qdrant, Weaviate) keep record `id`.
+pub(crate) fn storage_uuid_for(id: &str) -> String {
     if uuid::Uuid::parse_str(id).is_ok() {
-        PointId::from(id.to_string())
+        id.to_string()
     } else {
-        PointId::from(uuid::Uuid::new_v5(&POINT_ID_NAMESPACE, id.as_bytes()).to_string())
+        uuid::Uuid::new_v5(&POINT_ID_NAMESPACE, id.as_bytes()).to_string()
     }
 }
 
