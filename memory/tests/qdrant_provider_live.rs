@@ -284,3 +284,17 @@ async fn list_filters_by_tenant_and_layer_and_pages() {
     let (team, _) = p.list(c, MemoryLayer::Team, 10, None).await.expect("list");
     assert_eq!(ids(&team), HashSet::from(["team-0".to_string()]));
 }
+
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn a_rejected_write_is_reported_not_silently_dropped() {
+    let p = provider().await;
+    let c = ctx("live-reject");
+    let mut bad = entry("bad-dim", MemoryLayer::Project, None);
+    bad.embedding = Some(vec![0.1; DIM + 3]);
+    assert!(
+        p.add(c.clone(), bad).await.is_err(),
+        "a vector of the wrong dimension must fail the add"
+    );
+    assert!(p.get(c, "bad-dim").await.expect("get").is_none());
+}

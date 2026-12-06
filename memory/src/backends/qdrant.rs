@@ -187,7 +187,8 @@ impl VectorBackend for QdrantBackend {
         let count = points.len();
 
         use qdrant_client::qdrant::UpsertPointsBuilder;
-        let request = UpsertPointsBuilder::new(&collection_name, points);
+        // `wait`: otherwise a rejected write is acknowledged as success.
+        let request = UpsertPointsBuilder::new(&collection_name, points).wait(true);
 
         self.client
             .upsert_points(request)
@@ -264,7 +265,9 @@ impl VectorBackend for QdrantBackend {
         let count = point_ids.len();
 
         use qdrant_client::qdrant::DeletePointsBuilder;
-        let request = DeletePointsBuilder::new(&collection_name).points(point_ids);
+        let request = DeletePointsBuilder::new(&collection_name)
+            .points(point_ids)
+            .wait(true);
 
         self.client
             .delete_points(request)

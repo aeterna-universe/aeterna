@@ -354,7 +354,12 @@ impl MemoryProviderAdapter for QdrantProvider {
 
         let point = self.entry_to_point(&entry)?;
         use qdrant_client::qdrant::UpsertPointsBuilder;
-        let request = UpsertPointsBuilder::new(self.collection_name.clone(), vec![point]);
+        // `wait`: without it Qdrant only acknowledges the request and applies
+        // it later, so a rejected write (e.g. a vector of the wrong
+        // dimension) still returns Ok and the memory is silently lost, and a
+        // read right after the add may not see it.
+        let request =
+            UpsertPointsBuilder::new(self.collection_name.clone(), vec![point]).wait(true);
         self.client.upsert_points(request).await?;
         Ok(entry.id)
     }
@@ -447,8 +452,9 @@ impl MemoryProviderAdapter for QdrantProvider {
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant delete point");
 
         use qdrant_client::qdrant::DeletePointsBuilder;
-        let request =
-            DeletePointsBuilder::new(self.collection_name.clone()).points(vec![point_id_for(id)]);
+        let request = DeletePointsBuilder::new(self.collection_name.clone())
+            .points(vec![point_id_for(id)])
+            .wait(true);
         self.client.delete_points(request).await?;
         Ok(())
     }
