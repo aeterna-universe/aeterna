@@ -23,12 +23,17 @@ The DuckDB `memory_edges` table SHALL record transaction time (`created_at`, `de
 - **THEN** it SHALL hard-delete only rows whose `deleted_at` is older than the cutoff
 - **AND** rows that are invalidated but not deleted SHALL be retained
 
+#### Scenario: Purge is replicated and tenant-scoped
+- **WHEN** `cleanup_deleted` runs with event sourcing enabled
+- **THEN** it SHALL append one `purge_deleted` event per tenant with old tombstones and SHALL NOT hard-delete rows ahead of the projector
+- **AND** every pod SHALL apply the purge at its log position, so a node that is deleted, purged and re-added SHALL be live on every pod
+
 ### Requirement: Graph Schema Migration v2
-The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2 at startup through the existing versioned migration mechanism. The upgrade SHALL rebuild `memory_edges` with the bi-temporal columns, set `valid_from = created_at` for existing rows, and normalise existing relation strings. A fresh database SHALL be created directly at version 2, and re-running the migration SHALL be a no-op.
+The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2 at startup through the existing versioned migration mechanism. The upgrade SHALL rebuild `memory_edges` with the bi-temporal columns, set `valid_from = created_at` for existing rows, and normalise existing relation strings. Migration v3 SHALL then rebuild `memory_nodes`, `memory_edges`, `entities` and `entity_edges` with primary key `(tenant_id, id)` and a `change_seq` column. A fresh database SHALL be created directly at the latest version (3), and re-running the migrations SHALL be a no-op.
 
 #### Scenario: v1 file upgrades
 - **WHEN** a store opens a DuckDB file created with the v1 schema and containing edges with relations `RELATES_TO` and `has`
-- **THEN** `get_current_schema_version()` SHALL return 2
+- **THEN** `get_current_schema_version()` SHALL return 3
 - **AND** every edge SHALL have `valid_from` equal to its `created_at` and `invalid_at` NULL
 - **AND** `RELATES_TO` SHALL be stored as `related_to`
 - **AND** `has` SHALL be stored as `related_to` with `properties.legacy_relation = "has"`
@@ -38,17 +43,25 @@ The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2
 - **THEN** no migration SHALL run and the migration history SHALL be unchanged
 
 ### Requirement: Graph Writes Never Cross Tenants
-Node, edge, entity and entity-edge ids SHALL be unique across tenants. A write through any graph store API, and any replayed graph event, SHALL be refused when the target id already belongs to a different tenant, and SHALL NOT modify that row.
+Node, edge, entity and entity-edge rows SHALL be identified by `(tenant_id, id)` (schema version 3). Every write through any graph store API, and any replayed graph event, SHALL read and modify only rows of its own tenant. The same id used by two tenants SHALL give two independent rows.
 
-#### Scenario: Cross-tenant id reuse refused
+#### Scenario: Same id in two tenants gives independent rows
 - **WHEN** tenant A owns node `n1` and tenant B calls `add_node` with id `n1`
-- **THEN** the call SHALL fail with a tenant-violation error
+- **THEN** the call SHALL succeed and create tenant B's own row
 - **AND** tenant A SHALL still read its own label and properties for `n1`
 - **AND** the same SHALL hold for edges, `add_nodes_and_edges_atomic` and `add_entities_atomic`
 
+#### Scenario: Apply order across tenants does not matter
+- **WHEN** two pods apply the logs of tenants A and B, which both use id `n1`, in different orders
+- **THEN** both pods SHALL hold the same rows and the same per-tenant digests
+
 #### Scenario: Replayed event cannot cross tenants
-- **WHEN** the projector applies an `add_node` or `add_edge` event whose id belongs to another tenant
-- **THEN** the row SHALL be left unchanged and the event SHALL be counted as skipped with reason `tenant_mismatch`
+- **WHEN** the projector reads an event from tenant A's log whose payload names tenant B
+- **THEN** no row SHALL change and the event SHALL be counted as skipped with reason `tenant_mismatch`
+
+#### Scenario: Entity edges stay inside the tenant
+- **WHEN** `add_entities_atomic` is called with an entity edge whose endpoint is not a live entity of the calling tenant
+- **THEN** the call SHALL fail and nothing SHALL be written
 
 ### Requirement: Typed Edge Relations
 Memory-graph edges SHALL carry an `EdgeRelation` from the canonical vocabulary `related_to`, `references`, `depends_on`, `promotes_to`, `supersedes`, `specializes`, `conflicts_with`, `caused_by`, or a custom name matching `^[a-z][a-z0-9_]{0,63}$` that does not collide with a canonical name or alias. Storage, events and digests SHALL contain only canonical strings. The CLI SHALL derive its relation list from this vocabulary.
@@ -103,12 +116,24 @@ The consistency digest SHALL cover node `id`, `label`, `properties`, `memory_id`
 - **WHEN** two pods differ only in one edge's `weight`
 - **THEN** their digests SHALL differ
 
+#### Scenario: Property key order does not matter
+- **WHEN** the writer stores properties `{"zeta": 1, "alpha": 2.0}` and a replica decodes the same event as `{"alpha": 2, "zeta": 1}`
+- **THEN** the stored properties text and the digests SHALL be identical
+
 ### Requirement: Named-Column Graph Snapshots
-Parquet full and delta snapshots and Iceberg sync SHALL use an explicit, named column list (format version 2) that includes the bi-temporal columns and `weight`. Snapshots SHALL include edges that are invalidated but not deleted. Import SHALL read by column name and SHALL accept version-1 files by defaulting `valid_from` to `created_at` and `invalid_at` to NULL.
+Parquet full and delta snapshots and Iceberg sync SHALL use an explicit, named column list (format version 2) that includes the bi-temporal columns and `weight`. Snapshots SHALL include edges that are invalidated, and deleted rows as tombstones. A snapshot SHALL record as its seq the projector's contiguous applied position, read under the same lock as the export. Delta snapshots SHALL contain every row changed (added, invalidated or deleted) after the previous delta. A full import SHALL replace the tenant's graph in one transaction and SHALL force every row to the target tenant. Import SHALL read by column name and SHALL accept version-1 files by defaulting `valid_from` to `created_at` and `invalid_at` to NULL.
 
 #### Scenario: Round trip keeps validity
 - **WHEN** a tenant with one invalidated edge is exported and imported into an empty store
 - **THEN** the imported edge SHALL have the same `valid_from`, `invalid_at`, `invalidated_by` and `weight`
+
+#### Scenario: Failed import keeps previous data
+- **WHEN** a full import fails part-way
+- **THEN** the tenant's previous graph SHALL be unchanged
+
+#### Scenario: Restore after projector lag loses nothing
+- **WHEN** a pod has applied its own event at seq 2 locally while seq 1 from another pod is not yet applied, and a snapshot is taken
+- **THEN** the snapshot seq SHALL be at most 0, and restoring the snapshot and replaying the log SHALL yield both rows
 
 #### Scenario: v1 snapshot still imports
 - **WHEN** a version-1 Parquet snapshot is imported
@@ -142,7 +167,7 @@ The storage crate SHALL provide a pure, deterministic `personalized_pagerank` fu
 - **THEN** the score vectors SHALL be bitwise identical
 
 ### Requirement: Graph Link Job Queue
-The platform SHALL provide a durable Postgres-backed queue (`graph_link_jobs`) for write-time linking. Enqueue SHALL be idempotent per `(tenant_id, memory_id, linker_version)`. Claims SHALL use `FOR UPDATE SKIP LOCKED` with an expiring lease and a per-tenant in-flight cap. Completion, failure and deferral SHALL succeed only for the current lease owner. Failures SHALL back off exponentially and become `dead` after `max_attempts`. The queue SHALL NOT store memory content.
+The platform SHALL provide a durable Postgres-backed queue (`graph_link_jobs`) for write-time linking. Enqueue SHALL be idempotent per `(tenant_id, memory_id, linker_version)`. Claims SHALL use `FOR UPDATE SKIP LOCKED` with an expiring lease and a per-tenant in-flight cap. Completion, failure and deferral SHALL succeed only for the current lease owner. Failures SHALL back off exponentially and become `dead` after `max_attempts`; reclaiming an expired lease SHALL count as a failed attempt. The per-tenant cap SHALL hold for a single claim call and across concurrent claimers. The queue SHALL NOT store memory content.
 
 #### Scenario: Exactly-once processing across replicas
 - **WHEN** three workers concurrently claim from a queue of 100 pending jobs
@@ -154,6 +179,14 @@ The platform SHALL provide a durable Postgres-backed queue (`graph_link_jobs`) f
 - **THEN** worker W2 SHALL be able to claim it
 - **AND** a later `complete` call from W1 SHALL NOT change the job
 
+#### Scenario: Per-tenant cap under concurrent claimers
+- **WHEN** ten workers concurrently claim with `max_inflight_per_tenant = 3` from 30 pending jobs of one tenant
+- **THEN** exactly 3 jobs of that tenant SHALL be leased
+
+#### Scenario: Crashing job becomes dead
+- **WHEN** a job's lease expires `max_attempts` times without completion
+- **THEN** the job SHALL be `dead` and SHALL NOT be claimed again
+
 #### Scenario: Duplicate enqueue ignored
 - **WHEN** the same memory is enqueued twice for the same linker version
 - **THEN** only one job row SHALL exist
@@ -164,3 +197,21 @@ The platform SHALL meter background LLM calls per `(tenant_id, job_kind)` per ho
 #### Scenario: Budget enforced under concurrency
 - **WHEN** 10 workers concurrently try to consume from a budget of 5 calls per hour for one tenant
 - **THEN** exactly 5 consumes SHALL succeed in that window
+
+#### Scenario: Zero budget
+- **WHEN** the budget limit is 0
+- **THEN** no consume SHALL succeed
+
+### Requirement: Projector Error Handling
+The graph projector SHALL apply each event in its own transaction. An event that fails with a permanent error SHALL be rolled back, logged, counted as `graph_projector_apply_skipped_total{reason="apply_error"}` and skipped. An event that fails with a transient error SHALL stop the batch and be retried on the next poll.
+
+#### Scenario: Poison event does not stall the tenant
+- **WHEN** events 1, 2 and 3 are applied and event 2 fails with a constraint error
+- **THEN** events 1 and 3 SHALL be applied, event 2 SHALL be counted as skipped, and the position SHALL be 3
+
+### Requirement: Graph Timestamp Range
+Graph timestamps SHALL lie in years 1 to 9999. Writes and event payloads with `valid_from` or `invalid_at` outside that range, and an `asOf` tool parameter outside it, SHALL be rejected. Read filters SHALL be clamped into the range.
+
+#### Scenario: Far-future as-of read
+- **WHEN** `load_subgraph` is called with an as-of instant in year 10000
+- **THEN** it SHALL succeed and return the currently valid edges

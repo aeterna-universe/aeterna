@@ -71,7 +71,7 @@ Every task is test-first: write the failing test named in the task, then impleme
 - [ ] 8.2 New `cli/src/server/graph_linker_worker.rs`: the poll loop with `concurrency_per_pod`, owner id `<hostname>:<pid>:<uuid>`, shutdown `watch`, and the refuse-to-start rule (D10) with `graph_linker_worker_enabled`. Tests with `InMemoryGraphLinkQueue` + `MockLinkProposer`: it processes jobs, stops on shutdown, and refuses when event sourcing is off and required.
 - [ ] 8.3 Wire `PgGraphLinkQueue` into `MemoryManager` (`with_link_queue`) and spawn the worker in `bootstrap.rs` when `linker.enabled`.
 - [ ] 8.4 `cli/src/server/memory_api.rs`: optional `graphMode` and `asOf` in `MemorySearchRequest`; graph annotations go into each item's `metadata.graph`. Tests: a bad mode → 400; the default is unchanged.
-- [ ] 8.5 `cli/src/server/lifecycle.rs`: the `graph_link_jobs_gc` daily task plus the `graph_linker_queue_depth` sampler. Both use the required-lock variant from `add-sleep-consolidation` §4.1 if it has merged; otherwise add `spawn_task_with_required_lock` here (whichever change lands first owns it; the other reuses it).
+- [ ] 8.5 `cli/src/server/lifecycle.rs`: the `graph_link_jobs_gc` daily task (calling `GraphLinkQueue::gc` and `LlmJobBudget::gc_windows`) plus the `graph_linker_queue_depth` sampler. Both use the required-lock variant from `add-sleep-consolidation` §4.1 if it has merged; otherwise add `spawn_task_with_required_lock` here (whichever change lands first owns it; the other reuses it).
 - [ ] 8.6 Replace the hard-coded `valid_relation_types` in `cli/src/commands/knowledge.rs` (both occurrences) with `storage::graph::EdgeRelation::CANONICAL` plus `caused_by`. Test the help/error text.
 
 ## 9. Eval gate
@@ -84,3 +84,15 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 - [ ] 10.1 Update `docs/architecture/graph-storage.md`: the bi-temporal model, the event kinds v2, digest v2, PPR, the linker, and the out-of-scope edge stores.
 - [ ] 10.2 Update the `AGENTS.md` metric and flag tables with the D14 keys and D15 metrics.
+
+## 11. Storage review fixes (design Deviations 4, 7, 8, 15-22)
+
+- [x] 11.1 Tenant-scoped identity: schema v3, `(tenant_id, id)` keys everywhere; same-id rows per tenant are independent; two-pod different-order apply test.
+- [x] 11.2 Snapshot seq = contiguous projector position, read under the export lock; restore replays from it (end-to-end test needs the parquet extension).
+- [x] 11.3 Full imports replace the tenant graph in one transaction with the tenant forced; delta imports merge in one transaction.
+- [x] 11.4 Canonical JSON properties in storage, payloads and the digest.
+- [x] 11.5 Deletes and atomic batches go through the event log; replicated tenant-scoped `purge_deleted`; `change_seq` carries invalidations and deletes into deltas.
+- [x] 11.6 Projector classifies apply errors (skip permanent with `reason="apply_error"`, retry transient).
+- [x] 11.7 Link queue: serialised claims with per-tenant ranking, attempts on lease reclaim, zero budget, budget-window GC, entity-edge endpoint check, hashed and quoted Iceberg identifiers.
+- [x] 11.8 Timestamp range validation at the write and tool boundary; clamped read filters.
+- [x] 11.9 Docker-dependent graph tests are `#[ignore]` with a reason instead of returning early.
