@@ -299,3 +299,36 @@ async fn episode_aggregation_matches_the_in_memory_store() {
         assert!((p.mean - m.mean).abs() < 1e-5, "{memory}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Docker (Postgres)"]
+async fn purge_older_than_deletes_old_events_under_rls() {
+    use storage::trajectory_store::TrajectoryRetention;
+
+    let fx = testing::postgres()
+        .await
+        .expect("Docker / Postgres fixture required");
+    let backend = app_backend(fx.url()).await;
+    let store = PgTrajectoryStore::new(Arc::clone(&backend));
+    let a = testing::unique_id("traj-purge-a");
+    let b = testing::unique_id("traj-purge-b");
+    for (tenant, at) in [(&a, 100), (&a, 200), (&a, 300), (&b, 100)] {
+        store
+            .record(
+                &ctx(tenant),
+                rec(tenant, "e", "m", MemoryLayer::Project, at, None),
+            )
+            .await
+            .expect("record");
+    }
+    assert_eq!(
+        store.purge_older_than(&ctx(&a), 300).await.expect("purge"),
+        2
+    );
+    assert_eq!(store.operation_count(&ctx(&a)).await.expect("count"), 1);
+    assert_eq!(
+        store.operation_count(&ctx(&b)).await.expect("count"),
+        1,
+        "the other tenant keeps its events"
+    );
+}

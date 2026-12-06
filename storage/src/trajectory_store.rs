@@ -681,6 +681,66 @@ impl TrajectoryStore for PgTrajectoryStore {
     }
 }
 
+/// Retention of trajectory events: delete what is older than a cutoff.
+///
+/// Separate from [`TrajectoryStore`] because only the daily retention purge
+/// needs it.
+#[async_trait]
+pub trait TrajectoryRetention: Send + Sync {
+    /// Delete the tenant's events with `created_at < cutoff_epoch_secs`
+    /// (epoch seconds) and return how many were deleted.
+    async fn purge_older_than(
+        &self,
+        ctx: &TenantContext,
+        cutoff_epoch_secs: i64,
+    ) -> Result<u64, TrajectoryError>;
+}
+
+#[async_trait]
+impl TrajectoryRetention for InMemoryTrajectoryStore {
+    async fn purge_older_than(
+        &self,
+        ctx: &TenantContext,
+        cutoff_epoch_secs: i64,
+    ) -> Result<u64, TrajectoryError> {
+        let mut guard = self.by_tenant.lock();
+        let Some(events) = guard.get_mut(ctx.tenant_id.as_str()) else {
+            return Ok(0);
+        };
+        let before = events.len();
+        events.retain(|r| r.created_at >= cutoff_epoch_secs);
+        Ok((before - events.len()) as u64)
+    }
+}
+
+const PURGE_SQL: &str =
+    "DELETE FROM memory_trajectory_events WHERE tenant_id = $1 AND created_at < $2";
+
+#[async_trait]
+impl TrajectoryRetention for PgTrajectoryStore {
+    async fn purge_older_than(
+        &self,
+        ctx: &TenantContext,
+        cutoff_epoch_secs: i64,
+    ) -> Result<u64, TrajectoryError> {
+        let tenant = ctx.tenant_id.to_string();
+        let deleted = self
+            .backend
+            .with_tenant_context(ctx, |tx| {
+                Box::pin(async move {
+                    let result = sqlx::query(PURGE_SQL)
+                        .bind(&tenant)
+                        .bind(cutoff_epoch_secs)
+                        .execute(&mut **tx)
+                        .await?;
+                    Ok(result.rows_affected())
+                })
+            })
+            .await?;
+        Ok(deleted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +1025,28 @@ mod tests {
             assert_eq!(parse_operation(operation_str(&op)).unwrap(), op);
         }
         assert!(parse_operation("bogus").is_err());
+    }
+
+    #[tokio::test]
+    async fn purge_older_than_deletes_only_old_events_of_the_tenant() {
+        let store = InMemoryTrajectoryStore::new();
+        for (tenant, at) in [("t1", 100), ("t1", 200), ("t1", 300), ("t2", 100)] {
+            store
+                .record(
+                    &ctx(tenant),
+                    rec(tenant, "e", "m", MemoryLayer::Project, at, None),
+                )
+                .await
+                .unwrap();
+        }
+        // Strictly older than the cutoff goes; the cutoff itself stays.
+        assert_eq!(store.purge_older_than(&ctx("t1"), 300).await.unwrap(), 2);
+        assert_eq!(store.operation_count(&ctx("t1")).await.unwrap(), 1);
+        assert_eq!(
+            store.operation_count(&ctx("t2")).await.unwrap(),
+            1,
+            "other tenants are untouched"
+        );
+        assert_eq!(store.purge_older_than(&ctx("t1"), 300).await.unwrap(), 0);
     }
 }
