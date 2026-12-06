@@ -165,6 +165,10 @@ pub trait GraphLinkQueue: Send + Sync {
 
     /// Delete done/skipped/dead jobs last updated more than `older_than` ago.
     async fn gc(&self, older_than: Duration) -> Result<u64, QueueError>;
+
+    /// Number of jobs in `pending` status (all tenants, due or not). Feeds the
+    /// `graph_linker_queue_depth` gauge.
+    async fn pending_count(&self) -> Result<u64, QueueError>;
 }
 
 #[async_trait]
@@ -491,6 +495,15 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
         }
         Ok(doomed.len() as u64)
     }
+
+    async fn pending_count(&self) -> Result<u64, QueueError> {
+        let st = self.state.lock();
+        Ok(st
+            .jobs
+            .iter()
+            .filter(|j| j.status == JobStatus::Pending)
+            .count() as u64)
+    }
 }
 
 #[async_trait]
@@ -782,6 +795,14 @@ impl GraphLinkQueue for PgGraphLinkQueue {
         .await?;
         Ok(res.rows_affected())
     }
+
+    async fn pending_count(&self) -> Result<u64, QueueError> {
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM graph_link_jobs WHERE status = 'pending'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
 }
 
 #[async_trait]
@@ -1066,6 +1087,19 @@ mod tests {
         c.advance(8 * 24 * 3600);
         assert_eq!(q.gc(Duration::from_hours(168)).await.unwrap(), 1);
         assert_eq!(q.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_count_counts_only_pending_jobs() {
+        let (_c, q) = TestClock::new();
+        assert_eq!(q.pending_count().await.unwrap(), 0);
+        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
+        q.enqueue("t1", "m2", MemoryLayer::User).await.unwrap();
+        assert_eq!(q.pending_count().await.unwrap(), 2);
+        let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
+        assert_eq!(q.pending_count().await.unwrap(), 1, "leased is not pending");
+        q.complete(job.id, "w", JobStatus::Done).await.unwrap();
+        assert_eq!(q.pending_count().await.unwrap(), 1);
     }
 
     #[tokio::test]

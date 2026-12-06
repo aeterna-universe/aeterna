@@ -1401,6 +1401,9 @@ pub mod tests {
         async fn gc(&self, _: Duration) -> Result<u64, QueueError> {
             Ok(0)
         }
+        async fn pending_count(&self) -> Result<u64, QueueError> {
+            Ok(0)
+        }
     }
 
     async fn wait_for(queue: &InMemoryGraphLinkQueue, n: usize) {

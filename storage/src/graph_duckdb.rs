@@ -1141,6 +1141,12 @@ impl DuckDbGraphStore {
         self.projector = Some(projector);
     }
 
+    /// `true` once [`Self::enable_event_sourcing`] has attached an event log.
+    #[must_use]
+    pub fn has_event_sourcing(&self) -> bool {
+        self.event_log.is_some() && self.projector.is_some()
+    }
+
     /// Returns a handle to the underlying DuckDB connection for use by graph tools.
     pub fn db_handle(&self) -> Arc<Mutex<Connection>> {
         self.writer.clone()
@@ -5979,6 +5985,13 @@ mod tests {
         );
         store.enable_event_sourcing(log.clone(), projector);
         (store, log)
+    }
+
+    #[test]
+    fn has_event_sourcing_reflects_enable_event_sourcing() {
+        assert!(!create_test_store().has_event_sourcing());
+        let (store, _log) = event_sourced_store();
+        assert!(store.has_event_sourcing());
     }
 
     fn kinds(log: &crate::graph_event_log::InMemoryGraphEventLog, tenant: &str) -> Vec<String> {
