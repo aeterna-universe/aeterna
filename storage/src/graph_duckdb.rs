@@ -1141,6 +1141,19 @@ impl DuckDbGraphStore {
         self.projector = Some(projector);
     }
 
+    /// With event sourcing on, make sure this pod projects `tenant_id`
+    /// before it serves a read for it. Idempotent and cheap once running.
+    ///
+    /// Tenants are otherwise only discovered periodically (every 30 s in the
+    /// server), so a replica that never wrote for a new tenant would serve an
+    /// empty graph for that long; the linker barrier starts tenants the same
+    /// way. Must be called from within a Tokio runtime.
+    pub fn ensure_projecting(&self, tenant_id: &str) {
+        if let Some(projector) = &self.projector {
+            projector.start_tenant(tenant_id.to_string());
+        }
+    }
+
     /// `true` once [`Self::enable_event_sourcing`] has attached an event log.
     #[must_use]
     pub fn has_event_sourcing(&self) -> bool {
@@ -5040,6 +5053,7 @@ impl GraphStore for DuckDbGraphStore {
         let tenant_id = self
             .validate_tenant(&ctx)
             .map_err(|e| Box::new(e) as Self::Error)?;
+        self.ensure_projecting(&tenant_id);
         let (pred, pred_binds) = at.sql_predicate("e");
         let sql = format!(
             r#"
@@ -5155,6 +5169,7 @@ impl GraphStore for DuckDbGraphStore {
         bounds: SubgraphBounds,
         at: TemporalFilter,
     ) -> Result<Subgraph, Self::Error> {
+        self.ensure_projecting(ctx.tenant_id.as_str());
         self.load_subgraph_sync(&ctx, seeds, bounds, at)
             .map_err(|e| Box::new(e) as Self::Error)
     }
@@ -5985,6 +6000,52 @@ mod tests {
         );
         store.enable_event_sourcing(log.clone(), projector);
         (store, log)
+    }
+
+    /// Regression (e2e_product scenario 5): a replica that never wrote for a
+    /// tenant served an empty graph until the periodic tenant discovery
+    /// started its projector. A read now starts it.
+    #[tokio::test]
+    async fn reads_start_projecting_a_tenant_written_by_another_replica() {
+        let (reader, log) = event_sourced_store();
+        // The "other replica": its own DuckDB, the same event log.
+        let mut writer = create_test_store();
+        let writer_projector = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                writer.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        writer.enable_event_sourcing(log.clone(), writer_projector);
+        let ctx = ctx_for("t-remote");
+        writer
+            .add_node(ctx.clone(), gnode("t-remote", "a", Some("a")))
+            .await
+            .unwrap();
+
+        let seeds = vec!["a".to_string()];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let sub = reader
+                .load_subgraph(
+                    ctx.clone(),
+                    &seeds,
+                    SubgraphBounds::default(),
+                    TemporalFilter::current(),
+                )
+                .await
+                .unwrap();
+            if sub.node_ids == seeds {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never projected the tenant"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     #[test]
