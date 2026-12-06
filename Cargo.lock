@@ -163,6 +163,8 @@ dependencies = [
  "storage",
  "sync",
  "tempfile",
+ "testcontainers",
+ "testcontainers-modules",
  "testing",
  "thiserror 2.0.18",
  "tokio",
