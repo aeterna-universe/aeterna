@@ -267,6 +267,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "046_fix_governance_notify_trigger",
         sql: include_str!("../migrations/046_fix_governance_notify_trigger.sql"),
     },
+    EmbeddedMigration {
+        version: 47,
+        name: "047_scope_check_security_definer",
+        sql: include_str!("../migrations/047_scope_check_security_definer.sql"),
+    },
 ];
 
 /// Advisory-lock key serialising [`apply_all`] callers on one database.
