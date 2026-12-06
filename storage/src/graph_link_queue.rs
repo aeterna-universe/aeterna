@@ -17,9 +17,15 @@
 //!   (`status = 'leased'` and `lease_owner = owner`); for a stale owner they are
 //!   a silent no-op. `fail` returns [`QueueError::LeaseLost`] in that case,
 //!   because it has no meaningful status to return.
-//! * `max_inflight_per_tenant` is evaluated against the leases that exist when
-//!   `claim` starts. A single `claim` call may therefore overshoot the cap for
-//!   one tenant; workers should claim small batches.
+//! * `claim` never leaves a tenant with more than `max_inflight_per_tenant`
+//!   live leases, also within one call and across concurrent claimers (the
+//!   Postgres claim is serialised; see `CLAIM_SQL`).
+//! * Reclaiming an expired lease counts the lost attempt (`attempts += 1`); a
+//!   job whose expired lease would reach `max_attempts` becomes `dead` instead
+//!   of being leased again, so a job that crashes its worker cannot retry
+//!   forever.
+//! * `try_consume` with `limit_per_hour = 0` never grants a call. Budget
+//!   windows are garbage-collected by `LlmJobBudget::gc_windows`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -122,13 +128,17 @@ pub trait GraphLinkQueue: Send + Sync {
     ) -> Result<bool, QueueError>;
 
     /// Lease up to `max` runnable jobs (pending and due, or leased with an
-    /// expired lease) to `owner` for `lease`.
+    /// expired lease) to `owner` for `lease`, in `(not_before, id)` order,
+    /// never giving a tenant more than `max_inflight_per_tenant` live leases.
+    /// Reclaiming an expired lease counts one attempt; a reclaimed job that
+    /// reaches `max_attempts` becomes [`JobStatus::Dead`] and is not returned.
     async fn claim(
         &self,
         owner: &str,
         lease: Duration,
         max: usize,
         max_inflight_per_tenant: usize,
+        max_attempts: u32,
     ) -> Result<Vec<LinkJob>, QueueError>;
 
     /// Finish a job as [`JobStatus::Done`] or [`JobStatus::Skipped`]. No-op if
@@ -169,7 +179,14 @@ pub trait LlmJobBudget: Send + Sync {
 
     /// End of the budget window that contains `now` (next full hour, UTC).
     fn window_end(&self, now: DateTime<Utc>) -> DateTime<Utc>;
+
+    /// Delete budget windows that started more than `older_than` ago.
+    /// Returns the number of windows removed.
+    async fn gc_windows(&self, older_than: Duration) -> Result<u64, QueueError>;
 }
+
+/// Error recorded on a job whose expired lease used up its last attempt.
+pub const LEASE_EXPIRED_ERROR: &str = "lease expired (worker lost) at max attempts";
 
 /// Retry delay after the `attempts`-th failed attempt (1-based):
 /// `min(2^attempts * 10s, 1h)`.
@@ -305,10 +322,30 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
         lease: Duration,
         max: usize,
         max_inflight_per_tenant: usize,
+        max_attempts: u32,
     ) -> Result<Vec<LinkJob>, QueueError> {
         let now = (self.clock)();
         let expires = now + to_chrono(lease);
         let mut st = self.state.lock();
+
+        // Expired leases whose lost attempt exhausts the job become dead.
+        let mut dead = Vec::new();
+        for j in &mut st.jobs {
+            if j.status == JobStatus::Leased
+                && j.lease_expires_at.is_some_and(|e| e < now)
+                && j.attempts + 1 >= max_attempts
+            {
+                j.attempts += 1;
+                j.status = JobStatus::Dead;
+                j.lease_owner = None;
+                j.lease_expires_at = None;
+                j.last_error = Some(LEASE_EXPIRED_ERROR.to_string());
+                dead.push(j.id);
+            }
+        }
+        for id in dead {
+            st.updated_at.insert(id, now);
+        }
 
         let mut live: HashMap<String, usize> = HashMap::new();
         for j in &st.jobs {
@@ -317,29 +354,38 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
             }
         }
 
-        let mut candidates: Vec<(DateTime<Utc>, i64)> = st
+        let mut candidates: Vec<(DateTime<Utc>, i64, String)> = st
             .jobs
             .iter()
-            .filter(|j| {
-                let runnable = match j.status {
-                    JobStatus::Pending => j.not_before <= now,
-                    JobStatus::Leased => j.lease_expires_at.is_some_and(|e| e < now),
-                    _ => false,
-                };
-                runnable && live.get(&j.tenant_id).copied().unwrap_or(0) < max_inflight_per_tenant
+            .filter(|j| match j.status {
+                JobStatus::Pending => j.not_before <= now,
+                JobStatus::Leased => j.lease_expires_at.is_some_and(|e| e < now),
+                _ => false,
             })
-            .map(|j| (j.not_before, j.id))
+            .map(|j| (j.not_before, j.id, j.tenant_id.clone()))
             .collect();
         candidates.sort();
-        candidates.truncate(max);
 
-        let mut claimed = Vec::with_capacity(candidates.len());
-        for (_, id) in candidates {
+        // Per-tenant ranking: a candidate is taken only while its tenant's
+        // live leases (existing plus taken in this call) stay under the cap.
+        let mut claimed = Vec::new();
+        for (_, id, tenant) in candidates {
+            if claimed.len() >= max {
+                break;
+            }
+            let n = live.entry(tenant).or_default();
+            if *n >= max_inflight_per_tenant {
+                continue;
+            }
             if let Some(job) = st.jobs.iter_mut().find(|j| j.id == id) {
+                if job.status == JobStatus::Leased {
+                    job.attempts += 1;
+                }
                 job.status = JobStatus::Leased;
                 job.lease_owner = Some(owner.to_string());
                 job.lease_expires_at = Some(expires);
                 claimed.push(job.clone());
+                *n += 1;
             }
             st.updated_at.insert(id, now);
         }
@@ -455,6 +501,9 @@ impl LlmJobBudget for InMemoryGraphLinkQueue {
         job_kind: &str,
         limit_per_hour: u32,
     ) -> Result<bool, QueueError> {
+        if limit_per_hour == 0 {
+            return Ok(false);
+        }
         let window = hour_start((self.clock)());
         let mut st = self.state.lock();
         let calls = st
@@ -472,6 +521,14 @@ impl LlmJobBudget for InMemoryGraphLinkQueue {
     fn window_end(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         window_end_of(now)
     }
+
+    async fn gc_windows(&self, older_than: Duration) -> Result<u64, QueueError> {
+        let cutoff = (self.clock)() - to_chrono(older_than);
+        let mut st = self.state.lock();
+        let before = st.budget.len();
+        st.budget.retain(|(_, _, window), _| *window >= cutoff);
+        Ok((before - st.budget.len()) as u64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -484,18 +541,66 @@ pub struct PgGraphLinkQueue {
     pool: PgPool,
 }
 
+/// Advisory lock key that serialises `claim` across all replicas
+/// (`pg_advisory_xact_lock`, released at commit).
+const CLAIM_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('aeterna:graph_link_jobs:claim', 0))";
+
+/// Expired leases whose lost attempt reaches `max_attempts` ($1) become dead.
+const DEAD_ON_RECLAIM_SQL: &str = r"
+UPDATE graph_link_jobs SET status = 'dead', attempts = attempts + 1,
+       lease_owner = NULL, lease_expires_at = NULL, last_error = $2, updated_at = now()
+WHERE status = 'leased' AND lease_expires_at < now() AND attempts + 1 >= $1";
+
+/// Claim under `CLAIM_LOCK_SQL`, in the same transaction.
+///
+/// Why this is race-free (the Postgres integration test cannot run in every
+/// environment, so the reasoning is recorded here):
+/// * The per-tenant cap needs the number of live leases *including* those
+///   taken by concurrent claimers. A `count(*)` sub-select only sees its own
+///   statement snapshot, and `FOR UPDATE SKIP LOCKED` hides rows other
+///   claimers are leasing, so two pods (or one call with `LIMIT 10`) could
+///   lease past the cap. Claims therefore take one transaction-scoped
+///   advisory lock first. Claimers run one at a time; under READ COMMITTED
+///   each statement after the lock takes a fresh snapshot that includes every
+///   claim committed before the lock was granted.
+/// * Within one call, `row_number() OVER (PARTITION BY tenant_id ORDER BY
+///   not_before, id)` ranks a tenant's runnable jobs; a job is picked only if
+///   `live + rank <= cap`, so one call never takes more than the remaining
+///   room of a tenant.
+/// * `complete`/`fail`/`defer` do not take the lock; they only release
+///   leases, which can only make the count smaller, so a concurrent release
+///   never makes a claim exceed the cap. The final `UPDATE` re-checks that the
+///   row is still runnable (READ COMMITTED re-evaluates the predicate on the
+///   latest row version), so a job completed meanwhile is not re-leased.
+/// * Serialising claims costs one short transaction per poll per pod (about
+///   one per second per pod), which is negligible.
+/// * A reclaimed expired lease counts the lost attempt.
 const CLAIM_SQL: &str = r"
+WITH live AS (
+  SELECT tenant_id, count(*) AS n FROM graph_link_jobs
+  WHERE status = 'leased' AND lease_expires_at >= now()
+  GROUP BY tenant_id
+), runnable AS (
+  SELECT c.id, c.tenant_id, c.not_before FROM graph_link_jobs c
+  WHERE (c.status = 'pending' AND c.not_before <= now())
+     OR (c.status = 'leased'  AND c.lease_expires_at < now())
+), ranked AS (
+  SELECT r.id, r.not_before,
+         row_number() OVER (PARTITION BY r.tenant_id ORDER BY r.not_before, r.id) AS rnk,
+         COALESCE(l.n, 0) AS live
+  FROM runnable r LEFT JOIN live l ON l.tenant_id = r.tenant_id
+), picked AS (
+  SELECT id FROM ranked WHERE live + rnk <= $4::bigint
+  ORDER BY not_before, id LIMIT $3::bigint
+)
 UPDATE graph_link_jobs j SET status = 'leased', lease_owner = $1,
+       attempts = CASE WHEN j.status = 'leased' THEN j.attempts + 1 ELSE j.attempts END,
        lease_expires_at = now() + make_interval(secs => $2), updated_at = now()
-WHERE j.id IN (
-  SELECT id FROM graph_link_jobs c
-  WHERE ((c.status = 'pending' AND c.not_before <= now())
-      OR (c.status = 'leased'  AND c.lease_expires_at < now()))
-    AND (SELECT count(*) FROM graph_link_jobs l
-         WHERE l.tenant_id = c.tenant_id AND l.status = 'leased'
-           AND l.lease_expires_at >= now()) < $4::bigint
-  ORDER BY c.not_before, c.id
-  FOR UPDATE SKIP LOCKED LIMIT $3::bigint)
+FROM picked
+WHERE j.id = picked.id
+  AND ((j.status = 'pending' AND j.not_before <= now())
+    OR (j.status = 'leased' AND j.lease_expires_at < now()))
 RETURNING j.id, j.tenant_id, j.memory_id, j.memory_layer, j.linker_version,
           j.status, j.attempts, j.not_before, j.lease_owner,
           j.lease_expires_at, j.last_error";
@@ -513,9 +618,12 @@ UPDATE graph_link_jobs SET
 WHERE id = $1 AND lease_owner = $2 AND status = 'leased'
 RETURNING status";
 
+/// Consume one unit if `calls < $3`. The `WHERE $3 > 0` guard makes a zero
+/// limit grant nothing (the plain `VALUES (..., 1)` insert of the first call
+/// in a window would otherwise bypass the `calls < $3` check).
 const BUDGET_SQL: &str = r"
 INSERT INTO llm_job_budget (tenant_id, job_kind, window_start, calls)
-VALUES ($1, $2, date_trunc('hour', now()), 1)
+SELECT $1, $2, date_trunc('hour', now()), 1 WHERE $3::integer > 0
 ON CONFLICT (tenant_id, job_kind, window_start)
 DO UPDATE SET calls = llm_job_budget.calls + 1 WHERE llm_job_budget.calls < $3
 RETURNING calls";
@@ -577,15 +685,24 @@ impl GraphLinkQueue for PgGraphLinkQueue {
         lease: Duration,
         max: usize,
         max_inflight_per_tenant: usize,
+        max_attempts: u32,
     ) -> Result<Vec<LinkJob>, QueueError> {
         let to_i64 = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(CLAIM_LOCK_SQL).execute(&mut *tx).await?;
+        sqlx::query(DEAD_ON_RECLAIM_SQL)
+            .bind(i32::try_from(max_attempts).unwrap_or(i32::MAX))
+            .bind(LEASE_EXPIRED_ERROR)
+            .execute(&mut *tx)
+            .await?;
         let rows = sqlx::query(CLAIM_SQL)
             .bind(owner)
             .bind(lease.as_secs_f64())
             .bind(to_i64(max))
             .bind(to_i64(max_inflight_per_tenant))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         let mut jobs = rows
             .iter()
             .map(Self::row_to_job)
@@ -675,6 +792,9 @@ impl LlmJobBudget for PgGraphLinkQueue {
         job_kind: &str,
         limit_per_hour: u32,
     ) -> Result<bool, QueueError> {
+        if limit_per_hour == 0 {
+            return Ok(false);
+        }
         let row = sqlx::query(BUDGET_SQL)
             .bind(tenant_id)
             .bind(job_kind)
@@ -686,6 +806,16 @@ impl LlmJobBudget for PgGraphLinkQueue {
 
     fn window_end(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         window_end_of(now)
+    }
+
+    async fn gc_windows(&self, older_than: Duration) -> Result<u64, QueueError> {
+        let res = sqlx::query(
+            "DELETE FROM llm_job_budget WHERE window_start < now() - make_interval(secs => $1)",
+        )
+        .bind(older_than.as_secs_f64())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 }
 
@@ -728,26 +858,26 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let a = q.claim("w1", LEASE, 2, 10).await.unwrap();
+        let a = q.claim("w1", LEASE, 2, 10, 5).await.unwrap();
         assert_eq!(
             a.iter().map(|j| j.memory_id.as_str()).collect::<Vec<_>>(),
             ["m0", "m1"]
         );
         assert!(a.iter().all(|j| j.status == JobStatus::Leased));
-        let b = q.claim("w2", LEASE, 10, 10).await.unwrap();
+        let b = q.claim("w2", LEASE, 10, 10, 5).await.unwrap();
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].memory_id, "m2");
-        assert!(q.claim("w3", LEASE, 10, 10).await.unwrap().is_empty());
+        assert!(q.claim("w3", LEASE, 10, 10, 5).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn expired_lease_is_reclaimed_and_stale_owner_is_noop() {
         let (c, q) = TestClock::new();
         q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
-        let first = q.claim("w1", LEASE, 1, 10).await.unwrap();
+        let first = q.claim("w1", LEASE, 1, 10, 5).await.unwrap();
         let id = first[0].id;
         c.advance(61);
-        let second = q.claim("w2", LEASE, 1, 10).await.unwrap();
+        let second = q.claim("w2", LEASE, 1, 10, 5).await.unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].lease_owner.as_deref(), Some("w2"));
 
@@ -770,12 +900,92 @@ mod tests {
                 .unwrap();
         }
         q.enqueue("t2", "x", MemoryLayer::User).await.unwrap();
-        assert_eq!(q.claim("w", LEASE, 1, 2).await.unwrap().len(), 1);
-        assert_eq!(q.claim("w", LEASE, 1, 2).await.unwrap().len(), 1);
+        assert_eq!(q.claim("w", LEASE, 1, 2, 5).await.unwrap().len(), 1);
+        assert_eq!(q.claim("w", LEASE, 1, 2, 5).await.unwrap().len(), 1);
         // t1 now has 2 live leases: the next claim must skip t1 and take t2.
-        let third = q.claim("w", LEASE, 5, 2).await.unwrap();
+        let third = q.claim("w", LEASE, 5, 2, 5).await.unwrap();
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].tenant_id, "t2");
+    }
+
+    #[tokio::test]
+    async fn single_claim_never_exceeds_per_tenant_cap() {
+        let (_c, q) = TestClock::new();
+        for i in 0..5 {
+            q.enqueue("t1", &format!("m{i}"), MemoryLayer::User)
+                .await
+                .unwrap();
+        }
+        for i in 0..3 {
+            q.enqueue("t2", &format!("x{i}"), MemoryLayer::User)
+                .await
+                .unwrap();
+        }
+        let got = q.claim("w", LEASE, 10, 2, 5).await.unwrap();
+        let per = |t: &str| got.iter().filter(|j| j.tenant_id == t).count();
+        assert_eq!((per("t1"), per("t2")), (2, 2));
+        // Order is still (not_before, id) overall.
+        let ids: Vec<i64> = got.iter().map(|j| j.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+    }
+
+    #[tokio::test]
+    async fn successive_claimers_share_the_per_tenant_cap() {
+        let (_c, q) = TestClock::new();
+        for i in 0..6 {
+            q.enqueue("t1", &format!("m{i}"), MemoryLayer::User)
+                .await
+                .unwrap();
+        }
+        let a = q.claim("pod-a", LEASE, 1, 2, 5).await.unwrap();
+        let b = q.claim("pod-b", LEASE, 5, 2, 5).await.unwrap();
+        let c = q.claim("pod-c", LEASE, 5, 2, 5).await.unwrap();
+        assert_eq!((a.len(), b.len(), c.len()), (1, 1, 0));
+        // Completing one frees exactly one slot.
+        q.complete(a[0].id, "pod-a", JobStatus::Done).await.unwrap();
+        assert_eq!(q.claim("pod-c", LEASE, 5, 2, 5).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reclaimed_lease_counts_an_attempt_and_poison_job_dies() {
+        let (c, q) = TestClock::new();
+        q.enqueue("t1", "poison", MemoryLayer::User).await.unwrap();
+        let mut leases = 0;
+        loop {
+            let got = q.claim("w", LEASE, 1, 2, 3).await.unwrap();
+            if got.is_empty() {
+                break;
+            }
+            assert_eq!(got[0].attempts, leases, "attempts on lease {leases}");
+            leases += 1;
+            assert!(leases <= 3, "poison job leased forever");
+            // The worker crashes; the lease expires.
+            c.advance(61);
+        }
+        assert_eq!(leases, 3);
+        let job = q.get(1).unwrap();
+        assert_eq!(job.status, JobStatus::Dead);
+        assert_eq!(job.attempts, 3);
+        assert_eq!(job.last_error.as_deref(), Some(LEASE_EXPIRED_ERROR));
+    }
+
+    #[tokio::test]
+    async fn zero_budget_never_grants() {
+        let (_c, q) = TestClock::new();
+        assert!(!q.try_consume("t1", "graph_linker", 0).await.unwrap());
+        assert!(!q.try_consume("t1", "graph_linker", 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn budget_windows_are_garbage_collected() {
+        let (c, q) = TestClock::new();
+        assert!(q.try_consume("t1", "graph_linker", 5).await.unwrap());
+        c.advance(3 * 3600);
+        assert!(q.try_consume("t1", "graph_linker", 5).await.unwrap());
+        assert_eq!(q.gc_windows(Duration::from_hours(2)).await.unwrap(), 1);
+        assert_eq!(q.gc_windows(Duration::from_hours(2)).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -784,22 +994,22 @@ mod tests {
         q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
         let mut expected_wait = [20, 40, 80, 160];
         for wait in expected_wait.iter_mut() {
-            let job = q.claim("w", LEASE, 1, 10).await.unwrap().remove(0);
+            let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
             let st = q.fail(job.id, "w", "boom", 5).await.unwrap();
             assert_eq!(st, JobStatus::Pending);
             // Not claimable just before the backoff elapses.
             c.advance(*wait - 1);
-            assert!(q.claim("w", LEASE, 1, 10).await.unwrap().is_empty());
+            assert!(q.claim("w", LEASE, 1, 10, 5).await.unwrap().is_empty());
             c.advance(1);
         }
-        let job = q.claim("w", LEASE, 1, 10).await.unwrap().remove(0);
+        let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         assert_eq!(job.attempts, 4);
         assert_eq!(
             q.fail(job.id, "w", "boom", 5).await.unwrap(),
             JobStatus::Dead
         );
         c.advance(100_000);
-        assert!(q.claim("w", LEASE, 1, 10).await.unwrap().is_empty());
+        assert!(q.claim("w", LEASE, 1, 10, 5).await.unwrap().is_empty());
     }
 
     #[test]
@@ -815,7 +1025,7 @@ mod tests {
     async fn fail_truncates_error() {
         let (_c, q) = TestClock::new();
         q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
-        let job = q.claim("w", LEASE, 1, 10).await.unwrap().remove(0);
+        let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         q.fail(job.id, "w", &"x".repeat(5_000), 5).await.unwrap();
         assert_eq!(
             q.get(job.id).unwrap().last_error.unwrap().len(),
@@ -827,14 +1037,14 @@ mod tests {
     async fn defer_does_not_count_an_attempt() {
         let (c, q) = TestClock::new();
         q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
-        let job = q.claim("w", LEASE, 1, 10).await.unwrap().remove(0);
+        let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         let until = q.window_end((q.clock)());
         q.defer(job.id, "w", until).await.unwrap();
         let j = q.get(job.id).unwrap();
         assert_eq!((j.status, j.attempts), (JobStatus::Pending, 0));
-        assert!(q.claim("w", LEASE, 1, 10).await.unwrap().is_empty());
+        assert!(q.claim("w", LEASE, 1, 10, 5).await.unwrap().is_empty());
         c.advance(31 * 60);
-        assert_eq!(q.claim("w", LEASE, 1, 10).await.unwrap().len(), 1);
+        assert_eq!(q.claim("w", LEASE, 1, 10, 5).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -851,7 +1061,7 @@ mod tests {
         let (c, q) = TestClock::new();
         q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
         q.enqueue("t1", "m2", MemoryLayer::User).await.unwrap();
-        let job = q.claim("w", LEASE, 1, 10).await.unwrap().remove(0);
+        let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         q.complete(job.id, "w", JobStatus::Done).await.unwrap();
         c.advance(8 * 24 * 3600);
         assert_eq!(q.gc(Duration::from_hours(168)).await.unwrap(), 1);

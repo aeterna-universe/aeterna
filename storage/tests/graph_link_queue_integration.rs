@@ -54,7 +54,7 @@ async fn three_concurrent_claimers_process_each_job_exactly_once() {
             loop {
                 // Per-tenant cap is high so only SKIP LOCKED limits claims.
                 let jobs = q
-                    .claim(&owner, Duration::from_mins(1), 5, 1_000)
+                    .claim(&owner, Duration::from_mins(1), 5, 1_000, 5)
                     .await
                     .unwrap();
                 if jobs.is_empty() {
@@ -97,7 +97,7 @@ async fn expired_lease_is_reclaimed_and_stale_owner_cannot_overwrite() {
         .unwrap();
 
     let first = q
-        .claim("owner-1", Duration::from_mins(1), 1000, 1000)
+        .claim("owner-1", Duration::from_mins(1), 1000, 1000, 5)
         .await
         .unwrap()
         .into_iter()
@@ -113,7 +113,7 @@ async fn expired_lease_is_reclaimed_and_stale_owner_cannot_overwrite() {
     .unwrap();
 
     let second = q
-        .claim("owner-2", Duration::from_mins(1), 1000, 1000)
+        .claim("owner-2", Duration::from_mins(1), 1000, 1000, 5)
         .await
         .unwrap()
         .into_iter()
@@ -156,7 +156,7 @@ async fn fail_backs_off_then_dies_and_defer_keeps_attempts() {
         .await
         .unwrap();
     let claim = || async {
-        q.claim("w", Duration::from_mins(1), 1000, 1000)
+        q.claim("w", Duration::from_mins(1), 1000, 1000, 5)
             .await
             .unwrap()
             .into_iter()
@@ -185,7 +185,7 @@ async fn fail_backs_off_then_dies_and_defer_keeps_attempts() {
     let t2 = testing::unique_id("lq-defer");
     q.enqueue(&t2, "mem-d", MemoryLayer::Team).await.unwrap();
     let j = q
-        .claim("w", Duration::from_mins(1), 1000, 1000)
+        .claim("w", Duration::from_mins(1), 1000, 1000, 5)
         .await
         .unwrap()
         .into_iter()
@@ -232,4 +232,93 @@ async fn budget_allows_exactly_n_under_ten_concurrent_callers() {
         "exactly LIMIT consumes may succeed per window"
     );
     assert!(!q.try_consume(&tenant, "graph_linker", LIMIT).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers Postgres)"]
+async fn concurrent_claimers_never_exceed_the_per_tenant_cap() {
+    let (pool, q) = fixture().await;
+    let tenant = testing::unique_id("lq-cap");
+    for i in 0..30 {
+        q.enqueue(&tenant, &format!("mem-{i}"), MemoryLayer::User)
+            .await
+            .unwrap();
+    }
+    // Ten claimers race with a cap of 3 for this tenant and never complete.
+    let mut handles = Vec::new();
+    for w in 0..10 {
+        let q = Arc::clone(&q);
+        handles.push(tokio::spawn(async move {
+            q.claim(&format!("w-{w}"), Duration::from_mins(5), 10, 3, 5)
+                .await
+                .unwrap()
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let leased: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM graph_link_jobs WHERE tenant_id = $1 AND status = 'leased'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leased, 3);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers Postgres)"]
+async fn crashed_leases_count_attempts_until_dead() {
+    let (pool, q) = fixture().await;
+    let tenant = testing::unique_id("lq-poison");
+    q.enqueue(&tenant, "poison", MemoryLayer::User)
+        .await
+        .unwrap();
+    let mut leases = 0;
+    for _ in 0..10 {
+        let got: Vec<_> = q
+            .claim("w", Duration::from_mins(1), 1000, 1000, 3)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.tenant_id == tenant)
+            .collect();
+        if got.is_empty() {
+            break;
+        }
+        leases += 1;
+        sqlx::query(
+            "UPDATE graph_link_jobs SET lease_expires_at = now() - interval '1 second' \
+             WHERE tenant_id = $1",
+        )
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // A sweep claim marks it dead.
+    q.claim("w", Duration::from_mins(1), 1000, 1000, 3)
+        .await
+        .unwrap();
+    assert_eq!(leases, 3);
+    let (status, attempts): (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM graph_link_jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), attempts), ("dead", 3));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers Postgres)"]
+async fn zero_budget_never_grants_and_windows_are_collected() {
+    let (_pool, q) = fixture().await;
+    let tenant = testing::unique_id("lq-zero");
+    assert!(!q.try_consume(&tenant, "graph_linker", 0).await.unwrap());
+    assert!(q.try_consume(&tenant, "graph_linker", 1).await.unwrap());
+    // Nothing is older than an hour yet; everything is older than zero.
+    assert_eq!(q.gc_windows(Duration::from_hours(1)).await.unwrap(), 0);
+    assert!(q.gc_windows(Duration::ZERO).await.unwrap() >= 1);
 }

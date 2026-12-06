@@ -1831,7 +1831,7 @@ mod tests {
             .expect("enqueue");
         let claimed = h
             .queue
-            .claim("w1", Duration::from_mins(1), 5, 5)
+            .claim("w1", Duration::from_mins(1), 5, 5, 5)
             .await
             .expect("claim");
         assert_eq!(claimed.len(), 1);
@@ -1861,7 +1861,7 @@ mod tests {
             .expect("enqueue");
         let claimed = h
             .queue
-            .claim("w1", Duration::from_mins(1), 5, 5)
+            .claim("w1", Duration::from_mins(1), 5, 5, 5)
             .await
             .expect("claim");
         let settled = h
@@ -1886,7 +1886,7 @@ mod tests {
             .expect("enqueue");
         let claimed = h
             .queue
-            .claim("w1", Duration::from_mins(1), 5, 5)
+            .claim("w1", Duration::from_mins(1), 5, 5, 5)
             .await
             .expect("claim");
         let settled = h

@@ -1380,6 +1380,7 @@ pub mod tests {
             _: Duration,
             _: usize,
             _: usize,
+            _: u32,
         ) -> Result<Vec<LinkJob>, QueueError> {
             Ok(Vec::new())
         }
@@ -1422,7 +1423,7 @@ pub mod tests {
         wait_for(&queue, 1).await;
         assert_eq!(queue.len(), 1);
         let claimed = queue
-            .claim("w", Duration::from_secs(30), 5, 5)
+            .claim("w", Duration::from_secs(30), 5, 5, 5)
             .await
             .expect("claim");
         assert_eq!(claimed[0].memory_id, id);
