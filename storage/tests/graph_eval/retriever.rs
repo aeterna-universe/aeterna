@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use storage::graph::TemporalFilter;
+use storage::graph::{SubgraphBounds, TemporalFilter};
+use storage::graph_ppr::{PprParams, personalized_pagerank};
 
 use mk_core::types::TenantContext;
 use storage::graph_duckdb::DuckDbGraphStore;
@@ -98,6 +99,59 @@ impl Retriever for FindRelatedRetriever {
             .into_iter()
             .take(k)
             .map(|(_, _, id)| id.to_string())
+            .collect())
+    }
+}
+
+/// Personalized PageRank (design D12): `load_subgraph` around the seeds with
+/// the current-validity filter, then `personalized_pagerank` seeded uniformly
+/// from the query seeds. Ranking: score descending, node id ascending; seeds
+/// and zero-score nodes are excluded.
+pub struct PprRetriever {
+    pub store: Arc<DuckDbGraphStore>,
+    pub ctx: TenantContext,
+    pub bounds: SubgraphBounds,
+    pub params: PprParams,
+}
+
+impl Retriever for PprRetriever {
+    fn name(&self) -> String {
+        format!(
+            "ppr(damping={}, max_hops={}, max_nodes={}, max_edges={}, iters={})",
+            self.params.damping,
+            self.bounds.max_hops,
+            self.bounds.max_nodes,
+            self.bounds.max_edges,
+            self.params.max_iterations
+        )
+    }
+
+    fn retrieve(&self, seeds: &[String], k: usize) -> Result<Vec<String>, String> {
+        let g = self
+            .store
+            .load_subgraph_sync(&self.ctx, seeds, self.bounds, TemporalFilter::current())
+            .map_err(|e| e.to_string())?;
+        let seed_idx: Vec<(u32, f64)> = seeds
+            .iter()
+            .filter_map(|s| g.index_of(s).map(|i| (i, 1.0)))
+            .collect();
+        if seed_idx.is_empty() {
+            return Ok(Vec::new());
+        }
+        let r = personalized_pagerank(&g, &seed_idx, &self.params).map_err(|e| e.to_string())?;
+        let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+        let mut ranked: Vec<(f64, &str)> = g
+            .node_ids
+            .iter()
+            .zip(r.scores.iter())
+            .filter(|(id, score)| !seed_set.contains(id.as_str()) && **score > 0.0)
+            .map(|(id, score)| (*score, id.as_str()))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        Ok(ranked
+            .into_iter()
+            .take(k)
+            .map(|(_, id)| id.to_string())
             .collect())
     }
 }

@@ -72,6 +72,37 @@ pub async fn load_tenant(store: &DuckDbGraphStore, graph: &TenantGraph) -> Resul
     Ok(())
 }
 
+/// Separate eval arm, not the default loader: turn the fixture's
+/// `properties.supersedes = <old edge id>` annotations into
+/// `invalidate_edges(old, invalidated_by = new edge id)`, i.e. what the
+/// write-time linker is specified to do. Returns the number of invalidated edges.
+pub async fn invalidate_superseded(
+    store: &DuckDbGraphStore,
+    graph: &TenantGraph,
+) -> Result<usize, String> {
+    use storage::graph::EdgeInvalidation;
+    let c = ctx(&graph.tenant_id)?;
+    let at = chrono::Utc::now();
+    let mut total = 0;
+    for e in &graph.edges {
+        let Some(old) = e.properties.get("supersedes").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        total += store
+            .invalidate_edges(
+                c.clone(),
+                EdgeInvalidation {
+                    edge_ids: vec![old.to_string()],
+                    invalid_at: at,
+                    invalidated_by: Some(e.id.clone()),
+                },
+            )
+            .await
+            .map_err(|err| format!("invalidate {old}: {err}"))?;
+    }
+    Ok(total)
+}
+
 pub struct RunResult {
     pub outcomes: Vec<QueryOutcome>,
     /// Returned ids that are not nodes of the queried tenant.

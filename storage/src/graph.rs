@@ -493,6 +493,23 @@ impl TemporalFilter {
         )
     }
 
+    /// [`Self::sql_predicate`] with the instants inlined as `TIMESTAMP '...'`
+    /// literals (formatted from `DateTime`, so nothing user-supplied reaches
+    /// the SQL text). DuckDB folds literals but re-casts bound strings per
+    /// row, which dominates large scans such as subgraph loading.
+    #[must_use]
+    pub fn sql_predicate_inline(&self, alias: &str) -> String {
+        let v = format_sql_ts(self.valid_at);
+        let k = format_sql_ts(self.known_at);
+        format!(
+            "({a}.valid_from <= TIMESTAMP '{v}' \
+             AND ({a}.invalid_at IS NULL OR {a}.invalid_at > TIMESTAMP '{v}') \
+             AND {a}.created_at <= TIMESTAMP '{k}' \
+             AND ({a}.deleted_at IS NULL OR {a}.deleted_at > TIMESTAMP '{k}'))",
+            a = alias
+        )
+    }
+
     /// Cheaper current-state predicate (one bind value: now). Equivalent to
     /// [`Self::sql_predicate`] with `valid_at = known_at = now` whenever no row
     /// has `created_at` or `deleted_at` in the future (writers stamp both with

@@ -18,8 +18,10 @@ use graph_eval::metrics::{
     summarize,
 };
 use graph_eval::report::{RetrieverReport, to_json, to_markdown};
-use graph_eval::retriever::{FindRelatedRetriever, Retriever};
+use graph_eval::retriever::{FindRelatedRetriever, PprRetriever, Retriever};
 use graph_eval::runner;
+use storage::graph::SubgraphBounds;
+use storage::graph_ppr::PprParams;
 
 const FIXTURE_SEED: u64 = 0x00AE_7E12_4A00_0001;
 
@@ -243,6 +245,73 @@ async fn run_full_eval() {
         });
     }
 
+    // PPR (D12). The first arm uses the design defaults; the others vary
+    // damping and max_hops within the D12 ranges and are reported as such.
+    let ppr_arms = [(0.5, 3u8), (0.5, 4u8), (0.85, 3u8), (0.85, 4u8)];
+    let ppr = |store: &std::sync::Arc<storage::graph_duckdb::DuckDbGraphStore>,
+               damping: f64,
+               hops: u8,
+               ctx_tenant: &str| PprRetriever {
+        store: store.clone(),
+        ctx: runner::ctx(ctx_tenant).expect("ctx"),
+        bounds: SubgraphBounds {
+            max_hops: hops,
+            ..SubgraphBounds::default()
+        },
+        params: PprParams {
+            damping,
+            ..PprParams::default()
+        },
+    };
+    for (damping, hops) in ppr_arms {
+        let r = ppr(&store, damping, hops, &fixture.a.tenant_id);
+        let res = runner::run(&r, &fixture.a);
+        reports.push(RetrieverReport {
+            name: r.name(),
+            outcomes: res.outcomes,
+            cross_tenant_hits: res.cross_tenant_hits,
+            errors: res.errors,
+        });
+    }
+
+    // Separate, clearly labelled arm: the loader converts the fixture's
+    // `supersedes` annotations into `invalidate_edges` (what the linker does),
+    // on a second store. Not used for the gate comparison above.
+    let store_inv = runner::new_store().expect("store");
+    runner::load_tenant(&store_inv, &fixture.a)
+        .await
+        .expect("load A");
+    let invalidated = runner::invalidate_superseded(&store_inv, &fixture.a)
+        .await
+        .expect("invalidate");
+    for (damping, hops) in [(0.5, 3u8)] {
+        let r = ppr(&store_inv, damping, hops, &fixture.a.tenant_id);
+        let res = runner::run(&r, &fixture.a);
+        reports.push(RetrieverReport {
+            name: format!("{} [supersedes->invalidate_edges]", r.name()),
+            outcomes: res.outcomes,
+            cross_tenant_hits: res.cross_tenant_hits,
+            errors: res.errors,
+        });
+    }
+    let fr_inv = FindRelatedRetriever {
+        store: store_inv.clone(),
+        ctx: runner::ctx(&fixture.a.tenant_id).expect("ctx"),
+        hops: 2,
+    };
+    let res = runner::run(&fr_inv, &fixture.a);
+    reports.push(RetrieverReport {
+        name: format!("{} [supersedes->invalidate_edges]", fr_inv.name()),
+        outcomes: res.outcomes,
+        cross_tenant_hits: res.cross_tenant_hits,
+        errors: res.errors,
+    });
+
+    // PPR must stay inside the tenant too.
+    let ppr_b = ppr(&store, 0.5, 3, &fixture.b.tenant_id);
+    let ppr_b_res = runner::run(&ppr_b, &fixture.b);
+    let ppr_cross = runner::run(&ppr(&store, 0.5, 3, &fixture.a.tenant_id), &fixture.b);
+
     // Tenant B queried through tenant B's context must stay inside B.
     let rb = FindRelatedRetriever {
         store: store.clone(),
@@ -269,6 +338,10 @@ async fn run_full_eval() {
         "tenant_a_ctx_on_b_seeds_returned_ids": cross.cross_tenant_hits
             + cross.outcomes.iter().map(|o| o.returned10).sum::<usize>(),
         "id_collision_probe": probe,
+        "edges_invalidated_in_supersedes_arm": invalidated,
+        "ppr_tenant_b_self_leaks": ppr_b_res.cross_tenant_hits,
+        "ppr_tenant_a_ctx_on_b_seeds_returned_ids": ppr_cross.cross_tenant_hits
+            + ppr_cross.outcomes.iter().map(|o| o.returned10).sum::<usize>(),
     });
 
     let md = to_markdown(&reports);
@@ -286,4 +359,65 @@ async fn run_full_eval() {
             .all(|r| r.cross_tenant_hits == 0 && r.errors == 0)
     );
     assert_eq!(b_res.cross_tenant_hits, 0);
+    assert_eq!(ppr_b_res.cross_tenant_hits, 0);
+    assert_eq!(
+        ppr_cross
+            .outcomes
+            .iter()
+            .map(|o| o.returned10)
+            .sum::<usize>(),
+        0
+    );
+}
+
+/// The PPR retriever ranks by proximity on the tiny graph and stays in-tenant.
+#[tokio::test]
+async fn ppr_retriever_ranks_by_proximity_on_tiny_graph() {
+    use graph_eval::fixture::{FxEdge, FxNode, TenantGraph};
+    let node = |id: &str| FxNode {
+        id: id.into(),
+        label: "N".into(),
+        properties: serde_json::json!({}),
+    };
+    let edge = |i: &str, s: &str, t: &str| FxEdge {
+        id: i.into(),
+        source_id: s.into(),
+        target_id: t.into(),
+        relation: "related_to".into(),
+        properties: serde_json::json!({}),
+    };
+    let g = TenantGraph {
+        tenant_id: "tiny-ppr".into(),
+        nodes: vec![node("s"), node("z1"), node("a2"), node("m3")],
+        edges: vec![
+            edge("e1", "s", "z1"),
+            edge("e2", "z1", "a2"),
+            edge("e3", "a2", "m3"),
+        ],
+        queries: vec![],
+    };
+    let store = runner::new_store().expect("store");
+    runner::load_tenant(&store, &g).await.expect("load");
+    let r = PprRetriever {
+        store: store.clone(),
+        ctx: runner::ctx("tiny-ppr").expect("ctx"),
+        bounds: SubgraphBounds::default(),
+        params: PprParams::default(),
+    };
+    assert_eq!(
+        r.retrieve(&ids(&["s"]), 10).expect("retrieve"),
+        ids(&["z1", "a2", "m3"])
+    );
+    let other = PprRetriever {
+        store,
+        ctx: runner::ctx("tiny-other").expect("ctx"),
+        bounds: SubgraphBounds::default(),
+        params: PprParams::default(),
+    };
+    assert!(
+        other
+            .retrieve(&ids(&["s"]), 10)
+            .expect("retrieve")
+            .is_empty()
+    );
 }

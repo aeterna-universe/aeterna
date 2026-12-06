@@ -78,6 +78,10 @@ proptest = "1.4"
 name = "graph_pool_bench"
 harness = false
 
+[[bench]]
+name = "graph_ppr_bench"
+harness = false
+
 [features]
 default = []
 # Deprecated/test-only fallback graph backend. Keep disabled by default so

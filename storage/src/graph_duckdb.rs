@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::graph::{
     EdgeInvalidation, EdgeRelation, GraphEdge, GraphNode, GraphStore, MAX_INVALIDATION_IDS,
-    Subgraph, SubgraphBounds, TemporalFilter, UnsupportedOperation, format_sql_ts, now_micros,
-    parse_sql_ts,
+    Subgraph, SubgraphBounds, SubgraphEdge, TemporalFilter, UnsupportedOperation, format_sql_ts,
+    now_micros, parse_sql_ts,
 };
 use crate::graph_projector::{
     ApplyOutcome, EdgePayload, GraphEventPayload, NodePayload, SkipReason, apply_event,
@@ -59,6 +59,20 @@ const EDGE_SELECT_COLS: &str = "e.id, e.source_id, e.target_id, e.relation, e.pr
      CAST(e.created_at AS VARCHAR), CAST(e.valid_from AS VARCHAR), CAST(e.invalid_at AS VARCHAR), \
      e.invalidated_by, CAST(e.deleted_at AS VARCHAR)";
 const EDGE_SELECT_LEN: usize = 11;
+
+/// Hard ceilings on [`SubgraphBounds`] (D12).
+pub const SUBGRAPH_MAX_HOPS: u8 = 4;
+pub const SUBGRAPH_MAX_NODES: usize = 20_000;
+pub const SUBGRAPH_MAX_EDGES: usize = 200_000;
+
+/// One candidate edge found while expanding a subgraph level.
+struct LoadedEdge {
+    id: String,
+    source_id: String,
+    target_id: String,
+    relation: EdgeRelation,
+    weight: f64,
+}
 
 /// Snapshot (Parquet) format written by this code (design D16).
 pub const SNAPSHOT_FORMAT_VERSION: i32 = 2;
@@ -206,6 +220,9 @@ pub enum GraphError {
 
     #[error("Invalid edge: {0}")]
     InvalidEdge(String),
+
+    #[error("Invalid subgraph bounds: {0}")]
+    InvalidBounds(String),
 
     #[error(transparent)]
     Unsupported(#[from] UnsupportedOperation),
@@ -1929,6 +1946,225 @@ impl DuckDbGraphStore {
             debug!(unknown, "invalidate_edges ignored unknown edge ids");
         }
         Ok(matched)
+    }
+
+    /// Bounded, tenant-scoped, temporally filtered subgraph around `seeds`
+    /// (D12). Level-wise BFS: each hop issues one indexed query per direction
+    /// for the frontier (placeholders in chunks of 512). New nodes are admitted
+    /// in order of (max incident edge weight desc, id asc) until
+    /// `max_nodes`; edges whose endpoints are both admitted are added in
+    /// (weight desc, id asc) order until `max_edges`. Hitting either bound
+    /// sets `truncated`. Edges with `weight <= 0` and edges to deleted nodes are
+    /// skipped. Seeds that are not live nodes of the tenant are ignored.
+    ///
+    /// # Errors
+    /// [`GraphError::InvalidBounds`] beyond the D12 ceilings; DuckDB errors.
+    pub fn load_subgraph_sync(
+        &self,
+        ctx: &TenantContext,
+        seeds: &[String],
+        bounds: SubgraphBounds,
+        at: TemporalFilter,
+    ) -> Result<Subgraph, GraphError> {
+        let tenant_id = self.validate_tenant(ctx)?;
+        if bounds.max_hops > SUBGRAPH_MAX_HOPS
+            || bounds.max_nodes > SUBGRAPH_MAX_NODES
+            || bounds.max_edges > SUBGRAPH_MAX_EDGES
+        {
+            return Err(GraphError::InvalidBounds(format!(
+                "{bounds:?} exceeds max_hops {SUBGRAPH_MAX_HOPS}, max_nodes \
+                 {SUBGRAPH_MAX_NODES}, max_edges {SUBGRAPH_MAX_EDGES}"
+            )));
+        }
+        let started = std::time::Instant::now();
+        let sub = self
+            .read_with_conn(|conn| Self::load_subgraph_on(conn, &tenant_id, seeds, bounds, &at))?;
+        graph_metrics::record_ppr_latency_ms("load", started.elapsed().as_secs_f64() * 1e3);
+        graph_metrics::record_ppr_subgraph_size(sub.node_ids.len(), sub.edges.len());
+        if sub.truncated {
+            graph_metrics::record_ppr_truncated();
+        }
+        Ok(sub)
+    }
+
+    /// Separator for list binds (`string_split(?, chr(31))`). Ids containing
+    /// it are never sent to or admitted from SQL lists.
+    const LIST_SEP: char = '\u{1f}';
+
+    /// Live node ids of the tenant among `ids`, sorted. One query with the ids
+    /// bound as a single `0x1F`-separated list.
+    fn live_nodes(
+        conn: &Connection,
+        tenant_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<String>, GraphError> {
+        let ids: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.contains(Self::LIST_SEP))
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memory_nodes WHERE tenant_id = ? AND deleted_at IS NULL \
+             AND id IN (SELECT unnest(string_split(?, chr(31))))",
+        )?;
+        let mut out: Vec<String> = stmt
+            .query_map(params![tenant_id, ids.join("\u{1f}")], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<_, _>>()?;
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Live edges of the tenant incident to `frontier` (either direction), one
+    /// query with the frontier bound as a single list.
+    fn frontier_edges(
+        conn: &Connection,
+        tenant_id: &str,
+        frontier: &[String],
+        at: &TemporalFilter,
+    ) -> Result<Vec<LoadedEdge>, GraphError> {
+        let pred = at.sql_predicate_inline("e");
+        let joined = frontier.join(&Self::LIST_SEP.to_string());
+        let sql = format!(
+            "WITH f AS (SELECT unnest(string_split(?, chr(31))) AS id) \
+             SELECT e.id, e.source_id, e.target_id, e.relation, e.weight FROM memory_edges e \
+             WHERE e.tenant_id = ? AND e.weight > 0 AND {pred} \
+               AND (e.source_id IN (SELECT id FROM f) OR e.target_id IN (SELECT id FROM f))"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![joined, tenant_id], |r| {
+            Ok(LoadedEdge {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                target_id: r.get(2)?,
+                relation: stored_relation(&r.get::<_, String>(3)?),
+                weight: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn load_subgraph_on(
+        conn: &Connection,
+        tenant_id: &str,
+        seeds: &[String],
+        bounds: SubgraphBounds,
+        at: &TemporalFilter,
+    ) -> Result<Subgraph, GraphError> {
+        use std::collections::{HashMap, HashSet};
+
+        let mut truncated = false;
+        let mut seed_ids = Self::live_nodes(conn, tenant_id, seeds)?;
+        if seed_ids.len() > bounds.max_nodes {
+            seed_ids.truncate(bounds.max_nodes);
+            truncated = true;
+        }
+        let mut admitted: HashSet<String> = seed_ids.iter().cloned().collect();
+        let mut edge_ids: HashSet<String> = HashSet::new();
+        let mut edges: Vec<LoadedEdge> = Vec::new();
+        let mut frontier = seed_ids;
+
+        for _hop in 0..bounds.max_hops {
+            if frontier.is_empty() {
+                break;
+            }
+            let found = Self::frontier_edges(conn, tenant_id, &frontier, at)?;
+
+            // Candidate new nodes with their max incident weight.
+            let mut candidates: HashMap<&str, f64> = HashMap::new();
+            for e in &found {
+                for id in [e.source_id.as_str(), e.target_id.as_str()] {
+                    if !admitted.contains(id) {
+                        let best = candidates.entry(id).or_insert(e.weight);
+                        if e.weight > *best {
+                            *best = e.weight;
+                        }
+                    }
+                }
+            }
+            // Only live nodes of this tenant are admitted (defence in depth:
+            // the write path already refuses cross-tenant or dangling edges).
+            let candidate_ids: Vec<String> = candidates.keys().map(|k| (*k).to_string()).collect();
+            let live = Self::live_nodes(conn, tenant_id, &candidate_ids)?;
+            let mut ordered: Vec<(f64, String)> = live
+                .into_iter()
+                .filter_map(|id| candidates.get(id.as_str()).map(|w| (*w, id)))
+                .collect();
+            ordered.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let room = bounds.max_nodes.saturating_sub(admitted.len());
+            if ordered.len() > room {
+                ordered.truncate(room);
+                truncated = true;
+            }
+            let mut next: Vec<String> = ordered.into_iter().map(|(_, id)| id).collect();
+            admitted.extend(next.iter().cloned());
+
+            // Edges with both endpoints admitted, deduplicated by id. Only when
+            // the edge bound would be exceeded are they ranked by
+            // (weight desc, id asc) and cut.
+            let mut level: Vec<LoadedEdge> = Vec::new();
+            for e in found {
+                if admitted.contains(&e.source_id)
+                    && admitted.contains(&e.target_id)
+                    && !edge_ids.contains(&e.id)
+                {
+                    edge_ids.insert(e.id.clone());
+                    level.push(e);
+                }
+            }
+            let room = bounds.max_edges.saturating_sub(edges.len());
+            if level.len() > room {
+                level.sort_by(|a, b| b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
+                level.truncate(room);
+                truncated = true;
+            }
+            edges.extend(level);
+            next.sort();
+            frontier = next;
+        }
+
+        let mut node_ids: Vec<String> = admitted.into_iter().collect();
+        node_ids.sort();
+        let index: HashMap<&str, u32> = node_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| u32::try_from(i).ok().map(|i| (id.as_str(), i)))
+            .collect();
+        let lookup = |id: &str| -> Result<u32, GraphError> {
+            index
+                .get(id)
+                .copied()
+                .ok_or_else(|| GraphError::InvalidBounds(format!("node {id} not admitted")))
+        };
+        let mut out_edges = Vec::with_capacity(edges.len());
+        for e in edges {
+            out_edges.push(SubgraphEdge {
+                src: lookup(&e.source_id)?,
+                dst: lookup(&e.target_id)?,
+                relation: e.relation,
+                weight: e.weight,
+            });
+        }
+        out_edges.sort_by(|a, b| {
+            (a.src, a.dst)
+                .cmp(&(b.src, b.dst))
+                .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+                .then_with(|| a.weight.total_cmp(&b.weight))
+        });
+        Ok(Subgraph {
+            node_ids,
+            edges: out_edges,
+            truncated,
+        })
     }
 
     #[instrument(skip(self))]
@@ -4443,14 +4679,13 @@ impl GraphStore for DuckDbGraphStore {
 
     async fn load_subgraph(
         &self,
-        _ctx: TenantContext,
-        _seeds: &[String],
-        _bounds: SubgraphBounds,
-        _at: TemporalFilter,
+        ctx: TenantContext,
+        seeds: &[String],
+        bounds: SubgraphBounds,
+        at: TemporalFilter,
     ) -> Result<Subgraph, Self::Error> {
-        Err(Box::new(GraphError::Unsupported(UnsupportedOperation(
-            "load_subgraph",
-        ))) as Self::Error)
+        self.load_subgraph_sync(&ctx, seeds, bounds, at)
+            .map_err(|e| Box::new(e) as Self::Error)
     }
 
     #[instrument(skip(self), fields(query = %query, limit = %limit))]

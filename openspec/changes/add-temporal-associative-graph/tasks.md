@@ -33,12 +33,12 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 ## 3. Storage: subgraph loading and PPR (owner A, after §2)
 
-- [ ] 3.1 New `storage/src/graph_ppr.rs`: `PprParams`, `RelationWeights` (with `Default` = D12 multipliers), `PprResult`, `PprError`, and `personalized_pagerank`. Unit tests: on a 3-node path the seed ranks first and the score decreases with distance; the scores sum to 1 ± 1e-9; dangling mass returns to the seeds; `conflicts_with` edges carry no mass; identical inputs give bitwise-identical outputs; empty seeds give an error.
-- [ ] 3.2 Proptests in `storage/src/graph_ppr.rs`: for random graphs (≤ 200 nodes), all scores are ≥ 0, they sum to 1, convergence happens within `max_iterations` for `damping ≤ 0.85`, and the result is permutation-invariant with respect to edge input order.
-- [ ] 3.3 `DuckDbGraphStore::load_subgraph` plus the trait impl, with level-wise BFS, 512-placeholder chunks, deterministic admission order and the `truncated` flag. Tests: bounds are respected exactly; the temporal filter is applied; another tenant's edges are never loaded (two-tenant fixture); results are identical across runs.
-- [ ] 3.4 Register `graph_ppr_*` metrics in `storage/src/observability/graph_metrics.rs`.
+- [x] 3.1 New `storage/src/graph_ppr.rs`: `PprParams`, `RelationWeights` (with `Default` = D12 multipliers), `PprResult`, `PprError`, and `personalized_pagerank`. Unit tests: on a 3-node path the seed ranks first and the score decreases with distance; the scores sum to 1 ± 1e-9; dangling mass returns to the seeds; `conflicts_with` edges carry no mass; identical inputs give bitwise-identical outputs; empty seeds give an error.
+- [x] 3.2 Proptests in `storage/src/graph_ppr.rs`: for random graphs (≤ 200 nodes), all scores are ≥ 0, they sum to 1, convergence happens within `max_iterations` for `damping ≤ 0.85`, and the result is permutation-invariant with respect to edge input order.
+- [x] 3.3 `DuckDbGraphStore::load_subgraph` plus the trait impl, with level-wise BFS, 512-placeholder chunks, deterministic admission order and the `truncated` flag. Tests: bounds are respected exactly; the temporal filter is applied; another tenant's edges are never loaded (two-tenant fixture); results are identical across runs.
+- [x] 3.4 Register `graph_ppr_*` metrics in `storage/src/observability/graph_metrics.rs`.
 - [ ] 3.5 Add `pub mod graph_ppr; pub mod graph_link_queue;` and the re-exports in `storage/src/lib.rs` (coordinate with owner B; owner A owns `lib.rs`).
-- [ ] 3.6 Bench `storage/benches/graph_ppr_bench.rs` (criterion): load plus iterate on 5k nodes/50k edges, asserting a median under 40 ms in a non-gating report.
+- [x] 3.6 Bench `storage/benches/graph_ppr_bench.rs` (criterion): load plus iterate on 5k nodes/50k edges, asserting a median under 40 ms in a non-gating report.
 
 ## 4. Storage: link-job queue and LLM budget (owner B, parallel)
 
