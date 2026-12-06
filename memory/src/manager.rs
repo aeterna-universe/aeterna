@@ -1508,7 +1508,7 @@ impl MemoryManager {
                     JobKind::Compaction,
                     key,
                     &owner,
-                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_mins(1),
                     crate::consolidation::MAX_ATTEMPTS,
                     Some(summary_id),
                 )

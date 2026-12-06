@@ -272,7 +272,7 @@ impl Default for ReplayConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval: Duration::from_secs(3_600),
+            interval: Duration::from_hours(1),
             episode_idle_secs: 1_800,
             lookback_secs: 604_800,
             min_negative: 2,
@@ -302,7 +302,7 @@ impl Default for CompactionJobConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval: Duration::from_secs(86_400),
+            interval: Duration::from_hours(24),
             min_age_secs: 604_800,
             max_importance: 0.5,
             similarity: 0.85,
@@ -347,7 +347,7 @@ impl Default for ProposalJobConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval: Duration::from_secs(21_600),
+            interval: Duration::from_hours(6),
             min_importance: 0.85,
             min_positive: 3,
             lookback_secs: 2_592_000,
@@ -376,7 +376,7 @@ impl Default for ConsolidationConfig {
         Self {
             enabled: false,
             deadline_fraction: 0.8,
-            lease: Duration::from_secs(600),
+            lease: Duration::from_mins(10),
             trajectory_episode_window_secs: 3_600,
             trajectory_retention_days: 90,
             replay: ReplayConfig::default(),
@@ -590,18 +590,18 @@ mod tests {
         assert_eq!(c, ConsolidationConfig::default());
         assert!(!c.enabled);
         assert!((c.deadline_fraction - 0.8).abs() < f64::EPSILON);
-        assert_eq!(c.lease, Duration::from_secs(600));
+        assert_eq!(c.lease, Duration::from_mins(10));
         assert_eq!(c.trajectory_episode_window_secs, 3_600);
         assert_eq!(c.trajectory_retention_days, 90);
         assert!(c.replay.enabled);
-        assert_eq!(c.replay.interval, Duration::from_secs(3_600));
+        assert_eq!(c.replay.interval, Duration::from_hours(1));
         assert_eq!(c.replay.episode_idle_secs, 1_800);
         assert_eq!(c.replay.lookback_secs, 604_800);
         assert_eq!(c.replay.min_negative, 2);
         assert!((c.replay.max_reward_sum + 0.5).abs() < f32::EPSILON);
         assert_eq!(c.replay.llm_calls_per_hour, 20);
         assert_eq!(c.replay.target_layer, MemoryLayer::Project);
-        assert_eq!(c.compaction.interval, Duration::from_secs(86_400));
+        assert_eq!(c.compaction.interval, Duration::from_hours(24));
         assert_eq!(c.compaction.min_age_secs, 604_800);
         assert!((c.compaction.max_importance - 0.5).abs() < f32::EPSILON);
         assert!((c.compaction.similarity - 0.85).abs() < f32::EPSILON);
@@ -614,7 +614,7 @@ mod tests {
         assert!((c.zoom_in.threshold - 0.6).abs() < f32::EPSILON);
         assert_eq!(c.zoom_in.max_sources, 10);
         assert_eq!(c.zoom_in.timeout, Duration::from_millis(50));
-        assert_eq!(c.proposal.interval, Duration::from_secs(21_600));
+        assert_eq!(c.proposal.interval, Duration::from_hours(6));
         assert!((c.proposal.min_importance - 0.85).abs() < f32::EPSILON);
         assert_eq!(c.proposal.min_positive, 3);
         assert_eq!(c.proposal.lookback_secs, 2_592_000);
@@ -640,7 +640,7 @@ mod tests {
         ]));
         assert!(c.enabled);
         assert!(!c.replay.enabled);
-        assert_eq!(c.replay.interval, Duration::from_secs(120));
+        assert_eq!(c.replay.interval, Duration::from_mins(2));
         assert!((c.replay.max_reward_sum + 1.5).abs() < f32::EPSILON);
         assert_eq!(c.replay.target_layer, MemoryLayer::Team);
         assert_eq!((c.compaction.min_cluster, c.compaction.max_cluster), (4, 8));
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(c.zoom_in.timeout, Duration::from_millis(250));
         assert_eq!(c.proposal.min_positive, 5);
         assert!((c.deadline_fraction - 0.5).abs() < f64::EPSILON);
-        assert_eq!(c.lease, Duration::from_secs(60));
+        assert_eq!(c.lease, Duration::from_mins(1));
         assert_eq!(c.trajectory_retention_days, 30);
     }
 

@@ -828,8 +828,11 @@ mod tests {
         f.failed_episode().await;
         let a = f.job(&ConsolidationConfig::default());
         let b = f.job(&ConsolidationConfig::default()).with_owner("pod-b");
-        let (c, d) = (ctx(), deadline());
-        let (ra, rb) = tokio::join!(a.run_for_tenant(&c, &d), b.run_for_tenant(&c, &d));
+        let (tenant, until) = (ctx(), deadline());
+        let (ra, rb) = tokio::join!(
+            a.run_for_tenant(&tenant, &until),
+            b.run_for_tenant(&tenant, &until)
+        );
         let done = ra.expect("a").items_done + rb.expect("b").items_done;
         assert_eq!(done, 1);
         assert_eq!(f.llm_calls(), 1);
@@ -945,7 +948,7 @@ mod tests {
                 JobKind::HindsightReplay,
                 "session:s1",
                 "dead-pod",
-                Duration::from_secs(600),
+                Duration::from_mins(10),
                 MAX_ATTEMPTS,
                 None,
             )

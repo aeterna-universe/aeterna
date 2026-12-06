@@ -1103,8 +1103,11 @@ mod tests {
         f.seed(3).await;
         let a = f.job();
         let b = f.job_with(&ConsolidationConfig::default(), "pod-b");
-        let (c, d) = (ctx(), deadline());
-        let (ra, rb) = tokio::join!(a.run_for_tenant(&c, &d), b.run_for_tenant(&c, &d));
+        let (tenant, until) = (ctx(), deadline());
+        let (ra, rb) = tokio::join!(
+            a.run_for_tenant(&tenant, &until),
+            b.run_for_tenant(&tenant, &until)
+        );
         assert_eq!(ra.expect("a").items_done + rb.expect("b").items_done, 1);
         assert_eq!(f.llm_calls(), 1);
         assert_eq!(f.visible(false).await.len(), 2);
@@ -1137,7 +1140,7 @@ mod tests {
                 JobKind::Compaction,
                 &key,
                 "dead-pod",
-                Duration::from_secs(600),
+                Duration::from_mins(10),
                 MAX_ATTEMPTS,
                 Some(&summary_id),
             )

@@ -865,7 +865,7 @@ mod tests {
                 JobKind::RewardProposal,
                 "m1",
                 "dead-pod",
-                Duration::from_secs(600),
+                Duration::from_mins(10),
                 MAX_ATTEMPTS,
                 Some(&first_branch),
             )
