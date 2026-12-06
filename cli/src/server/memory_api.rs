@@ -15,6 +15,8 @@ pub struct MemorySearchRequest {
     pub query: String,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Minimum vector similarity (`metadata.score`) of a hit; lower hits are
+    /// dropped before graph re-ranking. Default `0`: no minimum.
     #[serde(default)]
     pub threshold: f32,
     #[serde(default)]

@@ -46,6 +46,28 @@ fn hit_similarity(e: &MemoryEntry) -> f64 {
         .clamp(0.0, 1.0)
 }
 
+/// Sort key of the plain search: the importance score, with a missing or
+/// non-finite (NaN, infinite) score ranked as `0.0`, so the sort is a total
+/// order and never panics.
+fn importance_rank(e: &MemoryEntry) -> f32 {
+    e.importance_score.filter(|s| s.is_finite()).unwrap_or(0.0)
+}
+
+/// `true` when a vector hit's similarity (`metadata.score`, as reported by
+/// the provider) is at least `threshold`. A `threshold` of 0 or less keeps
+/// everything; a hit that carries no similarity score is kept, since it
+/// cannot be compared.
+fn meets_threshold(e: &MemoryEntry, threshold: f32) -> bool {
+    if threshold.is_nan() || threshold <= 0.0 {
+        return true;
+    }
+    match e.metadata.get("score").and_then(serde_json::Value::as_f64) {
+        Some(score) if score.is_finite() => score >= f64::from(threshold),
+        Some(_) => false,
+        None => true,
+    }
+}
+
 pub type ProviderMap = HashMap<
     MemoryLayer,
     Arc<dyn MemoryProviderAdapter<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync>,
@@ -636,13 +658,18 @@ impl MemoryManager {
     /// The full search: optional reasoning, vector search on every layer,
     /// optional graph re-ranking and, when compaction is configured,
     /// zoom-in of compaction summaries (see [`SearchOptions`]).
+    ///
+    /// `threshold` is a minimum vector similarity: vector hits whose
+    /// `metadata.score` is below it are dropped before graph re-ranking
+    /// (memories reached only through the graph are not vector hits and are
+    /// not filtered). `0` keeps every hit. The RLM path ignores it.
     #[tracing::instrument(skip_all, fields(limit))]
     pub async fn search_text_with_options(
         &self,
         ctx: mk_core::types::TenantContext,
         query_text: &str,
         limit: usize,
-        _threshold: f32,
+        threshold: f32,
         filters: HashMap<String, serde_json::Value>,
         context_summary: Option<&str>,
         options: SearchOptions,
@@ -839,12 +866,8 @@ impl MemoryManager {
             all_results.extend(results);
         }
 
-        all_results.sort_by(|a, b| {
-            b.importance_score
-                .unwrap_or(0.0)
-                .partial_cmp(&a.importance_score.unwrap_or(0.0))
-                .unwrap()
-        });
+        all_results.retain(|h| meets_threshold(h, threshold));
+        all_results.sort_by(|a, b| importance_rank(b).total_cmp(&importance_rank(a)));
 
         drop(providers);
 
@@ -1299,12 +1322,7 @@ impl MemoryManager {
             all_results.extend(results);
         }
 
-        all_results.sort_by(|a, b| {
-            b.importance_score
-                .unwrap_or(0.0)
-                .partial_cmp(&a.importance_score.unwrap_or(0.0))
-                .unwrap()
-        });
+        all_results.sort_by(|a, b| importance_rank(b).total_cmp(&importance_rank(a)));
         all_results.truncate(limit);
 
         Ok(all_results)
@@ -1860,6 +1878,60 @@ pub mod tests {
             metadata,
             ..MemoryEntry::default()
         }
+    }
+
+    /// G4: `threshold` drops vector hits whose similarity is below it.
+    #[tokio::test]
+    async fn search_drops_hits_below_the_threshold() {
+        let m = manager_with_provider().await;
+        for e in [
+            graph_entry("near", "hit", Some(0.9)),
+            graph_entry("edge", "hit", Some(0.5)),
+            graph_entry("far", "hit", Some(0.2)),
+        ] {
+            m.add_to_layer(test_ctx(), MemoryLayer::Project, e)
+                .await
+                .unwrap();
+        }
+        let ids = |r: Vec<MemoryEntry>| {
+            let mut v: Vec<String> = r.into_iter().map(|e| e.id).collect();
+            v.sort();
+            v
+        };
+        let all = m
+            .search(test_ctx(), "query words here", 10, 0.0, hit_filter())
+            .await
+            .unwrap();
+        assert_eq!(ids(all), vec!["edge", "far", "near"]);
+        let some = m
+            .search(test_ctx(), "query words here", 10, 0.5, hit_filter())
+            .await
+            .unwrap();
+        assert_eq!(ids(some), vec!["edge", "near"]);
+    }
+
+    /// Item I: a NaN importance must not panic the search sort.
+    #[tokio::test]
+    async fn search_tolerates_nan_importance() {
+        let m = manager_with_provider().await;
+        for (id, importance) in [("a", f32::NAN), ("b", 0.7), ("c", 0.2)] {
+            let mut e = graph_entry(id, "hit", None);
+            e.importance_score = Some(importance);
+            m.add_to_layer(test_ctx(), MemoryLayer::Project, e)
+                .await
+                .unwrap();
+        }
+        let r = m
+            .search(test_ctx(), "query words here", 10, 0.0, hit_filter())
+            .await
+            .expect("search");
+        let got: Vec<&str> = r.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(got, vec!["b", "c", "a"], "NaN importance ranks as 0");
+        let h = m
+            .search_hierarchical(test_ctx(), vec![0.0; 384], 10, hit_filter())
+            .await
+            .expect("hierarchical");
+        assert_eq!(h.len(), 3);
     }
 
     /// Manager with memories `a` (vector hit), `b` and `gold` (graph-only),

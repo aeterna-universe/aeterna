@@ -1772,12 +1772,10 @@ async fn s1_add_keeps_client_metadata() {
     );
 }
 
-/// Gap: the search request's `threshold` is accepted and ignored
-/// (`search_text_with_options` takes `_threshold`): unrelated memories fill
-/// the result list whatever threshold the client sends.
+/// The search request's `threshold` drops hits below that similarity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Docker (Postgres, Redis, Qdrant); product gap: memory search ignores the threshold parameter"]
-async fn gap_search_honours_threshold() {
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s1_search_honours_threshold() {
     let env = Env::new("s1_threshold").await;
     let server = env.server("server", &ServerOpts::default()).await;
     let admin = Api::new(&server, ADMIN_LOGIN);
@@ -1802,7 +1800,18 @@ async fn gap_search_honours_threshold() {
             json!({"query": "billing card payments", "limit": 5, "threshold": 0.5}),
         )
         .await;
+    let unfiltered = admin
+        .search(
+            "tenant-a",
+            json!({"query": "billing card payments", "limit": 5}),
+        )
+        .await;
     drop(server);
     env.teardown().await;
+    assert_eq!(unfiltered.len(), 2, "without threshold: {unfiltered:#?}");
     assert_eq!(items.len(), 1, "threshold 0.5 returned: {items:#?}");
+    assert_eq!(
+        items[0]["content"],
+        json!("the billing service retries failed card payments")
+    );
 }
