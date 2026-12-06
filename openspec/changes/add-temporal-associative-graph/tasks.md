@@ -82,8 +82,8 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 ## 10. Docs
 
-- [ ] 10.1 Update `docs/architecture/graph-storage.md`: the bi-temporal model, the event kinds v2, digest v2, PPR, the linker, and the out-of-scope edge stores.
-- [ ] 10.2 Update the `AGENTS.md` metric and flag tables with the D14 keys and D15 metrics.
+- [x] 10.1 Update `docs/architecture/graph-storage.md`: the bi-temporal model, the event kinds v2, digest v2, PPR, the linker, and the out-of-scope edge stores.
+- [x] 10.2 Update the `AGENTS.md` metric and flag tables with the D14 keys and D15 metrics.
 
 ## 11. Storage review fixes (design Deviations 4, 7, 8, 15-22)
 

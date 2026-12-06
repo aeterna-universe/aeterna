@@ -51,4 +51,4 @@ Every task is test-first.
 
 ## 5. Docs
 
-- [ ] 5.1 Add a section on the consolidation jobs, ledger, zoom-in and the required-lock behaviour to `docs/architecture/` (new `memory-consolidation.md`). Add the env keys and metrics to `AGENTS.md`.
+- [x] 5.1 Add a section on the consolidation jobs, ledger, zoom-in and the required-lock behaviour to `docs/architecture/` (new `memory-consolidation.md`). Add the env keys and metrics to `AGENTS.md`.
