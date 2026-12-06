@@ -1493,6 +1493,17 @@ impl MemoryManager {
         let Some((_, summary_layer)) = members.first().cloned() else {
             return Ok(false);
         };
+        // Reverting recreates the sources, so it needs the same permission as
+        // adding to the layer. Checked after the membership lookup so an
+        // unknown summary stays a plain "not found".
+        if let Some(auth) = &self.auth_service
+            && !auth
+                .check_permission(ctx, "memory:add", summary_layer.to_string().as_str())
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))?
+        {
+            return Err("Permission denied".into());
+        }
 
         if let Some(key) = cluster_key_of(summary_id)
             && !support

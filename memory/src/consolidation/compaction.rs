@@ -1610,6 +1610,93 @@ mod tests {
         );
     }
 
+    struct RecordingAuth {
+        allow: bool,
+        checked: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl mk_core::traits::AuthorizationService for RecordingAuth {
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+        async fn check_permission(
+            &self,
+            _: &TenantContext,
+            action: &str,
+            resource: &str,
+        ) -> Result<bool, Self::Error> {
+            self.checked
+                .lock()
+                .expect("checked")
+                .push((action.to_string(), resource.to_string()));
+            Ok(self.allow)
+        }
+        async fn get_user_roles(
+            &self,
+            _: &TenantContext,
+        ) -> Result<Vec<mk_core::types::RoleIdentifier>, Self::Error> {
+            Ok(Vec::new())
+        }
+        async fn assign_role(
+            &self,
+            _: &TenantContext,
+            _: &mk_core::types::UserId,
+            _: mk_core::types::RoleIdentifier,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn remove_role(
+            &self,
+            _: &TenantContext,
+            _: &mk_core::types::UserId,
+            _: mk_core::types::RoleIdentifier,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn uncompact_requires_memory_add_permission_on_the_summary_layer() {
+        let store = Arc::new(InMemoryCompactionStore::new());
+        let ledger = Arc::new(InMemoryConsolidationLedger::new());
+        store
+            .add_members(
+                &ctx(),
+                "cmp_abc",
+                &[("s1".to_string(), MemoryLayer::Project)],
+            )
+            .await
+            .expect("members");
+        let deny = Arc::new(RecordingAuth {
+            allow: false,
+            checked: std::sync::Mutex::new(Vec::new()),
+        });
+        let memory = MemoryManager::new()
+            .with_compaction(store.clone(), ledger, ZoomInConfig::default())
+            .with_auth_service(deny.clone());
+
+        let err = memory
+            .uncompact(&ctx(), "cmp_abc")
+            .await
+            .expect_err("denied");
+        assert!(err.to_string().contains("Permission denied"), "{err}");
+        assert_eq!(
+            deny.checked.lock().expect("checked").clone(),
+            vec![("memory:add".to_string(), MemoryLayer::Project.to_string())]
+        );
+        // Nothing was touched.
+        assert_eq!(
+            store
+                .members(&ctx(), "cmp_abc")
+                .await
+                .expect("members")
+                .len(),
+            1
+        );
+        // An unknown summary is a plain "not found", with no permission check.
+        assert!(!memory.uncompact(&ctx(), "cmp_none").await.expect("unknown"));
+        assert_eq!(deny.checked.lock().expect("checked").len(), 1);
+    }
+
     #[tokio::test]
     async fn deleting_a_source_deletes_the_summary_and_unhides_the_rest() {
         let f = Fixture::new().await;
