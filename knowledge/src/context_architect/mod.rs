@@ -8,6 +8,7 @@ mod budget;
 mod compressor;
 mod failure_handling;
 mod generator;
+mod llm_adapter;
 mod prompts;
 mod triggers;
 
@@ -33,6 +34,7 @@ pub use generator::{
     BudgetAwareSummaryResult, GenerationError, LayerBatchResult, SummaryGenerator,
     SummaryGeneratorConfig, SummaryRequest, SummaryResult, estimate_tokens,
 };
+pub use llm_adapter::{DynLlmService, LlmServiceClient, SYSTEM_USER_SEPARATOR};
 pub use prompts::{PromptTemplate, PromptTemplates};
 pub use triggers::{
     EntryState, SummaryState, SummaryTriggerMonitor, TriggerMonitorConfig, TriggerReason,
