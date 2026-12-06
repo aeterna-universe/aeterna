@@ -533,7 +533,7 @@ mod tests {
             &proposal,
             t.deps.tenants.as_ref(),
             t.deps.cursor.as_ref(),
-            JobDeadline::after(Duration::from_secs(60)),
+            JobDeadline::after(Duration::from_mins(1)),
         )
         .await
         .expect("report");
@@ -569,7 +569,7 @@ mod tests {
             &proposal,
             &FailingTenants,
             t.deps.cursor.as_ref(),
-            JobDeadline::after(Duration::from_secs(60)),
+            JobDeadline::after(Duration::from_mins(1)),
         )
         .await;
         assert!(report.is_none());
