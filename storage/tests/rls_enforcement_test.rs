@@ -159,28 +159,30 @@ async fn rls_enforcement_end_to_end() {
                 table
             ),
             "memory_entries" => format!(
-                "INSERT INTO {} (id, tenant_id, content, metadata, created_at) \
-                 VALUES ('rls-a', $1, 'x', '{{}}'::jsonb, NOW()), \
-                        ('rls-b', $2, 'x', '{{}}'::jsonb, NOW()) \
+                "INSERT INTO {} (id, tenant_id, content, memory_layer, properties, \
+                 created_at, updated_at) \
+                 VALUES ('rls-a', $1, 'x', 'project', '{{}}'::jsonb, 0, 0), \
+                        ('rls-b', $2, 'x', 'project', '{{}}'::jsonb, 0, 0) \
                  ON CONFLICT DO NOTHING",
                 table
             ),
             "knowledge_items" => format!(
-                "INSERT INTO {} (id, tenant_id, title, content, created_at, updated_at) \
-                 VALUES ('rls-a', $1, 't', 'x', NOW(), NOW()), \
-                        ('rls-b', $2, 't', 'x', NOW(), NOW()) \
+                "INSERT INTO {} (id, tenant_id, type, title, content, created_at, updated_at) \
+                 VALUES ('rls-a', $1, 'pattern', 't', 'x', 0, 0), \
+                        ('rls-b', $2, 'pattern', 't', 'x', 0, 0) \
                  ON CONFLICT DO NOTHING",
                 table
             ),
             _ => unreachable!(),
         };
-        let _ = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        // A seed that does not apply would make the positive path below
+        // fail with a misleading "RLS hid the row"; fail here instead.
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(tenant_a)
             .bind(tenant_b)
             .execute(&super_pool)
-            .await;
-        // Some tables have column sets we don't know exactly; skip quietly
-        // on errors — the negative path already established the gate.
+            .await
+            .unwrap_or_else(|e| panic!("seed {table}: {e}"));
     }
 
     // --- Positive + cross-tenant path (representative subset) ---------
