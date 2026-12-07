@@ -256,6 +256,16 @@ pub(crate) async fn resolve_identity(
                     )
                 })?;
             if let Some(identity) = plugin_auth::validate_plugin_bearer(headers, secret) {
+                // A service token's subject is an agent id, not a login:
+                // never resolve it as a user. Routes that accept service
+                // tokens check them before calling this.
+                if identity.token_type == plugin_auth::PluginTokenClaims::TOKEN_TYPE_SERVICE {
+                    return Err(error_json(
+                        StatusCode::FORBIDDEN,
+                        "service_token_not_accepted",
+                        "This route does not accept service tokens",
+                    ));
+                }
                 Resolution::Provider {
                     provider: PROVIDER_GITHUB,
                     subject: identity.github_login,

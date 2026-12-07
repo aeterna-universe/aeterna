@@ -152,6 +152,31 @@ Today a service token can be confined to one tenant and a capability list, but i
 4. **Principal endpoint:** `GET /api/v1/auth/principal` returns the caller's tenant, user, agent (id and name), bound projects, capabilities and expiry. No endpoint returns this today.
 5. **Lifetime:** `MAX_EXPIRES_IN_SECONDS` becomes `AETERNA_SERVICE_TOKEN_MAX_TTL_SECS`. The default stays 24 h. The operator raises it, for example to 90 days, for headless memory clients. Revocation (60 s Redis cache) is unchanged.
 
+**Implementation status (unbound service tokens).** Steps 1 and 2 are in
+place for tokens without a binding, ahead of step 3. Before, the global auth
+layer resolved every bearer's subject as a GitHub login, so a service token
+(subject: an agent id) was refused on the memory routes, or, without a user
+store, became a user named after its agent id. Now:
+
+- The global auth layer refuses service tokens (`403
+  service_token_not_accepted`) except on routes mounted with
+  `accepting_service_tokens` (the memory API and the MCP transport), and
+  `resolve_identity` refuses them too, so no route resolves an agent id as a
+  login.
+- On those routes the principal is the token's agent in the token's tenant:
+  user `agent:<agent id>`, agent `<agent id>`, no roles, and
+  `MemoryScope::service_principal`, which closes every layer but Agent (its
+  own memories) and Tenant. `projectId`, `projectName` and `sessionId` are
+  refused (`403 service_scope_not_supported`), as is an `X-Tenant-ID`
+  naming another tenant (`403 forbidden_tenant`).
+- Capabilities are checked per route (`memory:read`: search, list,
+  link-status; `memory:write`: add, feedback, uncompact; `memory:delete`:
+  delete) and per MCP tool (`memory_search` and the graph tools: read;
+  `memory_add`, `memory_feedback`: write; `memory_delete`: delete; every
+  other tool is refused).
+
+The bindings (step 3) will let a bound token act for its user instead.
+
 The plug-in reads the token with `get_secret("AETERNA_TOKEN")` (catalogue rule 11). It never refreshes or writes it.
 
 Rejected alternatives:

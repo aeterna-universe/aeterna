@@ -1339,3 +1339,129 @@ async fn s7_mcp_names_a_project_like_http() {
         "{other_project}"
     );
 }
+
+/// A service token reaches the memory API as its own principal: the agent
+/// of the token, in the token's tenant, with the Agent and Tenant layers
+/// only, and each route gated by the token's capabilities.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s7_service_tokens_reach_only_the_agent_and_tenant_layers() {
+    let env = Env::new("s7_service").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let tenant_id = admin.create_tenant("tenant-a").await;
+    let (_, _, projects) = admin.create_hierarchy("tenant-a", 1).await;
+    let uid_a = provision_user(&env.pool, "user-a").await;
+    admin
+        .add_project_member("tenant-a", &projects[0], &uid_a)
+        .await;
+    let a = Api::new(&server, "user-a").without_default_project();
+    let private = a.add("tenant-a", "user", PRIVATE_A).await;
+    let shared = a
+        .add(
+            "tenant-a",
+            "tenant",
+            "tenant wide fact the deploy window is friday",
+        )
+        .await;
+
+    let rw = Api::with_token(
+        &server,
+        &admin
+            .mint_service_token(&tenant_id, &["memory:read", "memory:write"])
+            .await,
+    );
+    let ro = Api::with_token(
+        &server,
+        &admin.mint_service_token(&tenant_id, &["memory:read"]).await,
+    );
+    let (agent_add, agent_body) = rw
+        .post(
+            "/memory/add",
+            None,
+            json!({"content": "agent scratch note about the deploy window", "layer": "agent"}),
+        )
+        .await;
+    let (tenant_search, found) = ro
+        .post(
+            "/memory/search",
+            None,
+            json!({"query": "deploy window friday", "limit": 10}),
+        )
+        .await;
+    let (_, user_search) = rw
+        .post(
+            "/memory/search",
+            None,
+            json!({"query": PRIVATE_QUERY, "limit": 10}),
+        )
+        .await;
+    let (user_add, _) = rw
+        .post(
+            "/memory/add",
+            None,
+            json!({"content": "service user note", "layer": "user"}),
+        )
+        .await;
+    let (ro_add, ro_body) = ro
+        .post(
+            "/memory/add",
+            None,
+            json!({"content": "read only write", "layer": "agent"}),
+        )
+        .await;
+    let (project_search, _) = rw
+        .post(
+            "/memory/search",
+            None,
+            json!({"query": PROJECT_QUERY, "projectId": projects[0]}),
+        )
+        .await;
+    let (other_tenant, _) = rw
+        .post(
+            "/memory/search",
+            Some("default"),
+            json!({"query": "deploy window"}),
+        )
+        .await;
+    let mcp = ro
+        .mcp_call(
+            "memory_search",
+            json!({"tenant_id": tenant_id}),
+            json!({"query": "deploy window friday", "limit": 10}),
+        )
+        .await;
+    let mcp_write = ro
+        .mcp_call(
+            "memory_add",
+            json!({"tenant_id": tenant_id}),
+            json!({"content": "x", "layer": "agent"}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+
+    assert_eq!(agent_add, StatusCode::OK, "agent-layer add: {agent_body}");
+    assert_eq!(tenant_search, StatusCode::OK, "{found}");
+    let items = found["items"].as_array().cloned().unwrap_or_default();
+    assert!(find(&items, &shared).is_some(), "tenant memory: {found}");
+    assert!(
+        !found.to_string().contains("agent scratch note"),
+        "another agent's Agent-layer memory: {found}"
+    );
+    assert!(
+        !user_search.to_string().contains(&private),
+        "a service token read a user's memory: {user_search}"
+    );
+    assert_ne!(
+        user_add,
+        StatusCode::OK,
+        "service token wrote the User layer"
+    );
+    assert_eq!(ro_add, StatusCode::FORBIDDEN, "{ro_body}");
+    assert_eq!(ro_body["error"], "missing_capability");
+    assert_eq!(project_search, StatusCode::FORBIDDEN);
+    assert_eq!(other_tenant, StatusCode::FORBIDDEN);
+    assert!(mcp.to_string().contains("friday"), "MCP search: {mcp}");
+    assert_eq!(mcp_write["error"]["code"], -32003, "{mcp_write}");
+}

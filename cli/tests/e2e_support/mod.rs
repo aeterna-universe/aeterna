@@ -780,6 +780,36 @@ impl Api {
         }
     }
 
+    /// A client with a raw bearer `token` (e.g. a service token).
+    #[must_use]
+    pub fn with_token(server: &Server, token: &str) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base: server.base.clone(),
+            token: token.to_string(),
+            default_projects: None,
+        }
+    }
+
+    /// Mint a service token for `tenant` (slug or id) with `capabilities`
+    /// (`POST /auth/tokens`, platform admin only); returns the token.
+    pub async fn mint_service_token(&self, tenant: &str, capabilities: &[&str]) -> String {
+        let (status, body) = self
+            .send(
+                reqwest::Method::POST,
+                "/auth/tokens",
+                Some("default"),
+                Some(json!({
+                    "name": format!("svc-{}", uuid::Uuid::new_v4().simple()),
+                    "tenantId": tenant,
+                    "capabilities": capabilities,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "mint service token: {body}");
+        body["token"].as_str().expect("token").to_string()
+    }
+
     /// Send `/memory/*` requests exactly as written, without a default
     /// `projectId`.
     #[must_use]

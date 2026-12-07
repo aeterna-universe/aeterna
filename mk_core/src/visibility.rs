@@ -75,6 +75,9 @@ pub fn layer_conditions(layer: MemoryLayer, ctx: &TenantContext) -> Option<Vec<O
     if ctx.scope.all_owners {
         return Some(Vec::new());
     }
+    if service_principal_excluded(layer, ctx) {
+        return None;
+    }
     let user = || Equals(USER_KEY, ctx.user_id.as_str().to_string());
     let id = |key: &'static str, value: &Option<String>| {
         value
@@ -111,6 +114,9 @@ pub fn missing_identifier(layer: MemoryLayer, ctx: &TenantContext) -> Option<&'s
     if ctx.scope.all_owners {
         return Some("owner");
     }
+    if service_principal_excluded(layer, ctx) {
+        return Some(USER_KEY);
+    }
     let lacks = |v: &Option<String>| v.as_ref().is_none_or(String::is_empty);
     match layer {
         MemoryLayer::Session if lacks(&ctx.scope.session_id) => Some(SESSION_KEY),
@@ -119,6 +125,12 @@ pub fn missing_identifier(layer: MemoryLayer, ctx: &TenantContext) -> Option<&'s
         MemoryLayer::Org if lacks(&ctx.scope.org_id) => Some(ORG_KEY),
         _ => None,
     }
+}
+
+/// A service principal reaches only the Agent and Tenant layers: it has no
+/// human user, session, project, team or org.
+fn service_principal_excluded(layer: MemoryLayer, ctx: &TenantContext) -> bool {
+    ctx.scope.service_principal && !matches!(layer, MemoryLayer::Agent | MemoryLayer::Tenant)
 }
 
 /// `true` when something of `layer` whose stamped owner identifiers are
@@ -163,5 +175,20 @@ mod tests {
         let mine = |k: &str| (k == USER_KEY).then_some("user-a");
         assert!(owner_visible(MemoryLayer::User, &a, mine));
         assert!(!owner_visible(MemoryLayer::User, &ctx("user-b"), mine));
+    }
+
+    #[test]
+    fn a_service_principal_reaches_only_agent_and_tenant() {
+        let mut svc = ctx("agent:a1");
+        svc.agent_id = Some("a1".to_string());
+        svc.scope.service_principal = true;
+        // Even with identifiers present, the other layers stay closed.
+        svc.scope.project_id = Some("px".to_string());
+        svc.scope.session_id = Some("s1".to_string());
+        for layer in ALL_LAYERS {
+            let open = matches!(layer, MemoryLayer::Agent | MemoryLayer::Tenant);
+            assert_eq!(layer_conditions(layer, &svc).is_some(), open, "{layer:?}");
+            assert_eq!(missing_identifier(layer, &svc).is_none(), open, "{layer:?}");
+        }
     }
 }

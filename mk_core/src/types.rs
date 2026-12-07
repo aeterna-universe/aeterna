@@ -469,6 +469,10 @@ pub struct MemoryScope {
     /// (`memory::scope::owner_context`). A context with this flag cannot
     /// write. Never set from a request.
     pub all_owners: bool,
+    /// A service principal (a service token's agent): it reaches only its
+    /// own Agent-layer memories and the Tenant layer. Set by the server when
+    /// it authenticates a service token, never from a payload.
+    pub service_principal: bool,
 }
 
 impl MemoryScope {

@@ -120,6 +120,7 @@ pub fn owner_context(base: &TenantContext, entry: &MemoryEntry) -> TenantContext
         team_id: owned(TEAM_KEY),
         org_id: owned(ORG_KEY),
         all_owners: false,
+        service_principal: false,
     };
     ctx
 }

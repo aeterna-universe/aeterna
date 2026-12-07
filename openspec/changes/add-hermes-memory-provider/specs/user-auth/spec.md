@@ -19,6 +19,25 @@ Memory API routes SHALL accept service tokens. The tenant SHALL come from the to
 - **WHEN** a service token for agent A asserts an external subject in agent B's namespace
 - **THEN** the response SHALL be 403
 
+### Requirement: Unbound Service Token Memory Principal
+A service token without a bound user SHALL act on the memory API and the MCP memory tools as its own agent in its own tenant, reaching only its Agent-layer memories and the Tenant layer, within its capabilities. Routes that do not validate service tokens SHALL refuse them; a service token's subject SHALL never be resolved as a user login.
+
+#### Scenario: Tenant memory search
+- **WHEN** a service token with `memory:read` searches memory
+- **THEN** Tenant-layer memories of its tenant SHALL be returned and no User, Session, Project, Team or Org memory
+
+#### Scenario: Naming a project
+- **WHEN** an unbound service token names a project or session
+- **THEN** the response SHALL be 403 `service_scope_not_supported`
+
+#### Scenario: Another tenant
+- **WHEN** a service token names another tenant in `X-Tenant-ID`
+- **THEN** the response SHALL be 403 `forbidden_tenant`
+
+#### Scenario: Route without service token support
+- **WHEN** a service token calls a route that does not accept service tokens
+- **THEN** the response SHALL be 403 `service_token_not_accepted`
+
 ### Requirement: Configurable Service Token Lifetime
 The maximum service-token lifetime SHALL be configurable. The default SHALL remain 24 hours, and a fixed upper ceiling SHALL apply. Minting a token with memory capabilities SHALL require a bound user who holds a role in the token's tenant.
 

@@ -212,7 +212,7 @@ async fn search_handler(
     headers: HeaderMap,
     Json(req): Json<MemorySearchRequest>,
 ) -> impl IntoResponse {
-    let ctx = match scoped_context(&state, &headers, &req.scope).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -293,7 +293,7 @@ async fn add_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryAddRequest>,
 ) -> impl IntoResponse {
-    let ctx = match scoped_context(&state, &headers, &req.scope).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_WRITE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -337,7 +337,7 @@ async fn link_status_handler(
 ) -> impl IntoResponse {
     use storage::graph_link_queue::{GraphLinkQueue, PgGraphLinkQueue};
 
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match tenant_context_from_request(&state, &headers, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -383,7 +383,7 @@ async fn list_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryListRequest>,
 ) -> impl IntoResponse {
-    let ctx = match scoped_context(&state, &headers, &req.scope).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -418,7 +418,7 @@ async fn feedback_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryFeedbackRequest>,
 ) -> impl IntoResponse {
-    let ctx = match scoped_context(&state, &headers, &req.scope).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_WRITE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -474,7 +474,7 @@ async fn delete_handler(
     Path(memory_id): Path<String>,
     Json(req): Json<MemoryDeleteRequest>,
 ) -> impl IntoResponse {
-    let ctx = match scoped_context(&state, &headers, &req.scope).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_DELETE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -563,7 +563,7 @@ async fn uncompact_handler(
     Path(summary_id): Path<String>,
     Query(scope): Query<ScopeParams>,
 ) -> impl IntoResponse {
-    let ctx = match scoped_context(&state, &headers, &scope).await {
+    let ctx = match scoped_context(&state, &headers, &scope, MEMORY_WRITE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -686,8 +686,9 @@ async fn scoped_context(
     state: &AppState,
     headers: &HeaderMap,
     params: &ScopeParams,
+    capability: &str,
 ) -> Result<mk_core::types::TenantContext, axum::response::Response> {
-    let ctx = tenant_context_from_request(state, headers).await?;
+    let ctx = tenant_context_from_request(state, headers, capability).await?;
     apply_scope(state, ctx, params).await
 }
 
@@ -703,6 +704,18 @@ pub(crate) async fn apply_scope(
 ) -> Result<mk_core::types::TenantContext, axum::response::Response> {
     use mk_core::types::UnitType;
 
+    if ctx.scope.service_principal
+        && (params.session_id.is_some()
+            || params.project_id.is_some()
+            || params.project_name.is_some())
+    {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "service_scope_not_supported",
+            "A service token reaches only the Agent and Tenant layers; \
+             it cannot name a project or session",
+        ));
+    }
     if let Some(session) = &params.session_id {
         if session.trim().is_empty() {
             return Err(error_response(
@@ -833,11 +846,89 @@ fn memory_error_response(message: &str, fallback: &str) -> axum::response::Respo
     }
 }
 
+/// Capability a service token needs for memory reads (search, list,
+/// link status; MCP search and graph tools).
+pub(crate) const MEMORY_READ: &str = "memory:read";
+/// Capability a service token needs for memory writes (add, feedback,
+/// uncompact).
+pub(crate) const MEMORY_WRITE: &str = "memory:write";
+/// Capability a service token needs to delete a memory.
+pub(crate) const MEMORY_DELETE: &str = "memory:delete";
+
+/// The caller of a memory request: a service token's agent (which needs
+/// `capability`), else the authenticated user
+/// ([`authenticated_tenant_context`]).
 pub(crate) async fn tenant_context_from_request(
     state: &AppState,
     headers: &HeaderMap,
+    capability: &str,
 ) -> Result<mk_core::types::TenantContext, axum::response::Response> {
-    authenticated_tenant_context(state, headers).await
+    match service_context(state, headers, capability).await? {
+        Some(ctx) => Ok(ctx),
+        None => authenticated_tenant_context(state, headers).await,
+    }
+}
+
+/// The context of a service-token caller, or `None` when the bearer is not
+/// a service token.
+///
+/// The principal is the token's agent in the token's tenant: user
+/// `agent:<agent id>`, agent `<agent id>`, no roles, and
+/// [`mk_core::types::MemoryScope::service_principal`] set, so it reaches
+/// its own Agent-layer memories and the Tenant layer only. The token must
+/// hold `capability` (`403 missing_capability`), and an `X-Tenant-ID`
+/// naming another tenant is refused (`403 forbidden_tenant`).
+pub(crate) async fn service_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    capability: &str,
+) -> Result<Option<mk_core::types::TenantContext>, axum::response::Response> {
+    use super::service_token_validator::{require_capability, validate_service_token_from_headers};
+    use mk_core::types::{MemoryScope, TenantContext, TenantId, UserId};
+
+    let Some(principal) = validate_service_token_from_headers(state, headers).await? else {
+        return Ok(None);
+    };
+    require_capability(Some(&principal), capability)?;
+    let tenant = principal.tenant_id.to_string();
+    if let Some(named) = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        && named != tenant
+    {
+        let slug = state
+            .tenant_store
+            .get_tenant(&tenant)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.slug);
+        if slug.as_deref() != Some(named) {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_tenant",
+                "A service token acts only in its own tenant",
+            ));
+        }
+    }
+    let agent = principal.agent_id.to_string();
+    let (Some(tenant_id), Some(user_id)) =
+        (TenantId::new(tenant), UserId::new(format!("agent:{agent}")))
+    else {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_service_token",
+            "Service token identity is malformed",
+        ));
+    };
+    let mut ctx = TenantContext::new(tenant_id, user_id);
+    ctx.agent_id = Some(agent);
+    ctx.scope = MemoryScope {
+        service_principal: true,
+        ..MemoryScope::default()
+    };
+    Ok(Some(ctx))
 }
 
 fn error_response(status: StatusCode, error: &str, message: &str) -> axum::response::Response {

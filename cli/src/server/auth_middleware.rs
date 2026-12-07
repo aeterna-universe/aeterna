@@ -61,11 +61,24 @@ use super::request_context::RequestContext;
 #[derive(Clone)]
 pub struct AuthenticationLayer {
     auth_state: Arc<PluginAuthState>,
+    accept_service_tokens: bool,
 }
 
 impl AuthenticationLayer {
     pub fn new(auth_state: Arc<PluginAuthState>) -> Self {
-        Self { auth_state }
+        Self {
+            auth_state,
+            accept_service_tokens: false,
+        }
+    }
+
+    /// Let service tokens through, unresolved, to routes whose handlers
+    /// validate them (`service_token_validator`: revocation, expiry, tenant,
+    /// capability). Without this a service token is refused here.
+    #[must_use]
+    pub fn accepting_service_tokens(mut self) -> Self {
+        self.accept_service_tokens = true;
+        self
     }
 }
 
@@ -76,6 +89,7 @@ impl<S> Layer<S> for AuthenticationLayer {
         AuthenticationService {
             inner,
             auth_state: self.auth_state.clone(),
+            accept_service_tokens: self.accept_service_tokens,
         }
     }
 }
@@ -92,6 +106,7 @@ impl<S> Layer<S> for AuthenticationLayer {
 pub struct AuthenticationService<S> {
     inner: S,
     auth_state: Arc<PluginAuthState>,
+    accept_service_tokens: bool,
 }
 
 impl<S> Service<Request<Body>> for AuthenticationService<S>
@@ -113,6 +128,7 @@ where
         std::mem::swap(&mut self.inner, &mut inner);
 
         let auth_state = self.auth_state.clone();
+        let accept_service_tokens = self.accept_service_tokens;
 
         Box::pin(async move {
             // B2 §11.2 / §11.3 — extract the client-kind header ONCE here,
@@ -155,6 +171,21 @@ where
                     ));
                 }
             };
+
+            // A service token names an agent, not a user: it is never
+            // resolved as a user here. Routes that accept service tokens
+            // (`accepting_service_tokens`) validate them in the handler;
+            // elsewhere they are refused.
+            if identity.token_type == super::plugin_auth::PluginTokenClaims::TOKEN_TYPE_SERVICE {
+                if accept_service_tokens {
+                    return inner.call(req).await;
+                }
+                return Ok(error_response(
+                    StatusCode::FORBIDDEN,
+                    "service_token_not_accepted",
+                    "This route does not accept service tokens",
+                ));
+            }
 
             // Build TenantContext from validated identity.
             match tenant_context_from_identity(&auth_state, &identity, req.headers()).await {
@@ -596,6 +627,62 @@ mod tests {
         assert_eq!(json["tenant_id"], "tenant-1");
         assert_eq!(json["user_id"], "testuser");
         assert_eq!(json["roles"], serde_json::json!(["PlatformAdmin"]));
+    }
+
+    // ── Service tokens ────────────────────────────────────────────────
+
+    /// A service token is never resolved as a user: it is refused unless
+    /// the route accepts service tokens, and then passed on without a
+    /// context for the handler to validate.
+    #[tokio::test]
+    async fn service_tokens_are_refused_unless_the_route_accepts_them() {
+        use crate::server::plugin_auth::PluginTokenClaims;
+        use jsonwebtoken::{EncodingKey, Header};
+
+        let secret = "test-secret-at-least-32-characters-long";
+        let now = chrono::Utc::now().timestamp();
+        let claims = PluginTokenClaims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            idp_provider: "github".to_string(),
+            tenant_id: uuid::Uuid::new_v4().to_string(),
+            iss: "aeterna".to_string(),
+            aud: vec![PluginTokenClaims::AUDIENCE.to_string()],
+            iat: now,
+            exp: now + 3600,
+            jti: uuid::Uuid::new_v4().to_string(),
+            github_id: 0,
+            email: None,
+            kind: PluginTokenClaims::KIND.to_string(),
+            token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
+            scopes: vec!["memory:read".to_string()],
+        };
+        let token = jsonwebtoken::encode(
+            &Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        let request = || {
+            Request::builder()
+                .uri("/protected")
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let state = test_auth_state(true, Some(secret.to_string()), None);
+
+        let refused = app_with_auth(state.clone())
+            .oneshot(request())
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let accepting = Router::new()
+            .route("/protected", get(echo_context))
+            .layer(AuthenticationLayer::new(state).accepting_service_tokens());
+        let passed = accepting.oneshot(request()).await.unwrap();
+        // No context was resolved for it (echo_context answers 500).
+        assert_eq!(passed.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     // ── Auth enabled: missing JWT secret config ───────────────────────

@@ -66,20 +66,25 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(service_tokens::router(state.clone()))
         .merge(govern_api::router(state.clone()))
         .merge(sync::router(state.clone()))
-        .merge(memory_api::router(state.clone()))
         .merge(backup_api::router(state.clone()))
         .merge(lifecycle_api::router(state.clone()))
         .merge(graph_digest_api::router(state.clone()))
         .merge(plugin_auth::admin_session_router(state.clone()))
         .layer(auth_layer.clone());
 
-    let protected_mcp =
-        mcp_transport::router(state.mcp_server.clone(), state.clone()).layer(auth_layer.clone());
+    // Routes that also accept service tokens; their handlers validate them
+    // (`service_token_validator`) and resolve users as usual.
+    let service_api =
+        memory_api::router(state.clone()).layer(auth_layer.clone().accepting_service_tokens());
+
+    let protected_mcp = mcp_transport::router(state.mcp_server.clone(), state.clone())
+        .layer(auth_layer.clone().accepting_service_tokens());
 
     let protected_openspec = knowledge_api::router(state.clone()).layer(auth_layer);
 
     let mut app = unauthenticated
         .nest("/api/v1", protected_api)
+        .nest("/api/v1", service_api)
         .nest("/mcp", protected_mcp)
         .nest("/openspec/v1", protected_openspec)
         .nest("/ws", state.ws_server.clone().router())

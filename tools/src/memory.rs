@@ -1457,6 +1457,7 @@ mod tests {
                 team_id: Some("t1".to_string()),
                 org_id: Some("o1".to_string()),
                 all_owners: false,
+                service_principal: false,
             },
         }
     }

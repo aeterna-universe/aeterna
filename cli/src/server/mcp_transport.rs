@@ -69,13 +69,59 @@ async fn handle_message(
 /// except, without any auth provider (local development), the tenant and
 /// user it names when no `X-Tenant-ID` / `X-User-Id` header does.
 ///
-/// The tenant is the plugin token's tenant claim when the bearer is a
-/// plugin token, otherwise `X-Tenant-ID`, otherwise the payload's.
+/// The tenant is `X-Tenant-ID`, otherwise the payload's, otherwise the
+/// token's tenant claim. A service token acts as its agent in its own
+/// tenant ([`super::memory_api::service_context`]) and may call only the
+/// tools of [`service_tool_capability`], with that capability.
+///
+/// The memory scope the arguments name (`projectId`, `projectName`,
+/// `sessionId`) is authorised with [`super::memory_api::apply_scope`].
 async fn mcp_caller(
     app: &AppState,
     headers: &HeaderMap,
     request: &JsonRpcRequest,
 ) -> Result<McpCaller, tools::server::JsonRpcError> {
+    // The memory scope the arguments name, authorised like HTTP.
+    let scope: super::memory_api::ScopeParams = request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("arguments"))
+        .filter(|a| a.is_object())
+        .map(|a| serde_json::from_value(a.clone()))
+        .transpose()
+        .map_err(|e| tools::server::JsonRpcError::invalid_params(e.to_string()))?
+        .unwrap_or_default();
+    let tool = request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let capability =
+        service_tool_capability(tool).map_or_else(|| format!("tool:{tool}"), str::to_string);
+    match super::memory_api::service_context(app, headers, &capability).await {
+        Ok(Some(ctx)) => {
+            let context = match super::memory_api::apply_scope(app, ctx, &scope).await {
+                Ok(ctx) => ctx,
+                Err(response) => return Err(rpc_error(response).await),
+            };
+            let mut tenant_names = vec![context.tenant_id.as_str().to_string()];
+            if let Ok(Some(record)) = app
+                .tenant_store
+                .get_tenant(context.tenant_id.as_str())
+                .await
+            {
+                tenant_names.push(record.slug);
+            }
+            return Ok(McpCaller {
+                context,
+                tenant_names,
+                agent_authenticated: true,
+            });
+        }
+        Ok(None) => {}
+        Err(response) => return Err(rpc_error(response).await),
+    }
     let payload = request.params.as_ref().and_then(|p| p.get("tenantContext"));
     let payload_field = |snake: &str, camel: &str| {
         payload
@@ -117,16 +163,6 @@ async fn mcp_caller(
     {
         effective.insert("x-user-id", value);
     }
-    // The memory scope the arguments name, authorised like HTTP.
-    let scope: super::memory_api::ScopeParams = request
-        .params
-        .as_ref()
-        .and_then(|p| p.get("arguments"))
-        .filter(|a| a.is_object())
-        .map(|a| serde_json::from_value(a.clone()))
-        .transpose()
-        .map_err(|e| tools::server::JsonRpcError::invalid_params(e.to_string()))?
-        .unwrap_or_default();
     let resolved = match super::authenticated_tenant_context(app, &effective).await {
         Ok(ctx) => super::memory_api::apply_scope(app, ctx, &scope).await,
         Err(response) => Err(response),
@@ -149,6 +185,18 @@ async fn mcp_caller(
         tenant_names,
         agent_authenticated: false,
     })
+}
+
+/// The capability a service token needs for an MCP tool, or `None` when
+/// service tokens may not call it.
+fn service_tool_capability(tool: &str) -> Option<&'static str> {
+    use super::memory_api::{MEMORY_DELETE, MEMORY_READ, MEMORY_WRITE};
+    match tool {
+        "memory_search" | "graph_query" | "graph_neighbors" | "graph_path" => Some(MEMORY_READ),
+        "memory_add" | "memory_feedback" => Some(MEMORY_WRITE),
+        "memory_delete" => Some(MEMORY_DELETE),
+        _ => None,
+    }
 }
 
 /// The JSON-RPC error for an HTTP error response of the shared auth and

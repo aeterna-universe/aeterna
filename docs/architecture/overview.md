@@ -61,6 +61,11 @@ only within its tenant:
   from a payload. Both APIs also accept `projectName` in place of
   `projectId`: it must name exactly one project of the tenant
   (`409 ambiguous_project_name` otherwise).
+- **Service tokens** reach the memory API and MCP memory tools as their own
+  agent in their own tenant (user `agent:<agent id>`): only that agent's
+  Agent-layer memories and the Tenant layer, gated by `memory:read`,
+  `memory:write` and `memory:delete`. They cannot name a project or session.
+  Every other route refuses them (`service_token_not_accepted`).
 - **The memory graph** applies the same rule: a memory's graph node carries
   its layer and owner ids, a node is returned only when its memory is
   visible, an edge only when both ends are, and paths never pass through a

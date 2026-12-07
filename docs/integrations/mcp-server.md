@@ -348,6 +348,11 @@ server's role records. A `tenantContext` naming another tenant or user is
 refused (`-32003`); its `roles` are ignored; its `agent_id` only selects an
 agent namespace under the caller's own user.
 
+A service token acts as its own agent in its own tenant and may call only
+`memory_search` and the graph tools (`memory:read`), `memory_add` and
+`memory_feedback` (`memory:write`) and `memory_delete` (`memory:delete`). It
+reaches that agent's Agent-layer memories and the Tenant layer only.
+
 The memory and graph tools (`memory_add`, `memory_search`, `memory_delete`,
 `memory_feedback`, `memory_optimize`, `graph_query`, ...) take the request's
 memory scope in their arguments, with the same checks as HTTP:
