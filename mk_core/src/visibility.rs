@@ -143,6 +143,55 @@ pub fn missing_identifier(layer: MemoryLayer, ctx: &TenantContext) -> Option<&'s
     }
 }
 
+/// A change a caller asks to make to a layer, for [`may_write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOp<'a> {
+    /// Add a new memory.
+    Add,
+    /// Change (feedback, uncompact) or delete an existing memory, written
+    /// by `author` (its stamped `user_id`).
+    Change {
+        /// The memory's author, if stamped.
+        author: Option<&'a str>,
+    },
+}
+
+/// `true` when `ctx` may make `op` in `layer`, given that it can see the
+/// memory concerned (visibility is checked separately).
+///
+/// - A service principal writes, changes and deletes only in the Agent
+///   layer (its own memories, by visibility); it reads the Tenant layer.
+/// - A context without a [`WriteGrant`](crate::types::WriteGrant) (internal
+///   and system callers) is limited by visibility alone.
+/// - Team and Org need a role on that team or org itself, or tenant/platform
+///   administration; a role on a project beneath is not enough.
+/// - Tenant: any member may add; a change or delete needs the author or
+///   tenant/platform administration.
+/// - Agent, User, Session and Project: visibility (and, for Project, the
+///   role on the project the server checked) is enough.
+#[must_use]
+pub fn may_write(layer: MemoryLayer, ctx: &TenantContext, op: WriteOp<'_>) -> bool {
+    if ctx.scope.service_principal {
+        return layer == MemoryLayer::Agent;
+    }
+    let Some(grant) = ctx.scope.write_grant else {
+        return true;
+    };
+    match layer {
+        MemoryLayer::Team => grant.admin || grant.team,
+        MemoryLayer::Org => grant.admin || grant.org,
+        MemoryLayer::Tenant => match op {
+            WriteOp::Add => true,
+            WriteOp::Change { author } => {
+                grant.admin || author.is_some_and(|a| a == ctx.user_id.as_str())
+            }
+        },
+        MemoryLayer::Agent | MemoryLayer::User | MemoryLayer::Session | MemoryLayer::Project => {
+            true
+        }
+    }
+}
+
 /// A service principal reaches only the Agent and Tenant layers: it has no
 /// human user, session, project, team or org.
 fn service_principal_excluded(layer: MemoryLayer, ctx: &TenantContext) -> bool {
@@ -191,6 +240,64 @@ mod tests {
         let mine = |k: &str| (k == USER_KEY).then_some("user-a");
         assert!(owner_visible(MemoryLayer::User, &a, mine));
         assert!(!owner_visible(MemoryLayer::User, &ctx("user-b"), mine));
+    }
+
+    #[test]
+    fn shared_layer_writes_need_the_unit_role_or_authorship() {
+        use crate::types::WriteGrant;
+        let change = |author| WriteOp::Change { author };
+        let mut member = ctx("user-a");
+        member.scope.write_grant = Some(WriteGrant::default());
+        for layer in [MemoryLayer::Team, MemoryLayer::Org] {
+            assert!(!may_write(layer, &member, WriteOp::Add));
+            assert!(!may_write(layer, &member, change(Some("user-a"))));
+        }
+        assert!(may_write(MemoryLayer::Project, &member, WriteOp::Add));
+        assert!(may_write(MemoryLayer::Tenant, &member, WriteOp::Add));
+        assert!(may_write(
+            MemoryLayer::Tenant,
+            &member,
+            change(Some("user-a"))
+        ));
+        assert!(!may_write(
+            MemoryLayer::Tenant,
+            &member,
+            change(Some("user-b"))
+        ));
+        assert!(!may_write(MemoryLayer::Tenant, &member, change(None)));
+
+        let mut team_member = member.clone();
+        team_member.scope.write_grant = Some(WriteGrant {
+            team: true,
+            ..WriteGrant::default()
+        });
+        assert!(may_write(MemoryLayer::Team, &team_member, WriteOp::Add));
+        assert!(!may_write(MemoryLayer::Org, &team_member, WriteOp::Add));
+
+        let mut admin = member.clone();
+        admin.scope.write_grant = Some(WriteGrant {
+            admin: true,
+            ..WriteGrant::default()
+        });
+        assert!(may_write(MemoryLayer::Org, &admin, WriteOp::Add));
+        assert!(may_write(
+            MemoryLayer::Tenant,
+            &admin,
+            change(Some("user-b"))
+        ));
+
+        // Internal callers: visibility alone.
+        assert!(may_write(MemoryLayer::Org, &ctx("job"), change(None)));
+
+        let mut svc = ctx("agent:a1");
+        svc.scope.service_principal = true;
+        assert!(may_write(MemoryLayer::Agent, &svc, WriteOp::Add));
+        assert!(!may_write(MemoryLayer::Tenant, &svc, WriteOp::Add));
+        assert!(!may_write(
+            MemoryLayer::Tenant,
+            &svc,
+            change(Some("agent:a1"))
+        ));
     }
 
     #[test]

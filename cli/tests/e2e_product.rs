@@ -2284,3 +2284,140 @@ async fn s9_linker_prompts_hold_only_mutually_visible_memories() {
     assert!(!edges.contains("rationale"), "{neighbours}");
     assert!(!edges.contains("stub rule"), "{neighbours}");
 }
+
+/// Review F6: writes, feedback and deletes in the Team and Org layers need a
+/// role on that team or org itself (a project role beneath is not enough);
+/// a Tenant-layer memory may be added by any member but changed or deleted
+/// only by its author or a tenant/platform admin; a service token writes
+/// and deletes only its own Agent-layer memories. Reads are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_shared_layer_writes_need_a_role_on_the_unit_or_authorship() {
+    let env = Env::new("s9_f6_writes").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, py, admin, a, b) = two_project_members(&env, &server).await;
+    let team: String =
+        sqlx::query_scalar("SELECT parent_id FROM organizational_units WHERE id = $1")
+            .bind(&px)
+            .fetch_one(&env.pool)
+            .await
+            .expect("team of px");
+    let uid_c = provision_user(&env.pool, "user-c").await;
+    let (status, body) = admin
+        .post(
+            &format!("/team/{team}/members"),
+            Some("tenant-a"),
+            json!({"userId": uid_c, "role": "developer"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "team member: {body}");
+    admin.add_project_member("tenant-a", &px, &uid_c).await;
+    let c = Api::new(&server, "user-c").without_default_project();
+    let svc = Api::with_token(
+        &server,
+        &admin
+            .mint_service_token(
+                &tenant_id,
+                &["memory:read", "memory:write", "memory:delete"],
+            )
+            .await,
+    );
+    let add = |api: &Api, layer: &str, project: Option<&str>, text: &str| {
+        let api = api.clone();
+        let mut body = json!({"content": text, "layer": layer});
+        if let Some(p) = project {
+            body["projectId"] = json!(p);
+        }
+        async move { api.post("/memory/add", Some("tenant-a"), body).await }
+    };
+    let delete = |api: &Api, id: &str, layer: &str, project: Option<&str>| {
+        let api = api.clone();
+        let path = format!("/memory/{id}");
+        let mut body = json!({"layer": layer});
+        if let Some(p) = project {
+            body["projectId"] = json!(p);
+        }
+        async move {
+            api.send(reqwest::Method::DELETE, &path, Some("tenant-a"), Some(body))
+                .await
+        }
+    };
+    let feedback = |api: &Api, id: &str, layer: &str, project: Option<&str>| {
+        let api = api.clone();
+        let mut body =
+            json!({"memoryId": id, "layer": layer, "rewardType": "irrelevant", "score": -1.0});
+        if let Some(p) = project {
+            body["projectId"] = json!(p);
+        }
+        async move { api.post("/memory/feedback", Some("tenant-a"), body).await }
+    };
+
+    // Project role only: no Team or Org writes.
+    let (a_team, _) = add(&a, "team", Some(&px), "team note from a project member").await;
+    let (a_org, _) = add(&a, "org", Some(&px), "org note from a project member").await;
+    // A role on the team itself.
+    let (c_team, c_team_body) = add(&c, "team", Some(&px), "team note from a team member").await;
+    let team_note = c_team_body["memoryId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (a_team_delete, _) = delete(&a, &team_note, "team", Some(&px)).await;
+    let (a_team_feedback, _) = feedback(&a, &team_note, "team", Some(&px)).await;
+    // Tenant layer: anyone adds; only the author or an admin changes.
+    let (a_tenant, a_tenant_body) = add(&a, "tenant", None, "tenant note by a").await;
+    let tenant_note = a_tenant_body["memoryId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (b_tenant_delete, _) = delete(&b, &tenant_note, "tenant", None).await;
+    let (b_tenant_feedback, _) = feedback(&b, &tenant_note, "tenant", None).await;
+    let (svc_add, _) = add(&svc, "tenant", None, "tenant note by a service").await;
+    let (svc_delete, _) = delete(&svc, &tenant_note, "tenant", None).await;
+    let (svc_agent, _) = add(&svc, "agent", None, "agent note by a service").await;
+    let b_reads = b
+        .search(
+            "tenant-a",
+            json!({"query": "tenant note by a", "layers": ["tenant"], "limit": 5}),
+        )
+        .await;
+    let (a_own_delete, _) = delete(&a, &tenant_note, "tenant", None).await;
+    let (_, other) = add(&b, "tenant", None, "tenant note by b").await;
+    let other = other["memoryId"].as_str().unwrap_or_default().to_string();
+    let (admin_delete, _) = delete(&admin, &other, "tenant", None).await;
+    let (c_team_delete, _) = delete(&c, &team_note, "team", Some(&px)).await;
+    let _ = py;
+    drop(server);
+    env.teardown().await;
+
+    assert_eq!(
+        a_team,
+        StatusCode::FORBIDDEN,
+        "project member wrote the Team layer"
+    );
+    assert_eq!(
+        a_org,
+        StatusCode::FORBIDDEN,
+        "project member wrote the Org layer"
+    );
+    assert_eq!(c_team, StatusCode::OK, "{c_team_body}");
+    assert_eq!(a_team_delete, StatusCode::FORBIDDEN);
+    assert_eq!(a_team_feedback, StatusCode::FORBIDDEN);
+    assert_eq!(a_tenant, StatusCode::OK, "{a_tenant_body}");
+    assert!(!ids(&b_reads).is_empty(), "reads must be unchanged");
+    assert_eq!(b_tenant_delete, StatusCode::FORBIDDEN);
+    assert_eq!(b_tenant_feedback, StatusCode::FORBIDDEN);
+    assert_eq!(
+        svc_add,
+        StatusCode::FORBIDDEN,
+        "service wrote the Tenant layer"
+    );
+    assert_eq!(
+        svc_delete,
+        StatusCode::FORBIDDEN,
+        "service deleted a Tenant memory"
+    );
+    assert_eq!(svc_agent, StatusCode::OK);
+    assert_eq!(a_own_delete, StatusCode::OK);
+    assert_eq!(admin_delete, StatusCode::OK);
+    assert_eq!(c_team_delete, StatusCode::OK);
+}

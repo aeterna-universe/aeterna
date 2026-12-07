@@ -608,7 +608,9 @@ async fn uncompact_handler(
 /// Status and error code of a failed uncompact, by message (the manager
 /// reports its failures as boxed string errors).
 fn uncompact_error_status(message: &str) -> (StatusCode, &'static str) {
-    if message.contains("Permission denied") {
+    if message.starts_with(memory::manager::WRITE_DENIED_ERROR) {
+        (StatusCode::FORBIDDEN, "forbidden_layer")
+    } else if message.contains("Permission denied") {
         (StatusCode::FORBIDDEN, "permission_denied")
     } else if message.contains("Compaction is not configured") {
         (StatusCode::NOT_IMPLEMENTED, "compaction_not_configured")
@@ -751,6 +753,15 @@ pub(crate) async fn apply_scope(
              it cannot name a project or session",
         ));
     }
+    // Shared-layer write rights (`mk_core::visibility::may_write`): admin
+    // from the server-resolved roles; Team and Org once the project's units
+    // are known below.
+    let mut grant = mk_core::types::WriteGrant {
+        admin: ctx.has_known_role(&mk_core::types::Role::TenantAdmin)
+            || ctx.has_known_role(&mk_core::types::Role::PlatformAdmin),
+        ..mk_core::types::WriteGrant::default()
+    };
+    ctx.scope.write_grant = Some(grant);
     if let Some(session) = &params.session_id {
         if session.trim().is_empty() {
             return Err(error_response(
@@ -837,6 +848,13 @@ pub(crate) async fn apply_scope(
             "The caller holds no role on this project",
         ));
     }
+    let holds_role_on = |unit: &Option<String>| {
+        unit.as_deref()
+            .is_some_and(|u| assignments.iter().any(|(on, _)| on == u))
+    };
+    grant.team = holds_role_on(&team_id);
+    grant.org = holds_role_on(&org_id);
+    ctx.scope.write_grant = Some(grant);
     ctx.scope.project_id = Some(project_id.clone());
     ctx.scope.team_id = team_id;
     ctx.scope.org_id = org_id;
@@ -874,6 +892,8 @@ fn may_act_in_project(
 fn memory_error_response(message: &str, fallback: &str) -> axum::response::Response {
     if message.starts_with(memory::manager::MISSING_IDENTIFIER_ERROR) {
         error_response(StatusCode::BAD_REQUEST, "missing_identifier", message)
+    } else if message.starts_with(memory::manager::WRITE_DENIED_ERROR) {
+        error_response(StatusCode::FORBIDDEN, "forbidden_layer", message)
     } else if message.starts_with("Memory ") && message.contains(" not found") {
         error_response(StatusCode::NOT_FOUND, "memory_not_found", message)
     } else {

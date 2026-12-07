@@ -202,6 +202,19 @@ async fn push_handler(
             rejected.push(reject("not_found"));
             continue;
         }
+        // Shared-layer write rights, as for the memory API (a stored entry
+        // the caller may change is its own).
+        let op = if existing.is_some() {
+            mk_core::visibility::WriteOp::Change {
+                author: Some(ctx.user_id.as_str()),
+            }
+        } else {
+            mk_core::visibility::WriteOp::Add
+        };
+        if !mk_core::visibility::may_write(layer, &ctx, op) {
+            rejected.push(reject("forbidden_layer"));
+            continue;
+        }
         if let Some(row) = existing
             && row.updated_at > updated_at
         {

@@ -94,7 +94,15 @@ tokio::task_local! {
 pub fn caller_context(
     payload: Option<mk_core::types::TenantContext>,
 ) -> Option<mk_core::types::TenantContext> {
-    CALLER.try_with(Clone::clone).ok().or(payload)
+    CALLER.try_with(Clone::clone).ok().or_else(|| {
+        // A payload context carries no server-resolved scope or roles: it
+        // gets no shared-layer write rights beyond adding to the Tenant
+        // layer and changing its own memories.
+        payload.map(|mut ctx| {
+            ctx.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+            ctx
+        })
+    })
 }
 
 /// Error codes for tool execution failures.

@@ -75,6 +75,39 @@ fn check_layer_identifier(
     }
 }
 
+/// Prefix of the error of a change the caller may not make in a layer it
+/// can read (`mk_core::visibility::may_write`). The HTTP API maps it to
+/// `403 forbidden_layer`, MCP to "unauthorized".
+pub const WRITE_DENIED_ERROR: &str = "write denied";
+
+/// `Err` when `ctx` may not make `op` in `layer`.
+fn check_write(
+    layer: MemoryLayer,
+    ctx: &TenantContext,
+    op: mk_core::visibility::WriteOp<'_>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if mk_core::visibility::may_write(layer, ctx, op) {
+        return Ok(());
+    }
+    let why = match (layer, op) {
+        (_, _) if ctx.scope.service_principal => {
+            "a service token writes only its own Agent-layer memories"
+        }
+        (MemoryLayer::Team, _) => "the Team layer needs a role on the team itself",
+        (MemoryLayer::Org, _) => "the Org layer needs a role on the org itself",
+        _ => "only the author or a tenant admin may change this memory",
+    };
+    Err(format!("{WRITE_DENIED_ERROR}: {why}").into())
+}
+
+/// The author (stamped `user_id`) of `entry`.
+fn author_of(entry: &MemoryEntry) -> Option<&str> {
+    entry
+        .metadata
+        .get(mk_core::visibility::USER_KEY)
+        .and_then(serde_json::Value::as_str)
+}
+
 fn meets_threshold(e: &MemoryEntry, threshold: f32) -> bool {
     if threshold.is_nan() || threshold <= 0.0 {
         return true;
@@ -541,6 +574,7 @@ impl MemoryManager {
             return Err(format!("reserved metadata key(s): {}", reserved.join(", ")).into());
         }
         check_layer_identifier(layer, &ctx)?;
+        check_write(layer, &ctx, mk_core::visibility::WriteOp::Add)?;
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(&ctx, "memory:add", layer.to_string().as_str())
@@ -1325,6 +1359,13 @@ impl MemoryManager {
             .get_from_layer(ctx.clone(), layer, memory_id)
             .await?
             .ok_or_else(|| format!("Memory {} not found in layer {:?}", memory_id, layer))?;
+        check_write(
+            layer,
+            &ctx,
+            mk_core::visibility::WriteOp::Change {
+                author: author_of(&entry),
+            },
+        )?;
         let episode_metadata = entry.metadata.clone();
 
         let current_score = entry.importance_score.unwrap_or(0.5);
@@ -1538,6 +1579,7 @@ impl MemoryManager {
         entry: MemoryEntry,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         check_layer_identifier(layer, &ctx)?;
+        check_write(layer, &ctx, mk_core::visibility::WriteOp::Add)?;
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1580,9 +1622,16 @@ impl MemoryManager {
         layer: MemoryLayer,
         id: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if self.get_from_layer(ctx.clone(), layer, id).await?.is_none() {
+        let Some(entry) = self.get_from_layer(ctx.clone(), layer, id).await? else {
             return Ok(false);
-        }
+        };
+        check_write(
+            layer,
+            &ctx,
+            mk_core::visibility::WriteOp::Change {
+                author: author_of(&entry),
+            },
+        )?;
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1680,13 +1729,19 @@ impl MemoryManager {
         // summary (its owner, `crate::scope`) may revert it. Anyone else
         // gets the same answer as for an unknown summary, before any
         // permission check could tell the two apart.
-        if self
+        let Some(summary) = self
             .get_from_layer(ctx.clone(), summary_layer, summary_id)
             .await?
-            .is_none()
-        {
+        else {
             return Ok(false);
-        }
+        };
+        check_write(
+            summary_layer,
+            ctx,
+            mk_core::visibility::WriteOp::Change {
+                author: author_of(&summary),
+            },
+        )?;
         // Reverting recreates the sources, so it needs the same permission as
         // adding to the layer.
         if let Some(auth) = &self.auth_service

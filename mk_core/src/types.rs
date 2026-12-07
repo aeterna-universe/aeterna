@@ -473,6 +473,24 @@ pub struct MemoryScope {
     /// own Agent-layer memories and the Tenant layer. Set by the server when
     /// it authenticates a service token, never from a payload.
     pub service_principal: bool,
+    /// What a request's caller may change in the shared layers
+    /// ([`crate::visibility::may_write`]). Set by the server when it resolves
+    /// a request's scope; `None` for internal and system callers (jobs that
+    /// write through an owner's context), which visibility alone governs.
+    pub write_grant: Option<WriteGrant>,
+}
+
+/// The shared-layer write rights of a request's caller (beyond
+/// visibility): a role on the Team or Org unit the request resolves to, or
+/// tenant/platform administration. See [`crate::visibility::may_write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteGrant {
+    /// The caller holds a role on the request's team itself.
+    pub team: bool,
+    /// The caller holds a role on the request's org itself.
+    pub org: bool,
+    /// The caller is a TenantAdmin of the tenant or a PlatformAdmin.
+    pub admin: bool,
 }
 
 impl MemoryScope {

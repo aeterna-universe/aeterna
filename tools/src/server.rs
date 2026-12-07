@@ -597,7 +597,11 @@ impl McpServer {
                     Err(e) => {
                         let error_str = e.to_string();
                         error!(tool = %name, error = %error_str, "Tool call failed");
-                        let rpc_error = if error_str.starts_with("Memory ")
+                        let rpc_error = if error_str.starts_with("write denied") {
+                            // A shared-layer change the caller may not make
+                            // (`mk_core::visibility::may_write`).
+                            JsonRpcError::unauthorized(error_str)
+                        } else if error_str.starts_with("Memory ")
                             && error_str.contains(" not found")
                         {
                             // A memory the caller cannot see: the same
