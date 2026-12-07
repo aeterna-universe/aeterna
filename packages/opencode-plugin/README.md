@@ -49,7 +49,7 @@ Add the plugin to your `opencode.jsonc`:
 | `AETERNA_SERVER_URL` | Aeterna server URL | `http://localhost:8080` |
 | `AETERNA_TOKEN` | API authentication token | (required for API calls) |
 | `AETERNA_PROJECT_ID` | Aeterna project id of memory calls (`projectId`) | (optional) |
-| `AETERNA_PROJECT` | Aeterna project name of memory calls when no id is set (`projectName`; must name one project of the tenant) | worktree directory name |
+| `AETERNA_PROJECT` | Aeterna project name of memory calls when no id is set (`projectName`; must name one project of the tenant you hold a role on). If the server does not resolve it, the plugin warns once and continues without a project: only the agent, user, session and tenant layers are then available | worktree directory name |
 | `AETERNA_TEAM` | Team context for multi-tenant hierarchy | (optional) |
 | `AETERNA_ORG` | Organization context for multi-tenant hierarchy | (optional) |
 | `AETERNA_USER_ID` | User ID for personalization | (optional) |

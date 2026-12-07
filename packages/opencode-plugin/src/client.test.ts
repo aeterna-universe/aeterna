@@ -261,6 +261,73 @@ describe("AeternaClient", () => {
     });
   });
 
+  describe("defaults and an unresolvable project", () => {
+    type Call = { url: string; body: any };
+    function serverWithoutProject(calls: Call[]) {
+      globalThis.fetch = vi.fn().mockImplementation((url: string, init: any) => {
+        const body = init.body ? JSON.parse(init.body) : undefined;
+        calls.push({ url, body });
+        if (body && (body.projectName || body.projectId)) {
+          return Promise.resolve({
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            json: () => Promise.resolve({ error: "project_not_found", message: "project not found" }),
+          });
+        }
+        if (url.endsWith("/memory/add")) {
+          return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ memoryId: "m", layer: body.layer }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ items: [], total: 0 }) });
+      });
+    }
+
+    it("adds to the user layer when no layer is given (the server has no session provider)", async () => {
+      const calls: Call[] = [];
+      globalThis.fetch = vi.fn().mockImplementation((url: string, init: any) => {
+        calls.push({ url, body: JSON.parse(init.body) });
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ memoryId: "m", layer: "user" }) });
+      });
+      const entry = await createClient().memoryAdd({ content: "a fact" });
+      expect(calls[0].body.layer).toBe("user");
+      expect(entry.layer).toBe("user");
+    });
+
+    it("degrades to layers that need no project, with a warning, when the project is unknown", async () => {
+      const calls: Call[] = [];
+      serverWithoutProject(calls);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const client = createClient();
+
+      const entry = await client.memoryAddRemote({ content: "a fact", layer: "user" });
+      expect(entry.id).toBe("m");
+      expect(calls.map((c) => c.body.projectName)).toEqual(["test-project", undefined]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain("test-project");
+
+      await client.memorySearchRemote({ query: "q" });
+      expect(calls[2].body.projectName).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await expect(client.memoryAddRemote({ content: "p", layer: "project" })).rejects.toThrow(/project/);
+    });
+
+    it("does not drop a project named by id", async () => {
+      const calls: Call[] = [];
+      serverWithoutProject(calls);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const client = new AeternaClient({
+        project: "test-project",
+        projectId: "0b6f6d3e-project",
+        directory: "/tmp/test",
+        serverUrl: "http://localhost:8080",
+        token: "t",
+      });
+      await expect(client.memoryAddRemote({ content: "a", layer: "user" })).rejects.toThrow(/project/);
+      expect(calls).toHaveLength(1);
+    });
+  });
+
   describe("memoryGet", () => {
     it("returns memory entry on success", async () => {
       const memoryEntry: MemoryEntry = {

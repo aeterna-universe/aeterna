@@ -10,7 +10,7 @@ export const createMemoryTools = (client: AeternaClient): Record<string, ToolDef
       content: z.string().describe("The content to remember"),
       layer: z.enum(["agent", "user", "session", "project", "team", "org", "tenant"] as const)
         .optional()
-        .describe("Memory layer (default: working)"),
+        .describe("Memory layer (default: user)"),
       tags: z.array(z.string()).optional()
         .describe("Tags for categorization"),
       importance: z.number().min(0).max(1).optional()
@@ -23,7 +23,7 @@ export const createMemoryTools = (client: AeternaClient): Record<string, ToolDef
     async execute(args, context) {
       const result = await client.memoryAdd({
         content: args.content,
-        layer: args.layer ?? "session",
+        layer: args.layer,
         tags: args.tags,
         importance: args.importance,
         sessionId: args.sessionId ?? context.sessionID,

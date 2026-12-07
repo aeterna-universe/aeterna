@@ -40,7 +40,7 @@ import type {
   SyncPushPayload,
   SyncPushResponse,
 } from "./types.js";
-import { DEFAULT_CONFIG } from "./types.js";
+import { DEFAULT_CONFIG, DEFAULT_MEMORY_LAYER } from "./types.js";
 import type { MemoryRouter } from "./local/router.js";
 import type { LocalMemoryManager } from "./local/manager.js";
 import type { SyncEngine } from "./local/sync.js";
@@ -83,6 +83,14 @@ function toSearchResult(item: ServerMemoryEntry): MemorySearchResult {
   };
 }
 
+/** Layers whose memories belong to the call's project (or its team/org). */
+const PROJECT_LAYERS: readonly MemoryLayer[] = ["project", "team", "org"];
+
+function isProjectNotFound(error: AeternaError): boolean {
+  const body = error as AeternaError & { error?: unknown };
+  return body.error === "project_not_found" || body.code === "project_not_found";
+}
+
 interface KnowledgeCache {
   results: KnowledgeSearchResult[];
   timestamp: number;
@@ -103,6 +111,11 @@ export class AeternaClient {
   private router: MemoryRouter | null = null;
   private localManager: LocalMemoryManager | null = null;
   private syncEngine: SyncEngine | null = null;
+  /**
+   * Set when the server did not resolve the configured project name: memory
+   * calls then go without a project, to the layers that need none.
+   */
+  private projectUnresolved = false;
 
   constructor(config: AeternaClientConfig) {
     this.config = config;
@@ -200,7 +213,7 @@ export class AeternaClient {
   }
 
   async memoryAdd(params: MemoryAddParams): Promise<MemoryEntry> {
-    const layer = params.layer ?? "session";
+    const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
     if (this.router && ["agent", "user", "session"].includes(layer)) {
       return this.router.add({ ...params, layer });
     }
@@ -213,9 +226,12 @@ export class AeternaClient {
    * takes them: the configured project id, else the project name.
    */
   private memoryScope(sessionId?: string): Record<string, string> {
-    const scope: Record<string, string> = this.config.projectId
-      ? { projectId: this.config.projectId }
-      : { projectName: this.config.project };
+    const scope: Record<string, string> = {};
+    if (this.config.projectId) {
+      scope.projectId = this.config.projectId;
+    } else if (!this.projectUnresolved && this.config.project) {
+      scope.projectName = this.config.project;
+    }
     const session = sessionId ?? this.sessionContext?.sessionId;
     if (session) {
       scope.sessionId = session;
@@ -223,20 +239,68 @@ export class AeternaClient {
     return scope;
   }
 
+  /**
+   * A POST to the memory API with the call's scope. When the server does
+   * not resolve the configured project *name* (404 `project_not_found`:
+   * unknown, or the caller holds no role on it), the client warns once and
+   * continues without a project, so the layers that need none (agent,
+   * user, session, tenant) keep working; a call for a layer that needs the
+   * project fails. A project configured by id is never dropped.
+   */
+  private async memoryPost<T>(
+    path: string,
+    body: Record<string, unknown>,
+    sessionId?: string,
+    layer?: MemoryLayer,
+    options?: { signal?: AbortSignal }
+  ): Promise<Result<T>> {
+    return this.withProjectFallback(
+      () => this.request<T>("POST", path, { ...body, ...this.memoryScope(sessionId) }, options),
+      layer
+    );
+  }
+
+  /** Runs `send` (which reads the scope anew on each call) and retries it
+   * once without the project when the project name did not resolve. */
+  private async withProjectFallback<T>(
+    send: () => Promise<Result<T>>,
+    layer?: MemoryLayer
+  ): Promise<Result<T>> {
+    const first = await send();
+    if (first.ok || !isProjectNotFound(first.error) || this.config.projectId || this.projectUnresolved) {
+      return first;
+    }
+    this.projectUnresolved = true;
+    console.warn(
+      `[aeterna] project "${this.config.project}" was not found or you hold no role on it; ` +
+        "memory calls continue without a project (agent, user, session and tenant layers only). " +
+        "Set AETERNA_PROJECT or AETERNA_PROJECT_ID to an Aeterna project you belong to."
+    );
+    if (layer && PROJECT_LAYERS.includes(layer)) {
+      return first;
+    }
+    return send();
+  }
+
   async memoryAddRemote(params: MemoryAddParams): Promise<MemoryEntry> {
-    const layer = params.layer ?? "session";
+    const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
     const metadata: Record<string, unknown> = { ...(params.metadata ?? {}) };
     if (params.tags) metadata.tags = params.tags;
     if (params.importance !== undefined) metadata.importance = params.importance;
-    const result = await this.request<{ memoryId: string; layer: string }>(
-      "POST",
+    if (this.projectUnresolved && !this.config.projectId && PROJECT_LAYERS.includes(layer)) {
+      throw new Error(
+        `Failed to add memory: the ${layer} layer needs a project and project "${this.config.project}" was not found`
+      );
+    }
+    const result = await this.memoryPost<{ memoryId: string; layer: string }>(
       "/api/v1/memory/add",
       {
         content: params.content,
         layer,
         metadata,
-        ...this.memoryScope(params.sessionId),
-      }
+      },
+      params.sessionId,
+      layer
     );
 
     if (!result.ok) {
@@ -265,15 +329,14 @@ export class AeternaClient {
   }
 
   async memorySearchRemote(params: MemorySearchParams): Promise<MemorySearchResult[]> {
-    const result = await this.request<{ items: ServerMemoryEntry[]; total: number }>(
-      "POST",
+    const result = await this.memoryPost<{ items: ServerMemoryEntry[]; total: number }>(
       "/api/v1/memory/search",
       {
         query: params.query,
         ...(params.limit !== undefined && { limit: params.limit }),
         ...(params.threshold !== undefined && { threshold: params.threshold }),
-        ...this.memoryScope(params.sessionId),
-      }
+      },
+      params.sessionId
     );
 
     if (!result.ok) {
@@ -283,7 +346,13 @@ export class AeternaClient {
   }
 
   async syncPush(payload: SyncPushPayload, options?: { signal?: AbortSignal }): Promise<SyncPushResponse> {
-    const result = await this.request<SyncPushResponse>("POST", "/api/v1/sync/push", payload, options);
+    const result = await this.memoryPost<SyncPushResponse>(
+      "/api/v1/sync/push",
+      { ...payload },
+      undefined,
+      undefined,
+      options
+    );
     if (!result.ok) {
       throw new Error(`Sync push failed: ${result.error.message}`);
     }
@@ -295,12 +364,13 @@ export class AeternaClient {
     if (params.sinceCursor) qs.set("since_cursor", params.sinceCursor);
     if (params.layers) qs.set("layers", params.layers.join(","));
     if (params.limit) qs.set("limit", String(params.limit));
-    const result = await this.request<SyncPullResponse>(
-      "GET",
-      `/api/v1/sync/pull?${qs.toString()}`,
-      undefined,
-      options
-    );
+    const result = await this.withProjectFallback(() => {
+      const scoped = new URLSearchParams(qs);
+      for (const [key, value] of Object.entries(this.memoryScope())) {
+        scoped.set(key, value);
+      }
+      return this.request<SyncPullResponse>("GET", `/api/v1/sync/pull?${scoped.toString()}`, undefined, options);
+    });
     if (!result.ok) {
       throw new Error(`Sync pull failed: ${result.error.message}`);
     }

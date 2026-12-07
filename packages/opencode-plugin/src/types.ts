@@ -89,10 +89,23 @@ export interface SyncConflictEntry {
   remote_updated_at: string;
 }
 
+/** Layer of an add that names none. The server registers no Session-layer
+ * provider, and the User layer needs no project. */
+export const DEFAULT_MEMORY_LAYER: MemoryLayer = "user";
+
+export interface SyncRejectedEntry {
+  id: string;
+  /** e.g. `not_found` (an id the caller cannot see or did not write),
+   * `forbidden_layer` (no role to write that layer). */
+  reason: string;
+}
+
 export interface SyncPushResponse {
   cursor: string;
   conflicts: SyncConflictEntry[];
   embeddings: Record<string, number[]>;
+  /** Entries the server did not store. */
+  rejected?: SyncRejectedEntry[];
 }
 
 export interface SyncPullParams {
