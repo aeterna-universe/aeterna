@@ -26,6 +26,9 @@ pub struct MemoryAddParams {
     pub layer: String,
     #[serde(default)]
     pub metadata: serde_json::Map<String, Value>,
+    /// When the memory happened (RFC 3339); default now.
+    #[serde(default)]
+    pub timestamp: Option<String>,
     #[serde(rename = "tenantContext")]
     pub tenant_context: Option<TenantContext>,
 }
@@ -83,6 +86,7 @@ impl Tool for MemoryAddTool {
                 "content": { "type": "string" },
                 "layer": { "type": "string" },
                 "metadata": { "type": "object" },
+                "timestamp": { "type": "string", "format": "date-time", "description": "When the memory happened (RFC 3339); default now. Sets its creation time and its graph edges' valid-from. At most 5 minutes ahead of the server." },
                 "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
                 "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
                 "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
@@ -109,7 +113,21 @@ impl Tool for MemoryAddTool {
             _ => return Err(format!("Unknown layer: {}", p.layer).into()),
         };
 
-        let id = self.memory_manager.add(ctx, &p.content, layer).await?;
+        let occurred_at = p
+            .timestamp
+            .as_deref()
+            .map(|raw| memory::manager::parse_occurred_at(raw, chrono::Utc::now()))
+            .transpose()?;
+        let id = self
+            .memory_manager
+            .add_at(
+                ctx,
+                &p.content,
+                layer,
+                p.metadata.into_iter().collect(),
+                occurred_at,
+            )
+            .await?;
         Ok(json!({ "success": true, "memoryId": id }))
     }
 }

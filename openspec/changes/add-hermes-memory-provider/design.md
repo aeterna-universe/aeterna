@@ -264,7 +264,7 @@ Raw turns stored here (D7) expire with the session. Hindsight replay reads episo
 
 ```json
 { "sessionId": "...", "projectId": "...", "idempotencyKey": "<64 hex>",
-  "occurredAt": "RFC 3339", "turn": { "user": "...", "assistant": "..." },
+  "timestamp": "RFC 3339", "turn": { "user": "...", "assistant": "..." },
   "source": "hermes", "mode": "extract" }
 ```
 
@@ -273,7 +273,7 @@ It returns `202 { "ingestId": "...", "status": "accepted" | "duplicate" }`. The 
 1. Inserts `(tenant, idempotency_key)` into a new `memory_ingest_ledger` table (Postgres, RLS, `UNIQUE (tenant_id, idempotency_key)`). On a conflict it returns `duplicate` and does nothing else.
 2. Writes the raw turn to the Session layer as one entry, `id = "turn:" + key[..32]`, `kind = "turn"`. It also records a trajectory `Add` on episode `session:<sessionId>`.
 3. Leaves the ledger row `pending`. Extraction runs in a worker on every replica, claiming rows with `SELECT … FOR UPDATE SKIP LOCKED` and a lease. Replicas therefore share the work without a singleton lock, and a crash releases the lease.
-4. The extractor (a new `FactExtractor` next to `EntityExtractor`, with the tenant LLM from `TenantProviderRegistry`) returns at most 8 facts. Each has `text`, `kind` (`preference|fact|decision|procedure|event`), a target layer (`user|project|agent`) and an optional `occurredAt`. Facts aimed at a layer whose identifier is absent are dropped.
+4. The extractor (a new `FactExtractor` next to `EntityExtractor`, with the tenant LLM from `TenantProviderRegistry`) returns at most 8 facts. Each has `text`, `kind` (`preference|fact|decision|procedure|event`), a target layer (`user|project|agent`) and an optional `timestamp`. Facts aimed at a layer whose identifier is absent are dropped.
 5. For each fact:
    - `id = "fact:" + hex(sha256(tenant ‖ key ‖ index))[..32]`, so a re-run after a crash overwrites instead of duplicating.
    - A near-duplicate in the same scope (cosine ≥ `AETERNA_INGEST_DEDUP_SIMILARITY`, default 0.92) is not written. A `Helpful` reward of +0.2 on the existing memory is recorded instead.
@@ -294,7 +294,7 @@ Contradiction handling (superseding an old fact) is not in this change. It is li
 
 `MemoryAddRequest` gains two optional fields:
 
-- `occurredAt` (RFC 3339). It sets `created_at` and the graph `valid_from`; `updated_at` stays now. It is rejected if more than 300 s in the future.
+- `timestamp` (RFC 3339). It sets `created_at` and the graph `valid_from`; `updated_at` stays now. It is rejected if more than 300 s in the future (`400 invalid_timestamp`). **Implemented** on HTTP add and the MCP `memory_add` tool (`MemoryManager::add_at`, `MAX_FUTURE_SKEW_SECS`); the benchmark passes LongMemEval session dates through it.
 - `idempotencyKey` (`[A-Za-z0-9:_-]{8,128}`). The id becomes `"k:" + hex(sha256(tenant ‖ user ‖ key))[..32]`, and the provider upsert makes a retry a no-op. Without a key the behaviour is unchanged (random UUID).
 
 The plug-in uses the key for `aeterna_remember` and for mirrored built-in notes (D11).
@@ -462,7 +462,7 @@ Server side, the extraction prompt instructs the model to drop credentials and c
 
 - **The benchmark may say no.** That is a valid outcome; §0 stops the work.
 - **Scoped search is breaking.** Existing memories lack `project_id`/`session_id`, so with `AETERNA_SCOPED_SEARCH=true` they disappear from scoped results. A backfill is out of scope. The flag defaults off for one release.
-- **Imported dates and age-based jobs.** `occurredAt` sets `created_at`, which compaction uses for age. Imported history becomes compaction-eligible at once. Ingested facts carry no importance, and compaction never runs on memories without importance with default settings (`docs/benchmarks/memory-value.md`, "Known product gaps"), so in practice nothing changes until per-scope policy lands.
+- **Imported dates and age-based jobs.** `timestamp` sets `created_at`, which compaction uses for age. Imported history becomes compaction-eligible at once. Ingested facts carry no importance, and compaction never runs on memories without importance with default settings (`docs/benchmarks/memory-value.md`, "Known product gaps"), so in practice nothing changes until per-scope policy lands.
 - **No contradiction handling.** A changed preference adds a new fact next to the old one. Recall shows both, and the dated lines let the model prefer the newer.
 - **Extraction cost.** One LLM call per turn per tenant, bounded by `llm_job_budget`. Over budget, raw turns are kept for the session TTL only, so un-extracted turns are lost after the TTL. This is accepted and counted.
 - **Long-lived tokens on gateway hosts.** The 90-day option widens exposure. Mitigations: bindings, 60 s revocation, and `whoami` showing the expiry.

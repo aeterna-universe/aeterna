@@ -121,6 +121,37 @@ impl mk_core::traits::LlmService for AnyhowLlmWrapper {
             .map_err(|e| anyhow::anyhow!("{}", e))
     }
 }
+/// How far in the future an add's `timestamp` may lie (clock skew between
+/// client and server).
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
+
+/// Parse an add's `timestamp` (RFC 3339) and check it against `now`.
+///
+/// # Errors
+/// Not RFC 3339, or later than `now` plus [`MAX_FUTURE_SKEW_SECS`].
+pub fn parse_occurred_at(
+    raw: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let at = chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|e| format!("timestamp is not RFC 3339: {e}"))?
+        .with_timezone(&chrono::Utc);
+    check_occurred_at(at, now)?;
+    Ok(at)
+}
+
+fn check_occurred_at(
+    at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    if at > now + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS) {
+        return Err(format!(
+            "timestamp is in the future (more than {MAX_FUTURE_SKEW_SECS}s ahead of the server)"
+        ));
+    }
+    Ok(())
+}
+
 pub struct MemoryManager {
     providers: Arc<RwLock<ProviderMap>>,
     embedding_service: Option<
@@ -474,7 +505,6 @@ impl MemoryManager {
     /// A key of [`crate::providers::RESERVED_METADATA_KEYS`] in `metadata`
     /// ("reserved metadata key"), a denied `memory:add` permission, or an
     /// embedding or provider failure.
-    #[tracing::instrument(skip_all, fields(layer = ?layer))]
     pub async fn add_with_metadata(
         &self,
         ctx: TenantContext,
@@ -482,6 +512,30 @@ impl MemoryManager {
         layer: MemoryLayer,
         metadata: HashMap<String, serde_json::Value>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.add_at(ctx, content, layer, metadata, None).await
+    }
+
+    /// [`MemoryManager::add_with_metadata`] of something that happened at
+    /// `occurred_at` (default: now). The memory's `created_at`, and so the
+    /// valid-from of the graph edges the linker draws for it, is
+    /// `occurred_at`; `updated_at` is the time of the request.
+    ///
+    /// # Errors
+    /// As [`MemoryManager::add_with_metadata`], and `occurred_at` later than
+    /// now plus [`MAX_FUTURE_SKEW_SECS`] ("timestamp is in the future").
+    #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    pub async fn add_at(
+        &self,
+        ctx: TenantContext,
+        content: &str,
+        layer: MemoryLayer,
+        metadata: HashMap<String, serde_json::Value>,
+        occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let now = chrono::Utc::now();
+        if let Some(at) = occurred_at {
+            check_occurred_at(at, now)?;
+        }
         let reserved = crate::providers::reserved_metadata_keys(metadata.keys());
         if !reserved.is_empty() {
             return Err(format!("reserved metadata key(s): {}", reserved.join(", ")).into());
@@ -507,8 +561,8 @@ impl MemoryManager {
             content: content.to_string(),
             embedding: Some(vector),
             layer,
-            created_at: chrono::Utc::now().timestamp(),
-            updated_at: chrono::Utc::now().timestamp(),
+            created_at: occurred_at.unwrap_or(now).timestamp(),
+            updated_at: now.timestamp(),
             metadata,
             ..Default::default()
         };
@@ -1895,6 +1949,68 @@ pub mod tests {
             .unwrap();
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].importance_score, None);
+    }
+
+    #[tokio::test]
+    async fn add_at_records_when_the_memory_happened() {
+        let m = manager_with_provider().await;
+        let at = chrono::DateTime::parse_from_rfc3339("2023-04-10T23:07:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let before = chrono::Utc::now().timestamp();
+        let id = m
+            .add_at(
+                test_ctx(),
+                "moved office",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(at),
+            )
+            .await
+            .expect("add");
+        let entry = m
+            .get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(entry.created_at, at.timestamp());
+        assert!(entry.updated_at >= before, "updated_at is the request time");
+
+        let future = chrono::Utc::now() + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS + 60);
+        let err = m
+            .add_at(
+                test_ctx(),
+                "x",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(future),
+            )
+            .await
+            .expect_err("future refused");
+        assert!(err.to_string().contains("future"), "{err}");
+        let skewed = chrono::Utc::now() + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS / 2);
+        assert!(
+            m.add_at(
+                test_ctx(),
+                "y",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(skewed)
+            )
+            .await
+            .is_ok(),
+            "small clock skew is tolerated"
+        );
+    }
+
+    #[test]
+    fn occurred_at_is_rfc3339_and_not_in_the_future() {
+        let now = chrono::Utc::now();
+        let at = parse_occurred_at("2023-04-11T08:00:00+02:00", now).expect("parsed");
+        assert_eq!(at.timestamp(), 1_681_192_800);
+        assert!(parse_occurred_at("last tuesday", now).is_err());
+        let ahead = (now + chrono::Duration::hours(1)).to_rfc3339();
+        assert!(parse_occurred_at(&ahead, now).is_err());
     }
 
     async fn manager_with_provider() -> MemoryManager {

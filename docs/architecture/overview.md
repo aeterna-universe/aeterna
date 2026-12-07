@@ -43,7 +43,11 @@ only within its tenant:
 - **Where the scope comes from.** Over HTTP the tenant comes from
   `X-Tenant-ID` (membership checked) and the user from the token. `projectId`
   and `sessionId` are optional body fields (query parameters for
-  `POST /memory/{id}/uncompact`). The project must be a project of the tenant
+  `POST /memory/{id}/uncompact`). Add (HTTP and MCP `memory_add`) also
+  takes an optional `timestamp` (RFC 3339): when the memory happened. It
+  becomes the memory's creation time and its graph edges' valid-from (so
+  `asOf` reads see it from then); a time more than 300 s ahead of the server
+  is refused (`400 invalid_timestamp`). The project must be a project of the tenant
   on which the caller holds a role (on it, its team or its org) unless the
   caller is a tenant or platform admin (`403 forbidden_project`); its team and
   org are derived from the unit hierarchy. HTTP has no agent identity. Over

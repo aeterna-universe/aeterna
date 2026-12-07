@@ -141,13 +141,13 @@ The system SHALL provide a method to store information in memory with automatic 
 - **AND** error SHALL indicate which identifier is required
 
 #### Scenario: Add with occurrence time
-- **WHEN** adding a memory with `occurredAt` in the past
-- **THEN** the memory's creation time and its graph node's valid-from time SHALL equal `occurredAt`
+- **WHEN** adding a memory over HTTP or MCP with `timestamp` (RFC 3339) in the past
+- **THEN** the memory's creation time and the valid-from time of the graph edges drawn for it SHALL equal `timestamp`
 - **AND** its update time SHALL be the time of the request
 
 #### Scenario: Occurrence time in the future
-- **WHEN** `occurredAt` is more than 300 seconds after the server's current time
-- **THEN** the system SHALL reject the request with a validation error
+- **WHEN** `timestamp` is more than 300 seconds after the server's current time, or is not RFC 3339
+- **THEN** the system SHALL reject the request with 400 `invalid_timestamp` (an MCP error over MCP)
 
 #### Scenario: Retried add with idempotency key
 - **WHEN** the same user adds a memory twice with the same idempotency key

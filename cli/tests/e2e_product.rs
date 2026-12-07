@@ -1465,3 +1465,86 @@ async fn s7_service_tokens_reach_only_the_agent_and_tenant_layers() {
     assert!(mcp.to_string().contains("friday"), "MCP search: {mcp}");
     assert_eq!(mcp_write["error"]["code"], -32003, "{mcp_write}");
 }
+
+/// `timestamp` (RFC 3339) on add sets when the memory happened: its
+/// creation time (and so its graph edges' valid-from). A time too far in
+/// the future is refused; HTTP and MCP behave alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s8_add_takes_the_time_the_memory_happened() {
+    let env = Env::new("s8_timestamp").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    let (_, _, projects) = admin.create_hierarchy("tenant-a", 1).await;
+    let uid_a = provision_user(&env.pool, "user-a").await;
+    admin
+        .add_project_member("tenant-a", &projects[0], &uid_a)
+        .await;
+    let a = Api::new(&server, "user-a").without_default_project();
+
+    let (http_status, http_body) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": "we moved to the new office", "layer": "user",
+                   "timestamp": "2023-04-10T23:07:00Z"}),
+        )
+        .await;
+    let mcp = a
+        .mcp_call(
+            "memory_add",
+            json!({"tenant_id": "tenant-a"}),
+            json!({"content": "the office has a rooftop garden", "layer": "user",
+                   "timestamp": "2023-04-11T08:00:00+02:00"}),
+        )
+        .await;
+    let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (future_status, future_body) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": "from the future", "layer": "user", "timestamp": future}),
+        )
+        .await;
+    let mcp_future = a
+        .mcp_call(
+            "memory_add",
+            json!({"tenant_id": "tenant-a"}),
+            json!({"content": "from the future", "layer": "user", "timestamp": future}),
+        )
+        .await;
+    let (bad_status, _) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": "x", "layer": "user", "timestamp": "last tuesday"}),
+        )
+        .await;
+    let (_, listed) = a
+        .post(
+            "/memory/list",
+            Some("tenant-a"),
+            json!({"layer": "user", "limit": 50}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+
+    assert_eq!(http_status, StatusCode::OK, "{http_body}");
+    assert!(mcp["error"].is_null(), "{mcp}");
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    let created = |needle: &str| {
+        items
+            .iter()
+            .find(|i| i["content"].as_str().is_some_and(|c| c.contains(needle)))
+            .and_then(|i| i["createdAt"].as_i64())
+    };
+    assert_eq!(created("new office"), Some(1_681_168_020), "{listed}");
+    assert_eq!(created("rooftop"), Some(1_681_192_800), "{listed}");
+    assert_eq!(future_status, StatusCode::BAD_REQUEST, "{future_body}");
+    assert_eq!(future_body["error"], "invalid_timestamp");
+    assert!(!mcp_future["error"].is_null(), "{mcp_future}");
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+    assert!(created("from the future").is_none());
+}

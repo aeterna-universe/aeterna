@@ -232,15 +232,20 @@ impl Server {
         Ok(id)
     }
 
-    /// Add a memory; returns its id.
+    /// Add a memory that happened at `timestamp` (RFC 3339; default: now);
+    /// returns its id.
     pub async fn add(
         &self,
         tenant: &str,
         layer: &str,
         content: &str,
         metadata: Value,
+        timestamp: Option<&str>,
     ) -> Result<String, BenchError> {
-        let body = json!({"content": content, "layer": layer, "metadata": metadata});
+        let mut body = json!({"content": content, "layer": layer, "metadata": metadata});
+        if let (Some(ts), Some(obj)) = (timestamp, body.as_object_mut()) {
+            obj.insert("timestamp".to_string(), json!(ts));
+        }
         let (status, resp) = self
             .call(reqwest::Method::POST, "/memory/add", tenant, Some(&body))
             .await?;
@@ -499,7 +504,9 @@ odd{a=\"x\\\"y,z\"} 2 1700000000\n";
         }
         Mock::given(method("POST"))
             .and(path("/api/v1/memory/add"))
-            .and(body_partial_json(json!({"projectId": "p1"})))
+            .and(body_partial_json(
+                json!({"projectId": "p1", "timestamp": "2023-04-10T23:07:00Z"}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"memoryId": "m1"})))
             .mount(&server)
             .await;
@@ -510,7 +517,13 @@ odd{a=\"x\\\"y,z\"} 2 1700000000\n";
             "tid"
         );
         let id = api
-            .add("bench-q0001", "project", "x", json!({}))
+            .add(
+                "bench-q0001",
+                "project",
+                "x",
+                json!({}),
+                Some("2023-04-10T23:07:00Z"),
+            )
             .await
             .expect("add in the project");
         assert_eq!(id, "m1");
@@ -559,7 +572,7 @@ odd{a=\"x\\\"y,z\"} 2 1700000000\n";
 
         let api = Server::new(&server.uri(), "tok".into()).expect("client");
         let id = api
-            .add("t1", "project", "x", json!({"session_id": "s"}))
+            .add("t1", "project", "x", json!({"session_id": "s"}), None)
             .await
             .expect("add after one retry");
         assert_eq!(id, "m1");

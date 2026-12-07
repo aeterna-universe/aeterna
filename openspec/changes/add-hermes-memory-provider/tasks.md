@@ -60,11 +60,11 @@ Every task is test-first: write the failing test named in the task, then the cod
 - [ ] 2.2.2 `plan_layer_providers` registers it when Redis is configured. Update `bootstrap.rs` tests `plan_layer_providers("mem")`: Session moves from `unregistered` to a Redis entry when Redis is configured, and stays unregistered otherwise.
 
 ### 2.3 Add with occurrence time and idempotency (design D8)
-- [ ] 2.3.1 `MemoryManager::add_with_options(ctx, content, layer, metadata, AddOptions { occurred_at, idempotency_key, scope })`. `add_with_metadata` delegates to it. Tests:
+- [ ] 2.3.1 `MemoryManager::add_with_options(ctx, content, layer, metadata, AddOptions { occurred_at, idempotency_key, scope })`. `add_with_metadata` delegates to it. (The occurrence time is done as `MemoryManager::add_at`; the idempotency key is open.) Tests:
   - same key twice → same id, one stored entry;
   - `occurred_at` sets `created_at`, and `updated_at` is now;
   - more than 300 s in the future → error.
-- [ ] 2.3.2 The graph `valid_from` of the new node uses `occurred_at`. Test with the in-memory graph store.
+- [x] 2.3.2 The graph `valid_from` of the new node uses `occurred_at` (the linker's edges take the memory's `created_at`). Test with the in-memory graph store.
 
 ### 2.4 Ingest with fact extraction (design D7)
 - [ ] 2.4.1 Migration `NNN_memory_ingest_ledger.sql` (RLS, `UNIQUE (tenant_id, idempotency_key)`, status, lease, attempts, fact ids). Add it to `storage/src/cascade.rs`. Extend the cascade test.
@@ -72,7 +72,7 @@ Every task is test-first: write the failing test named in the task, then the cod
   - state machine `pending → running → done | deferred | dead`;
   - an expired lease is reclaimable;
   - 3 concurrent claims → one owner (Postgres integration test).
-- [ ] 2.4.3 `FactExtractor` in `memory/src/llm/fact_extractor.rs`: prompt, a JSON schema of at most 8 facts with `text`, `kind`, `layer` and `occurredAt?`, strict parsing. Tests use the mock LLM: malformed JSON → error; facts beyond 8 dropped; unknown layer dropped.
+- [ ] 2.4.3 `FactExtractor` in `memory/src/llm/fact_extractor.rs`: prompt, a JSON schema of at most 8 facts with `text`, `kind`, `layer` and `timestamp?`, strict parsing. Tests use the mock LLM: malformed JSON → error; facts beyond 8 dropped; unknown layer dropped.
 - [ ] 2.4.4 `memory/src/ingest/mod.rs`: `ingest_turn` (steps 1–2) and `extract_pending` (steps 3–6). Tests:
   - deterministic fact ids (proptest);
   - near-duplicate → reward instead of add;
@@ -98,7 +98,7 @@ Every task is test-first: write the failing test named in the task, then the cod
 
 - [ ] 3.1 `memory_api.rs`:
   - `projectId` and `sessionId` on search, add, list and feedback;
-  - `occurredAt` and `idempotencyKey` on add;
+  - `timestamp` (done) and `idempotencyKey` on add;
   - `strategy` and `deadlineMs` on search;
   - `degraded` in the search response.
   

@@ -22,7 +22,7 @@ and every report ends with what the run does *not* show.
 | Dataset | [LongMemEval](https://github.com/xiaowu0162/LongMemEval) cleaned, `longmemeval_s_cleaned.json`, Hugging Face `xiaowu0162/longmemeval-cleaned` at commit `98d7416c24c778c2fee6e6f3006e7a073259d48f` (MIT). Not vendored; downloaded by the workflow. The SHA-256 of the file used is recorded in every report. |
 | Sample | `--questions N` (default 60) stratified by question type × abstention, proportional with largest remainder and at least one per stratum, seeded SplitMix64 (deterministic across platforms); `--questions all` = 500. |
 | Isolation | One fresh tenant per question; each question's haystack is ingested only into its tenant. |
-| Granularity | One memory per **round**: a user turn plus the assistant replies that follow it. Content is `Session date: <date>` followed by the turns. Metadata: `session_id`, `session_date`, `round`, `question_id`. |
+| Granularity | One memory per **round**: a user turn plus the assistant replies that follow it. Content is `Session date: <date>` followed by the turns. `timestamp`: the session date as RFC 3339 (UTC). Metadata: `session_id`, `session_date`, `round`, `question_id`. |
 | Linking | After ingestion the bench polls `GET /api/v1/memory/link-status` until `open == 0` and `total >=` memories added (timeout: `--link-timeout-secs`). |
 | Arms | `vector` (`graphMode=off`, the baseline), `graph_intersection` (`anchor_intersection`), `graph_ppr` (`ppr`), `graph_ppr_consolidated` (`ppr` after compaction). Same `top_k` (default 10) and threshold 0 for all. |
 | Answering | Answer model (default `claude-haiku-5-5`) sees only the retrieved memories, the question and the question date. |
@@ -152,9 +152,11 @@ runner or a local run.
 
 ## Known product gaps this benchmark works around
 
-- **No timestamp on add.** Memories carry the ingestion time; the session
-  date is only in the text and in metadata. Time-aware retrieval (`asOf`) is
-  not tested.
+- **Time-aware retrieval is not tested.** Each memory is added with its
+  session time as `timestamp` (the dataset's dates, read as UTC), so its
+  creation time and its graph edges' valid-from are the session's; but no arm
+  queries with `asOf`, and the answer prompt reads only the content, which
+  therefore still starts with `Session date: <date>`.
 - **RLM routing ignores `graphMode`** and is on by default.
 - **Compaction never runs with defaults** on memories without importance
   (see the table above).

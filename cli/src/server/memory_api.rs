@@ -74,6 +74,11 @@ pub struct MemoryAddRequest {
     pub layer: String,
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
+    /// When the memory happened (RFC 3339); default now. Sets its
+    /// creation time and its graph edges' valid-from. At most
+    /// `MAX_FUTURE_SKEW_SECS` ahead of the server.
+    #[serde(default)]
+    pub timestamp: Option<String>,
     #[serde(flatten)]
     pub scope: ScopeParams,
 }
@@ -306,10 +311,27 @@ async fn add_handler(
     if let Err(response) = check_add_metadata(&req.metadata) {
         return response;
     }
+    let occurred_at = match req
+        .timestamp
+        .as_deref()
+        .map(|raw| memory::manager::parse_occurred_at(raw, chrono::Utc::now()))
+        .transpose()
+    {
+        Ok(at) => at,
+        Err(message) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_timestamp", &message);
+        }
+    };
 
     match state
         .memory_manager
-        .add_with_metadata(ctx, &req.content, layer, req.metadata.into_iter().collect())
+        .add_at(
+            ctx,
+            &req.content,
+            layer,
+            req.metadata.into_iter().collect(),
+            occurred_at,
+        )
         .await
     {
         Ok(memory_id) => (
