@@ -20,7 +20,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use mk_core::traits::TenantConfigProvider;
-use mk_core::types::Role;
+use mk_core::types::{Role, TenantContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -63,6 +63,9 @@ pub struct EntityCountsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ExportJob {
     pub job_id: String,
+    /// Tenant that started the job; only its TenantAdmins (and
+    /// PlatformAdmins) may see or act on the job.
+    pub tenant_id: String,
     pub status: JobStatus,
     pub scope: String,
     pub target: String,
@@ -490,6 +493,9 @@ fn export_store() -> &'static ExportJobStoreBackend {
 #[serde(rename_all = "camelCase")]
 pub struct ImportJob {
     pub job_id: String,
+    /// Tenant that started the job; only its TenantAdmins (and
+    /// PlatformAdmins) may see or act on the job.
+    pub tenant_id: String,
     pub status: JobStatus,
     /// Import mode: `"merge"`, `"replace"`, or `"skip_existing"`.
     pub mode: String,
@@ -1020,6 +1026,36 @@ pub fn router(state: Arc<AppState>) -> Router {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Whether `ctx` may see and act on a backup job started in `job_tenant`:
+/// a PlatformAdmin, or a TenantAdmin acting in that tenant. Everyone else
+/// is told the job does not exist.
+fn may_manage_job(ctx: &TenantContext, job_tenant: &str) -> bool {
+    ctx.has_known_role(&Role::PlatformAdmin)
+        || (ctx.has_known_role(&Role::TenantAdmin) && ctx.tenant_id.as_str() == job_tenant)
+}
+
+/// The export job `job_id`, if `ctx` may manage it.
+async fn visible_export(ctx: &TenantContext, job_id: &str) -> Option<ExportJob> {
+    export_store()
+        .get(job_id)
+        .await
+        .filter(|job| may_manage_job(ctx, &job.tenant_id))
+}
+
+/// The import job `job_id`, if `ctx` may manage it.
+async fn visible_import(ctx: &TenantContext, job_id: &str) -> Option<ImportJob> {
+    import_store()
+        .get(job_id)
+        .await
+        .filter(|job| may_manage_job(ctx, &job.tenant_id))
+}
+
+/// Jobs listed to `ctx`: those of the tenant it acts in, and only for a
+/// TenantAdmin or PlatformAdmin.
+fn listed_to<'a>(ctx: &'a TenantContext) -> impl Fn(&str) -> bool + 'a {
+    move |job_tenant| ctx.tenant_id.as_str() == job_tenant && may_manage_job(ctx, job_tenant)
+}
+
 /// `POST /api/v1/admin/export` — Initiate an export job.
 #[tracing::instrument(skip_all)]
 async fn handle_create_export(
@@ -1064,6 +1100,7 @@ async fn handle_create_export(
 
     let job = ExportJob {
         job_id: job_id.clone(),
+        tenant_id: tenant_id.clone(),
         status: JobStatus::Pending,
         scope: req.scope.clone(),
         target: req.target.clone(),
@@ -1120,12 +1157,12 @@ async fn handle_get_export(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let _ctx = match authenticated_tenant_context(&state, &headers).await {
+    let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
 
-    match export_store().get(&job_id).await {
+    match visible_export(&ctx, &job_id).await {
         Some(job) => (StatusCode::OK, Json(json!(job))).into_response(),
         None => error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
     }
@@ -1138,12 +1175,12 @@ async fn handle_download_export(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let _ctx = match authenticated_tenant_context(&state, &headers).await {
+    let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
 
-    let job = match export_store().get(&job_id).await {
+    let job = match visible_export(&ctx, &job_id).await {
         Some(job) => job,
         None => return error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
     };
@@ -1215,12 +1252,12 @@ async fn handle_cancel_export(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let _ctx = match authenticated_tenant_context(&state, &headers).await {
+    let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
 
-    match export_store().get(&job_id).await {
+    match visible_export(&ctx, &job_id).await {
         Some(job) if job.status == JobStatus::Pending || job.status == JobStatus::Running => {
             export_store()
                 .update_status(&job_id, JobStatus::Cancelled)
@@ -1246,12 +1283,18 @@ async fn handle_list_exports(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let _ctx = match authenticated_tenant_context(&state, &headers).await {
+    let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
 
-    let jobs = export_store().list_all().await;
+    let listed = listed_to(&ctx);
+    let jobs: Vec<ExportJob> = export_store()
+        .list_all()
+        .await
+        .into_iter()
+        .filter(|job| listed(&job.tenant_id))
+        .collect();
     (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response()
 }
 
@@ -1294,6 +1337,7 @@ async fn handle_create_import(
 
     let job = ImportJob {
         job_id: job_id.clone(),
+        tenant_id: tenant_id.clone(),
         status: JobStatus::Pending,
         mode: req.mode.clone(),
         dry_run: req.dry_run,
@@ -1349,12 +1393,12 @@ async fn handle_get_import(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let _ctx = match authenticated_tenant_context(&state, &headers).await {
+    let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
 
-    match import_store().get(&job_id).await {
+    match visible_import(&ctx, &job_id).await {
         Some(job) => (StatusCode::OK, Json(json!(job))).into_response(),
         None => error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found"),
     }
@@ -1381,7 +1425,7 @@ async fn handle_confirm_import(
         );
     }
 
-    let original = match import_store().get(&job_id).await {
+    let original = match visible_import(&ctx, &job_id).await {
         Some(job) => job,
         None => {
             return error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found");
@@ -1401,6 +1445,7 @@ async fn handle_confirm_import(
 
     let new_job = ImportJob {
         job_id: new_job_id.clone(),
+        tenant_id: original.tenant_id.clone(),
         status: JobStatus::Pending,
         mode,
         dry_run: false,
@@ -1431,12 +1476,18 @@ async fn handle_list_imports(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let _ctx = match authenticated_tenant_context(&state, &headers).await {
+    let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
 
-    let jobs = import_store().list_all().await;
+    let listed = listed_to(&ctx);
+    let jobs: Vec<ImportJob> = import_store()
+        .list_all()
+        .await
+        .into_iter()
+        .filter(|job| listed(&job.tenant_id))
+        .collect();
     (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response()
 }
 
@@ -2875,6 +2926,7 @@ mod tests {
     fn export_job_serialization() {
         let job = ExportJob {
             job_id: "test-123".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Pending,
             scope: "tenant".into(),
             target: "all".into(),
@@ -2914,6 +2966,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "j1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Pending,
             scope: "tenant".into(),
             target: "all".into(),
@@ -2936,6 +2989,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "j2".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Pending,
             scope: "tenant".into(),
             target: "all".into(),
@@ -2958,6 +3012,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "j3".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             scope: "tenant".into(),
             target: "all".into(),
@@ -2983,6 +3038,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "j4".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             scope: "tenant".into(),
             target: "all".into(),
@@ -3008,6 +3064,7 @@ mod tests {
         for i in 0..3 {
             let job = ExportJob {
                 job_id: format!("list-{i}"),
+                tenant_id: "t1".into(),
                 status: JobStatus::Pending,
                 scope: "tenant".into(),
                 target: "all".into(),
@@ -3041,6 +3098,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "cancelled-1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Cancelled,
             scope: "tenant".into(),
             target: "all".into(),
@@ -3065,6 +3123,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "recent-1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Completed,
             scope: "tenant".into(),
             target: "all".into(),
@@ -3092,6 +3151,7 @@ mod tests {
         let old_time = chrono::Utc::now() - chrono::Duration::hours(25);
         let job = ExportJob {
             job_id: "old-1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Completed,
             scope: "tenant".into(),
             target: "all".into(),
@@ -3116,6 +3176,7 @@ mod tests {
         let store = ExportJobStore::new();
         let job = ExportJob {
             job_id: "mark-1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Completed,
             scope: "tenant".into(),
             target: "all".into(),
@@ -3139,6 +3200,7 @@ mod tests {
         let old_time = chrono::Utc::now() - chrono::Duration::hours(25);
         let job = ImportJob {
             job_id: "imp-old-1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Completed,
             mode: "merge".into(),
             dry_run: false,
@@ -3204,6 +3266,7 @@ mod tests {
     fn import_job_serialization() {
         let job = ImportJob {
             job_id: "imp-123".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             mode: "merge".into(),
             dry_run: true,
@@ -3249,6 +3312,7 @@ mod tests {
         let store = ImportJobStore::new();
         let job = ImportJob {
             job_id: "imp-1".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Pending,
             mode: "merge".into(),
             dry_run: false,
@@ -3271,6 +3335,7 @@ mod tests {
         let store = ImportJobStore::new();
         let job = ImportJob {
             job_id: "imp-2".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Pending,
             mode: "replace".into(),
             dry_run: true,
@@ -3296,6 +3361,7 @@ mod tests {
         let store = ImportJobStore::new();
         let job = ImportJob {
             job_id: "imp-3".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             mode: "merge".into(),
             dry_run: true,
@@ -3335,6 +3401,7 @@ mod tests {
         let store = ImportJobStore::new();
         let job = ImportJob {
             job_id: "imp-4".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             mode: "skip_existing".into(),
             dry_run: false,
@@ -3359,6 +3426,7 @@ mod tests {
         let store = ImportJobStore::new();
         let job = ImportJob {
             job_id: "imp-5".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             mode: "merge".into(),
             dry_run: false,
@@ -3384,6 +3452,7 @@ mod tests {
         for i in 0..3 {
             let job = ImportJob {
                 job_id: format!("imp-list-{i}"),
+                tenant_id: "t1".into(),
                 status: JobStatus::Pending,
                 mode: "merge".into(),
                 dry_run: false,
@@ -3411,6 +3480,7 @@ mod tests {
         let store = ImportJobStore::new();
         let job = ImportJob {
             job_id: "imp-6".into(),
+            tenant_id: "t1".into(),
             status: JobStatus::Running,
             mode: "merge".into(),
             dry_run: false,

@@ -1902,3 +1902,140 @@ async fn s9_sync_push_and_pull_respect_the_owner() {
     }
     assert_eq!(b_px, StatusCode::FORBIDDEN);
 }
+
+/// Review F4: export and import jobs belong to the tenant that started
+/// them. Status, listing, download and cancel answer "not found" to a
+/// caller who is not TenantAdmin of the job's tenant (or PlatformAdmin):
+/// a developer of the same tenant and a TenantAdmin of another tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_export_jobs_are_visible_only_to_their_tenants_admins() {
+    let env = Env::new("s9_f4_export").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (_tenant_id, px, _py, admin, a, _b) = two_project_members(&env, &server).await;
+    let (status, body) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": "tenant a export canary", "layer": "project", "projectId": px}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tenant_b = admin.create_tenant("tenant-b").await;
+    let uid_c = provision_user(&env.pool, "user-c").await;
+    // TenantAdmin of tenant-b. (`POST /admin/roles/grant` at tenant scope
+    // fails on the `user_roles.unit_id` foreign key, so the role is written
+    // as the IdP sync would, on a unit of the tenant.)
+    let b_org = admin
+        .create_unit("tenant-b", "/org", json!({"name": "tenant-b-org"}))
+        .await;
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at)
+         VALUES ($1, $2, $3, 'TenantAdmin', NOW())",
+    )
+    .bind(&uid_c)
+    .bind(&tenant_b)
+    .bind(&b_org)
+    .execute(&env.pool)
+    .await
+    .expect("grant TenantAdmin");
+    let c = Api::new(&server, "user-c").without_default_project();
+
+    let (status, body) = admin
+        .send(
+            reqwest::Method::POST,
+            "/admin/export",
+            Some("tenant-a"),
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = body["jobId"].as_str().expect("job id").to_string();
+    let job_path = format!("/admin/export/{job}");
+    eventually("export to complete", Duration::from_secs(30), || {
+        let admin = admin.clone();
+        let job_path = job_path.clone();
+        async move {
+            let (_, body) = admin
+                .send(reqwest::Method::GET, &job_path, Some("tenant-a"), None)
+                .await;
+            (body["status"] == "completed").then_some(())
+        }
+    })
+    .await;
+
+    let mut outsiders = Vec::new();
+    for (who, api, tenant) in [
+        ("developer", &a, "tenant-a"),
+        ("other tenant admin", &c, "tenant-b"),
+    ] {
+        let get = api
+            .send(reqwest::Method::GET, &job_path, Some(tenant), None)
+            .await;
+        let download = api
+            .send(
+                reqwest::Method::GET,
+                &format!("{job_path}/download"),
+                Some(tenant),
+                None,
+            )
+            .await;
+        let list = api
+            .send(reqwest::Method::GET, "/admin/exports", Some(tenant), None)
+            .await;
+        let cancel = api
+            .send(reqwest::Method::DELETE, &job_path, Some(tenant), None)
+            .await;
+        outsiders.push((who, get, download, list, cancel));
+    }
+    let (own_get, _) = admin
+        .send(reqwest::Method::GET, &job_path, Some("tenant-a"), None)
+        .await;
+    let (_, own_list) = admin
+        .send(
+            reqwest::Method::GET,
+            "/admin/exports",
+            Some("tenant-a"),
+            None,
+        )
+        .await;
+    let (_, b_list) = admin
+        .send(
+            reqwest::Method::GET,
+            "/admin/exports",
+            Some("tenant-b"),
+            None,
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+
+    let listed = |v: &Value| v.to_string().contains(&job);
+    for (who, get, download, list, cancel) in &outsiders {
+        assert_eq!(get.0, StatusCode::NOT_FOUND, "{who} get: {}", get.1);
+        assert_eq!(
+            download.0,
+            StatusCode::NOT_FOUND,
+            "{who} download: {}",
+            download.1
+        );
+        assert_eq!(
+            cancel.0,
+            StatusCode::NOT_FOUND,
+            "{who} cancel: {}",
+            cancel.1
+        );
+        assert!(!listed(&list.1), "{who} list: {}", list.1);
+        assert!(
+            !download.1.to_string().contains("canary"),
+            "{who} downloaded the archive"
+        );
+    }
+    assert_eq!(own_get, StatusCode::OK);
+    assert!(listed(&own_list), "{own_list}");
+    assert!(
+        own_list["jobs"][0]["tenantId"].as_str().is_some(),
+        "{own_list}"
+    );
+    assert!(!listed(&b_list), "listed in another tenant: {b_list}");
+}
