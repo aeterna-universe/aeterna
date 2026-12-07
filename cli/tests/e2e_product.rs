@@ -1144,7 +1144,8 @@ async fn s7_user_and_project_memories_stay_with_their_owner() {
         find(&no_project, &px_memory).is_none(),
         "a search without a project saw project x's memory: {no_project:#?}"
     );
-    // user-b is not a member of project x: asserting it is refused.
+    // user-b is not a member of project x: asserting it is refused, with
+    // the answer an unknown project gets (review F7).
     let (status, body) = b
         .post(
             "/memory/search",
@@ -1154,9 +1155,10 @@ async fn s7_user_and_project_memories_stay_with_their_owner() {
         .await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
         "user-b asserted project x: {body}"
     );
+    assert_eq!(body["error"], "project_not_found", "{body}");
 
     drop(server);
     env.teardown().await;
@@ -1925,7 +1927,8 @@ async fn s9_sync_push_and_pull_respect_the_owner() {
         );
         assert_eq!(body["rejected"].as_array().map(Vec::len), Some(1), "{body}");
     }
-    assert_eq!(b_px, StatusCode::FORBIDDEN);
+    // Naming a project without a role is "not found", as for an unknown one.
+    assert_eq!(b_px, StatusCode::NOT_FOUND);
 }
 
 /// Review F4: export and import jobs belong to the tenant that started
