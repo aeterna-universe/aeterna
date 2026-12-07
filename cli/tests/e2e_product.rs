@@ -2201,3 +2201,86 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// Review F5: one linker prompt holds only memories that are pairwise
+/// visible to each other's owners, and no read API returns the model's
+/// free-text rationale. `user-a`'s Tenant-layer subject is linkable both to
+/// `user-a`'s project-`px` memory and to `user-b`'s Tenant-layer memory,
+/// but `user-b` cannot see the project memory: the two candidates go to
+/// separate prompts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_linker_prompts_hold_only_mutually_visible_memories() {
+    let env = Env::new("s9_f5_linker").await;
+    env.stub.set_link_rules(vec![LinkRule {
+        subject: "summary",
+        target: "vault",
+        relation: "relates_to",
+    }]);
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, _py, _admin, a, b) = two_project_members(&env, &server).await;
+    let add = |api: &Api, body: Value| {
+        let api = api.clone();
+        async move {
+            let (status, body) = api.post("/memory/add", Some("tenant-a"), body).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["memoryId"].as_str().expect("id").to_string()
+        }
+    };
+    let _n1 = add(
+        &a,
+        json!({"content": "vault rotation path secretalpha procedure notes", "layer": "project", "projectId": px}),
+    )
+    .await;
+    let n2 = add(
+        &b,
+        json!({"content": "vault rotation path attacker procedure notes", "layer": "tenant"}),
+    )
+    .await;
+    wait_jobs_settled(&env.pool, &tenant_id, 2).await;
+    let _s = add(
+        &a,
+        json!({"content": "vault rotation path summary procedure notes", "layer": "tenant", "projectId": px}),
+    )
+    .await;
+    wait_jobs_settled(&env.pool, &tenant_id, 3).await;
+    let neighbours = b
+        .mcp_call(
+            "graph_neighbors",
+            json!({"tenant_id": "tenant-a"}),
+            json!({"nodeId": n2}),
+        )
+        .await;
+    let prompts = env.stub.calls(PromptKind::Link);
+    drop(server);
+    env.teardown().await;
+
+    let mut subject_prompts = 0;
+    for call in &prompts {
+        let blocks = memory_blocks(&call.prompt);
+        if !blocks
+            .iter()
+            .any(|(_, role, c)| role == "subject" && c.contains("summary"))
+        {
+            continue;
+        }
+        subject_prompts += 1;
+        let text: Vec<&str> = blocks.iter().map(|(_, _, c)| c.as_str()).collect();
+        assert!(
+            !(text.iter().any(|c| c.contains("secretalpha"))
+                && text.iter().any(|c| c.contains("attacker"))),
+            "one prompt holds memories of owners who cannot see each other's: {text:?}"
+        );
+    }
+    assert!(
+        subject_prompts >= 2,
+        "candidates were dropped, not split: {subject_prompts}"
+    );
+    let edges = neighbours["result"].to_string();
+    assert!(
+        edges.contains("related_to"),
+        "no edge to b's memory: {neighbours}"
+    );
+    assert!(!edges.contains("rationale"), "{neighbours}");
+    assert!(!edges.contains("stub rule"), "{neighbours}");
+}

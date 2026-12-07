@@ -485,6 +485,50 @@ impl LinkProposer for LlmLinkProposer {
     }
 }
 
+/// `candidate` as an entry carrying its stamped owner, for the visibility
+/// rule of [`crate::scope`].
+fn candidate_entry(candidate: &LinkCandidate) -> mk_core::types::MemoryEntry {
+    mk_core::types::MemoryEntry {
+        id: candidate.memory_id.clone(),
+        layer: candidate.layer,
+        metadata: candidate
+            .owner
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
+        ..mk_core::types::MemoryEntry::default()
+    }
+}
+
+/// Split `neighbours` (best first) into the groups sent to the model in
+/// one prompt each: every pair within a group may be linked
+/// ([`crate::scope::link_allowed`], i.e. each is visible to the other's
+/// owner). Greedy and order-preserving: a neighbour joins the first group
+/// all of whose members it may be linked to. Neighbours of one owner class
+/// (the common case) stay in one prompt.
+#[must_use]
+pub fn prompt_groups(
+    base: &TenantContext,
+    neighbours: &[LinkCandidate],
+) -> Vec<Vec<LinkCandidate>> {
+    let mut groups: Vec<Vec<(mk_core::types::MemoryEntry, LinkCandidate)>> = Vec::new();
+    for n in neighbours {
+        let entry = candidate_entry(n);
+        let slot = groups.iter().position(|g| {
+            g.iter()
+                .all(|(other, _)| crate::scope::link_allowed(base, &entry, other))
+        });
+        match slot {
+            Some(i) => groups[i].push((entry, n.clone())),
+            None => groups.push(vec![(entry, n.clone())]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|g| g.into_iter().map(|(_, c)| c).collect())
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // GraphLinker (D9 steps 2-10)
 // ---------------------------------------------------------------------------
@@ -680,34 +724,39 @@ impl GraphLinker {
             });
         }
 
-        // 4. budget
-        let allowed = self
-            .budget
-            .try_consume(
-                &job.tenant_id,
-                BUDGET_JOB_KIND,
-                self.config.llm_calls_per_tenant_per_hour,
-            )
-            .await
-            .map_err(|e| LinkerError::Queue(e.to_string()))?;
-        if !allowed {
-            metrics::counter!("graph_linker_budget_exhausted_total").increment(1);
-            return Ok(LinkOutcome::Deferred {
-                until: self.budget.window_end(Utc::now()),
-            });
-        }
-
-        // 5. propose
-        let proposed = match self
-            .proposer
-            .propose_links(&ctx, &subject, &neighbours)
-            .await
-        {
-            Err(LinkerError::NotConfigured) => {
-                return Ok(LinkOutcome::Skipped(SkipReason::LlmNotConfigured));
+        // 4-5. One prompt per group of neighbours that are pairwise visible
+        // to each other's owners (each is already linkable to the subject):
+        // a prompt never shows the model, and through it any writer of a
+        // prompt's memory, text its owner could not read. One budget unit
+        // per prompt; once the budget runs out, later groups are dropped
+        // (the job is deferred only if not even the first group ran).
+        let mut proposed = Vec::new();
+        for (i, group) in prompt_groups(&ctx, &neighbours).iter().enumerate() {
+            let allowed = self
+                .budget
+                .try_consume(
+                    &job.tenant_id,
+                    BUDGET_JOB_KIND,
+                    self.config.llm_calls_per_tenant_per_hour,
+                )
+                .await
+                .map_err(|e| LinkerError::Queue(e.to_string()))?;
+            if !allowed {
+                metrics::counter!("graph_linker_budget_exhausted_total").increment(1);
+                if i == 0 {
+                    return Ok(LinkOutcome::Deferred {
+                        until: self.budget.window_end(Utc::now()),
+                    });
+                }
+                break;
             }
-            other => other?,
-        };
+            match self.proposer.propose_links(&ctx, &subject, group).await {
+                Err(LinkerError::NotConfigured) => {
+                    return Ok(LinkOutcome::Skipped(SkipReason::LlmNotConfigured));
+                }
+                other => proposed.extend(other?),
+            }
+        }
 
         // 6. validate
         let links = self.select_links(proposed, &neighbours);
@@ -741,10 +790,12 @@ impl GraphLinker {
             let mut edge = GraphEdge::new(id, src, dst, link.relation.clone(), tenant.clone());
             edge.weight = round4(link.confidence);
             edge.valid_from = Some(valid_from);
+            // The model's free-text rationale is not kept: edges are read by
+            // every owner of either end, and the text could carry content of
+            // the prompt's other memories.
             edge.properties = serde_json::json!({
                 "origin": "linker",
                 "linker_version": job.linker_version,
-                "rationale": clean_rationale(&link.rationale),
                 "confidence": round4(link.confidence),
             });
             edges.push(edge);
@@ -1307,6 +1358,67 @@ mod tests {
             created_at,
             owner: [("project_id".to_string(), "p1".to_string())].into(),
         }
+    }
+
+    fn owned(id: &str, layer: MemoryLayer, owner: &[(&str, &str)]) -> LinkCandidate {
+        LinkCandidate {
+            memory_id: id.to_string(),
+            layer,
+            content: format!("content of {id}"),
+            similarity: 0.9,
+            created_at: 1,
+            owner: owner
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .chain([("tenant_id".to_string(), TENANT.to_string())])
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn neighbours_go_to_one_prompt_only_when_pairwise_visible() {
+        // n1, n3: project p1 (user a). n2: Tenant layer, written by b in p2;
+        // b cannot see p1's memories. n4: another p1 Tenant-layer memory.
+        let n1 = owned(
+            "n1",
+            MemoryLayer::Project,
+            &[("user_id", "a"), ("project_id", "p1")],
+        );
+        let n2 = owned(
+            "n2",
+            MemoryLayer::Tenant,
+            &[("user_id", "b"), ("project_id", "p2")],
+        );
+        let n3 = owned(
+            "n3",
+            MemoryLayer::Project,
+            &[("user_id", "c"), ("project_id", "p1")],
+        );
+        let n4 = owned(
+            "n4",
+            MemoryLayer::Tenant,
+            &[("user_id", "a"), ("project_id", "p1")],
+        );
+        let groups = prompt_groups(&ctx(), &[n1, n2, n3, n4]);
+        let ids: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.iter().map(|c| c.memory_id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, vec![vec!["n1", "n3", "n4"], vec!["n2"]]);
+        // One owner class: one prompt.
+        let x = owned(
+            "x",
+            MemoryLayer::Team,
+            &[("user_id", "a"), ("team_id", "t1")],
+        );
+        let y = owned(
+            "y",
+            MemoryLayer::Team,
+            &[("user_id", "b"), ("team_id", "t1")],
+        );
+        let same = prompt_groups(&ctx(), &[x, y]);
+        assert_eq!(same.len(), 1);
+        assert!(prompt_groups(&ctx(), &[]).is_empty());
     }
 
     fn link(target: &str, rel: R, dir: LinkDirection, conf: f32) -> ProposedLink {
