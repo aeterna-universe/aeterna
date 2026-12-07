@@ -410,9 +410,9 @@ fn fill_placeholders(template: &str, values: &[(&str, String)]) -> String {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
         for (name, value) in values {
-            if tail.starts_with(name) {
+            if let Some(after) = tail.strip_prefix(name) {
                 out.push_str(value);
-                rest = &tail[name.len()..];
+                rest = after;
                 continue 'outer;
             }
         }
