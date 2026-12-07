@@ -34,6 +34,17 @@ The HTTP memory API and the MCP memory and graph tools SHALL accept `projectId` 
 - **WHEN** a request names a project by a name that two projects of the tenant share
 - **THEN** the response SHALL be 409 `ambiguous_project_name`
 
+### Requirement: Reward Proposals State the Scope They Widen
+A reward proposal SHALL take only Team and Org memories as sources. Its draft and pull request SHALL state the source scope (the memory's team or org) and the target scope (the tenant knowledge layer it would join).
+
+#### Scenario: Private memory offered as a source
+- **WHEN** a highly rewarded Agent, User, Session or Project memory reaches the proposal job
+- **THEN** no branch, pull request or ledger row SHALL be created for it
+
+#### Scenario: Team memory proposed
+- **WHEN** a Team memory of team T in tenant X is proposed
+- **THEN** the draft and the pull request description SHALL name team T as the source scope and the team-layer knowledge of tenant X as the target scope
+
 ### Requirement: Session Layer Storage
 The Session layer SHALL be stored in Redis, keyed by tenant and session, with a TTL refreshed on every write and a per-session entry cap. A search without a session id SHALL NOT search the Session layer.
 

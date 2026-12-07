@@ -371,6 +371,10 @@ mod tests {
                 content: "always run the linter".to_string(),
                 layer: MemoryLayer::Team,
                 importance: 0.95,
+                owner: std::collections::BTreeMap::from([(
+                    "team_id".to_string(),
+                    "team-1".to_string(),
+                )]),
             }])
         }
     }

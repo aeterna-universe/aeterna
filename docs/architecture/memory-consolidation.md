@@ -220,6 +220,11 @@ A candidate qualifies when:
 - It has no ledger row for `reward_proposal` in any state. A memory is proposed at
   most once.
 
+Only Team and Org memories are sources. The job itself refuses any other layer
+(`consolidation_items_total{job="reward_proposal",outcome="private_source"}`), whatever the candidate source
+returns: agent, user and session memories are private to their owner and project
+memories to their project, and a merged proposal is readable tenant-wide.
+
 ### Steps
 
 1. Insert the ledger row (`running`) with the branch name in `result_ref`. The branch
@@ -228,7 +233,12 @@ A candidate qualifies when:
    memory can be proposed once a provider exists. Count `consolidation_proposals_total{outcome="no_provider"}`.
    The resolver runs once per tenant before any claim.
 3. Render a deterministic markdown draft (no LLM): title, content, layer, importance,
-   reward evidence (counts and the latest five reasons) and the source memory id.
+   reward evidence (counts and the latest five reasons), the source memory id, and
+   the scopes the proposal widens: `source_scope` (`team:<team id>` or
+   `org:<org id>`, from the memory's owner ids) and `target_scope`
+   (`tenant:<tenant>/<layer>`), in the front matter and as a "Scope" section. The
+   pull request description states both scopes too, and that merging widens who can
+   read the content.
    Path: `memory-proposals/<sanitised id>.md`. Kind `Pattern`, status `Proposed`.
 4. Commit to the branch with `propose_on_branch`. The branch is reused if it exists,
    and the commit is skipped if the content is identical (by git blob SHA).
@@ -390,7 +400,9 @@ Metric labels never carry `tenant_id`.
   uses the agent or user and the time window.
 - **Proposals publish shared memories.** A proposed team or org memory becomes
   a pull request against the tenant knowledge repository, readable tenant-wide
-  once merged. This is reviewed, but it does cross the memory's scope.
+  once merged. This is reviewed, and the draft and pull request state the source
+  and target scope, but it does cross the memory's scope. The pull request itself
+  is visible to everyone with access to the knowledge repository before review.
 - **Proposal de-duplication.** `submit_once` cannot see closed pull requests. The ledger
   is the only "never twice" guard.
 - **Zoom-in scope.** The RLM search path does not run zoom-in.

@@ -19,6 +19,10 @@
 //! 6. ledger `proposed` with the PR number. A memory is proposed at most
 //!    once, ever.
 //!
+//! Only Team and Org memories are sources ([`proposal_scope`]): a merged
+//! proposal is readable tenant-wide, so the draft and the PR state the
+//! source scope and the target scope they widen between.
+//!
 //! A git error sets the row to `failed`; later runs retry on the same branch
 //! until the ledger marks it `dead`.
 
@@ -53,6 +57,9 @@ pub struct ProposalCandidate {
     pub content: String,
     pub layer: MemoryLayer,
     pub importance: f32,
+    /// The memory's owner ids (`team_id`, `org_id`, ...), as stamped on it
+    /// ([`crate::scope::owner_ids`]): the scope it is visible in.
+    pub owner: std::collections::BTreeMap<String, String>,
 }
 
 /// Source of proposal candidates: team and org memories with importance
@@ -80,7 +87,7 @@ impl PgProposalCandidateSource {
     }
 }
 
-const CANDIDATES_SQL: &str = "SELECT id, content, memory_layer, importance_score \
+const CANDIDATES_SQL: &str = "SELECT id, content, memory_layer, importance_score, properties \
      FROM memory_entries \
      WHERE tenant_id = $1 AND lower(memory_layer) IN ('team', 'org') AND deleted_at IS NULL \
        AND importance_score >= $2 \
@@ -119,7 +126,18 @@ impl ProposalCandidateSource for PgProposalCandidateSource {
             let Some(layer) = parse_layer(&layer) else {
                 continue;
             };
+            let properties: Option<serde_json::Value> = row
+                .try_get("properties")
+                .map_err(|e| ConsolidationError::Proposal(e.to_string()))?;
+            let owner = mk_core::visibility::OWNER_KEYS
+                .iter()
+                .filter_map(|key| {
+                    let value = properties.as_ref()?.get(*key)?.as_str()?;
+                    (!value.is_empty()).then(|| ((*key).to_string(), value.to_string()))
+                })
+                .collect();
             out.push(ProposalCandidate {
+                owner,
                 memory_id: row
                     .try_get("id")
                     .map_err(|e| ConsolidationError::Proposal(e.to_string()))?,
@@ -184,7 +202,8 @@ impl ProposalCandidateSource for ProviderProposalCandidateSource {
                         && importance >= min_importance
                         && !crate::providers::is_compacted(&e)
                         && !is_summary(&e);
-                    eligible.then_some(ProposalCandidate {
+                    eligible.then(|| ProposalCandidate {
+                        owner: crate::scope::owner_ids(&e),
                         memory_id: e.id,
                         content: e.content,
                         layer,
@@ -335,18 +354,69 @@ pub fn proposal_branch(memory_id: &str, date: chrono::DateTime<chrono::Utc>) -> 
     )
 }
 
-/// Knowledge layer name of a memory layer (`team` or `org`).
-fn knowledge_layer(layer: MemoryLayer) -> &'static str {
-    match layer {
-        MemoryLayer::Org | MemoryLayer::Tenant => "org",
-        _ => "team",
-    }
+/// What a proposal widens: the scope its source memory is visible in and
+/// the scope the knowledge would be visible in once merged. Stated in the
+/// draft and the pull request so reviewers approve the widening knowingly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalScope {
+    /// Knowledge layer of the draft (`team` or `org`).
+    pub knowledge_layer: &'static str,
+    /// Machine-readable source scope, e.g. `team:<team id>`.
+    pub source_tag: String,
+    /// Human-readable source scope.
+    pub source: String,
+    /// Machine-readable target scope, e.g. `tenant:<tenant>/team`.
+    pub target_tag: String,
+    /// Human-readable target scope.
+    pub target: String,
+}
+
+/// The scope a proposal of `c` widens, or `None` when `c` may not be a
+/// proposal source at all. Only Team and Org memories are sources: agent,
+/// user and session memories are private to their owner, and project
+/// memories to their project, so publishing them as tenant knowledge would
+/// disclose them.
+#[must_use]
+pub fn proposal_scope(c: &ProposalCandidate, tenant: &str) -> Option<ProposalScope> {
+    let (knowledge_layer, kind, key) = match c.layer {
+        MemoryLayer::Team => ("team", "team", mk_core::visibility::TEAM_KEY),
+        MemoryLayer::Org => ("org", "org", mk_core::visibility::ORG_KEY),
+        _ => return None,
+    };
+    let (source_tag, source) = match c.owner.get(key) {
+        Some(id) => (
+            format!("{kind}:{id}"),
+            format!(
+                "{:?}-layer memory of {kind} `{id}` (visible to that {kind}'s members)",
+                c.layer
+            ),
+        ),
+        None => (
+            format!("{kind}:unknown"),
+            format!(
+                "{:?}-layer memory without a recorded {kind} (written before owner stamping; \
+                 visible in the Tenant layer only)",
+                c.layer
+            ),
+        ),
+    };
+    Some(ProposalScope {
+        knowledge_layer,
+        source_tag,
+        source,
+        target_tag: format!("tenant:{tenant}/{knowledge_layer}"),
+        target: format!(
+            "{knowledge_layer}-layer knowledge of tenant `{tenant}` (readable by everyone \
+             who reads the tenant's knowledge repository; wider than the source)"
+        ),
+    })
 }
 
 /// Deterministic markdown draft of a candidate.
 #[must_use]
 pub fn render_draft(
     c: &ProposalCandidate,
+    scope: &ProposalScope,
     positive: u32,
     negative: u32,
     reasonings: &[String],
@@ -354,9 +424,12 @@ pub fn render_draft(
     let first_line = c.content.lines().next().unwrap_or("").trim();
     let title: String = first_line.chars().take(80).collect();
     let mut md = format!(
-        "---\ntype: pattern\nstatus: proposed\nlayer: {}\nsource_memory_id: {}\n---\n\n# {}\n\n",
-        knowledge_layer(c.layer),
+        "---\ntype: pattern\nstatus: proposed\nlayer: {}\nsource_memory_id: {}\n\
+         source_scope: {}\ntarget_scope: {}\n---\n\n# {}\n\n",
+        scope.knowledge_layer,
         c.memory_id,
+        scope.source_tag,
+        scope.target_tag,
         if title.is_empty() {
             "Memory proposal"
         } else {
@@ -364,10 +437,15 @@ pub fn render_draft(
         }
     );
     md.push_str(&c.content);
-    md.push_str("\n\n## Evidence\n\n");
+    md.push_str("\n\n## Scope\n\n");
+    md.push_str(&format!(
+        "- Source scope: {}\n- Target scope: {}\n",
+        scope.source, scope.target
+    ));
+    md.push_str("\n## Evidence\n\n");
     md.push_str(&format!(
         "- Memory layer: {}\n- Importance: {:.2}\n- Positive rewards: {positive}\n- Negative rewards: {negative}\n",
-        knowledge_layer(c.layer),
+        scope.knowledge_layer,
         c.importance
     ));
     if !reasonings.is_empty() {
@@ -444,6 +522,7 @@ impl RewardProposalJob {
         ctx: &TenantContext,
         sink: &dyn ProposalSink,
         c: &ProposalCandidate,
+        scope: &ProposalScope,
         positive: u32,
         negative: u32,
     ) -> Result<ProposalOutcome, ConsolidationError> {
@@ -477,7 +556,7 @@ impl RewardProposalJob {
             .unwrap_or(fresh_branch);
 
         match self
-            .publish(ctx, sink, c, &branch, positive, negative)
+            .publish(ctx, sink, c, scope, &branch, positive, negative)
             .await
         {
             Ok(pr_number) => {
@@ -525,6 +604,7 @@ impl RewardProposalJob {
         ctx: &TenantContext,
         sink: &dyn ProposalSink,
         c: &ProposalCandidate,
+        scope: &ProposalScope,
         branch: &str,
         positive: u32,
         negative: u32,
@@ -537,18 +617,17 @@ impl RewardProposalJob {
             .filter_map(|r| r.reasoning.clone().filter(|s| !s.trim().is_empty()))
             .take(MAX_EVIDENCE)
             .collect();
-        let content = render_draft(c, positive, negative, &reasonings);
+        let content = render_draft(c, scope, positive, negative, &reasonings);
         let path = format!("{PROPOSAL_DIR}/{}.md", sanitize_id(&c.memory_id));
         let message = format!(
             "Propose memory {} as {} knowledge",
-            c.memory_id,
-            knowledge_layer(c.layer)
+            c.memory_id, scope.knowledge_layer
         );
         let info = sink
             .propose_on_branch(
                 branch,
                 ctx.tenant_id.as_str(),
-                knowledge_layer(c.layer),
+                scope.knowledge_layer,
                 &path,
                 &content,
                 &message,
@@ -557,8 +636,12 @@ impl RewardProposalJob {
         let title = format!("Proposal: promote memory {}", c.memory_id);
         let description = format!(
             "Drafted automatically from memory `{}` ({positive} positive rewards, \
-             none negative). Review and merge to accept; close to reject.",
-            c.memory_id
+             none negative).\n\n\
+             - Source scope: {}\n\
+             - Target scope: {}\n\n\
+             Merging widens who can read this content from the source scope to the \
+             target scope. Review and merge to accept; close to reject.",
+            c.memory_id, scope.source, scope.target
         );
         sink.submit_once(&info, &title, &description).await
     }
@@ -587,6 +670,16 @@ impl ConsolidationJob for RewardProposalJob {
                 report.deadline_hit = true;
                 break;
             }
+            let Some(scope) = proposal_scope(&c, ctx.tenant_id.as_str()) else {
+                tracing::warn!(
+                    memory_id = %c.memory_id,
+                    layer = ?c.layer,
+                    "memory of a private layer offered as a proposal source; skipped"
+                );
+                count_item(JobKind::RewardProposal, "private_source");
+                report.items_skipped += 1;
+                continue;
+            };
             let stats = self
                 .trajectories
                 .reward_stats(ctx, &c.memory_id, since)
@@ -619,7 +712,14 @@ impl ConsolidationJob for RewardProposalJob {
                 },
             };
             match self
-                .propose(ctx, sink.as_ref(), &c, stats.positive, stats.negative)
+                .propose(
+                    ctx,
+                    sink.as_ref(),
+                    &c,
+                    &scope,
+                    stats.positive,
+                    stats.negative,
+                )
                 .await?
             {
                 ProposalOutcome::Proposed => report.items_done += 1,
@@ -734,6 +834,7 @@ mod tests {
         branches: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
         commits: Mutex<u32>,
         prs: Mutex<BTreeMap<String, u64>>,
+        descriptions: Mutex<Vec<String>>,
         fail_submit: AtomicBool,
     }
 
@@ -765,8 +866,12 @@ mod tests {
             &self,
             proposal: &ProposalInfo,
             _: &str,
-            _: &str,
+            description: &str,
         ) -> Result<u64, ConsolidationError> {
+            self.descriptions
+                .lock()
+                .unwrap()
+                .push(description.to_string());
             if self.fail_submit.load(Ordering::SeqCst) {
                 return Err(ConsolidationError::Proposal(
                     "git provider down".to_string(),
@@ -803,6 +908,11 @@ mod tests {
             content: format!("Always pin the toolchain ({id})"),
             layer: MemoryLayer::Team,
             importance: 0.9,
+            owner: BTreeMap::from([
+                ("team_id".to_string(), "team-1".to_string()),
+                ("org_id".to_string(), "org-1".to_string()),
+                ("user_id".to_string(), "u1".to_string()),
+            ]),
         }
     }
 
@@ -907,11 +1017,74 @@ mod tests {
     #[test]
     fn the_draft_is_deterministic() {
         let c = candidate("m1");
-        let a = render_draft(&c, 3, 0, &["good".to_string()]);
-        assert_eq!(a, render_draft(&c, 3, 0, &["good".to_string()]));
+        let scope = proposal_scope(&c, "t1").expect("team memory");
+        let a = render_draft(&c, &scope, 3, 0, &["good".to_string()]);
+        assert_eq!(a, render_draft(&c, &scope, 3, 0, &["good".to_string()]));
         assert!(a.contains("status: proposed"));
         assert!(a.contains("type: pattern"));
         assert!(a.contains("Positive rewards: 3"));
+    }
+
+    /// Proposing widens a memory's visibility: from its team or org to
+    /// everyone who reads the tenant's knowledge. A private memory (agent,
+    /// user, session) or a project memory is never a source, whatever its
+    /// rewards.
+    #[tokio::test]
+    async fn a_private_memory_is_never_a_proposal_source() {
+        let f = Fixture::new();
+        let mut candidates = Vec::new();
+        for (id, layer) in [
+            ("agent", MemoryLayer::Agent),
+            ("user", MemoryLayer::User),
+            ("session", MemoryLayer::Session),
+            ("project", MemoryLayer::Project),
+        ] {
+            f.reward(id, 0.9, 5).await;
+            candidates.push(ProposalCandidate {
+                layer,
+                ..candidate(id)
+            });
+        }
+        let report = f
+            .job(candidates, true)
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(report.items_done, 0, "{report:?}");
+        assert_eq!(f.pr_count(), 0);
+        assert!(f.ledger.is_empty());
+        assert!(f.sink.branches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_pr_and_the_draft_state_the_source_and_target_scope() {
+        let f = Fixture::new();
+        f.reward("m1", 0.9, 3).await;
+        f.job(vec![candidate("m1")], true)
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        let descriptions = f.sink.descriptions.lock().unwrap().clone();
+        assert_eq!(descriptions.len(), 1);
+        let branches = f.sink.branches.lock().unwrap().clone();
+        let draft = branches
+            .values()
+            .next()
+            .and_then(|files| files.get("t1/team/memory-proposals/m1.md"))
+            .expect("draft")
+            .clone();
+        for text in [&descriptions[0], &draft] {
+            assert!(
+                text.contains("Source scope: Team-layer memory of team `team-1`"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Target scope: team-layer knowledge of tenant `t1`"),
+                "{text}"
+            );
+        }
+        assert!(draft.contains("source_scope: team:team-1"), "{draft}");
+        assert!(draft.contains("target_scope: tenant:t1/team"), "{draft}");
     }
 
     #[tokio::test]
