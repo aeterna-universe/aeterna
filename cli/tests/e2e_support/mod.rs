@@ -879,7 +879,7 @@ impl Api {
         tenant: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let scoped = path.starts_with("/memory/") && path != "/memory/link-status";
+        let scoped = path.starts_with("/memory/") && !path.starts_with("/memory/link-status");
         let project = match tenant {
             Some(t) if scoped => self.default_project(t).await,
             _ => None,

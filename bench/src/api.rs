@@ -126,7 +126,7 @@ impl Server {
         body: Option<&Value>,
     ) -> Result<(u16, Value), BenchError> {
         let url = format!("{}/api/v1{path}", self.base);
-        let scoped = path.starts_with("/memory/") && path != "/memory/link-status";
+        let scoped = path.starts_with("/memory/") && !path.starts_with("/memory/link-status");
         let project = scoped.then(|| self.project_of(tenant)).flatten();
         let with_project;
         let body = match (body, project) {
@@ -295,9 +295,13 @@ impl Server {
 
     /// Graph-linker job counts of a tenant.
     pub async fn link_status(&self, tenant: &str) -> Result<LinkStatus, BenchError> {
-        let (status, resp) = self
-            .call(reqwest::Method::GET, "/memory/link-status", tenant, None)
-            .await?;
+        // The server counts only the jobs of memories the caller can see in
+        // the scope named, so name the project the bench writes to.
+        let path = match self.project_of(tenant) {
+            Some(project) => format!("/memory/link-status?projectId={project}"),
+            None => "/memory/link-status".to_string(),
+        };
+        let (status, resp) = self.call(reqwest::Method::GET, &path, tenant, None).await?;
         Self::expect(status, 200, "link status", &resp)?;
         let n = |k: &str| resp[k].as_u64().unwrap_or(0);
         Ok(LinkStatus {

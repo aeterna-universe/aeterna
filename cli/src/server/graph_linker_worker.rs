@@ -424,7 +424,12 @@ mod tests {
         let queue = Arc::new(InMemoryGraphLinkQueue::new());
         for id in ["a", "missing-1", "missing-2"] {
             queue
-                .enqueue(TENANT, id, MemoryLayer::Project)
+                .enqueue(
+                    TENANT,
+                    id,
+                    MemoryLayer::Project,
+                    &std::collections::BTreeMap::new(),
+                )
                 .await
                 .expect("enqueue");
         }
@@ -474,7 +479,12 @@ mod tests {
     async fn worker_does_not_start_when_already_shut_down() {
         let queue = Arc::new(InMemoryGraphLinkQueue::new());
         queue
-            .enqueue(TENANT, "a", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "a",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let (_tx, rx) = watch::channel(true);

@@ -660,10 +660,17 @@ impl MemoryManager {
         };
         let tenant = ctx.tenant_id.to_string();
         let memory_id = memory_id.to_string();
+        // The owner the provider stamped on the memory (`crate::scope`).
+        let mut stamped = MemoryEntry {
+            layer,
+            ..MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut stamped, ctx);
+        let owner = crate::scope::owner_ids(&stamped);
         tokio::spawn(async move {
             let result = tokio::time::timeout(
                 LINK_ENQUEUE_TIMEOUT,
-                queue.enqueue(&tenant, &memory_id, layer),
+                queue.enqueue(&tenant, &memory_id, layer, &owner),
             )
             .await;
             let error = match result {
@@ -2095,7 +2102,13 @@ pub mod tests {
 
     #[async_trait]
     impl GraphLinkQueue for StubQueue {
-        async fn enqueue(&self, _: &str, _: &str, _: MemoryLayer) -> Result<bool, QueueError> {
+        async fn enqueue(
+            &self,
+            _: &str,
+            _: &str,
+            _: MemoryLayer,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<bool, QueueError> {
             if self.hang {
                 std::future::pending::<()>().await;
             }

@@ -1262,7 +1262,12 @@ mod tests {
         let queue =
             InMemoryGraphLinkQueue::with_clock(Arc::new(move || *clock_now.lock().expect("clock")));
         queue
-            .enqueue("t1", "m1", mk_core::types::MemoryLayer::User)
+            .enqueue(
+                "t1",
+                "m1",
+                mk_core::types::MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let job = queue
@@ -1292,7 +1297,12 @@ mod tests {
         let queue = InMemoryGraphLinkQueue::new();
         for id in ["m1", "m2", "m3"] {
             queue
-                .enqueue("t1", id, mk_core::types::MemoryLayer::User)
+                .enqueue(
+                    "t1",
+                    id,
+                    mk_core::types::MemoryLayer::User,
+                    &std::collections::BTreeMap::new(),
+                )
                 .await
                 .expect("enqueue");
         }

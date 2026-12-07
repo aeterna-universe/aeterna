@@ -1338,8 +1338,9 @@ async fn s7_mcp_names_a_project_like_http() {
         "{http_by_name}"
     );
     assert!(!no_project["error"].is_null(), "{no_project}");
-    assert_eq!(forbidden["error"]["code"], -32003, "{forbidden}");
-    assert_eq!(forbidden["error"]["data"]["error"], "forbidden_project");
+    // A project without a role on it is answered like an unknown one.
+    assert_eq!(forbidden["error"]["code"], -32004, "{forbidden}");
+    assert_eq!(forbidden["error"]["data"]["error"], "project_not_found");
     assert_eq!(unknown["error"]["code"], -32004, "{unknown}");
     assert!(
         !other_project.to_string().contains("bluebird"),
@@ -2420,4 +2421,79 @@ async fn s9_shared_layer_writes_need_a_role_on_the_unit_or_authorship() {
     assert_eq!(a_own_delete, StatusCode::OK);
     assert_eq!(admin_delete, StatusCode::OK);
     assert_eq!(c_team_delete, StatusCode::OK);
+}
+
+/// Review F7: `/memory/link-status` counts only the link jobs of memories
+/// the caller can see, and a project the caller holds no role on is
+/// answered exactly like a project that does not exist, by id and by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_link_status_and_project_lookup_reveal_nothing_of_others() {
+    let env = Env::new("s9_f7_oracles").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, py, _admin, a, b) = two_project_members(&env, &server).await;
+    for text in [ANCHOR, LINKED] {
+        let (status, body) = a
+            .post(
+                "/memory/add",
+                Some("tenant-a"),
+                json!({"content": text, "layer": "project", "projectId": px}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    wait_jobs_settled(&env.pool, &tenant_id, 2).await;
+    let status_of = |api: &Api, query: String| {
+        let api = api.clone();
+        async move {
+            api.send(
+                reqwest::Method::GET,
+                &format!("/memory/link-status{query}"),
+                Some("tenant-a"),
+                None,
+            )
+            .await
+        }
+    };
+    let (_, a_status) = status_of(&a, format!("?projectId={px}")).await;
+    let (_, a_bare) = status_of(&a, String::new()).await;
+    let (_, b_status) = status_of(&b, format!("?projectId={py}")).await;
+    let (_, b_bare) = status_of(&b, String::new()).await;
+    let search = |project: Value| {
+        let b = b.clone();
+        async move {
+            let mut body = json!({"query": QUERY, "layers": ["project"], "limit": 3});
+            if let Some(obj) = project.as_object() {
+                for (k, v) in obj {
+                    body[k] = v.clone();
+                }
+            }
+            b.post("/memory/search", Some("tenant-a"), body).await
+        }
+    };
+    let by_id_foreign = search(json!({"projectId": px})).await;
+    let by_id_missing = search(json!({"projectId": uuid::Uuid::new_v4().to_string()})).await;
+    let by_name_foreign = search(json!({"projectName": "tenant-a-project-0"})).await;
+    let by_name_missing = search(json!({"projectName": "no-such-project"})).await;
+    drop(server);
+    env.teardown().await;
+
+    assert_eq!(a_status["total"], 2, "{a_status}");
+    assert_eq!(
+        a_bare["total"], 0,
+        "project jobs outside the scope named: {a_bare}"
+    );
+    assert_eq!(b_status["total"], 0, "b sees a's link jobs: {b_status}");
+    assert_eq!(b_bare["total"], 0, "b sees a's link jobs: {b_bare}");
+    for (what, (status, body), (missing_status, missing_body)) in [
+        ("by id", &by_id_foreign, &by_id_missing),
+        ("by name", &by_name_foreign, &by_name_missing),
+    ] {
+        assert_eq!(status, missing_status, "{what}: {body} vs {missing_body}");
+        assert_eq!(
+            body["error"], missing_body["error"],
+            "{what}: {body} vs {missing_body}"
+        );
+        assert_eq!(*status, StatusCode::NOT_FOUND, "{what}: {body}");
+    }
 }

@@ -44,16 +44,26 @@ async fn three_concurrent_claimers_process_each_job_exactly_once() {
     let tenant = testing::unique_id("lq-tenant");
     for i in 0..100 {
         assert!(
-            q.enqueue(&tenant, &format!("mem-{i}"), MemoryLayer::Project)
-                .await
-                .unwrap()
+            q.enqueue(
+                &tenant,
+                &format!("mem-{i}"),
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new()
+            )
+            .await
+            .unwrap()
         );
     }
     // Enqueue is idempotent.
     assert!(
-        !q.enqueue(&tenant, "mem-0", MemoryLayer::Project)
-            .await
-            .unwrap()
+        !q.enqueue(
+            &tenant,
+            "mem-0",
+            MemoryLayer::Project,
+            &std::collections::BTreeMap::new()
+        )
+        .await
+        .unwrap()
     );
 
     let mut handles = Vec::new();
@@ -104,9 +114,14 @@ async fn three_concurrent_claimers_process_each_job_exactly_once() {
 async fn expired_lease_is_reclaimed_and_stale_owner_cannot_overwrite() {
     let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-lease");
-    q.enqueue(&tenant, "mem-a", MemoryLayer::User)
-        .await
-        .unwrap();
+    q.enqueue(
+        &tenant,
+        "mem-a",
+        MemoryLayer::User,
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
 
     let first = q
         .claim("owner-1", Duration::from_mins(1), 1000, 1000, 5)
@@ -164,9 +179,14 @@ async fn expired_lease_is_reclaimed_and_stale_owner_cannot_overwrite() {
 async fn fail_backs_off_then_dies_and_defer_keeps_attempts() {
     let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-fail");
-    q.enqueue(&tenant, "mem-f", MemoryLayer::Team)
-        .await
-        .unwrap();
+    q.enqueue(
+        &tenant,
+        "mem-f",
+        MemoryLayer::Team,
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
     let claim = || async {
         q.claim("w", Duration::from_mins(1), 1000, 1000, 5)
             .await
@@ -195,7 +215,14 @@ async fn fail_backs_off_then_dies_and_defer_keeps_attempts() {
 
     // defer: no attempt counted.
     let t2 = testing::unique_id("lq-defer");
-    q.enqueue(&t2, "mem-d", MemoryLayer::Team).await.unwrap();
+    q.enqueue(
+        &t2,
+        "mem-d",
+        MemoryLayer::Team,
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
     let j = q
         .claim("w", Duration::from_mins(1), 1000, 1000, 5)
         .await
@@ -252,9 +279,14 @@ async fn concurrent_claimers_never_exceed_the_per_tenant_cap() {
     let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-cap");
     for i in 0..30 {
-        q.enqueue(&tenant, &format!("mem-{i}"), MemoryLayer::User)
-            .await
-            .unwrap();
+        q.enqueue(
+            &tenant,
+            &format!("mem-{i}"),
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
     }
     // Ten claimers race with a cap of 3 for this tenant and never complete.
     let mut handles = Vec::new();
@@ -284,9 +316,14 @@ async fn concurrent_claimers_never_exceed_the_per_tenant_cap() {
 async fn crashed_leases_count_attempts_until_dead() {
     let (_serial, pool, q) = fixture().await;
     let tenant = testing::unique_id("lq-poison");
-    q.enqueue(&tenant, "poison", MemoryLayer::User)
-        .await
-        .unwrap();
+    q.enqueue(
+        &tenant,
+        "poison",
+        MemoryLayer::User,
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
     let mut leases = 0;
     for _ in 0..10 {
         let got: Vec<_> = q

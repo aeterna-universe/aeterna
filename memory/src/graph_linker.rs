@@ -2047,7 +2047,12 @@ mod tests {
             LinkerConfig::default(),
         );
         h.queue
-            .enqueue(TENANT, "new", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "new",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let claimed = h
@@ -2077,7 +2082,12 @@ mod tests {
             LinkerConfig::default(),
         );
         h.queue
-            .enqueue(TENANT, "new", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "new",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let claimed = h
@@ -2102,7 +2112,12 @@ mod tests {
             LinkerConfig::default(),
         );
         h.queue
-            .enqueue(TENANT, "ghost", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "ghost",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let claimed = h

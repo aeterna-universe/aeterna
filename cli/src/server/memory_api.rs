@@ -266,7 +266,7 @@ async fn search_handler(
                     .push(" AND id = ANY(")
                     .push_bind(ids)
                     .push(") AND ");
-                super::sync::push_visible(
+                storage::owner_sql::push_visible(
                     &mut touch,
                     &ctx_for_touch,
                     &mk_core::visibility::ALL_LAYERS,
@@ -362,23 +362,27 @@ async fn add_handler(
     }
 }
 
-/// `GET /api/v1/memory/link-status`: the caller's tenant's graph-linker
-/// jobs by status. Clients use `open == 0 && total >= memories added` to know
-/// that linking of what they wrote has finished (enqueue is asynchronous, so
-/// `total` can lag the adds briefly).
+/// `GET /api/v1/memory/link-status`: the graph-linker jobs, by status, of
+/// the memories the caller can see in the scope the query names
+/// (`projectId` / `projectName`, `sessionId`, as for search; without a
+/// project, the caller's own private-layer memories and the Tenant layer).
+/// Clients use `open == 0 && total >= memories added` to know that linking
+/// of what they wrote has finished (enqueue is asynchronous, so `total` can
+/// lag the adds briefly).
 async fn link_status_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(scope): Query<ScopeParams>,
 ) -> impl IntoResponse {
     use storage::graph_link_queue::{GraphLinkQueue, PgGraphLinkQueue};
 
-    let ctx = match tenant_context_from_request(&state, &headers, MEMORY_READ).await {
+    let ctx = match scoped_context(&state, &headers, &scope, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
     let enabled = state.config.providers.graph.linker.enabled;
     let queue = PgGraphLinkQueue::new(state.postgres.pool().clone());
-    match queue.tenant_status_counts(ctx.tenant_id.as_str()).await {
+    match queue.visible_status_counts(&ctx).await {
         Ok(counts) => (
             StatusCode::OK,
             Json(link_status_body(enabled, ctx.tenant_id.as_str(), counts)),
@@ -715,9 +719,9 @@ fn parse_reward_type(reward_type: &str) -> Result<mk_core::types::RewardType, &'
 /// The authenticated tenant context with the request's memory scope
 /// ([`ScopeParams`]) resolved and authorised.
 ///
-/// `404 project_not_found` when `projectId` is not a project of the tenant,
-/// `403 forbidden_project` when the caller holds no role on it (nor on its
-/// team or org) and is not a tenant or platform admin, `400
+/// `404 project_not_found` when `projectId` (or `projectName`) names no
+/// project of the tenant on which the caller holds a role (nor on its team
+/// or org) and the caller is not a tenant or platform admin; `400
 /// invalid_session_id` for an empty session id.
 async fn scoped_context(
     state: &AppState,
@@ -780,8 +784,7 @@ pub(crate) async fn apply_scope(
             &e.to_string(),
         )
     };
-    let named;
-    let project_id = match (&params.project_id, &params.project_name) {
+    let candidates: Vec<String> = match (&params.project_id, &params.project_name) {
         (Some(_), Some(_)) => {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
@@ -789,65 +792,64 @@ pub(crate) async fn apply_scope(
                 "Give projectId or projectName, not both",
             ));
         }
-        (Some(id), None) => id,
-        (None, Some(name)) => {
-            let mut ids = state
-                .postgres
-                .project_ids_named_scoped(&ctx, name)
-                .await
-                .map_err(internal)?;
-            if ids.len() > 1 {
-                return Err(error_response(
-                    StatusCode::CONFLICT,
-                    "ambiguous_project_name",
-                    "More than one project of this tenant has this name; use projectId",
-                ));
-            }
-            let Some(id) = ids.pop() else {
-                return Err(project_not_found());
-            };
-            named = id;
-            &named
-        }
+        (Some(id), None) => vec![id.clone()],
+        (None, Some(name)) => state
+            .postgres
+            .project_ids_named_scoped(&ctx, name)
+            .await
+            .map_err(internal)?,
         (None, None) => return Ok(ctx),
     };
-    let unit = state
-        .postgres
-        .get_unit_scoped(&ctx, project_id)
-        .await
-        .map_err(internal)?;
-    if !unit.is_some_and(|u| u.unit_type == UnitType::Project) {
-        return Err(project_not_found());
-    }
-    let ancestors = state
-        .postgres
-        .get_ancestors_scoped(&ctx, project_id)
-        .await
-        .map_err(internal)?;
-    let team_id = ancestors
-        .iter()
-        .find(|u| u.unit_type == UnitType::Team)
-        .map(|u| u.id.clone());
-    let org_id = ancestors
-        .iter()
-        .find(|u| u.unit_type == UnitType::Organization)
-        .map(|u| u.id.clone());
     let assignments = state
         .postgres
         .get_user_roles_scoped(&ctx, &ctx.user_id, &ctx.tenant_id)
         .await
         .map_err(internal)?;
-    let units: Vec<&str> = std::iter::once(project_id.as_str())
-        .chain(team_id.as_deref())
-        .chain(org_id.as_deref())
-        .collect();
-    if !may_act_in_project(&ctx, &assignments, &units) {
+    // The named projects the caller may act in, with their team and org. A
+    // project the caller holds no role on is answered exactly like one
+    // that does not exist, by id and by name (and does not make a name
+    // ambiguous), so the answer reveals nothing about others' projects.
+    let mut actable = Vec::new();
+    for project_id in candidates {
+        let unit = state
+            .postgres
+            .get_unit_scoped(&ctx, &project_id)
+            .await
+            .map_err(internal)?;
+        if !unit.is_some_and(|u| u.unit_type == UnitType::Project) {
+            continue;
+        }
+        let ancestors = state
+            .postgres
+            .get_ancestors_scoped(&ctx, &project_id)
+            .await
+            .map_err(internal)?;
+        let team_id = ancestors
+            .iter()
+            .find(|u| u.unit_type == UnitType::Team)
+            .map(|u| u.id.clone());
+        let org_id = ancestors
+            .iter()
+            .find(|u| u.unit_type == UnitType::Organization)
+            .map(|u| u.id.clone());
+        let units: Vec<&str> = std::iter::once(project_id.as_str())
+            .chain(team_id.as_deref())
+            .chain(org_id.as_deref())
+            .collect();
+        if may_act_in_project(&ctx, &assignments, &units) {
+            actable.push((project_id, team_id, org_id));
+        }
+    }
+    if actable.len() > 1 {
         return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden_project",
-            "The caller holds no role on this project",
+            StatusCode::CONFLICT,
+            "ambiguous_project_name",
+            "More than one of your projects has this name; use projectId",
         ));
     }
+    let Some((project_id, team_id, org_id)) = actable.pop() else {
+        return Err(project_not_found());
+    };
     let holds_role_on = |unit: &Option<String>| {
         unit.as_deref()
             .is_some_and(|u| assignments.iter().any(|(on, _)| on == u))
@@ -855,7 +857,7 @@ pub(crate) async fn apply_scope(
     grant.team = holds_role_on(&team_id);
     grant.org = holds_role_on(&org_id);
     ctx.scope.write_grant = Some(grant);
-    ctx.scope.project_id = Some(project_id.clone());
+    ctx.scope.project_id = Some(project_id);
     ctx.scope.team_id = team_id;
     ctx.scope.org_id = org_id;
     Ok(ctx)

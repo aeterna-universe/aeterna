@@ -11,7 +11,7 @@ use super::memory_api::ScopeParams;
 use super::plugin_auth::validate_plugin_bearer;
 use super::{AppState, authenticated_tenant_context};
 use mk_core::types::{MemoryLayer, TenantContext};
-use mk_core::visibility::{OwnerCondition, layer_conditions};
+use storage::owner_sql::{layer_name, push_visible};
 use storage::postgres::PostgresBackend;
 
 /// A push of local entries. The scope (`projectId` / `projectName`,
@@ -572,53 +572,6 @@ async fn stored_entry(
     .bind(ctx.tenant_id.as_str())
     .fetch_optional(&mut **tx)
     .await
-}
-
-/// The stored name of `layer` (`memory_entries.memory_layer`).
-fn layer_name(layer: MemoryLayer) -> &'static str {
-    match layer {
-        MemoryLayer::Agent => "agent",
-        MemoryLayer::User => "user",
-        MemoryLayer::Session => "session",
-        MemoryLayer::Project => "project",
-        MemoryLayer::Team => "team",
-        MemoryLayer::Org => "org",
-        MemoryLayer::Tenant => "tenant",
-    }
-}
-
-/// Push `(<entries of one of layers visible to ctx>)` onto `query`: the
-/// memory visibility rule (`mk_core::visibility::layer_conditions`) over
-/// the owner columns of `memory_entries`. A layer with no visible entries
-/// for `ctx` contributes nothing; no layer at all matches no row.
-pub(crate) fn push_visible(
-    query: &mut sqlx::QueryBuilder<sqlx::Postgres>,
-    ctx: &TenantContext,
-    layers: &[MemoryLayer],
-) {
-    query.push("(FALSE");
-    for layer in layers {
-        let Some(conditions) = layer_conditions(*layer, ctx) else {
-            continue;
-        };
-        query
-            .push(" OR (lower(memory_layer) = ")
-            .push_bind(layer_name(*layer));
-        for condition in conditions {
-            // Keys are the fixed owner keys of `mk_core::visibility`, which
-            // are also the column names; values are bound.
-            match condition {
-                OwnerCondition::Equals(key, value) => {
-                    query.push(format!(" AND {key} = ")).push_bind(value);
-                }
-                OwnerCondition::Absent(key) => {
-                    query.push(format!(" AND COALESCE({key}, '') = ''"));
-                }
-            }
-        }
-        query.push(")");
-    }
-    query.push(")");
 }
 
 /// `properties` without the tenant and owner keys: ownership lives in the

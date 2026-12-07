@@ -24,6 +24,7 @@ pub mod kms_integration;
 pub mod meta_governance;
 pub mod migrations;
 pub mod observability;
+pub mod owner_sql;
 pub mod policy_evaluator;
 pub mod positional_index;
 pub mod postgres;
