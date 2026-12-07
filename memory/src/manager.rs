@@ -2651,7 +2651,7 @@ pub mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].reasoning.as_deref(), Some("great"));
         let records = store.for_memory(&test_ctx(), "m1", 10).await.unwrap();
-        assert_eq!(records[0].episode_id, "session:s1");
+        assert_eq!(records[0].episode_id, "session:test-user:s1");
         assert_eq!(records[0].layer, MemoryLayer::Project);
     }
 
@@ -2817,7 +2817,7 @@ pub mod tests {
             .for_memory(&test_ctx(), &id, 10)
             .await
             .expect("trajectory");
-        assert_eq!(records[0].episode_id, "session:s-42");
+        assert_eq!(records[0].episode_id, "session:test-user:s-42");
 
         for key in crate::providers::RESERVED_METADATA_KEYS {
             let meta = HashMap::from([(key.to_string(), serde_json::json!("x"))]);

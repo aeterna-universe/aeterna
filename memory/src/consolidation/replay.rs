@@ -477,10 +477,10 @@ impl HindsightReplayJob {
             ),
             None => None,
         };
-        // The target layer in the owner's scope; the owner's User layer when
-        // the owner has no identifier for the target (e.g. no project).
-        let layer = if crate::scope::missing_identifier(self.config.target_layer, owner).is_none() {
-            self.config.target_layer
+        // The failing principal's own private layer: a user's User layer,
+        // a service principal's Agent layer (`episode_owner`).
+        let layer = if owner.scope.service_principal {
+            MemoryLayer::Agent
         } else {
             MemoryLayer::User
         };
@@ -506,13 +506,17 @@ impl HindsightReplayJob {
 /// The owner of a failed episode and what of it that owner may put into a
 /// prompt.
 ///
-/// An episode id is derived from a client session id or an agent id
-/// (`crate::trajectory::episode_id_for`), so the events of two users can
-/// share one. The owner is the user (and agent) of the earliest negative
-/// reward, with the project, team, org and session of the memory that
-/// reward rated. Only that user's events are kept, and only the memories
-/// visible to the owner (`crate::scope::is_visible`). `None` (and
-/// everything dropped) when no event carries a negative reward.
+/// The owner is the principal (user, and agent) of the earliest negative
+/// reward, with no project, team or org: its scope is never taken
+/// from a memory it rated, which another user may have written in a scope
+/// the owner has no role on (review F2). Episode ids name their principal
+/// (`crate::trajectory::episode_id_for`); events of any other principal
+/// are dropped all the same. Only the memories visible to the owner so
+/// scoped (`crate::scope::is_visible`, i.e. its own private-layer memories
+/// and the Tenant layer) go into the prompt. A service principal
+/// (`mk_core::visibility::is_service_user_id`) keeps that flag, so it sees
+/// only its Agent layer and the Tenant layer. `None` (and everything
+/// dropped) when no event carries a negative reward.
 fn episode_owner(
     ctx: &TenantContext,
     mut records: Vec<TrajectoryRecord>,
@@ -532,13 +536,17 @@ fn episode_owner(
     let Some(user) = mk_core::types::UserId::new(failed.user_id.clone()) else {
         return (None, Vec::new(), HashMap::new());
     };
-    let mut owner = match memories.get(&failed.memory_id) {
-        Some(m) => crate::scope::owner_context(ctx, m),
-        None => ctx.clone(),
-    };
-    owner.scope.all_owners = false;
-    owner.user_id = user;
+    let mut owner = TenantContext::new(ctx.tenant_id.clone(), user);
     owner.agent_id.clone_from(&failed.agent_id);
+    // A session is private to its user (Session visibility needs the same
+    // user), so the rated memory's session can widen nothing.
+    owner.scope.session_id = memories
+        .get(&failed.memory_id)
+        .and_then(|m| m.metadata.get(crate::scope::SESSION_KEY))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    owner.scope.service_principal = mk_core::visibility::is_service_user_id(owner.user_id.as_str());
     records.retain(|r| r.user_id == owner.user_id.as_str() && r.agent_id == owner.agent_id);
     memories.retain(|_, m| crate::scope::is_visible(m, &owner));
     (Some(owner), records, memories)
@@ -719,19 +727,23 @@ mod tests {
         budget: Arc<InMemoryGraphLinkQueue>,
         sink: Arc<RecordingSink>,
         llm: Option<Arc<CountingLlm>>,
-        project: Arc<MockProvider>,
+        /// The User layer, where corrective memories go.
+        user: Arc<MockProvider>,
     }
 
     impl Fixture {
         async fn new(llm: Option<Arc<CountingLlm>>) -> Self {
             let trajectories = Arc::new(crate::trajectory::InMemoryTrajectoryStore::new());
             let memory = MemoryManager::new().with_trajectory_store(trajectories.clone());
-            let project = Arc::new(MockProvider::new());
+            let user = Arc::new(MockProvider::new());
             memory
                 .register_provider(MemoryLayer::Session, Arc::new(MockProvider::new()))
                 .await;
             memory
-                .register_provider(MemoryLayer::Project, project.clone())
+                .register_provider(MemoryLayer::Project, Arc::new(MockProvider::new()))
+                .await;
+            memory
+                .register_provider(MemoryLayer::User, user.clone())
                 .await;
             Self {
                 memory: Arc::new(memory),
@@ -740,7 +752,7 @@ mod tests {
                 budget: Arc::new(InMemoryGraphLinkQueue::with_clock(clock())),
                 sink: Arc::new(RecordingSink::default()),
                 llm,
-                project,
+                user,
             }
         }
 
@@ -883,10 +895,27 @@ mod tests {
         assert_eq!(owner.user_id.as_str(), "u1");
         assert!(!owner.scope.all_owners);
         assert_eq!(owner.scope.session_id.as_deref(), Some("s1"));
+        // The rated memory's project is not the owner's (review F2).
+        assert_eq!(owner.scope.project_id, None);
+        assert!(!owner.scope.service_principal);
         assert!(records.iter().all(|r| r.user_id == "u1"));
         assert_eq!(records.len(), 1);
         assert!(memories.contains_key("m1"));
         assert!(!memories.contains_key("secret"));
+    }
+
+    /// A service principal's episode is owned by that principal, which
+    /// keeps its service flag (its corrective memory goes to its Agent
+    /// layer).
+    #[test]
+    fn a_service_principals_episode_stays_a_service_principals() {
+        let mut r = record("agent:a1", "m1", NOW - 10, -0.5);
+        r.agent_id = Some("a1".to_string());
+        let (owner, _, _) = episode_owner(&ctx(), vec![r], HashMap::new());
+        let owner = owner.expect("owner");
+        assert!(owner.scope.service_principal);
+        assert_eq!(owner.agent_id.as_deref(), Some("a1"));
+        assert_eq!(owner.scope.project_id, None);
     }
 
     fn llm(fail: bool) -> Option<Arc<CountingLlm>> {
@@ -944,11 +973,15 @@ mod tests {
 
         let stored = f
             .memory
-            .get_from_layer(ctx(), MemoryLayer::Project, &corrective)
+            .get_from_layer(ctx(), MemoryLayer::User, &corrective)
             .await
             .expect("get")
             .expect("corrective memory");
         assert_eq!(stored.metadata["kind"], "corrective");
+        // The failing user's own memory, without the project of the
+        // memories it rated (review F2).
+        assert_eq!(stored.metadata["user_id"], "u1");
+        assert!(!stored.metadata.contains_key("project_id"), "{stored:?}");
         assert_eq!(stored.metadata["source_episode"], "session:s1");
         assert_eq!(
             stored.metadata["hindsight_note_id"],
@@ -960,9 +993,9 @@ mod tests {
         );
         assert_eq!(stored.importance_score, Some(CORRECTIVE_IMPORTANCE));
         let (all, _) = mk_core::traits::MemoryProviderAdapter::list(
-            f.project.as_ref(),
+            f.user.as_ref(),
             ctx(),
-            MemoryLayer::Project,
+            MemoryLayer::User,
             100,
             None,
         )

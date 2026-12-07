@@ -935,9 +935,10 @@ pub(crate) async fn service_context(
         }
     }
     let agent = principal.agent_id.to_string();
-    let (Some(tenant_id), Some(user_id)) =
-        (TenantId::new(tenant), UserId::new(format!("agent:{agent}")))
-    else {
+    let (Some(tenant_id), Some(user_id)) = (
+        TenantId::new(tenant),
+        UserId::new(mk_core::visibility::service_user_id(&agent)),
+    ) else {
         return Err(error_response(
             StatusCode::UNAUTHORIZED,
             "invalid_service_token",
