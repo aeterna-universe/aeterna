@@ -117,8 +117,8 @@ impl AnthropicConfig {
             effort: Some(DEFAULT_ANTHROPIC_EFFORT.to_string()),
             max_retries: 3,
             initial_backoff: Duration::from_millis(500),
-            max_backoff: Duration::from_secs(60),
-            timeout: Duration::from_secs(120),
+            max_backoff: Duration::from_mins(1),
+            timeout: Duration::from_mins(2),
         }
     }
 }
