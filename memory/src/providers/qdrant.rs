@@ -295,6 +295,35 @@ impl QdrantProvider {
         Ok(())
     }
 
+    /// The memory stored at `id`'s point, whoever owns it. Callers apply
+    /// the visibility rule.
+    async fn stored_entry(
+        &self,
+        id: &str,
+    ) -> Result<Option<MemoryEntry>, Box<dyn std::error::Error + Send + Sync>> {
+        use qdrant_client::qdrant::GetPointsBuilder;
+        let request = GetPointsBuilder::new(self.collection_name.clone(), vec![point_id_for(id)])
+            .with_payload(true)
+            .with_vectors(true);
+        let result = self.client.get_points(request).await?;
+        result
+            .result
+            .into_iter()
+            .next()
+            .map(|point| {
+                self.point_to_entry(ScoredPoint {
+                    id: point.id,
+                    version: 0,
+                    score: 1.0,
+                    payload: point.payload,
+                    vectors: point.vectors,
+                    order_value: None,
+                    shard_key: None,
+                })
+            })
+            .transpose()
+    }
+
     fn entry_to_point(
         &self,
         entry: &MemoryEntry,
@@ -476,6 +505,21 @@ impl QdrantProvider {
     }
 }
 
+/// `true` when `stored` and `incoming` are the same memory id of the same
+/// tenant and owner (`crate::scope::owner_key`).
+fn same_owner(stored: &MemoryEntry, incoming: &MemoryEntry) -> bool {
+    let tenant = |e: &MemoryEntry| {
+        e.metadata
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    stored.id == incoming.id
+        && tenant(stored).is_some()
+        && tenant(stored) == tenant(incoming)
+        && crate::scope::owner_key(stored) == crate::scope::owner_key(incoming)
+}
+
 /// Importance stored in a point payload: a finite number, else `None`
 /// (entries written before the field existed have none).
 fn importance_from_payload(value: Option<Value>) -> Option<f32> {
@@ -498,6 +542,15 @@ impl MemoryProviderAdapter for QdrantProvider {
         self.ensure_collection().await?;
         let mut entry = entry;
         crate::scope::stamp(&mut entry, &ctx);
+        // Collections are shared by every tenant and the point id is
+        // derived from the memory id: an add must not replace a point that
+        // belongs to another tenant or owner (or to another id that maps to
+        // the same point). The owner's own re-add still replaces it.
+        if let Some(existing) = self.stored_entry(&entry.id).await?
+            && !same_owner(&existing, &entry)
+        {
+            return Err(format!("memory id {} is already taken", entry.id).into());
+        }
         self.upsert(&entry).await?;
         Ok(entry.id)
     }
@@ -536,34 +589,12 @@ impl MemoryProviderAdapter for QdrantProvider {
         id: &str,
     ) -> Result<Option<MemoryEntry>, Self::Error> {
         self.ensure_collection().await?;
-        use qdrant_client::qdrant::GetPointsBuilder;
-
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant get point");
 
-        let request = GetPointsBuilder::new(self.collection_name.clone(), vec![point_id_for(id)])
-            .with_payload(true)
-            .with_vectors(true);
-
-        let result = self.client.get_points(request).await?;
-        if let Some(point) = result.result.into_iter().next() {
-            let entry = self.point_to_entry(ScoredPoint {
-                id: point.id,
-                version: 0,
-                score: 1.0,
-                payload: point.payload,
-                vectors: point.vectors,
-                order_value: None,
-                shard_key: None,
-            })?;
-
-            if !crate::scope::is_visible(&entry, &ctx) || entry.id != id {
-                return Ok(None);
-            }
-
-            Ok(Some(entry))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .stored_entry(id)
+            .await?
+            .filter(|entry| crate::scope::is_visible(entry, &ctx) && entry.id == id))
     }
 
     /// Replaces a memory visible to `ctx`, keeping its tenant and owner.

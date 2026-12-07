@@ -418,3 +418,64 @@ async fn concurrent_first_use_of_a_collection_does_not_fail() {
             .unwrap_or_else(|e| panic!("concurrent ensure_collection failed: {e}"));
     }
 }
+
+/// Review F9: collections are shared by every tenant and the point id is
+/// the memory id. An `add` whose id names a point of another tenant or
+/// owner must not replace it; the owner's own re-add still does.
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn add_does_not_overwrite_another_owners_point() {
+    let p = provider().await;
+    let owner = as_user("live-f9-a", "alice", "p1");
+    let mut original = entry("shared-id", MemoryLayer::User, None);
+    original.content = "alice's memory".to_string();
+    p.add(owner.clone(), original).await.expect("add");
+
+    for (who, intruder) in [
+        ("another tenant", as_user("live-f9-b", "alice", "p1")),
+        ("another user", as_user("live-f9-a", "mallory", "p1")),
+    ] {
+        let mut forged = entry("shared-id", MemoryLayer::User, None);
+        forged.content = "overwritten".to_string();
+        assert!(
+            p.add(intruder, forged).await.is_err(),
+            "{who} replaced the point"
+        );
+    }
+    // Another layer's collection is separate, so only same-layer clashes
+    // matter; a different owner key in a shared layer is refused too.
+    let mut px = entry("project-id", MemoryLayer::Project, None);
+    px.content = "p1 memory".to_string();
+    p.add(owner.clone(), px).await.expect("add project memory");
+    let mut forged = entry("project-id", MemoryLayer::Project, None);
+    forged.content = "overwritten".to_string();
+    assert!(
+        p.add(as_user("live-f9-a", "bob", "p2"), forged)
+            .await
+            .is_err(),
+        "another project replaced the point"
+    );
+
+    let kept = p
+        .get(owner.clone(), "shared-id")
+        .await
+        .expect("get")
+        .expect("still there");
+    assert_eq!(kept.content, "alice's memory");
+    let kept = p
+        .get(owner.clone(), "project-id")
+        .await
+        .expect("get")
+        .expect("still there");
+    assert_eq!(kept.content, "p1 memory");
+
+    let mut again = entry("shared-id", MemoryLayer::User, None);
+    again.content = "alice's update".to_string();
+    p.add(owner.clone(), again).await.expect("owner re-add");
+    let kept = p
+        .get(owner, "shared-id")
+        .await
+        .expect("get")
+        .expect("still there");
+    assert_eq!(kept.content, "alice's update");
+}
