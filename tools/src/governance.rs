@@ -1835,6 +1835,7 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: Default::default(),
         };
         let stored = backend.get_unit_policies(ctx, "unit-abc").await.unwrap();
         assert_eq!(stored.len(), 1);

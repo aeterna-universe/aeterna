@@ -471,6 +471,7 @@ pub async fn authenticated_tenant_context(
         agent_id: None,
         roles,
         target_tenant_id,
+        scope: Default::default(),
     })
 }
 

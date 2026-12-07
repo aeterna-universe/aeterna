@@ -32,6 +32,7 @@ pub mod pruning;
 pub mod reasoning;
 pub mod reasoning_cache;
 pub mod rlm;
+pub mod scope;
 pub mod secret_resolver;
 pub mod secret_resolvers;
 pub mod telemetry;

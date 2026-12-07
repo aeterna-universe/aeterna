@@ -186,35 +186,24 @@ pub fn greedy_clusters(
     clusters
 }
 
-/// Metadata key holding the owning user of a memory.
-const USER_ID_KEY: &str = "user_id";
-
-fn user_of(e: &MemoryEntry) -> Option<&str> {
-    e.metadata
-        .get(USER_ID_KEY)
-        .and_then(serde_json::Value::as_str)
-}
-
-/// Groups that may be clustered together. `User`-layer memories belong to
-/// one user each, so they are grouped by `metadata.user_id` and a summary
-/// never mixes two users' memories; other layers form one group.
+/// Groups that may be clustered together: one per owner
+/// ([`crate::scope::owner_key`]). A summary therefore never mixes the
+/// memories of two users, agents, sessions, projects, teams or orgs, and is
+/// visible to exactly the contexts that could see each of its sources.
 #[must_use]
 pub fn compaction_groups(
-    layer: MemoryLayer,
+    _layer: MemoryLayer,
     candidates: Vec<MemoryEntry>,
 ) -> Vec<Vec<MemoryEntry>> {
-    if layer != MemoryLayer::User {
-        return vec![candidates];
-    }
-    let mut by_user: std::collections::BTreeMap<Option<String>, Vec<MemoryEntry>> =
+    let mut by_owner: std::collections::BTreeMap<String, Vec<MemoryEntry>> =
         std::collections::BTreeMap::new();
     for e in candidates {
-        by_user
-            .entry(user_of(&e).map(str::to_string))
+        by_owner
+            .entry(crate::scope::owner_key(&e))
             .or_default()
             .push(e);
     }
-    by_user.into_values().collect()
+    by_owner.into_values().collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,20 +457,12 @@ impl CompactionJob {
         let membership: Vec<(String, MemoryLayer)> =
             members.iter().map(|m| (m.id.clone(), layer)).collect();
         self.store.add_members(ctx, summary_id, &membership).await?;
-        // A `User`-layer summary belongs to the (single) user of its sources;
-        // providers stamp `user_id` from the context on add.
-        let mut add_ctx = ctx.clone();
-        if layer == MemoryLayer::User
-            && let Some(user) = members
-                .first()
-                .and_then(user_of)
-                .and_then(|u| u.parse::<mk_core::types::UserId>().ok())
-        {
-            summary
-                .metadata
-                .insert(USER_ID_KEY.to_string(), serde_json::json!(user.as_str()));
-            add_ctx.user_id = user;
-        }
+        // The summary belongs to the (single, see `compaction_groups`) owner
+        // of its sources; the provider stamps it from the owner's context.
+        let first = members
+            .first()
+            .ok_or_else(|| ConsolidationError::memory("empty compaction cluster"))?;
+        let add_ctx = crate::scope::owner_context(ctx, first);
         self.memory
             .add_to_layer(add_ctx, layer, summary)
             .await
@@ -976,8 +957,24 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     const OLD: i64 = NOW - 8 * 86_400;
 
+    /// The job's context: reads every owner, writes nothing.
     fn ctx() -> TenantContext {
         super::super::system_context("t1").expect("ctx")
+    }
+
+    /// `user` of project `project` in tenant `t1`.
+    fn member(user: &str, project: &str) -> TenantContext {
+        let mut c = TenantContext::new(
+            mk_core::types::TenantId::new("t1".to_string()).expect("tenant"),
+            mk_core::types::UserId::new(user.to_string()).expect("user"),
+        );
+        c.scope.project_id = Some(project.to_string());
+        c
+    }
+
+    /// The writer of the test memories.
+    fn writer() -> TenantContext {
+        member("writer", "p1")
     }
 
     struct CountingLlm(AtomicU32);
@@ -1097,13 +1094,13 @@ mod tests {
             for (i, emb) in SIMILAR.iter().take(n).enumerate() {
                 let id = format!("s{}", i + 1);
                 self.memory
-                    .add_to_layer(ctx(), MemoryLayer::Project, entry(&id, *emb))
+                    .add_to_layer(writer(), MemoryLayer::Project, entry(&id, *emb))
                     .await
                     .expect("add");
                 ids.push(id);
             }
             self.memory
-                .add_to_layer(ctx(), MemoryLayer::Project, entry("d1", [0.0, 1.0, 0.0]))
+                .add_to_layer(writer(), MemoryLayer::Project, entry("d1", [0.0, 1.0, 0.0]))
                 .await
                 .expect("add");
             ids
@@ -1334,7 +1331,7 @@ mod tests {
             .metadata
             .insert("kind".to_string(), serde_json::json!("summary"));
         f.memory
-            .add_to_layer(ctx(), MemoryLayer::Project, summary)
+            .add_to_layer(writer(), MemoryLayer::Project, summary)
             .await
             .expect("summary");
         summary_id
@@ -1398,7 +1395,7 @@ mod tests {
         let old_summary = crash_before_marking(&f, &members).await;
         // A fourth similar memory changes the cluster (and its key).
         f.memory
-            .add_to_layer(ctx(), MemoryLayer::Project, entry("s4", SIMILAR[3]))
+            .add_to_layer(writer(), MemoryLayer::Project, entry("s4", SIMILAR[3]))
             .await
             .expect("add");
         f.time.store(NOW + 601, AtomicOrdering::SeqCst);
@@ -1700,7 +1697,7 @@ mod tests {
         // Two new similar memories form a new cluster with s1.
         for (id, emb) in [("s4", SIMILAR[3]), ("s5", [0.96, 0.05, 0.0])] {
             f.memory
-                .add_to_layer(ctx(), MemoryLayer::Project, entry(id, emb))
+                .add_to_layer(writer(), MemoryLayer::Project, entry(id, emb))
                 .await
                 .expect("add");
         }
@@ -1804,7 +1801,7 @@ mod tests {
         ));
         // A fourth memory changes the cluster, which meets the stale membership.
         f.memory
-            .add_to_layer(ctx(), MemoryLayer::Project, entry("s4", SIMILAR[3]))
+            .add_to_layer(writer(), MemoryLayer::Project, entry("s4", SIMILAR[3]))
             .await
             .expect("add");
 
@@ -1840,10 +1837,8 @@ mod tests {
             let mut e = entry(&format!("u{i}"), *emb);
             e.layer = MemoryLayer::User;
             let user = if i % 2 == 0 { "alice" } else { "bob" };
-            e.metadata
-                .insert("user_id".to_string(), serde_json::json!(user));
             f.memory
-                .add_to_layer(ctx(), MemoryLayer::User, e)
+                .add_to_layer(member(user, "p1"), MemoryLayer::User, e)
                 .await
                 .expect("add");
         }
@@ -1885,6 +1880,67 @@ mod tests {
         }
     }
 
+    /// Every layer's clusters stay inside one owner: Project-layer memories
+    /// of two projects are never compacted into one summary, and each
+    /// summary is visible to its project only.
+    #[tokio::test]
+    async fn project_layer_clusters_never_mix_projects() {
+        let f = Fixture::new().await;
+        for (i, emb) in SIMILAR.iter().chain(SIMILAR[..2].iter()).enumerate() {
+            let project = if i % 2 == 0 { "px" } else { "py" };
+            f.memory
+                .add_to_layer(
+                    member("writer", project),
+                    MemoryLayer::Project,
+                    entry(&format!("q{i}"), *emb),
+                )
+                .await
+                .expect("add");
+        }
+        f.job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        for i in 0..6 {
+            let project = if i % 2 == 0 { "px" } else { "py" };
+            let e = f
+                .memory
+                .get_from_layer(ctx(), MemoryLayer::Project, &format!("q{i}"))
+                .await
+                .expect("get")
+                .expect("source");
+            let summary = e.metadata[COMPACTED_INTO_KEY]
+                .as_str()
+                .expect("compacted")
+                .to_string();
+            let members: HashSet<usize> = f
+                .store
+                .members(&ctx(), &summary)
+                .await
+                .expect("members")
+                .into_iter()
+                .map(|(id, _)| id.trim_start_matches('q').parse::<usize>().expect("n") % 2)
+                .collect();
+            assert_eq!(members.len(), 1, "summary {summary} mixes projects");
+            let other = if project == "px" { "py" } else { "px" };
+            assert!(
+                f.memory
+                    .get_from_layer(member("reader", project), MemoryLayer::Project, &summary)
+                    .await
+                    .expect("get")
+                    .is_some()
+            );
+            assert!(
+                f.memory
+                    .get_from_layer(member("reader", other), MemoryLayer::Project, &summary)
+                    .await
+                    .expect("get")
+                    .is_none(),
+                "project {other} sees the summary of {project}"
+            );
+        }
+    }
+
     /// Review M3: candidates are read past the first page, and ineligible
     /// memories do not use up the window.
     #[tokio::test]
@@ -1897,7 +1953,7 @@ mod tests {
             e.metadata
                 .insert(COMPACTED_INTO_KEY.to_string(), serde_json::json!("cmp_old"));
             f.memory
-                .add_to_layer(ctx(), MemoryLayer::Project, e)
+                .add_to_layer(writer(), MemoryLayer::Project, e)
                 .await
                 .expect("add");
         }
@@ -1924,11 +1980,19 @@ mod tests {
     async fn zoom_fixture() -> (Fixture, String) {
         let f = Fixture::new().await;
         f.memory
-            .add_to_layer(ctx(), MemoryLayer::Project, entry("near", [1.0, 0.0, 0.0]))
+            .add_to_layer(
+                writer(),
+                MemoryLayer::Project,
+                entry("near", [1.0, 0.0, 0.0]),
+            )
             .await
             .expect("add");
         f.memory
-            .add_to_layer(ctx(), MemoryLayer::Project, entry("far", [0.0, 1.0, 0.0]))
+            .add_to_layer(
+                writer(),
+                MemoryLayer::Project,
+                entry("far", [0.0, 1.0, 0.0]),
+            )
             .await
             .expect("add");
         let summary_id = "cmp_zoom".to_string();
@@ -2166,7 +2230,7 @@ mod tests {
             .await
             .expect("all")
         {
-            mk_core::traits::MemoryProviderAdapter::add(provider.as_ref(), ctx(), e)
+            mk_core::traits::MemoryProviderAdapter::add(provider.as_ref(), writer(), e)
                 .await
                 .expect("copy");
         }

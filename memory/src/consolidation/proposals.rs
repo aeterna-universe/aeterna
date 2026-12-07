@@ -665,8 +665,13 @@ mod tests {
                 importance_score: importance.is_finite().then_some(importance),
                 ..mk_core::types::MemoryEntry::default()
             };
+            let mut writer = mk_core::types::TenantContext::new(
+                mk_core::types::TenantId::new("t1".to_string()).expect("tenant"),
+                mk_core::types::UserId::new("u1".to_string()).expect("user"),
+            );
+            writer.scope.team_id = Some("team-1".to_string());
             memory
-                .add_to_layer(ctx(), MemoryLayer::Team, e)
+                .add_to_layer(writer, MemoryLayer::Team, e)
                 .await
                 .expect("add");
         }

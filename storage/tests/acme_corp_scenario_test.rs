@@ -372,6 +372,7 @@ async fn test_acme_corp_full_hierarchy_setup() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let descendants = storage
@@ -420,6 +421,7 @@ async fn test_acme_corp_hierarchy_ancestors_from_project() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let ancestors = storage
@@ -455,6 +457,7 @@ async fn test_acme_corp_platform_engineering_descendants() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let descendants = storage
@@ -511,6 +514,7 @@ async fn test_tenant_isolation_different_tenants_cannot_see_each_other() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let ancestors = storage

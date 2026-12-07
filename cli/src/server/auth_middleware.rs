@@ -215,6 +215,7 @@ async fn tenant_context_from_identity(
         agent_id: None,
         roles,
         target_tenant_id,
+        scope: Default::default(),
     })
 }
 
@@ -286,6 +287,7 @@ fn dev_context_from_headers(headers: &axum::http::HeaderMap) -> TenantContext {
         agent_id: None,
         roles,
         target_tenant_id,
+        scope: Default::default(),
     }
 }
 

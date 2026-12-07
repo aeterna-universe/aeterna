@@ -307,6 +307,7 @@ async fn test_tenant_context_smoke_for_pattern_parity() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let (_, _, proj_id) = create_hierarchy(&storage, &ctx.tenant_id).await;

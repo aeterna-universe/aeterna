@@ -2803,6 +2803,7 @@ impl AuthPrincipal {
                 roles: ctx.roles.clone(),
                 target_tenant_id: Some(target_tenant_id),
                 agent_id: ctx.agent_id.clone(),
+                scope: Default::default(),
             },
             AuthPrincipal::Service(p) => {
                 let agent_str = p.agent_id.to_string();
@@ -2815,6 +2816,7 @@ impl AuthPrincipal {
                     roles: Vec::new(),
                     target_tenant_id: Some(target_tenant_id),
                     agent_id: Some(agent_str),
+                    scope: Default::default(),
                 }
             }
         }
@@ -2853,6 +2855,7 @@ impl AuthPrincipal {
                     roles: Vec::new(),
                     target_tenant_id: None,
                     agent_id: Some(agent_str),
+                    scope: Default::default(),
                 }
             }
         }
@@ -6235,6 +6238,7 @@ mod tests {
             roles: Vec::new(),
             target_tenant_id: None,
             agent_id: None,
+            scope: Default::default(),
         };
 
         let (kind, actor_id, acting_as, envelope) =
@@ -6260,6 +6264,7 @@ mod tests {
             roles: Vec::new(),
             target_tenant_id: Some(mk_core::TenantId::new(target_tenant.to_string()).unwrap()),
             agent_id: None,
+            scope: Default::default(),
         };
 
         let (_, _, acting_as, envelope) = super::audit_actor_fields(super::AuditActor::User(&ctx));

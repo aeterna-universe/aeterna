@@ -1410,6 +1410,7 @@ mod tests {
     use std::collections::HashMap;
     use std::str::FromStr;
 
+    /// A caller in session `s1` of project `p1` (team `t1`, org `o1`).
     fn test_ctx() -> TenantContext {
         TenantContext {
             tenant_id: TenantId::from_str("test-tenant").unwrap(),
@@ -1417,6 +1418,13 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: mk_core::types::MemoryScope {
+                session_id: Some("s1".to_string()),
+                project_id: Some("p1".to_string()),
+                team_id: Some("t1".to_string()),
+                org_id: Some("o1".to_string()),
+                all_owners: false,
+            },
         }
     }
 
@@ -2044,19 +2052,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_delete_tool_call() {
-        let manager = setup_manager_with_providers(&[MemoryLayer::Project]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry("mem_to_delete", MemoryLayer::Project);
+        let entry = create_test_entry("mem_to_delete", MemoryLayer::User);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Project, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::User, entry)
             .await
             .unwrap();
 
         let tool = MemoryDeleteTool::new(manager.clone());
         let params = json!({
             "memoryId": "mem_to_delete",
-            "layer": "project",
+            "layer": "user",
             "tenantContext": {
                 "tenant_id": "test-tenant",
                 "user_id": "test-user"
@@ -2067,7 +2075,7 @@ mod tests {
         assert_eq!(result["success"], true);
 
         let retrieved = manager
-            .get_from_layer(ctx, MemoryLayer::Project, "mem_to_delete")
+            .get_from_layer(ctx, MemoryLayer::User, "mem_to_delete")
             .await
             .unwrap();
         assert!(retrieved.is_none());
@@ -2160,19 +2168,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_feedback_helpful() {
-        let manager = setup_manager_with_providers(&[MemoryLayer::Session]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry("mem_feedback", MemoryLayer::Session);
+        let entry = create_test_entry("mem_feedback", MemoryLayer::User);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Session, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::User, entry)
             .await
             .unwrap();
 
         let tool = MemoryFeedbackTool::new(manager);
         let params = json!({
             "memoryId": "mem_feedback",
-            "layer": "session",
+            "layer": "user",
             "rewardType": "helpful",
             "score": 0.9,
             "reasoning": "Very useful information",
@@ -2188,19 +2196,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_feedback_irrelevant() {
-        let manager = setup_manager_with_providers(&[MemoryLayer::Project]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry("mem_irrelevant", MemoryLayer::Project);
+        let entry = create_test_entry("mem_irrelevant", MemoryLayer::User);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Project, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::User, entry)
             .await
             .unwrap();
 
         let tool = MemoryFeedbackTool::new(manager);
         let params = json!({
             "memoryId": "mem_irrelevant",
-            "layer": "project",
+            "layer": "user",
             "rewardType": "irrelevant",
             "score": -0.5,
             "tenantContext": {
@@ -2211,6 +2219,43 @@ mod tests {
 
         let result = tool.call(params).await.unwrap();
         assert_eq!(result["success"], true);
+    }
+
+    /// The tool's tenant context comes from the MCP payload, which cannot
+    /// carry a project (`TenantContext::scope` is not deserialised): a
+    /// Project-layer memory is neither visible nor deletable through it.
+    #[tokio::test]
+    async fn test_payload_context_cannot_reach_a_project_memory() {
+        let manager = setup_manager_with_providers(&[MemoryLayer::Project]).await;
+        let ctx = test_ctx();
+        manager
+            .add_to_layer(
+                ctx.clone(),
+                MemoryLayer::Project,
+                create_test_entry("mem_project", MemoryLayer::Project),
+            )
+            .await
+            .unwrap();
+
+        let params = json!({
+            "memoryId": "mem_project",
+            "layer": "project",
+            "tenantContext": {
+                "tenant_id": "test-tenant",
+                "user_id": "test-user",
+                "scope": {"project_id": "p1"}
+            }
+        });
+        let _ = MemoryDeleteTool::new(manager.clone()).call(params).await;
+
+        let still = manager
+            .get_from_layer(ctx, MemoryLayer::Project, "mem_project")
+            .await
+            .unwrap();
+        assert!(
+            still.is_some(),
+            "a payload context deleted a project memory"
+        );
     }
 
     #[tokio::test]
@@ -2451,19 +2496,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_auto_promote_tool_call() {
-        let manager =
-            setup_manager_with_providers(&[MemoryLayer::Session, MemoryLayer::Project]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::Agent, MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry_with_score("mem_call", MemoryLayer::Session, 0.85);
+        let entry = create_test_entry_with_score("mem_call", MemoryLayer::Agent, 0.85);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Session, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::Agent, entry)
             .await
             .unwrap();
 
         let tool = MemoryAutoPromoteTool::new(manager);
         let params = json!({
-            "layer": "session",
+            "layer": "agent",
             "threshold": 0.5,
             "dryRun": false,
             "tenantContext": {
@@ -2473,7 +2517,7 @@ mod tests {
         });
 
         let result = tool.call(params).await.unwrap();
-        assert_eq!(result["layer"], "session");
+        assert_eq!(result["layer"], "agent");
         assert_eq!(result["evaluatedCount"], 1);
         assert_eq!(result["promotedCount"], 1);
         assert_eq!(result["dryRun"], false);

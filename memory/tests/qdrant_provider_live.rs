@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use memory::providers::qdrant::QdrantProvider;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch, TenantContext, TenantId, UserId};
+use mk_core::types::{
+    MemoryEntry, MemoryLayer, MemoryPatch, MemoryScope, TenantContext, TenantId, UserId,
+};
 use qdrant_client::{Qdrant, config::QdrantConfig};
 use serde_json::{Value, json};
 
@@ -26,11 +28,27 @@ async fn provider() -> QdrantProvider {
     p
 }
 
+/// A user of project `p1` (team `t1`, org `o1`) in `tenant`: the Project,
+/// Team and Org layers are visible only with those identifiers.
 fn ctx(tenant: &str) -> TenantContext {
-    TenantContext::new(
+    let mut c = TenantContext::new(
         TenantId::new(tenant.to_string()).expect("tenant id"),
         UserId::new("live-user".to_string()).expect("user id"),
-    )
+    );
+    c.scope = MemoryScope {
+        project_id: Some("p1".to_string()),
+        team_id: Some("t1".to_string()),
+        org_id: Some("o1".to_string()),
+        ..MemoryScope::default()
+    };
+    c
+}
+
+fn as_user(tenant: &str, user: &str, project: &str) -> TenantContext {
+    let mut c = ctx(tenant);
+    c.user_id = UserId::new(user.to_string()).expect("user id");
+    c.scope.project_id = Some(project.to_string());
+    c
 }
 
 fn vector(seed: f32) -> Vec<f32> {
@@ -297,6 +315,85 @@ async fn a_rejected_write_is_reported_not_silently_dropped() {
         "a vector of the wrong dimension must fail the add"
     );
     assert!(p.get(c, "bad-dim").await.expect("get").is_none());
+}
+
+/// Owner isolation inside one tenant (`memory::scope`): user-b sees none of
+/// user-a's User-layer memories and project py none of project px's, on
+/// search, get, list, patch, update and delete; the Team layer they share
+/// stays visible to both. Entries without owner fields (written before
+/// stamping) are invisible outside the Tenant layer.
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn owners_are_isolated_on_every_path() {
+    let p = provider().await;
+    let a = as_user("live-owner", "user-a", "px");
+    let b = as_user("live-owner", "user-b", "py");
+    p.add(a.clone(), entry("ua", MemoryLayer::User, None))
+        .await
+        .expect("add");
+    p.add(a.clone(), entry("pa", MemoryLayer::Project, None))
+        .await
+        .expect("add");
+    p.add(a.clone(), entry("ta", MemoryLayer::Team, None))
+        .await
+        .expect("add");
+
+    let hits = ids(&p
+        .search(b.clone(), vector(0.5), 10, HashMap::new())
+        .await
+        .expect("search"));
+    assert_eq!(hits, HashSet::from(["ta".to_string()]), "user-b's search");
+    let own = ids(&p
+        .search(a.clone(), vector(0.5), 10, HashMap::new())
+        .await
+        .expect("search"));
+    assert_eq!(
+        own,
+        HashSet::from(["ua".to_string(), "pa".to_string(), "ta".to_string()])
+    );
+    for id in ["ua", "pa"] {
+        assert!(p.get(b.clone(), id).await.expect("get").is_none(), "{id}");
+    }
+    for layer in [MemoryLayer::User, MemoryLayer::Project] {
+        let (page, _) = p.list(b.clone(), layer, 10, None).await.expect("list");
+        assert!(page.is_empty(), "{layer}: {:?}", ids(&page));
+    }
+    p.patch(
+        b.clone(),
+        "ua",
+        MemoryPatch::default().set("compacted_into", json!("cmp_x")),
+    )
+    .await
+    .expect("patch");
+    let mut forged = entry("ua", MemoryLayer::User, None);
+    forged.content = "overwritten".to_string();
+    assert!(p.update(b.clone(), forged).await.is_err(), "update");
+    p.delete(b.clone(), "ua").await.expect("delete");
+    let ua = p.get(a.clone(), "ua").await.expect("get").expect("kept");
+    assert_eq!(ua.content, "content of ua");
+    assert_eq!(ua.metadata.get("compacted_into"), None);
+
+    // An update by the owner keeps the owner fields.
+    let mut changed = entry("ua", MemoryLayer::User, None);
+    changed.content = "changed".to_string();
+    p.update(a.clone(), changed).await.expect("update");
+    let ua = p.get(a.clone(), "ua").await.expect("get").expect("kept");
+    assert_eq!(ua.content, "changed");
+    assert!(p.get(b.clone(), "ua").await.expect("get").is_none());
+
+    // A context reading every owner sees all three and cannot write.
+    let mut system = ctx("live-owner");
+    system.scope = MemoryScope::all_owners();
+    let all = ids(&p
+        .search(system.clone(), vector(0.5), 10, HashMap::new())
+        .await
+        .expect("search"));
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert!(
+        p.add(system, entry("sys", MemoryLayer::Tenant, None))
+            .await
+            .is_err()
+    );
 }
 
 /// Regression (e2e_product scenario 1): the first search after startup

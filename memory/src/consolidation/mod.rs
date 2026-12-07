@@ -103,12 +103,19 @@ impl ConsolidationError {
 }
 
 /// The system context of `tenant_id` (user [`SYSTEM_USER_ID`]).
+///
+/// It reads the memories of every owner in the tenant
+/// ([`mk_core::types::MemoryScope::all_owners`]) and cannot write one: the
+/// jobs partition their work by owner and write through the owner's context
+/// (`crate::scope::owner_context`).
 pub fn system_context(tenant_id: &str) -> Result<TenantContext, ConsolidationError> {
     let tenant = TenantId::new(tenant_id.to_string())
         .ok_or_else(|| ConsolidationError::InvalidTenant(tenant_id.to_string()))?;
     let user = UserId::new(SYSTEM_USER_ID.to_string())
         .ok_or_else(|| ConsolidationError::InvalidTenant(SYSTEM_USER_ID.to_string()))?;
-    Ok(TenantContext::new(tenant, user))
+    let mut ctx = TenantContext::new(tenant, user);
+    ctx.scope = mk_core::types::MemoryScope::all_owners();
+    Ok(ctx)
 }
 
 /// Point in time after which a job stops taking new work.

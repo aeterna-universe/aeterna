@@ -57,6 +57,24 @@ fn importance_rank(e: &MemoryEntry) -> f32 {
 /// the provider) is at least `threshold`. A `threshold` of 0 or less keeps
 /// everything; a hit that carries no similarity score is kept, since it
 /// cannot be compared.
+/// Prefix of the error of a write to a layer whose scope identifier the
+/// context lacks (`crate::scope::missing_identifier`). The HTTP API maps it
+/// to `400 missing_identifier`.
+pub const MISSING_IDENTIFIER_ERROR: &str = "missing identifier";
+
+/// `Err` when `ctx` lacks the identifier a write to `layer` needs.
+fn check_layer_identifier(
+    layer: MemoryLayer,
+    ctx: &TenantContext,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match crate::scope::missing_identifier(layer, ctx) {
+        None => Ok(()),
+        Some(key) => {
+            Err(format!("{MISSING_IDENTIFIER_ERROR}: the {layer} layer needs a {key}").into())
+        }
+    }
+}
+
 fn meets_threshold(e: &MemoryEntry, threshold: f32) -> bool {
     if threshold.is_nan() || threshold <= 0.0 {
         return true;
@@ -468,6 +486,7 @@ impl MemoryManager {
         if !reserved.is_empty() {
             return Err(format!("reserved metadata key(s): {}", reserved.join(", ")).into());
         }
+        check_layer_identifier(layer, &ctx)?;
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(&ctx, "memory:add", layer.to_string().as_str())
@@ -1451,6 +1470,7 @@ impl MemoryManager {
         layer: MemoryLayer,
         entry: MemoryEntry,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        check_layer_identifier(layer, &ctx)?;
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1605,6 +1625,16 @@ impl MemoryManager {
                 .map_err(|e| anyhow::anyhow!("{}", e))?
         {
             return Err("Permission denied".into());
+        }
+        // The membership table is per tenant; only a caller who can see the
+        // summary (its owner, `crate::scope`) may revert it. Anyone else
+        // gets the same answer as for an unknown summary.
+        if self
+            .get_from_layer(ctx.clone(), summary_layer, summary_id)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
         }
 
         if let Some(key) = cluster_key_of(summary_id)
@@ -1764,12 +1794,107 @@ pub mod tests {
         GraphLinkQueue, InMemoryGraphLinkQueue, JobStatus, LinkJob, QueueError,
     };
 
+    /// A user of project `p1` (team `t1`, org `o1`): every layer but
+    /// Session is writable and visible (`crate::scope`).
     pub fn test_ctx() -> TenantContext {
         use std::str::FromStr;
-        TenantContext::new(
+        let mut ctx = TenantContext::new(
             TenantId::from_str("test-tenant").unwrap(),
             UserId::from_str("test-user").unwrap(),
-        )
+        );
+        ctx.scope = mk_core::types::MemoryScope {
+            project_id: Some("p1".to_string()),
+            team_id: Some("t1".to_string()),
+            org_id: Some("o1".to_string()),
+            ..Default::default()
+        };
+        ctx
+    }
+
+    /// A write to a layer whose identifier the caller lacks is refused
+    /// (spec: MISSING_IDENTIFIER); nothing is stored.
+    #[tokio::test]
+    async fn add_without_the_layer_identifier_is_refused() {
+        let memory = manager_with_provider().await;
+        let mut no_project = test_ctx();
+        no_project.scope = mk_core::types::MemoryScope::default();
+        let err = memory
+            .add(no_project.clone(), "x", MemoryLayer::Project)
+            .await
+            .expect_err("refused");
+        assert!(
+            err.to_string().starts_with(MISSING_IDENTIFIER_ERROR),
+            "{err}"
+        );
+        let (listed, _) = memory
+            .list_page_from_layer(test_ctx(), MemoryLayer::Project, 10, None)
+            .await
+            .unwrap();
+        assert!(listed.is_empty());
+    }
+
+    /// Another user of the tenant cannot read, list, rate or delete a
+    /// User-layer memory through the manager.
+    #[tokio::test]
+    async fn another_user_cannot_reach_a_user_layer_memory() {
+        let memory = MemoryManager::new().with_embedding_service(Arc::new(
+            crate::embedding::mock::MockEmbeddingService::new(3),
+        ));
+        memory
+            .register_provider(
+                MemoryLayer::User,
+                Arc::new(crate::providers::MockProvider::new()),
+            )
+            .await;
+        let a = test_ctx();
+        let mut b = test_ctx();
+        b.user_id = UserId::new("other-user".to_string()).unwrap();
+        let id = memory
+            .add(a.clone(), "private", MemoryLayer::User)
+            .await
+            .unwrap();
+
+        let hits = memory
+            .search(b.clone(), "private", 10, 0.0, HashMap::new())
+            .await
+            .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        assert!(
+            memory
+                .list_all_from_layer(b.clone(), MemoryLayer::User)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            memory
+                .record_reward(
+                    b.clone(),
+                    MemoryLayer::User,
+                    &id,
+                    mk_core::types::RewardSignal {
+                        reward_type: mk_core::types::RewardType::Irrelevant,
+                        score: -1.0,
+                        reasoning: None,
+                        agent_id: None,
+                        timestamp: 0,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            !memory
+                .delete_existing_from_layer(b, MemoryLayer::User, &id)
+                .await
+                .unwrap()
+        );
+        let own = memory
+            .search(a, "private", 10, 0.0, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].importance_score, None);
     }
 
     async fn manager_with_provider() -> MemoryManager {

@@ -187,6 +187,7 @@ impl RequestContext {
             agent_id: None,
             roles: self.roles.clone(),
             target_tenant_id: None,
+            scope: Default::default(),
         })
     }
 

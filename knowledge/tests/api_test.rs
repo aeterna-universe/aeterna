@@ -59,6 +59,7 @@ async fn test_governance_dashboard_api_get_drift_status() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let res = get_drift_status(api.clone(), &ctx, &project_id)
@@ -116,6 +117,7 @@ async fn test_governance_dashboard_api_get_org_report() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let company_unit = OrganizationalUnit {
@@ -223,6 +225,7 @@ async fn test_governance_dashboard_api_proposals() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let prop1_path = unique_id("prop");
@@ -309,6 +312,7 @@ async fn test_governance_dashboard_api_get_job_status() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let job1 = unique_id("test-job");
@@ -367,6 +371,7 @@ async fn test_governance_dashboard_api_replay_events() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let unit1_id = unique_id("u");
