@@ -210,9 +210,12 @@ between users and projects of one tenant:
 
 - `TenantContext.scope` (`MemoryScope`) carries session, project, team and org.
   It is never deserialised from a payload. `projectId`/`sessionId` are read
-  from the HTTP body (query for uncompact); the project is authorised against
-  the caller's roles (`403 forbidden_project`) and team/org are derived from
-  the unit hierarchy per request (no cache yet).
+  from the HTTP body (query for uncompact); the project resolves only among
+  the projects the caller may act in (any other, known or not, is `404
+  project_not_found`) and team/org are derived from the unit hierarchy per
+  request (no cache yet). Team and org give read access; writing to them
+  needs a role on that unit (`mk_core::visibility::may_write`, `403
+  forbidden_layer`).
 - Writes stamp the owner keys (`memory/src/scope.rs`); `project_id`,
   `team_id` and `org_id` are reserved metadata keys. Qdrant keeps them as
   top-level keyword-indexed payload fields.
@@ -240,6 +243,21 @@ between users and projects of one tenant:
   covers the MCP graph tools, the RLM drill-down and graph re-ranking. A
   post-filter by visible memory ids was rejected: it cannot stop a path or a
   PPR walk from crossing a hidden node without loading every node anyway.
+- Changes are checked on top of visibility (`mk_core::visibility::may_write`):
+  Team and Org need a role on that unit, changes to a Tenant-layer memory
+  need its author or an admin, and a service token writes only its own
+  Agent layer. Delete, feedback and uncompact of an unseen memory are "not
+  found" on every transport and touch nothing (no graph cascade, no
+  compaction cleanup). A Qdrant `add` never replaces a point of another
+  tenant or owner. Sync push and pull apply the same rule to
+  `memory_entries`, and `GET /memory/link-status` counts only jobs of
+  visible memories.
+- Background jobs: each linker prompt holds only pairwise linkable
+  memories and the model's rationale is not stored; hindsight replay keys
+  episodes by principal and writes to the principal's own User (service
+  principal: Agent) layer. User text in background prompts is inside
+  escaped data blocks, a mitigation against prompt injection that
+  isolation does not depend on.
 - Not yet done: the agent from the credential (HTTP has no agent identity),
   the D6 Session provider and the team/org cache.
 
@@ -294,7 +312,7 @@ Contradiction handling (superseding an old fact) is not in this change. It is li
 
 `MemoryAddRequest` gains two optional fields:
 
-- `timestamp` (RFC 3339). It sets `created_at` and the graph `valid_from`; `updated_at` stays now. It is rejected if more than 300 s in the future (`400 invalid_timestamp`). **Implemented** on HTTP add and the MCP `memory_add` tool (`MemoryManager::add_at`, `MAX_FUTURE_SKEW_SECS`); the benchmark passes LongMemEval session dates through it.
+- `timestamp` (RFC 3339). It sets `created_at` and the graph `valid_from`; `updated_at` stays now. It is rejected if more than 300 s in the future or before 1970-01-01 UTC (`400 invalid_timestamp`). The server keeps the time it stored the memory in the reserved `ingested_at` metadata key; compaction's minimum age counts from it. **Implemented** on HTTP add and the MCP `memory_add` tool (`MemoryManager::add_at`, `MAX_FUTURE_SKEW_SECS`); the benchmark passes LongMemEval session dates through it.
 - `idempotencyKey` (`[A-Za-z0-9:_-]{8,128}`). The id becomes `"k:" + hex(sha256(tenant ‖ user ‖ key))[..32]`, and the provider upsert makes a retry a no-op. Without a key the behaviour is unchanged (random UUID).
 
 The plug-in uses the key for `aeterna_remember` and for mirrored built-in notes (D11).
@@ -325,10 +343,10 @@ Rejected alternative: **prefetch without a deadline.** A slow or RLM-routed sear
 ### D10. Session outcome and feedback attribution
 
 - `POST /api/v1/sessions/{id}/end` accepts `{ outcome: "success"|"failure"|"abandoned"|"unknown", score?: [-1,1], reason?: string }`.
-  - `failure` records a trajectory event on episode `session:<id>` with `RewardType::Inaccurate` and score `score ?? -1.0`. With the existing rule (sum ≤ −0.5), hindsight replay then treats the episode as failed.
+  - `failure` records a trajectory event on the caller's episode of the session (`session:<user>:<id>`) with `RewardType::Inaccurate` and score `score ?? -1.0`. With the existing rule (sum ≤ −0.5), hindsight replay then treats the episode as failed.
   - `success` records `+score ?? +0.5`. `unknown` and `abandoned` record nothing.
   - The event's `memory_id` is `session:<id>`.
-- `POST /memory/feedback` accepts an optional `sessionId`. When present, the reward event's episode is `session:<sessionId>` (the session in which the memory was used) instead of the memory's creation episode (`manager.rs:1242`).
+- `POST /memory/feedback` accepts an optional `sessionId`. When present, the reward event's episode is `session:<user>:<sessionId>` (the session in which the memory was used) instead of the memory's creation episode (`manager.rs:1242`).
 
 **Where the outcome comes from.** Hermes does not report success or failure in `on_session_end(messages)`. The plug-in therefore sends an outcome only from explicit signals:
 - the agent's `aeterna_feedback` tool with `session_outcome`;

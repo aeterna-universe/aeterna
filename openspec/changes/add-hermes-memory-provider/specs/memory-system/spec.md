@@ -16,7 +16,7 @@ Memory writes SHALL record the project, team, org and session of the request, al
 - **THEN** the search filter SHALL be the tenant-only filter used before this change
 
 ### Requirement: Memory Scope on Every Transport
-The HTTP memory API and the MCP memory and graph tools SHALL accept `projectId` or `projectName`, and `sessionId`, and SHALL authorise them with one shared code path. A project name SHALL resolve only when exactly one project of the tenant has it.
+The HTTP memory API and the MCP memory and graph tools SHALL accept `projectId` or `projectName`, and `sessionId`, and SHALL authorise them with one shared code path. A project SHALL resolve only among the projects the caller may act in (a role on the project, its team or its org, or tenant/platform administration); a project name SHALL resolve only when exactly one of those has it. A project that is unknown and one the caller may not act in SHALL get the same answer.
 
 #### Scenario: MCP names a project
 - **WHEN** a member of project P calls `memory_add` over MCP with `projectId` P and layer `project`
@@ -27,12 +27,55 @@ The HTTP memory API and the MCP memory and graph tools SHALL accept `projectId` 
 - **THEN** the response SHALL be a JSON-RPC error with code -32004 and error `project_not_found`
 
 #### Scenario: Project without a role over MCP
-- **WHEN** an MCP memory tool names a project on which the caller holds no role
-- **THEN** the response SHALL be a JSON-RPC error with code -32003 and error `forbidden_project`
+- **WHEN** an MCP memory tool names, by id or by name, a project on which the caller holds no role
+- **THEN** the response SHALL be a JSON-RPC error with code -32004 and error `project_not_found`, as for an unknown project
 
 #### Scenario: Ambiguous project name
-- **WHEN** a request names a project by a name that two projects of the tenant share
+- **WHEN** a request names a project by a name that two projects the caller may act in share
 - **THEN** the response SHALL be 409 `ambiguous_project_name`
+
+### Requirement: Writes to Shared Layers Need a Role on the Unit
+Adding, rating (feedback), deleting and uncompacting a memory SHALL require, beyond seeing it: for the Team and Org layers, a role on that team or org itself or tenant/platform administration; for changes to an existing Tenant-layer memory, being its author or an admin (any tenant member MAY add to the Tenant layer). A service token SHALL write, rate and delete only its own Agent-layer memories. A denied change SHALL be 403 `forbidden_layer` over HTTP and -32003 over MCP.
+
+#### Scenario: Project member writes to the team layer
+- **WHEN** a developer of project P, holding no role on P's team T, adds, rates or deletes a Team-layer memory of T
+- **THEN** the request SHALL be refused with 403 `forbidden_layer` and nothing SHALL change
+
+#### Scenario: Tenant member deletes another member's tenant memory
+- **WHEN** a tenant member who is not an admin deletes a Tenant-layer memory written by another member
+- **THEN** the request SHALL be refused with 403 `forbidden_layer`
+
+#### Scenario: Service token writes to the tenant layer
+- **WHEN** a service token adds a Tenant-layer memory
+- **THEN** the request SHALL be refused with 403 `forbidden_layer`
+
+### Requirement: Changes to an Unseen Memory Are Not Found
+A delete, feedback or uncompact of a memory the caller cannot see SHALL behave as for an unknown id on every transport (HTTP 404, MCP -32004) and SHALL change nothing: no graph node, edge or compaction membership SHALL be touched.
+
+#### Scenario: MCP delete of another project's memory
+- **WHEN** a member of project Y calls `memory_delete` over MCP with the id of a project X memory
+- **THEN** the response SHALL be -32004 and the memory, its graph node and its compaction membership SHALL be unchanged
+
+### Requirement: Background Jobs Stay in the Owner's Scope
+Background jobs SHALL put into one LLM prompt only memories that are pairwise visible to each other's owners, and SHALL write results only where the owner of their input may write. The graph linker SHALL NOT store the model's free-text rationale. User-written text in these prompts SHALL be inside escaped data blocks marked as data; this is a mitigation against prompt injection, and isolation SHALL NOT depend on it.
+
+#### Scenario: Linker neighbours from two visibility classes
+- **WHEN** a memory's link candidates include memories that are not visible to each other's owners
+- **THEN** they SHALL be sent to the model in separate prompts
+
+### Requirement: Hindsight Replay Writes to the Principal's Own Layer
+Hindsight replay SHALL key episodes by their principal and SHALL write its corrective memory to that principal's User layer (a service principal's Agent layer), never to the project, team or org of a memory the principal rated.
+
+#### Scenario: Rating another project's shared memory
+- **WHEN** a user's episode fails after the user rated a Tenant-layer memory written in project X, which the user is not a member of
+- **THEN** the corrective memory SHALL be written to the user's own User layer and SHALL NOT be visible in project X
+
+### Requirement: Link Status Counts Only Visible Jobs
+`GET /memory/link-status` SHALL count only the link jobs of memories the caller can see in the scope the request names (`projectId`/`projectName`, `sessionId`).
+
+#### Scenario: Another user's adds
+- **WHEN** user U2 adds User-layer memories and user U1 of the same tenant reads the link status
+- **THEN** U2's link jobs SHALL NOT be counted
 
 ### Requirement: Reward Proposals State the Scope They Widen
 A reward proposal SHALL take only Team and Org memories as sources. Its draft and pull request SHALL state the source scope (the memory's team or org) and the target scope (the tenant knowledge layer it would join).
@@ -77,15 +120,15 @@ The system SHALL provide an ingest operation. It accepts one conversation turn w
 - **THEN** no new memory SHALL be written and a positive reward SHALL be recorded on the existing one
 
 ### Requirement: Session Outcome Reward
-Ending a session SHALL accept an outcome. A `failure` outcome SHALL record a negative reward on episode `session:<id>`. A `success` outcome SHALL record a positive reward. `unknown` and `abandoned` SHALL record nothing. Feedback that names a session SHALL attribute its reward to that session's episode.
+Ending a session SHALL accept an outcome. A `failure` outcome SHALL record a negative reward on the caller's episode of that session (`session:<user>:<id>`). A `success` outcome SHALL record a positive reward. `unknown` and `abandoned` SHALL record nothing. Feedback that names a session SHALL attribute its reward to that session's episode.
 
 #### Scenario: Failed session reaches replay
 - **WHEN** session S ends with outcome `failure`
-- **THEN** hindsight replay's closed-episode query SHALL report episode `session:S` as failed once it is closed
+- **THEN** hindsight replay's closed-episode query SHALL report the caller's episode of S (`session:<user>:S`) as failed once it is closed
 
 #### Scenario: Feedback in a later session
 - **WHEN** memory M, created in session A, receives negative feedback naming session B
-- **THEN** the reward event SHALL belong to episode `session:B`
+- **THEN** the reward event SHALL belong to the caller's episode of session B (`session:<user>:B`)
 
 ### Requirement: Search Deadline
 A search request MAY carry a deadline. When the remaining time is too short for graph re-ranking or compaction zoom-in, the system SHALL skip those stages, return the vector-ranked results, and list the skipped stages in the response as degraded.
@@ -106,7 +149,7 @@ Every read of the memory graph on behalf of a caller SHALL return a memory's nod
 
 #### Scenario: Neighbour in another project
 - **WHEN** memory A of project X is linked to memory B of project Y and a member of X only requests A's neighbours
-- **THEN** B, its node id, content hash and the edge's rationale SHALL NOT be returned
+- **THEN** neither B, its node id and content hash nor the edge SHALL be returned
 
 #### Scenario: Path through a hidden memory
 - **WHEN** the only path from A to C passes through a memory the caller cannot see
@@ -145,9 +188,13 @@ The system SHALL provide a method to store information in memory with automatic 
 - **THEN** the memory's creation time and the valid-from time of the graph edges drawn for it SHALL equal `timestamp`
 - **AND** its update time SHALL be the time of the request
 
-#### Scenario: Occurrence time in the future
-- **WHEN** `timestamp` is more than 300 seconds after the server's current time, or is not RFC 3339
+#### Scenario: Occurrence time in the future or before the epoch
+- **WHEN** `timestamp` is more than 300 seconds after the server's current time, before 1970-01-01T00:00:00Z, or is not RFC 3339
 - **THEN** the system SHALL reject the request with 400 `invalid_timestamp` (an MCP error over MCP)
+
+#### Scenario: Backdated memory and compaction age
+- **WHEN** a memory is added with a `timestamp` older than the compaction minimum age
+- **THEN** the server SHALL record the time it stored the memory (`ingested_at`) and compaction SHALL NOT consider the memory before the minimum age has passed since then
 
 #### Scenario: Retried add with idempotency key
 - **WHEN** the same user adds a memory twice with the same idempotency key

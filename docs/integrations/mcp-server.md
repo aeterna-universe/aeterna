@@ -359,12 +359,17 @@ memory scope in their arguments, with the same checks as HTTP:
 
 | Argument | Meaning |
 |----------|---------|
-| `projectId` | Project the call acts in; its team and org follow from the hierarchy. Unknown project: `-32004` (`project_not_found`). No role on it: `-32003` (`forbidden_project`). |
-| `projectName` | The project by name, when exactly one project of the tenant has it (`ambiguous_project_name` otherwise). Not together with `projectId`. |
+| `projectId` | Project the call acts in; its team and org follow from the hierarchy. A project that is unknown or on which the caller holds no role (on it, its team or org; tenant and platform admins act in every project) is `-32004` (`project_not_found`) alike. |
+| `projectName` | The project by name, when exactly one project the caller may act in has it (`-32004` `project_not_found` when none, `ambiguous_project_name` when several). Not together with `projectId`. |
 | `sessionId` | The caller's client session (Session layer). |
 
 Without a project, the Project, Team and Org layers are out of reach (writes
-are refused, reads return nothing).
+are refused, reads return nothing). With one, the team and org give read
+access; adding to, rating or deleting Team- and Org-layer memories also needs
+a role on that team or org (or tenant/platform administration), and rating
+or deleting a Tenant-layer memory needs its author or an admin. A denied
+change is `-32003`. A `memory_delete` of a memory the caller cannot see is
+`-32004` and changes nothing.
 
 ### Complete Tool Reference
 

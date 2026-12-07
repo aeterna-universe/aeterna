@@ -166,8 +166,23 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
 **Key types**:
 - `BackupManifest` (`backup/src/manifest.rs`) -- Archive metadata
 - `ArchiveWriter` / `ArchiveReader` (`backup/src/archive.rs`) -- Tar/gzip I/O
-- `ExportDestination` (`backup/src/destination.rs`) -- Local or S3 target
+- `ExportDestination` (`backup/src/destination.rs`) -- Local or S3 target (the server's export jobs use S3 only)
 - `JobStatus` (`cli/src/server/backup_api.rs`) -- Pending/Running/Completed/Failed/Cancelled
+
+**Jobs, archives and access** (every replica must see the same jobs and archives):
+- Export and import jobs are rows of the Postgres `backup_jobs` table (migration 049),
+  never process memory; updates run under a row lock. Each job records its tenant.
+- Status, download, cancel, confirm and listing answer "not found" (or leave the job
+  out) unless the caller is a PlatformAdmin or a TenantAdmin acting in the job's tenant.
+- An export builds its archive in a scratch directory (`AETERNA_BACKUP_LOCAL_DIR`,
+  default `/tmp/aeterna-backup-scratch`), uploads it to the tenant's backup bucket
+  (platform default or per-tenant S3 destination) and always deletes the scratch copy.
+  Without a bucket the export fails; there is no local-disk destination. Download
+  reads the object from the bucket.
+- An import reads its archive from the tenant's backup bucket only: server-local
+  paths are refused, and a TenantAdmin may name only keys under `<prefix>/<tenant>/`
+  (a PlatformAdmin may restore any key of the bucket).
+- Archives stay in the bucket until removed by the bucket's lifecycle rules.
 
 **Adding a new entity type to backup**:
 1. Add the entity to `EntityCounts` in `backup/src/manifest.rs`.

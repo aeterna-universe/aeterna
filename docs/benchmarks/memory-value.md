@@ -23,7 +23,7 @@ and every report ends with what the run does *not* show.
 | Sample | `--questions N` (default 60) stratified by question type × abstention, proportional with largest remainder and at least one per stratum, seeded SplitMix64 (deterministic across platforms); `--questions all` = 500. |
 | Isolation | One fresh tenant per question; each question's haystack is ingested only into its tenant. |
 | Granularity | One memory per **round**: a user turn plus the assistant replies that follow it. Content is `Session date: <date>` followed by the turns. `timestamp`: the session date as RFC 3339 (UTC). Metadata: `session_id`, `session_date`, `round`, `question_id`. |
-| Linking | After ingestion the bench polls `GET /api/v1/memory/link-status` until `open == 0` and `total >=` memories added (timeout: `--link-timeout-secs`). |
+| Linking | After ingestion the bench polls `GET /api/v1/memory/link-status?projectId=<its project>` until `open == 0` and `total >=` memories added (timeout: `--link-timeout-secs`). The route counts only link jobs of memories visible in the scope it names. |
 | Arms | `vector` (`graphMode=off`, the baseline), `graph_intersection` (`anchor_intersection`), `graph_ppr` (`ppr`), `graph_ppr_consolidated` (`ppr` after compaction). Same `top_k` (default 10) and threshold 0 for all. |
 | Answering | Answer model (default `claude-haiku-5-5`) sees only the retrieved memories, the question and the question date. |
 | Judging | Judge model (default `claude-sonnet-5-5`) with LongMemEval's own judge prompts (per type and for abstention, word for word). The reply's first word must be `yes` or `no`; anything else is scored incorrect and counted in the warnings (upstream counts any reply containing "yes"). |

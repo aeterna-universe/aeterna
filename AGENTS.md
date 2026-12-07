@@ -500,7 +500,6 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE` | `2` | Negative rewards that mark an episode failed |
 | `AETERNA_HINDSIGHT_REPLAY_MAX_REWARD_SUM` | `-0.5` | Reward sum at or below which an episode counts as failed |
 | `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR` | `20` | Replay LLM budget per tenant per hour |
-| `AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER` | `project` | Layer for corrective memories |
 | `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` | `3600` | Window for agent and user episode ids |
 | `AETERNA_TRAJECTORY_RETENTION_DAYS` | `90` | Trajectory event retention |
 | `AETERNA_COMPACTION_ENABLED` | `true` | Enable `memory_compaction` |

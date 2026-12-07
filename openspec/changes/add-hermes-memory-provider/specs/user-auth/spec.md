@@ -20,11 +20,15 @@ Memory API routes SHALL accept service tokens. The tenant SHALL come from the to
 - **THEN** the response SHALL be 403
 
 ### Requirement: Unbound Service Token Memory Principal
-A service token without a bound user SHALL act on the memory API and the MCP memory tools as its own agent in its own tenant, reaching only its Agent-layer memories and the Tenant layer, within its capabilities. Routes that do not validate service tokens SHALL refuse them; a service token's subject SHALL never be resolved as a user login.
+A service token without a bound user SHALL act on the memory API and the MCP memory tools as its own agent in its own tenant, reaching only its Agent-layer memories and the Tenant layer, within its capabilities. It SHALL read the Tenant layer but write, rate and delete only its own Agent-layer memories. Routes that do not validate service tokens SHALL refuse them; a service token's subject SHALL never be resolved as a user login.
 
 #### Scenario: Tenant memory search
 - **WHEN** a service token with `memory:read` searches memory
 - **THEN** Tenant-layer memories of its tenant SHALL be returned and no User, Session, Project, Team or Org memory
+
+#### Scenario: Writing to the tenant layer
+- **WHEN** a service token with `memory:write` and `memory:delete` adds or deletes a Tenant-layer memory
+- **THEN** the response SHALL be 403 `forbidden_layer`
 
 #### Scenario: Naming a project
 - **WHEN** an unbound service token names a project or session

@@ -202,8 +202,8 @@ const memoryAddTool = tool({
   description: "Add a memory entry to Aeterna. Use this to capture learnings, solutions, or important context.",
   args: {
     content: z.string().describe("The content to remember"),
-    layer: z.enum(["working", "session", "episodic"]).optional()
-      .describe("Memory layer (default: working)"),
+    layer: z.enum(["agent", "user", "session", "project", "team", "org", "tenant"]).optional()
+      .describe("Memory layer (default: user)"),
     tags: z.array(z.string()).optional()
       .describe("Tags for categorization"),
     importance: z.number().min(0).max(1).optional()
@@ -212,7 +212,7 @@ const memoryAddTool = tool({
   async execute(args, context) {
     const result = await client.memoryAdd({
       content: args.content,
-      layer: args.layer ?? "working",
+      layer: args.layer, // the client defaults to "user"
       tags: args.tags,
       importance: args.importance,
       sessionId: context.sessionID,
@@ -885,7 +885,7 @@ drift_alerts = true
 | `AETERNA_PLUGIN_AUTH_ENABLED` | Enable GitHub OAuth device-flow login | `false` |
 | `AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_ID` | GitHub OAuth App client ID for device flow | - |
 | `AETERNA_PROJECT_ID` | Aeterna project id of memory calls (`projectId`) | (optional) |
-| `AETERNA_PROJECT` | Aeterna project name of memory calls when no id is set (`projectName`; must name one project of the tenant) | worktree directory name |
+| `AETERNA_PROJECT` | Aeterna project name of memory calls when no id is set (`projectName`; must name one project of the tenant you hold a role on). If the server does not resolve it, the plugin warns once and continues without a project: only the agent, user, session and tenant layers are then available | worktree directory name |
 | `AETERNA_TEAM` | Team context override | - |
 | `AETERNA_ORG` | Organization context override | - |
 | `AETERNA_USER_ID` | User identity override | - |

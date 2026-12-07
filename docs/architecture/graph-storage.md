@@ -135,8 +135,10 @@ Graph reads apply the memory visibility rule
   the memory providers use (`mk_core::visibility`). A memory node without a
   layer is visible only to system jobs; one without owner ids only in the
   Tenant layer. Nodes without a `memory_id` carry no owner.
-- An edge (and its rationale) is returned only when both endpoints are
-  visible. `get_neighbors` of a hidden node returns nothing, exactly as for an
+- An edge is returned only when both endpoints are visible. Linker edges
+  carry origin, linker version and confidence; the model's free-text
+  rationale is not stored, and each linker prompt holds only memories that
+  are pairwise linkable (each visible to the other's owner). `get_neighbors` of a hidden node returns nothing, exactly as for an
   unknown node.
 - `find_path` searches only through visible nodes. A path through a hidden
   node is not returned, and a hidden start or end gives the same empty

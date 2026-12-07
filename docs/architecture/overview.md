@@ -35,8 +35,23 @@ only within its tenant:
 - The rule is applied in every provider read path (search, list, get,
   update, delete, payload patch) of the Qdrant and mock providers, so get,
   feedback, delete and uncompact of another owner's memory behave as "not
-  found". Qdrant stores the owner ids as top-level, keyword-indexed payload
-  fields; they are authoritative over the metadata copies.
+  found" (MCP `memory_delete`: `-32004`) and change nothing: a delete looks
+  the memory up through the caller's filter before the graph cascade and
+  the compaction cleanup run. Qdrant stores the owner ids as top-level,
+  keyword-indexed payload fields; they are authoritative over the metadata
+  copies. Collections are shared by all tenants, so a Qdrant `add` whose id
+  names a point of another tenant or owner is refused rather than
+  replacing it.
+- **Writing needs more than seeing** (`mk_core::visibility::may_write`).
+  Agent, User, Session and Project memories can be changed by whoever sees
+  them. Team and Org memories need a role on that team or org itself (a
+  role on one of its projects is not enough) or tenant/platform
+  administration. Tenant-layer memories may be added by any member of the
+  tenant but feedback, delete and uncompact need their author or an admin.
+  A service token writes, rates and deletes only its own Agent-layer
+  memories (it reads the Tenant layer). A denied change is `403
+  forbidden_layer` over HTTP (`-32003` over MCP, `rejected` with
+  `forbidden_layer` on sync push).
 - **Memories written before this rule** have no owner fields and are
   therefore visible only in the Tenant layer. There is no compatibility
   flag; re-import them through an owner's context to make them visible again.
@@ -46,11 +61,17 @@ only within its tenant:
   `POST /memory/{id}/uncompact`). Add (HTTP and MCP `memory_add`) also
   takes an optional `timestamp` (RFC 3339): when the memory happened. It
   becomes the memory's creation time and its graph edges' valid-from (so
-  `asOf` reads see it from then); a time more than 300 s ahead of the server
-  is refused (`400 invalid_timestamp`). The project must be a project of the tenant
-  on which the caller holds a role (on it, its team or its org) unless the
-  caller is a tenant or platform admin (`403 forbidden_project`); its team and
-  org are derived from the unit hierarchy. HTTP has no agent identity. Over
+  `asOf` reads see it from then); a time before 1970-01-01 UTC or more than
+  300 s ahead of the server is refused (`400 invalid_timestamp`). The time
+  the server stored the memory is kept in the reserved `ingested_at`
+  metadata key, and age-based processing (compaction's minimum age) counts
+  from it, so backdating does not make a memory older. The project must be
+  a project of the tenant on which the caller holds a role (on it, its team
+  or its org) unless the caller is a tenant or platform admin; any other
+  project, unknown or not, is `404 project_not_found` (by id and by name),
+  so the answer does not tell whether it exists. Its team and org are
+  derived from the unit hierarchy (they give read access; writing to them
+  needs a role on them, see above). HTTP has no agent identity. Over
   MCP the caller's tenant, user and roles are resolved by the same code as
   HTTP (`authenticated_tenant_context`: token, `X-Tenant-ID` or the payload
   tenant, membership checked, roles from the role store). The payload
@@ -63,8 +84,13 @@ only within its tenant:
   (`memory_api::apply_scope`) and the tools act in the resolved scope
   (`tools::caller_context`). `TenantContext::scope` is never deserialised
   from a payload. Both APIs also accept `projectName` in place of
-  `projectId`: it must name exactly one project of the tenant
-  (`409 ambiguous_project_name` otherwise).
+  `projectId`: among the projects the caller may act in it must name
+  exactly one (`409 ambiguous_project_name` when it names several, `404
+  project_not_found` when none).
+- **`GET /memory/link-status`** counts only the link jobs of memories the
+  caller can see in the scope it names (`projectId`/`projectName`,
+  `sessionId` query parameters, as for search); a link job records its
+  memory's owner for this.
 - **Service tokens** reach the memory API and MCP memory tools as their own
   agent in their own tenant (user `agent:<agent id>`): only that agent's
   Agent-layer memories and the Tenant layer, gated by `memory:read`,
@@ -78,7 +104,20 @@ only within its tenant:
   all-owners context that cannot write, partition their work by owner, and
   write through the owner's context. The linker links two memories only when
   each is visible to the other's owner and both are private (agent, user,
-  session) or both shared (project, team, org, tenant).
+  session) or both shared (project, team, org, tenant); its neighbours are
+  split so that every prompt holds only memories that are pairwise
+  linkable, and the model's free-text rationale is not stored on edges.
+  Hindsight replay works on episodes keyed by their principal (user or
+  agent) and writes the corrective memory to that principal's own User
+  layer (a service principal's Agent layer), never to the project, team or
+  org of a memory it rated.
+- **Untrusted text in prompts.** Memory content and feedback reasoning go
+  into the linker, compaction and hindsight prompts only inside escaped
+  data blocks, with an instruction that they are data. This is a
+  mitigation against prompt injection, not a guarantee; isolation does not
+  depend on it, because no prompt mixes text of owners who cannot see each
+  other and results are written only where the owner of the input may
+  write.
 
 ## 4-Type Knowledge Repository
 1. **ADR (Architectural Decision Record)**: Captures technical decisions.

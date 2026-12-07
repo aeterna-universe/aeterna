@@ -62,12 +62,14 @@ independent of `AETERNA_CONSOLIDATION_ENABLED`.
 
 `episode_id_for` in `memory/src/trajectory.rs` picks the first rule that applies:
 
-1. The memory's metadata has a string `session_id`: `session:<session_id>`.
-2. The context has an agent id: `agent:<agent_id>:<floor(created_at / window)>`.
+1. The request's session (`sessionId`), else a string `session_id` in the memory's
+   metadata: `session:<user_id>:<session_id>`.
+2. The context has an agent id: `agent:<user_id>:<agent_id>:<floor(created_at / window)>`.
 3. Otherwise: `user:<user_id>:<floor(created_at / window)>`.
 
-The window is `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` (default `3600`). Clients do
-not send a session id today, so rules 2 and 3 are the ones in use.
+Every id names its principal (`%` and `:` in the parts are escaped), so one user
+cannot add events to another's episode, or have it marked replayed, by reusing a
+session id. The window is `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` (default `3600`).
 
 ## Job 1: hindsight_replay
 
@@ -91,15 +93,18 @@ For each tenant, the job:
 7. Generates the note with the tenant LLM through `LlmServiceClient`.
 8. Upserts the error signature and the hindsight note with deterministic ids
    (see [Deterministic ids](#deterministic-ids)).
-9. Writes a corrective memory to the target layer (`AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER`,
-   default `project`) with importance `0.6` and `metadata.kind = "corrective"`.
-   The episode's owner is the user (and agent) of its earliest negative reward,
-   with the session, project, team and org of the rated memory. Only that
-   user's events and the memories visible to the owner go into the prompt
-   (two users can share an episode id through a client session id), and the
-   corrective memory is written as the owner. When the owner has no
-   identifier for the target layer (e.g. no project), it goes to the owner's
-   User layer.
+9. Writes a corrective memory to the owner's own User layer (a service
+   principal's Agent layer) with importance `0.6` and
+   `metadata.kind = "corrective"`. The episode's owner is the principal (user,
+   and agent) of its earliest negative reward, with at most the rated memory's
+   session (private to that user) and never the project, team or org of the
+   memory it rated: rating another project's shared memory cannot put a note
+   into that project. Only that principal's events and the memories visible to
+   the owner go into the prompt, and the corrective memory is written as the
+   owner. The feedback reasoning and memory content go into the prompt only
+   inside escaped `<untrusted_data>` blocks with an instruction that they are
+   data (`mk_core::untrusted`); this is a mitigation against prompt injection,
+   not a guarantee, and isolation does not rely on it.
    The write uses a deterministic id, so a retry overwrites instead of duplicating.
 10. Sets the ledger row to `done` with the corrective memory id as `result_ref`.
 
@@ -115,7 +120,9 @@ Interval: `AETERNA_COMPACTION_INTERVAL_SECS` (default 86400).
 Per tenant, per layer (`session`, `agent`, `user`, `project`). A memory is a
 candidate when all of these hold:
 
-- Its `created_at` is older than `AETERNA_COMPACTION_MIN_AGE_SECS` (default 604800).
+- It was stored more than `AETERNA_COMPACTION_MIN_AGE_SECS` ago (default 604800):
+  the later of its `created_at` and its `ingested_at` metadata (the time the
+  server stored it), so a memory added with a backdated `timestamp` still waits.
 - Its `importance_score` is below `AETERNA_COMPACTION_MAX_IMPORTANCE` (default 0.5).
 - It has no `compacted_into` and is not itself a summary.
 
@@ -139,6 +146,9 @@ clusters are processed per tenant per run.
 2. Consume one `compaction` budget unit (`AETERNA_COMPACTION_LLM_CALLS_PER_HOUR`, default 30).
 3. Build the summary with `CompressionManager::compress`. Its id is `cmp_<cluster_key>`.
    Metadata gains `compaction_version: 1`, `source_layer` and `kind: "summary"`.
+   The sources' content goes into the prompt only inside escaped
+   `<untrusted_data>` blocks (a mitigation against prompt injection; the
+   cluster has one owner, so a prompt never mixes owners).
 4. Record membership in `memory_compaction_members` (`ON CONFLICT DO NOTHING`).
 5. Mark each source with `metadata.compacted_into = <summary id>`.
 6. Set the ledger row to `done`.
@@ -311,7 +321,6 @@ An invalid value is logged and replaced by its default.
 | `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE`          | `2`       | Negative rewards that mark an episode failed                 |
 | `AETERNA_HINDSIGHT_REPLAY_MAX_REWARD_SUM`        | `-0.5`    | Reward sum at or below which an episode counts as failed     |
 | `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR`    | `20`      | Replay LLM budget per tenant per hour                        |
-| `AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER`          | `project` | Layer for corrective memories                                |
 | `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS`         | `3600`    | Window for agent and user episode ids                        |
 | `AETERNA_TRAJECTORY_RETENTION_DAYS`              | `90`      | Trajectory retention                                         |
 | `AETERNA_COMPACTION_ENABLED`                     | `true`    | Enables `memory_compaction`                                  |
@@ -396,8 +405,8 @@ Metric labels never carry `tenant_id`.
   still converge.
 - **Replay message patterns.** `query_text` is not recorded for reward events (no query
   is known at reward time). Replay message patterns therefore come from reward reasoning.
-- **Episode ids are heuristic.** Clients do not send a session id, so episode grouping
-  uses the agent or user and the time window.
+- **Episode ids are heuristic.** Without a session id, episode grouping uses the
+  agent or user and the time window.
 - **Proposals publish shared memories.** A proposed team or org memory becomes
   a pull request against the tenant knowledge repository, readable tenant-wide
   once merged. This is reviewed, and the draft and pull request state the source
