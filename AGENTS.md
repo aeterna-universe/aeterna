@@ -486,6 +486,10 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `AETERNA_ANTHROPIC_EFFORT` | `low` | `output_config.effort` of Anthropic calls; empty = model default |
 | `AETERNA_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic API base URL override (gateways, test stubs) |
 | `AETERNA_OPENAI_EMBEDDING_DIMENSION` | table by model, else `1536` | Vector size of an OpenAI-compatible embedding endpoint (e.g. `384` for `BAAI/bge-small-en-v1.5`) |
+| `AETERNA_BENCH_SERVER_URL` | `http://127.0.0.1:8080` | `aeterna-bench`: base URL of the server under test (`docs/benchmarks/memory-value.md`) |
+| `AETERNA_BENCH_METRICS_URL` | (none) | `aeterna-bench`: server Prometheus endpoint; needed for server cost accounting and `graph_ppr_consolidated` |
+| `AETERNA_BENCH_ADMIN_LOGIN` | `bench-admin` | `aeterna-bench`: login of the bootstrapped platform admin used to create tenants |
+| `AETERNA_BENCH_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | `aeterna-bench`: answer/judge API base URL override (test stubs) |
 | `AETERNA_CONSOLIDATION_ENABLED` | `false` | Master switch for the consolidation job schedules |
 | `AETERNA_CONSOLIDATION_DEADLINE_FRACTION` | `0.8` | Share of the interval a consolidation run may use |
 | `AETERNA_CONSOLIDATION_LEASE_SECS` | `600` | Consolidation ledger lease length |
