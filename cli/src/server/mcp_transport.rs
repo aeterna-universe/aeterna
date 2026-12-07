@@ -63,10 +63,32 @@ async fn handle_message(
     } else {
         None
     };
+    // The caller's user, from the same token: the payload may not name
+    // another user (memory visibility is per user, design D5).
+    let caller_user = match &caller_tenant {
+        Some(_) => match super::resolve_identity(&state.app, &headers).await {
+            Ok((user_id, _, _)) => Some(user_id),
+            Err(_) => {
+                return Json(tools::server::JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: request.id,
+                    result: None,
+                    error: Some(tools::server::JsonRpcError::unauthorized(
+                        "Authenticated identity is not provisioned",
+                    )),
+                });
+            }
+        },
+        None => None,
+    };
 
     let response = state
         .server
-        .handle_request_with_caller(request, caller_tenant.as_deref())
+        .handle_request_as(
+            request,
+            caller_tenant.as_deref(),
+            caller_user.as_ref().map(mk_core::types::UserId::as_str),
+        )
         .await;
     Json(response)
 }

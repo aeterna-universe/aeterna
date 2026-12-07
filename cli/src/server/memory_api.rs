@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -9,6 +9,24 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, authenticated_tenant_context};
+
+/// The project and session a memory request acts in.
+///
+/// The user comes from the authenticated identity and the tenant from the
+/// tenant header; neither can be named here. `projectId` must be a project
+/// of the tenant on which the caller holds a role (on the project, its team
+/// or org), or the caller must be a tenant or platform admin; its team and
+/// org are derived from the unit hierarchy, never taken from the request.
+/// `sessionId` is the caller's own client session: Session-layer memories
+/// are scoped by user *and* session, so naming another session only ever
+/// reaches the caller's own memories of it.
+#[derive(Debug, Default, Deserialize)]
+pub struct ScopeParams {
+    #[serde(rename = "projectId", default)]
+    pub project_id: Option<String>,
+    #[serde(rename = "sessionId", default)]
+    pub session_id: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct MemorySearchRequest {
@@ -41,6 +59,8 @@ pub struct MemorySearchRequest {
     /// only into sources that score at least as well as the summary.
     #[serde(rename = "expandCompacted", default)]
     pub expand_compacted: bool,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,11 +69,15 @@ pub struct MemoryAddRequest {
     pub layer: String,
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MemoryDeleteRequest {
     pub layer: String,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +85,8 @@ pub struct MemoryListRequest {
     pub layer: String,
     #[serde(default = "default_list_limit")]
     pub limit: usize,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +98,8 @@ pub struct MemoryFeedbackRequest {
     pub reward_type: String,
     pub score: f32,
     pub reasoning: Option<String>,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,7 +207,7 @@ async fn search_handler(
     headers: HeaderMap,
     Json(req): Json<MemorySearchRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -250,11 +278,7 @@ async fn search_handler(
         }
         Err(err) => {
             tracing::error!(error = %err, "memory search failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_search_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_search_failed")
         }
     }
 }
@@ -264,7 +288,7 @@ async fn add_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryAddRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -293,11 +317,7 @@ async fn add_handler(
             .into_response(),
         Err(err) => {
             tracing::error!(error = %err, layer = %req.layer, "memory add failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_add_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_add_failed")
         }
     }
 }
@@ -358,7 +378,7 @@ async fn list_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryListRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -383,11 +403,7 @@ async fn list_handler(
         }
         Err(err) => {
             tracing::error!(error = %err, layer = %req.layer, "memory list failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_list_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_list_failed")
         }
     }
 }
@@ -397,7 +413,7 @@ async fn feedback_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryFeedbackRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -442,11 +458,7 @@ async fn feedback_handler(
                 layer = %req.layer,
                 "memory feedback failed"
             );
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_feedback_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_feedback_failed")
         }
     }
 }
@@ -457,7 +469,7 @@ async fn delete_handler(
     Path(memory_id): Path<String>,
     Json(req): Json<MemoryDeleteRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -494,11 +506,7 @@ async fn delete_handler(
                 layer = %req.layer,
                 "memory delete failed"
             );
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_delete_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_delete_failed")
         }
     }
 }
@@ -548,8 +556,9 @@ async fn uncompact_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(summary_id): Path<String>,
+    Query(scope): Query<ScopeParams>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &scope).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -661,6 +670,119 @@ fn parse_reward_type(reward_type: &str) -> Result<mk_core::types::RewardType, &'
     }
 }
 
+/// The authenticated tenant context with the request's memory scope
+/// ([`ScopeParams`]) resolved and authorised.
+///
+/// `404 project_not_found` when `projectId` is not a project of the tenant,
+/// `403 forbidden_project` when the caller holds no role on it (nor on its
+/// team or org) and is not a tenant or platform admin, `400
+/// invalid_session_id` for an empty session id.
+async fn scoped_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &ScopeParams,
+) -> Result<mk_core::types::TenantContext, axum::response::Response> {
+    use mk_core::types::UnitType;
+
+    let mut ctx = tenant_context_from_request(state, headers).await?;
+    if let Some(session) = &params.session_id {
+        if session.trim().is_empty() {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_session_id",
+                "sessionId must not be empty",
+            ));
+        }
+        ctx.scope.session_id = Some(session.clone());
+    }
+    let Some(project_id) = &params.project_id else {
+        return Ok(ctx);
+    };
+    let internal = |e: storage::postgres::PostgresError| {
+        tracing::error!(error = %e, "memory scope lookup failed");
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scope_lookup_failed",
+            &e.to_string(),
+        )
+    };
+    let unit = state
+        .postgres
+        .get_unit_scoped(&ctx, project_id)
+        .await
+        .map_err(internal)?;
+    if !unit.is_some_and(|u| u.unit_type == UnitType::Project) {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+            "No project with this id in this tenant",
+        ));
+    }
+    let ancestors = state
+        .postgres
+        .get_ancestors_scoped(&ctx, project_id)
+        .await
+        .map_err(internal)?;
+    let team_id = ancestors
+        .iter()
+        .find(|u| u.unit_type == UnitType::Team)
+        .map(|u| u.id.clone());
+    let org_id = ancestors
+        .iter()
+        .find(|u| u.unit_type == UnitType::Organization)
+        .map(|u| u.id.clone());
+    let assignments = state
+        .postgres
+        .get_user_roles_scoped(&ctx, &ctx.user_id, &ctx.tenant_id)
+        .await
+        .map_err(internal)?;
+    let units: Vec<&str> = std::iter::once(project_id.as_str())
+        .chain(team_id.as_deref())
+        .chain(org_id.as_deref())
+        .collect();
+    if !may_act_in_project(&ctx, &assignments, &units) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_project",
+            "The caller holds no role on this project",
+        ));
+    }
+    ctx.scope.project_id = Some(project_id.clone());
+    ctx.scope.team_id = team_id;
+    ctx.scope.org_id = org_id;
+    Ok(ctx)
+}
+
+/// Whether the caller may act in a project: a tenant or platform admin, or
+/// a role on one of `units` (the project, its team, its org).
+fn may_act_in_project(
+    ctx: &mk_core::types::TenantContext,
+    assignments: &[(String, mk_core::types::RoleIdentifier)],
+    units: &[&str],
+) -> bool {
+    use mk_core::types::Role;
+    ctx.has_known_role(&Role::PlatformAdmin)
+        || ctx.has_known_role(&Role::TenantAdmin)
+        || assignments
+            .iter()
+            .any(|(unit, _)| units.contains(&unit.as_str()))
+}
+
+/// Status of a failed memory operation, by message (the manager reports
+/// its failures as boxed string errors): `400 missing_identifier` when the
+/// request lacks the identifier of the layer's scope, `404
+/// memory_not_found` when the memory is not visible to the caller, `500`
+/// otherwise.
+fn memory_error_response(message: &str, fallback: &str) -> axum::response::Response {
+    if message.starts_with(memory::manager::MISSING_IDENTIFIER_ERROR) {
+        error_response(StatusCode::BAD_REQUEST, "missing_identifier", message)
+    } else if message.starts_with("Memory ") && message.contains(" not found") {
+        error_response(StatusCode::NOT_FOUND, "memory_not_found", message)
+    } else {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, fallback, message)
+    }
+}
+
 pub(crate) async fn tenant_context_from_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -683,6 +805,62 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 mod tests {
     use super::*;
     use memory::graph_retrieval::GraphRetrievalMode;
+
+    #[test]
+    fn scope_params_are_read_from_the_body() {
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q", "projectId": "p1", "sessionId": "s1"}"#)
+                .expect("parse");
+        assert_eq!(req.scope.project_id.as_deref(), Some("p1"));
+        assert_eq!(req.scope.session_id.as_deref(), Some("s1"));
+        let add: MemoryAddRequest =
+            serde_json::from_str(r#"{"content": "c", "layer": "user"}"#).expect("parse");
+        assert!(add.scope.project_id.is_none());
+    }
+
+    #[test]
+    fn project_access_needs_a_role_on_the_project_or_an_ancestor_or_admin() {
+        use mk_core::types::{Role, RoleIdentifier, TenantContext, TenantId, UserId};
+        let ctx = TenantContext::new(
+            TenantId::new("tenant-a".to_string()).expect("tenant"),
+            UserId::new("user-b".to_string()).expect("user"),
+        );
+        let dev = RoleIdentifier::Known(Role::Developer);
+        let units = ["px", "team-1", "org-1"];
+        assert!(!may_act_in_project(&ctx, &[], &units));
+        assert!(!may_act_in_project(
+            &ctx,
+            &[("py".to_string(), dev.clone())],
+            &units
+        ));
+        assert!(may_act_in_project(
+            &ctx,
+            &[("px".to_string(), dev.clone())],
+            &units
+        ));
+        assert!(may_act_in_project(
+            &ctx,
+            &[("org-1".to_string(), dev)],
+            &units
+        ));
+        let mut admin = ctx.clone();
+        admin.roles = vec![RoleIdentifier::Known(Role::TenantAdmin)];
+        assert!(may_act_in_project(&admin, &[], &units));
+    }
+
+    #[test]
+    fn memory_errors_map_to_statuses() {
+        let status = |m: &str| memory_error_response(m, "x").status();
+        assert_eq!(
+            status("missing identifier: the project layer needs a project_id"),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status("Memory m1 not found in layer User"),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(status("qdrant down"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[test]
     fn link_status_body_reports_counts_open_and_total() {
@@ -905,6 +1083,14 @@ mod tests {
             system_context("t1").expect("ctx")
         }
 
+        /// A caller acting in project `p1`, with the system context's roles.
+        fn member() -> TenantContext {
+            let mut c = ctx();
+            c.scope = mk_core::types::MemoryScope::default();
+            c.scope.project_id = Some("p1".to_string());
+            c
+        }
+
         fn source(id: &str, embedding: [f32; 3]) -> MemoryEntry {
             let old = chrono::Utc::now().timestamp() - 8 * 86_400;
             MemoryEntry {
@@ -921,7 +1107,7 @@ mod tests {
 
         async fn visible(memory: &MemoryManager) -> Vec<String> {
             let mut ids: Vec<String> = memory
-                .search_hierarchical(ctx(), vec![1.0, 0.0, 0.0], 100, HashMap::new())
+                .search_hierarchical(member(), vec![1.0, 0.0, 0.0], 100, HashMap::new())
                 .await
                 .expect("search")
                 .into_iter()
@@ -950,7 +1136,7 @@ mod tests {
                 ("s3", [0.98, 0.05, 0.05]),
             ] {
                 memory
-                    .add_to_layer(ctx(), MemoryLayer::Project, source(id, emb))
+                    .add_to_layer(member(), MemoryLayer::Project, source(id, emb))
                     .await
                     .expect("add");
             }
@@ -985,9 +1171,21 @@ mod tests {
         #[tokio::test]
         async fn unknown_summary_is_a_404() {
             let (memory, _) = compacted().await;
-            let response = uncompact_response(&memory, &ctx(), "cmp_does_not_exist").await;
+            let response = uncompact_response(&memory, &member(), "cmp_does_not_exist").await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert_eq!(body_of(response).await["error"], "summary_not_found");
+        }
+
+        /// A caller of another project cannot undo (or learn of) the
+        /// compaction of project `p1`.
+        #[tokio::test]
+        async fn another_projects_summary_is_a_404() {
+            let (memory, summary) = compacted().await;
+            let mut outsider = member();
+            outsider.scope.project_id = Some("p2".to_string());
+            let response = uncompact_response(&memory, &outsider, &summary).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(visible(&memory).await, vec![summary]);
         }
 
         #[tokio::test]
@@ -995,7 +1193,7 @@ mod tests {
             let (memory, summary) = compacted().await;
             assert_eq!(visible(&memory).await, vec![summary.clone()]);
 
-            let response = uncompact_response(&memory, &ctx(), &summary).await;
+            let response = uncompact_response(&memory, &member(), &summary).await;
             assert_eq!(response.status(), StatusCode::OK);
             let body = body_of(response).await;
             assert_eq!(body["success"], true);
@@ -1003,14 +1201,14 @@ mod tests {
 
             assert_eq!(visible(&memory).await, vec!["s1", "s2", "s3"]);
             // Second call: the summary is gone.
-            let again = uncompact_response(&memory, &ctx(), &summary).await;
+            let again = uncompact_response(&memory, &member(), &summary).await;
             assert_eq!(again.status(), StatusCode::NOT_FOUND);
         }
 
         #[tokio::test]
         async fn manager_without_compaction_is_a_501() {
             let memory = MemoryManager::new();
-            let response = uncompact_response(&memory, &ctx(), "cmp_x").await;
+            let response = uncompact_response(&memory, &member(), "cmp_x").await;
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         }
     }

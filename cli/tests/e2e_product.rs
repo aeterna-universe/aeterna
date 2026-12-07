@@ -1012,3 +1012,196 @@ async fn s1_search_honours_threshold() {
         json!("the billing service retries failed card payments")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Scenario 7: scope isolation inside one tenant
+// ---------------------------------------------------------------------------
+
+const PRIVATE_A: &str = "user a private note salary negotiation counter offer details";
+const PRIVATE_QUERY: &str = "salary negotiation counter offer";
+const PROJECT_X: &str = "project x launch codename bluebird embargo until march";
+const PROJECT_QUERY: &str = "launch codename embargo";
+
+/// Two users of one tenant, each a member of a different project. Neither
+/// may read, list, change or delete the other's User-layer memories, and
+/// Project-layer memories are visible only with a project the caller is a
+/// member of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s7_user_and_project_memories_stay_with_their_owner() {
+    let env = Env::new("s7_scope").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    let (_, _, projects) = admin.create_hierarchy("tenant-a", 2).await;
+    let (px, py) = (projects[0].clone(), projects[1].clone());
+    let uid_a = provision_user(&env.pool, "user-a").await;
+    let uid_b = provision_user(&env.pool, "user-b").await;
+    admin.add_project_member("tenant-a", &px, &uid_a).await;
+    admin.add_project_member("tenant-a", &py, &uid_b).await;
+    let a = Api::new(&server, "user-a").without_default_project();
+    let b = Api::new(&server, "user-b").without_default_project();
+
+    // User layer.
+    let private = a.add("tenant-a", "user", PRIVATE_A).await;
+    let own = a
+        .search("tenant-a", json!({"query": PRIVATE_QUERY, "limit": 10}))
+        .await;
+    assert!(find(&own, &private).is_some(), "owner lost it: {own:#?}");
+    let seen = b
+        .search("tenant-a", json!({"query": PRIVATE_QUERY, "limit": 10}))
+        .await;
+    assert!(
+        find(&seen, &private).is_none(),
+        "user-b's search returned user-a's User-layer memory: {seen:#?}"
+    );
+    let (status, listed) = b
+        .post(
+            "/memory/list",
+            Some("tenant-a"),
+            json!({"layer": "user", "limit": 50}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["items"]
+            .as_array()
+            .is_some_and(|items| find(items, &private).is_none()),
+        "user-b's list returned user-a's memory: {listed}"
+    );
+    let (status, body) = b
+        .post(
+            "/memory/feedback",
+            Some("tenant-a"),
+            json!({"memoryId": private, "layer": "user", "rewardType": "irrelevant", "score": -1.0}),
+        )
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "user-b rated user-a's memory: {body}"
+    );
+    let (status, body) = b
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/memory/{private}"),
+            Some("tenant-a"),
+            Some(json!({"layer": "user"})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "user-b deleted user-a's memory: {body}"
+    );
+    let still = a
+        .search("tenant-a", json!({"query": PRIVATE_QUERY, "limit": 10}))
+        .await;
+    let entry = find(&still, &private).expect("user-a's memory survives user-b");
+    assert!(
+        entry["importanceScore"].is_null() || entry["importanceScore"].as_f64() != Some(0.0),
+        "user-b's feedback changed user-a's memory: {entry}"
+    );
+
+    // Project layer.
+    let (status, body) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": PROJECT_X, "layer": "project", "projectId": px}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let px_memory = body["memoryId"].as_str().expect("memoryId").to_string();
+    let own = a
+        .search(
+            "tenant-a",
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": px}),
+        )
+        .await;
+    assert!(find(&own, &px_memory).is_some(), "{own:#?}");
+    let other_project = b
+        .search(
+            "tenant-a",
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": py}),
+        )
+        .await;
+    assert!(
+        find(&other_project, &px_memory).is_none(),
+        "project y saw project x's memory: {other_project:#?}"
+    );
+    let no_project = b
+        .search("tenant-a", json!({"query": PROJECT_QUERY, "limit": 10}))
+        .await;
+    assert!(
+        find(&no_project, &px_memory).is_none(),
+        "a search without a project saw project x's memory: {no_project:#?}"
+    );
+    // user-b is not a member of project x: asserting it is refused.
+    let (status, body) = b
+        .post(
+            "/memory/search",
+            Some("tenant-a"),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": px}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "user-b asserted project x: {body}"
+    );
+
+    drop(server);
+    env.teardown().await;
+}
+
+/// The MCP transport takes the tenant context from the JSON-RPC payload. An
+/// authenticated caller must not be able to assert another user's id there
+/// and read that user's memories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s7_mcp_caller_cannot_assert_another_user() {
+    let env = Env::new("s7_mcp").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let uid_a = provision_user(&env.pool, "user-a").await;
+    let uid_b = provision_user(&env.pool, "user-b").await;
+    let a = Api::new(&server, "user-a");
+    let b = Api::new(&server, "user-b");
+    // The plugin token's tenant claim is `default` (see `mint_token`).
+    let added = a
+        .mcp_call(
+            "memory_add",
+            json!({"tenant_id": "default", "user_id": uid_a}),
+            json!({"content": PRIVATE_A, "layer": "user"}),
+        )
+        .await;
+    assert!(added["error"].is_null(), "user-a's own add failed: {added}");
+    let spoofed = b
+        .mcp_call(
+            "memory_search",
+            json!({"tenant_id": "default", "user_id": uid_a}),
+            json!({"query": PRIVATE_QUERY, "limit": 10}),
+        )
+        .await;
+    let honest = b
+        .mcp_call(
+            "memory_search",
+            json!({"tenant_id": "default", "user_id": uid_b}),
+            json!({"query": PRIVATE_QUERY, "limit": 10}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+    assert!(
+        !spoofed.to_string().contains(PRIVATE_A),
+        "user-b read user-a's memory by asserting user-a's id: {spoofed}"
+    );
+    assert!(
+        !spoofed["error"].is_null(),
+        "an asserted foreign user id was accepted: {spoofed}"
+    );
+    assert!(
+        !honest.to_string().contains(PRIVATE_A),
+        "user-b's own MCP search returned user-a's memory: {honest}"
+    );
+}

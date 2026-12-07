@@ -5,6 +5,7 @@
 //! and the Prometheus `/metrics` endpoint.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -93,6 +94,10 @@ pub struct Server {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Per tenant slug, the project created with it by [`Self::create_tenant`].
+    /// `/memory/*` requests of that tenant act in it (Project, Team and Org
+    /// memories are visible only within their project, team or org).
+    projects: Arc<Mutex<HashMap<String, String>>>,
 }
 
 const ATTEMPTS: u32 = 4;
@@ -107,6 +112,7 @@ impl Server {
             http,
             base: base.trim_end_matches('/').to_string(),
             token,
+            projects: Arc::default(),
         })
     }
 
@@ -120,6 +126,18 @@ impl Server {
         body: Option<&Value>,
     ) -> Result<(u16, Value), BenchError> {
         let url = format!("{}/api/v1{path}", self.base);
+        let scoped = path.starts_with("/memory/") && path != "/memory/link-status";
+        let project = scoped.then(|| self.project_of(tenant)).flatten();
+        let with_project;
+        let body = match (body, project) {
+            (Some(b), Some(p)) if b.is_object() && b.get("projectId").is_none() => {
+                let mut b = b.clone();
+                b["projectId"] = json!(p);
+                with_project = b;
+                Some(&with_project)
+            }
+            (b, _) => b,
+        };
         let mut last = String::new();
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
@@ -158,7 +176,39 @@ impl Server {
         }
     }
 
-    /// Create a tenant (as the platform admin, from the `default` tenant).
+    fn project_of(&self, tenant: &str) -> Option<String> {
+        self.projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tenant)
+            .cloned()
+    }
+
+    /// Create an org, a team in it and a project in that team in `tenant`;
+    /// returns the project id.
+    async fn create_project(&self, tenant: &str) -> Result<String, BenchError> {
+        let mut parent: Option<String> = None;
+        for (path, parent_key) in [
+            ("/org", None),
+            ("/team", Some("orgId")),
+            ("/project", Some("teamId")),
+        ] {
+            let mut body = json!({"name": format!("{tenant}{}", path.replace('/', "-"))});
+            if let (Some(key), Some(id)) = (parent_key, &parent) {
+                body[key] = json!(id);
+            }
+            let (status, resp) = self
+                .call(reqwest::Method::POST, path, tenant, Some(&body))
+                .await?;
+            Self::expect(status, 201, &format!("create {path} in {tenant}"), &resp)?;
+            parent = resp["id"].as_str().map(str::to_string);
+        }
+        parent.ok_or_else(|| BenchError::Server(format!("create project in {tenant}: no id")))
+    }
+
+    /// Create a tenant (as the platform admin, from the `default` tenant)
+    /// with one project, in which this client's memory requests of the
+    /// tenant then act.
     pub async fn create_tenant(&self, slug: &str) -> Result<String, BenchError> {
         let body = json!({"slug": slug, "name": slug});
         let (status, resp) = self
@@ -170,10 +220,16 @@ impl Server {
             )
             .await?;
         Self::expect(status, 201, &format!("create tenant {slug}"), &resp)?;
-        resp["tenant"]["id"]
+        let id = resp["tenant"]["id"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| BenchError::Server(format!("create tenant {slug}: no id in {resp}")))
+            .ok_or_else(|| BenchError::Server(format!("create tenant {slug}: no id in {resp}")))?;
+        let project = self.create_project(slug).await?;
+        self.projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(slug.to_string(), project);
+        Ok(id)
     }
 
     /// Add a memory; returns its id.
@@ -419,6 +475,45 @@ odd{a=\"x\\\"y,z\"} 2 1700000000\n";
         assert_eq!(c["kind"], "plugin-access");
         assert_eq!(c["exp"], 160);
         assert!(mint_token("s", "admin", 60).is_ok());
+    }
+
+    /// A created tenant gets a project, and memory requests of that tenant
+    /// act in it.
+    #[tokio::test]
+    async fn memory_requests_act_in_the_tenants_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/admin/tenants"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"tenant": {"id": "tid"}})),
+            )
+            .mount(&server)
+            .await;
+        for (unit, id) in [("org", "o1"), ("team", "t1"), ("project", "p1")] {
+            Mock::given(method("POST"))
+                .and(path(format!("/api/v1/{unit}")))
+                .and(header("X-Tenant-ID", "bench-q0001"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": id})))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/v1/memory/add"))
+            .and(body_partial_json(json!({"projectId": "p1"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"memoryId": "m1"})))
+            .mount(&server)
+            .await;
+
+        let api = Server::new(&server.uri(), "tok".into()).expect("client");
+        assert_eq!(
+            api.create_tenant("bench-q0001").await.expect("tenant"),
+            "tid"
+        );
+        let id = api
+            .add("bench-q0001", "project", "x", json!({}))
+            .await
+            .expect("add in the project");
+        assert_eq!(id, "m1");
     }
 
     #[tokio::test]
