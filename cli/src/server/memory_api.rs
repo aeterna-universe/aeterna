@@ -229,6 +229,7 @@ async fn search_handler(
         };
 
     let options = search_options(&req, graph_mode, as_of);
+    let ctx_for_touch = ctx.clone();
     match state
         .memory_manager
         .search_text_with_options(
@@ -252,14 +253,26 @@ async fn search_handler(
                     .unwrap_or_default()
                     .as_secs() as i64;
                 let pool = state.postgres.pool().clone();
+                // Only rows of this tenant that the caller can see: the
+                // touch feeds importance decay, so it must not reach another
+                // owner's sync entries that happen to share an id.
+                let mut touch = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                    "UPDATE memory_entries SET last_accessed_at = ",
+                );
+                touch
+                    .push_bind(now_epoch)
+                    .push(" WHERE tenant_id = ")
+                    .push_bind(ctx_for_touch.tenant_id.as_str().to_string())
+                    .push(" AND id = ANY(")
+                    .push_bind(ids)
+                    .push(") AND ");
+                super::sync::push_visible(
+                    &mut touch,
+                    &ctx_for_touch,
+                    &mk_core::visibility::ALL_LAYERS,
+                );
                 tokio::spawn(async move {
-                    let res = sqlx::query(
-                        "UPDATE memory_entries SET last_accessed_at = $1 WHERE id = ANY($2)",
-                    )
-                    .bind(now_epoch)
-                    .bind(&ids)
-                    .execute(&pool)
-                    .await;
+                    let res = touch.build().execute(&pool).await;
                     if let Err(e) = res {
                         tracing::debug!(error = %e, "Failed to update last_accessed_at");
                     }
@@ -673,7 +686,7 @@ fn parse_graph_params(
     Ok((mode, as_of))
 }
 
-fn parse_memory_layer(layer: &str) -> Result<mk_core::types::MemoryLayer, &'static str> {
+pub(crate) fn parse_memory_layer(layer: &str) -> Result<mk_core::types::MemoryLayer, &'static str> {
     match layer.to_lowercase().as_str() {
         "agent" => Ok(mk_core::types::MemoryLayer::Agent),
         "user" => Ok(mk_core::types::MemoryLayer::User),

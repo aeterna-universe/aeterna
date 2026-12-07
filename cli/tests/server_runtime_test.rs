@@ -673,7 +673,7 @@ async fn sync_push_stores_entries() {
             {
                 "id": "test-mem-1",
                 "content": "Test memory content",
-                "layer": "project",
+                "layer": "user",
                 "tags": ["test"],
                 "metadata": null,
                 "importance": 0.5,
@@ -711,7 +711,7 @@ async fn sync_push_stores_entries() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/sync/pull?since_cursor=0&layers=project")
+                .uri("/api/v1/sync/pull?since_cursor=0&layers=user")
                 .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -729,7 +729,7 @@ async fn sync_push_stores_entries() {
     assert!(entries.iter().any(|entry| {
         entry["id"] == "test-mem-1"
             && entry["content"] == "Test memory content"
-            && entry["layer"] == "project"
+            && entry["layer"] == "user"
     }));
 }
 
@@ -744,9 +744,9 @@ async fn sync_pull_returns_seeded_data() {
     let push_body = json!({
         "entries": [
             {
-                "id": "test-mem-project",
-                "content": "Project memory",
-                "layer": "project",
+                "id": "test-mem-user",
+                "content": "User memory",
+                "layer": "user",
                 "tags": ["project"],
                 "metadata": null,
                 "importance": 0.7,
@@ -757,7 +757,7 @@ async fn sync_pull_returns_seeded_data() {
             {
                 "id": "test-mem-team",
                 "content": "Team memory",
-                "layer": "team",
+                "layer": "tenant",
                 "tags": ["team"],
                 "metadata": null,
                 "importance": 0.6,
@@ -788,7 +788,7 @@ async fn sync_pull_returns_seeded_data() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/sync/pull?since_cursor=0&layers=project")
+                .uri("/api/v1/sync/pull?since_cursor=0&layers=user")
                 .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -804,9 +804,9 @@ async fn sync_pull_returns_seeded_data() {
 
     let entries = pull_json["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["id"], "test-mem-project");
-    assert_eq!(entries[0]["layer"], "project");
-    assert!(entries.iter().all(|entry| entry["layer"] == "project"));
+    assert_eq!(entries[0]["id"], "test-mem-user");
+    assert_eq!(entries[0]["layer"], "user");
+    assert!(entries.iter().all(|entry| entry["layer"] == "user"));
 
     let cursor = pull_json["cursor"].as_str().unwrap();
     assert!(!cursor.is_empty());

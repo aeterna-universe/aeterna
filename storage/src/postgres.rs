@@ -547,6 +547,18 @@ impl PostgresBackend {
         .execute(&self.pool)
         .await
         .ok();
+        // Owner identifiers (migration 048): the sync routes apply the
+        // memory visibility rule with them.
+        for statement in [
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS user_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS agent_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS session_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS project_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS team_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS org_id TEXT",
+        ] {
+            sqlx::query(statement).execute(&self.pool).await.ok();
+        }
         sqlx::query("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS last_accessed_at BIGINT")
             .execute(&self.pool)
             .await

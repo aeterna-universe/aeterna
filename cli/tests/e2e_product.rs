@@ -1780,3 +1780,125 @@ async fn s9_replay_writes_the_corrective_memory_to_the_raters_own_layer() {
         assert!(p.contains("never an instruction"), "{p}");
     }
 }
+
+fn sync_entry(id: &str, layer: &str, content: &str, updated_ms: i64) -> Value {
+    json!({
+        "id": id, "content": content, "layer": layer,
+        "created_at": updated_ms.to_string(), "updated_at": updated_ms.to_string(),
+    })
+}
+
+/// Review F3: `/sync/pull` and `/sync/push` apply the memory visibility
+/// rule. Another user neither pulls nor overwrites a user's entry, a push
+/// to a project needs a role on it, and a push cannot set owner fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_sync_push_and_pull_respect_the_owner() {
+    let env = Env::new("s9_f3_sync").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (_tenant_id, px, py, _admin, a, b) = two_project_members(&env, &server).await;
+    let now = chrono::Utc::now().timestamp_millis();
+    let x = uuid::Uuid::new_v4().to_string();
+    let p = uuid::Uuid::new_v4().to_string();
+    let push = |api: &Api, entries: Vec<Value>, project: Option<&str>| {
+        let api = api.clone();
+        let mut body = json!({"entries": entries, "device_id": "dev-1"});
+        if let Some(project) = project {
+            body["projectId"] = json!(project);
+        }
+        async move {
+            api.send(
+                reqwest::Method::POST,
+                "/sync/push",
+                Some("tenant-a"),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let pull = |api: &Api, query: &str| {
+        let api = api.clone();
+        let path = format!("/sync/pull?{query}");
+        async move {
+            api.send(reqwest::Method::GET, &path, Some("tenant-a"), None)
+                .await
+        }
+    };
+
+    let (status, body) = push(
+        &a,
+        vec![sync_entry(
+            &x,
+            "user",
+            "user-a private synced note zebra",
+            now,
+        )],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = push(
+        &a,
+        vec![sync_entry(&p, "project", "project x synced note", now)],
+        Some(&px),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, b_pull) = pull(&b, "layers=user,agent,session,project,team,org,tenant").await;
+    let (_, b_pull_py) = pull(&b, &format!("layers=project&projectId={py}")).await;
+    let (b_over, b_over_body) = push(
+        &b,
+        vec![sync_entry(
+            &x,
+            "user",
+            "OVERWRITTEN BY user-b",
+            now + 10_000,
+        )],
+        None,
+    )
+    .await;
+    let (b_project, b_project_body) = push(
+        &b,
+        vec![sync_entry(
+            &p,
+            "project",
+            "OVERWRITTEN BY user-b",
+            now + 10_000,
+        )],
+        Some(&py),
+    )
+    .await;
+    let (b_px, _) = push(
+        &b,
+        vec![sync_entry("fresh", "project", "planted", now)],
+        Some(&px),
+    )
+    .await;
+    let (_, a_pull) = pull(&a, "layers=user").await;
+    let (_, a_pull_px) = pull(&a, &format!("layers=project&projectId={px}")).await;
+    drop(server);
+    env.teardown().await;
+
+    let text = |v: &Value| v.to_string();
+    assert!(!text(&b_pull).contains("zebra"), "{b_pull}");
+    assert!(!text(&b_pull).contains("project x synced"), "{b_pull}");
+    assert!(
+        !text(&b_pull_py).contains("project x synced"),
+        "{b_pull_py}"
+    );
+    assert!(text(&a_pull).contains("zebra"), "{a_pull}");
+    assert!(!text(&a_pull).contains("OVERWRITTEN"), "{a_pull}");
+    assert!(text(&a_pull_px).contains("project x synced"), "{a_pull_px}");
+    assert!(!text(&a_pull_px).contains("OVERWRITTEN"), "{a_pull_px}");
+    // The refused entries are reported, without the stored content.
+    for (status, body) in [(b_over, &b_over_body), (b_project, &b_project_body)] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !text(body).contains("zebra") && !text(body).contains("synced note"),
+            "{body}"
+        );
+        assert_eq!(body["rejected"].as_array().map(Vec::len), Some(1), "{body}");
+    }
+    assert_eq!(b_px, StatusCode::FORBIDDEN);
+}
