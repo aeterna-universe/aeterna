@@ -104,7 +104,7 @@ Publishing to PyPI is optional and deferred to the release task (tasks §5.4). T
 The plug-in calls `/api/v1/memory/*` and `/api/v1/sessions/*` with `httpx.Client`, which gives keep-alive and per-request timeouts. The dependency is declared with an upper bound in `plugin.yaml` and `pyproject.toml`.
 
 Rejected alternatives:
-- **MCP transport.** The payload asserts user and agent, and only the tenant is checked (`mcp_transport.rs:51-70`). Scoped identity (D5) would have to be duplicated there. JSON-RPC over SSE also adds a round trip, which hurts the prefetch budget.
+- **MCP transport.** Until the owner-scope fix the payload asserted user, roles and agent, and only the tenant was checked. The transport now resolves the caller like HTTP, but it still has no project or session input of its own. JSON-RPC over SSE also adds a round trip, which hurts the prefetch budget.
 - **stdlib `urllib`.** It has no keep-alive, so every prefetch pays a TLS handshake.
 
 ### D3. Identity mapping onto the existing hierarchy (no banks)
@@ -199,7 +199,12 @@ between users and projects of one tenant:
 - **No rollout flag.** `AETERNA_SCOPED_SEARCH` was not added: the filter is
   always on. Points written before it lack the owner keys and are visible
   only in the Tenant layer.
-- The MCP transport now refuses a payload `user_id` other than the token's.
+- The MCP transport resolves the caller with the HTTP code path
+  (`authenticated_tenant_context`): tenant membership is checked and roles
+  come from the role store. A payload `user_id` or tenant other than the
+  caller's is refused (`-32003`), payload `roles` are ignored, and a payload
+  `agent_id` is only an agent namespace under the caller's user: it selects
+  Agent-layer memories but is never the principal of an authorisation check.
 - The memory graph applies the same rule. The linker copies a memory's
   layer and owner ids onto its node (`properties.layer`,
   `properties.owner`), so the ids travel in the event log and every replica

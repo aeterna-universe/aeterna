@@ -47,10 +47,15 @@ only within its tenant:
   on which the caller holds a role (on it, its team or its org) unless the
   caller is a tenant or platform admin (`403 forbidden_project`); its team and
   org are derived from the unit hierarchy. HTTP has no agent identity. Over
-  MCP the payload `tenantContext` may not name another user than the token's
-  (`-32003`), and it cannot carry a project or session at all
-  (`TenantContext::scope` is not deserialised), so MCP reaches the Agent,
-  User and Tenant layers only.
+  MCP the caller's tenant, user and roles are resolved by the same code as
+  HTTP (`authenticated_tenant_context`: token, `X-Tenant-ID` or the payload
+  tenant, membership checked, roles from the role store). The payload
+  `tenantContext` may repeat that tenant and user but not name others
+  (`-32003`); its `roles` are ignored. A payload `agent_id` only names an
+  agent namespace under the caller's own user (Agent-layer memories of that
+  user and agent); it is never the principal of an authorisation check. MCP
+  cannot carry a project or session (`TenantContext::scope` is not
+  deserialised), so it reaches the Agent, User and Tenant layers only.
 - **The memory graph** applies the same rule: a memory's graph node carries
   its layer and owner ids, a node is returned only when its memory is
   visible, an edge only when both ends are, and paths never pass through a

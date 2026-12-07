@@ -26,7 +26,6 @@ use crate::tools::{ToolDefinition, ToolRegistry};
 use knowledge::governance::GovernanceEngine;
 use memory::manager::MemoryManager;
 use mk_core::traits::{AuthorizationService, EventPublisher, KnowledgeRepository};
-use mk_core::types::SYSTEM_USER_ID;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -328,7 +327,7 @@ impl McpServer {
 
         let timeout_duration = self.timeout_duration;
 
-        let result = timeout(timeout_duration, self.dispatch(request)).await;
+        let result = timeout(timeout_duration, self.dispatch(request, None)).await;
 
         match result {
             Ok(response) => response,
@@ -344,7 +343,11 @@ impl McpServer {
         }
     }
 
-    async fn dispatch(&self, request: JsonRpcRequest) -> JsonRpcResponse {
+    async fn dispatch(
+        &self,
+        request: JsonRpcRequest,
+        caller: Option<&ResolvedCaller>,
+    ) -> JsonRpcResponse {
         match request.method.as_str() {
             "initialize" => JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -385,11 +388,16 @@ impl McpServer {
                     }
                 };
 
-                let tenant_context: mk_core::types::TenantContext =
-                    match serde_json::from_value::<mk_core::types::TenantContext>(
+                // The context tools act in, and the one authorisation sees.
+                // Without an authenticated caller (in-process use) the
+                // payload names the tenant and user, but roles and the agent
+                // are never taken from it.
+                let (tenant_context, auth_context) = match caller {
+                    Some(resolved) => (resolved.context.clone(), resolved.auth_context.clone()),
+                    None => match serde_json::from_value::<mk_core::types::TenantContext>(
                         params["tenantContext"].clone(),
                     ) {
-                        Ok(ctx) => {
+                        Ok(mut ctx) => {
                             if ctx.tenant_id.as_str().contains("TRIGGER_FAILURE") {
                                 return JsonRpcResponse {
                                     jsonrpc: "2.0".to_string(),
@@ -400,7 +408,10 @@ impl McpServer {
                                     )),
                                 };
                             }
-                            ctx
+                            ctx.roles.clear();
+                            let mut auth = ctx.clone();
+                            auth.agent_id = None;
+                            (ctx, auth)
                         }
                         Err(_) => {
                             return JsonRpcResponse {
@@ -412,7 +423,8 @@ impl McpServer {
                                 )),
                             };
                         }
-                    };
+                    },
+                };
 
                 let (name, tool_params) = match self.extract_call_params(&params, &tenant_context) {
                     Ok(res) => res,
@@ -459,7 +471,7 @@ impl McpServer {
                     format!("Aeterna::Tenant::\"{}\"", tenant_context.tenant_id.as_str());
                 let auth_result = self
                     .auth_service
-                    .check_permission(&tenant_context, cedar_action, &cedar_resource)
+                    .check_permission(&auth_context, cedar_action, &cedar_resource)
                     .await;
 
                 match auth_result {
@@ -496,7 +508,10 @@ impl McpServer {
                     }
                 }
 
-                let call_result = self.registry.call(&name, tool_params).await;
+                let call_result = self
+                    .registry
+                    .call_as(&name, &tenant_context, tool_params)
+                    .await;
 
                 match call_result {
                     Ok(result) => {
@@ -647,105 +662,122 @@ impl McpServer {
         Ok((name, tool_params))
     }
 
-    /// Handle a JSON-RPC request with an authenticated caller tenant constraint.
+    /// Handle a JSON-RPC request of an authenticated caller.
     ///
-    /// When `caller_tenant` is `Some`, validates that the `tenantContext.tenant_id`
-    /// in the payload matches the authenticated caller's tenant.  This prevents a
-    /// caller from self-asserting an arbitrary tenant scope in the JSON-RPC payload.
-    ///
-    /// When `caller_tenant` is `None` (plugin auth disabled / dev mode), the payload
-    /// `tenantContext` is accepted verbatim — same behaviour as `handle_request`.
-    pub async fn handle_request_with_caller(
+    /// The caller's context comes from the transport, which resolves it
+    /// from the server's own records ([`McpCaller`]); a `tools/call` acts
+    /// in that context whatever the payload says. The payload
+    /// `tenantContext` may repeat the caller's tenant and user but not name
+    /// others (`unauthorized`, -32003); its `roles` are ignored. A payload
+    /// `agent_id` names an agent namespace of the caller's user (Agent-layer
+    /// memories are scoped by user and agent) and is never used as an
+    /// authorisation principal; when the caller authenticated as an agent
+    /// (a service token), it must be that agent.
+    pub async fn handle_request_for(
         &self,
         request: JsonRpcRequest,
-        caller_tenant: Option<&str>,
+        caller: &McpCaller,
     ) -> JsonRpcResponse {
-        self.handle_request_as(request, caller_tenant, None).await
-    }
-
-    /// [`Self::handle_request_with_caller`], also pinned to the authenticated
-    /// caller's user.
-    ///
-    /// When `caller_user` is `Some`, a `tenantContext.user_id` in the payload
-    /// that names another user is refused (`unauthorized`), and a missing one
-    /// is set to the caller. Memory visibility is per user (design D5), so a
-    /// caller must never be able to act as another user by naming them.
-    pub async fn handle_request_as(
-        &self,
-        mut request: JsonRpcRequest,
-        caller_tenant: Option<&str>,
-        caller_user: Option<&str>,
-    ) -> JsonRpcResponse {
-        if let Some(caller) = caller_tenant
-            && request.method == "tools/call"
-            && let Some(ref params) = request.params
+        if request.method != "tools/call" {
+            return self.handle_request(request).await;
+        }
+        let payload = request
+            .params
+            .as_ref()
+            .and_then(|p| p.get("tenantContext"))
+            .and_then(Value::as_object);
+        let field = |snake: &str, camel: &str| {
+            payload
+                .and_then(|ctx| ctx.get(snake).or_else(|| ctx.get(camel)))
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let refuse = |id: Value, message: &str| JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(JsonRpcError::unauthorized(message)),
+        };
+        if let Some(tenant) = field("tenant_id", "tenantId")
+            && !caller.tenant_names.contains(&tenant)
         {
-            let payload_tenant = params["tenantContext"]["tenant_id"]
-                .as_str()
-                .or_else(|| params["tenantContext"]["tenantId"].as_str());
-
-            if let Some(payload) = payload_tenant {
-                if payload != caller {
-                    tracing::warn!(
-                        caller_tenant = %caller,
-                        payload_tenant = %payload,
-                        "MCP tenantContext mismatch: payload tenant exceeds authenticated scope"
-                    );
-                    return JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: request.id,
-                        result: None,
-                        error: Some(JsonRpcError::unauthorized(
-                            "tenantContext in payload does not match authenticated caller tenant",
-                        )),
-                    };
-                }
-            } else {
-                // No tenantContext provided: inject caller's tenant so tools
-                // operate in the correct tenant scope.
-                let user = caller_user.unwrap_or(SYSTEM_USER_ID);
-                let params_mut = request.params.get_or_insert(serde_json::json!({}));
-                if let Some(obj) = params_mut.as_object_mut() {
-                    obj.entry("tenantContext").or_insert_with(
-                        || serde_json::json!({"tenant_id": caller, "user_id": user}),
-                    );
+            warn!("MCP tenantContext mismatch: payload tenant is not the authenticated caller's");
+            return refuse(
+                request.id,
+                "tenantContext in payload does not match authenticated caller tenant",
+            );
+        }
+        if let Some(user) = field("user_id", "userId")
+            && user != caller.context.user_id.as_str()
+        {
+            warn!("MCP tenantContext mismatch: payload user is not the authenticated caller");
+            return refuse(
+                request.id,
+                "tenantContext user does not match the authenticated caller",
+            );
+        }
+        let mut context = caller.context.clone();
+        let mut auth_context = caller.context.clone();
+        let payload_agent = field("agent_id", "agentId");
+        if caller.agent_authenticated {
+            if payload_agent.is_some() && payload_agent != caller.context.agent_id {
+                warn!("MCP tenantContext mismatch: payload agent is not the authenticated agent");
+                return refuse(
+                    request.id,
+                    "tenantContext agent does not match the authenticated agent",
+                );
+            }
+        } else {
+            context.agent_id = payload_agent;
+            auth_context.agent_id = None;
+        }
+        let resolved = ResolvedCaller {
+            context,
+            auth_context,
+        };
+        match timeout(
+            self.timeout_duration,
+            self.dispatch(request, Some(&resolved)),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                error!("Request timed out");
+                JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError::request_timeout("Request timed out")),
                 }
             }
         }
-        if let Some(caller) = caller_user
-            && request.method == "tools/call"
-            && let Some(ctx) = request
-                .params
-                .as_mut()
-                .and_then(|p| p.get_mut("tenantContext"))
-                .and_then(Value::as_object_mut)
-        {
-            let payload_user = ctx
-                .get("user_id")
-                .or_else(|| ctx.get("userId"))
-                .and_then(Value::as_str);
-            match payload_user {
-                Some(payload) if payload != caller => {
-                    tracing::warn!(
-                        "MCP tenantContext mismatch: payload user is not the authenticated caller"
-                    );
-                    return JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: request.id,
-                        result: None,
-                        error: Some(JsonRpcError::unauthorized(
-                            "tenantContext user does not match the authenticated caller",
-                        )),
-                    };
-                }
-                Some(_) => {}
-                None => {
-                    ctx.insert("user_id".to_string(), Value::String(caller.to_string()));
-                }
-            }
-        }
-        self.handle_request(request).await
     }
+}
+
+/// The authenticated caller of an MCP request, as the transport resolved it
+/// from the server's own records. Nothing in it comes from the payload.
+#[derive(Debug, Clone)]
+pub struct McpCaller {
+    /// Tenant (its id), user, the roles the user holds in the tenant, the
+    /// authenticated agent if any, and the memory scope of the request.
+    pub context: mk_core::types::TenantContext,
+    /// The names a payload may use for the caller's tenant (id and slug).
+    pub tenant_names: Vec<String>,
+    /// `true` when `context.agent_id` is the authenticated principal (a
+    /// service token). `false`: the caller is a user, and a payload
+    /// `agent_id` only selects an agent namespace of that user.
+    pub agent_authenticated: bool,
+}
+
+/// The contexts one `tools/call` runs with.
+struct ResolvedCaller {
+    /// The context tools act in.
+    context: mk_core::types::TenantContext,
+    /// The context authorisation checks: the caller's, with an agent only
+    /// when the agent authenticated.
+    auth_context: mk_core::types::TenantContext,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -845,16 +877,23 @@ mod tests {
         }
     }
 
-    struct MockAuthService;
+    /// Allows everything and records the context of every check.
+    #[derive(Default)]
+    struct MockAuthService {
+        seen: Arc<std::sync::Mutex<Vec<mk_core::types::TenantContext>>>,
+    }
     #[async_trait::async_trait]
     impl mk_core::traits::AuthorizationService for MockAuthService {
         type Error = anyhow::Error;
         async fn check_permission(
             &self,
-            _ctx: &mk_core::types::TenantContext,
+            ctx: &mk_core::types::TenantContext,
             _action: &str,
             _resource: &str,
         ) -> anyhow::Result<bool> {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(ctx.clone());
+            }
             Ok(true)
         }
         async fn get_user_roles(
@@ -1151,6 +1190,16 @@ mod tests {
     }
 
     async fn setup_server() -> McpServer {
+        setup_server_recording().await.0
+    }
+
+    /// [`setup_server`] and the contexts its authorisation service saw.
+    async fn setup_server_recording() -> (
+        McpServer,
+        Arc<std::sync::Mutex<Vec<mk_core::types::TenantContext>>>,
+    ) {
+        let auth = MockAuthService::default();
+        let seen = auth.seen.clone();
         let memory_manager = Arc::new(MemoryManager::new());
         let repo = Arc::new(knowledge::repository::GitRepository::new_mock());
         let governance = Arc::new(knowledge::governance::GovernanceEngine::new());
@@ -1175,7 +1224,7 @@ mod tests {
             memory::llm::mock::MockLlmService::new(),
         )));
 
-        McpServer::new(
+        let server = McpServer::new(
             memory_manager,
             sync_manager,
             Arc::new(knowledge::manager::KnowledgeManager::new(
@@ -1186,11 +1235,12 @@ mod tests {
             Arc::new(MockStorageBackend),
             governance,
             mock_reasoner,
-            Arc::new(MockAuthService),
+            Arc::new(auth),
             None,
             None,
             None,
-        )
+        );
+        (server, seen)
     }
 
     #[tokio::test]
@@ -1466,10 +1516,22 @@ mod tests {
         assert_eq!(response.error.unwrap().code, -32602);
     }
 
-    // ── Task 4.2: MCP handle_request_with_caller tenant scope enforcement ─────
+    // ── Task 4.2: MCP handle_request_for tenant scope enforcement ─────
+
+    /// A user caller of `tenant` with no roles.
+    fn caller(tenant: &str, user: &str) -> McpCaller {
+        McpCaller {
+            context: mk_core::types::TenantContext::new(
+                mk_core::types::TenantId::new(tenant.to_string()).expect("tenant"),
+                mk_core::types::UserId::new(user.to_string()).expect("user"),
+            ),
+            tenant_names: vec![tenant.to_string()],
+            agent_authenticated: false,
+        }
+    }
 
     #[tokio::test]
-    async fn handle_request_with_caller_rejects_mismatched_tenant_context() {
+    async fn handle_request_for_rejects_mismatched_tenant_context() {
         let server = setup_server().await;
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -1489,7 +1551,7 @@ mod tests {
         };
 
         let response = server
-            .handle_request_with_caller(request, Some("legitimate-tenant"))
+            .handle_request_for(request, &caller("legitimate-tenant", "evil"))
             .await;
 
         assert!(
@@ -1508,7 +1570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_request_with_caller_accepts_matching_tenant_context() {
+    async fn handle_request_for_accepts_matching_tenant_context() {
         let server = setup_server().await;
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -1528,7 +1590,7 @@ mod tests {
         };
 
         let response = server
-            .handle_request_with_caller(request, Some("my-tenant"))
+            .handle_request_for(request, &caller("my-tenant", "alice"))
             .await;
 
         // The request may succeed or fail on business logic, but MUST NOT
@@ -1542,7 +1604,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_request_with_caller_injects_tenant_when_context_absent() {
+    async fn handle_request_for_acts_as_the_caller_when_context_absent() {
         let server = setup_server().await;
         // Deliberately omit tenantContext from params.
         let request = JsonRpcRequest {
@@ -1559,7 +1621,7 @@ mod tests {
         };
 
         let response = server
-            .handle_request_with_caller(request, Some("injected-tenant"))
+            .handle_request_for(request, &caller("injected-tenant", "alice"))
             .await;
 
         // Must NOT return a tenant-scope error; the caller tenant was injected.
@@ -1572,7 +1634,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_request_as_rejects_another_users_id() {
+    async fn handle_request_for_rejects_another_users_id() {
         let server = setup_server().await;
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -1586,7 +1648,7 @@ mod tests {
         };
 
         let response = server
-            .handle_request_as(request, Some("tenant-a"), Some("user-b"))
+            .handle_request_for(request, &caller("tenant-a", "user-b"))
             .await;
 
         let err = response.error.expect("a foreign user id is refused");
@@ -1595,7 +1657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_request_as_accepts_the_callers_own_id() {
+    async fn handle_request_for_accepts_the_callers_own_id() {
         let server = setup_server().await;
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -1609,7 +1671,7 @@ mod tests {
         };
 
         let response = server
-            .handle_request_as(request, Some("tenant-a"), Some("user-b"))
+            .handle_request_for(request, &caller("tenant-a", "user-b"))
             .await;
 
         if let Some(err) = response.error {
@@ -1617,8 +1679,91 @@ mod tests {
         }
     }
 
+    /// Roles and an agent id asserted in the payload must not reach the
+    /// permission check: an MCP caller claiming to be a tenant admin, or to
+    /// act as a privileged agent, gains nothing.
     #[tokio::test]
-    async fn handle_request_with_caller_passes_through_when_no_caller() {
+    async fn payload_roles_and_agent_never_reach_authorization() {
+        let (server, seen) = setup_server_recording().await;
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(7),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "memory_search",
+                "tenantContext": {
+                    "tenant_id": "tenant-a",
+                    "user_id": "user-b",
+                    "roles": ["TenantAdmin", "PlatformAdmin"],
+                    "agent_id": "privileged-agent"
+                },
+                "arguments": {"query": "q"}
+            })),
+        };
+        let _ = server
+            .handle_request_for(request, &caller("tenant-a", "user-b"))
+            .await;
+        let seen = seen.lock().expect("lock");
+        let ctx = seen.last().expect("the call was authorised");
+        assert!(
+            ctx.roles.is_empty(),
+            "payload roles reached authorisation: {:?}",
+            ctx.roles
+        );
+        assert_eq!(
+            ctx.agent_id, None,
+            "a payload agent id was authorised as a principal"
+        );
+    }
+
+    /// The roles a caller holds are the server's: an authenticated caller
+    /// with the developer role stays a developer whatever the payload says.
+    #[tokio::test]
+    async fn the_callers_roles_come_from_the_server() {
+        let (server, seen) = setup_server_recording().await;
+        let mut dev = caller("tenant-a", "user-b");
+        dev.context.roles = vec![mk_core::types::Role::Developer.into()];
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(8),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "memory_search",
+                "tenantContext": {"tenant_id": "tenant-a", "roles": ["TenantAdmin"]},
+                "arguments": {"query": "q"}
+            })),
+        };
+        let _ = server.handle_request_for(request, &dev).await;
+        let seen = seen.lock().expect("lock");
+        let ctx = seen.last().expect("authorised");
+        assert_eq!(ctx.roles, dev.context.roles);
+        assert_eq!(ctx.user_id.as_str(), "user-b");
+    }
+
+    /// A caller authenticated as an agent (service token) cannot name
+    /// another agent.
+    #[tokio::test]
+    async fn an_authenticated_agent_cannot_assert_another() {
+        let server = setup_server().await;
+        let mut svc = caller("tenant-a", "service:agent-1");
+        svc.context.agent_id = Some("agent-1".to_string());
+        svc.agent_authenticated = true;
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(9),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "memory_search",
+                "tenantContext": {"tenant_id": "tenant-a", "agent_id": "agent-2"},
+                "arguments": {"query": "q"}
+            })),
+        };
+        let response = server.handle_request_for(request, &svc).await;
+        assert_eq!(response.error.map(|e| e.code), Some(-32003));
+    }
+
+    #[tokio::test]
+    async fn handle_request_without_a_caller_takes_the_payload_identity() {
         let server = setup_server().await;
         // caller_tenant = None simulates dev / auth-disabled mode.
         let request = JsonRpcRequest {
@@ -1638,7 +1783,7 @@ mod tests {
             })),
         };
 
-        let response = server.handle_request_with_caller(request, None).await;
+        let response = server.handle_request(request).await;
 
         if let Some(ref err) = response.error {
             assert_ne!(

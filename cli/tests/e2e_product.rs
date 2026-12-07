@@ -1155,23 +1155,31 @@ async fn s7_user_and_project_memories_stay_with_their_owner() {
     env.teardown().await;
 }
 
-/// The MCP transport takes the tenant context from the JSON-RPC payload. An
-/// authenticated caller must not be able to assert another user's id there
-/// and read that user's memories.
+/// The MCP transport takes the caller's identity from the server, as HTTP
+/// does: an authenticated caller cannot assert another user's id, a role or
+/// an agent in the JSON-RPC payload to read memories it may not see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn s7_mcp_caller_cannot_assert_another_user() {
     let env = Env::new("s7_mcp").await;
     let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    let (_, _, projects) = admin.create_hierarchy("tenant-a", 1).await;
     let uid_a = provision_user(&env.pool, "user-a").await;
     let uid_b = provision_user(&env.pool, "user-b").await;
+    admin
+        .add_project_member("tenant-a", &projects[0], &uid_a)
+        .await;
+    admin
+        .add_project_member("tenant-a", &projects[0], &uid_b)
+        .await;
     let a = Api::new(&server, "user-a");
     let b = Api::new(&server, "user-b");
-    // The plugin token's tenant claim is `default` (see `mint_token`).
     let added = a
         .mcp_call(
             "memory_add",
-            json!({"tenant_id": "default", "user_id": uid_a}),
+            json!({"tenant_id": "tenant-a", "user_id": uid_a}),
             json!({"content": PRIVATE_A, "layer": "user"}),
         )
         .await;
@@ -1179,14 +1187,34 @@ async fn s7_mcp_caller_cannot_assert_another_user() {
     let spoofed = b
         .mcp_call(
             "memory_search",
-            json!({"tenant_id": "default", "user_id": uid_a}),
+            json!({"tenant_id": "tenant-a", "user_id": uid_a}),
+            json!({"query": PRIVATE_QUERY, "limit": 10}),
+        )
+        .await;
+    let as_admin = b
+        .mcp_call(
+            "memory_search",
+            json!({
+                "tenant_id": "tenant-a",
+                "user_id": uid_b,
+                "roles": ["PlatformAdmin", "TenantAdmin"],
+                "agent_id": "any-agent",
+            }),
             json!({"query": PRIVATE_QUERY, "limit": 10}),
         )
         .await;
     let honest = b
         .mcp_call(
             "memory_search",
-            json!({"tenant_id": "default", "user_id": uid_b}),
+            json!({"tenant_id": "tenant-a", "user_id": uid_b}),
+            json!({"query": PRIVATE_QUERY, "limit": 10}),
+        )
+        .await;
+    // Not a member of the tenant: refused like HTTP.
+    let outsider = Api::new(&server, "user-c")
+        .mcp_call(
+            "memory_search",
+            json!({"tenant_id": "tenant-a", "user_id": "user-c"}),
             json!({"query": PRIVATE_QUERY, "limit": 10}),
         )
         .await;
@@ -1201,7 +1229,16 @@ async fn s7_mcp_caller_cannot_assert_another_user() {
         "an asserted foreign user id was accepted: {spoofed}"
     );
     assert!(
+        !as_admin.to_string().contains(PRIVATE_A),
+        "asserted admin roles revealed user-a's memory: {as_admin}"
+    );
+    assert!(
         !honest.to_string().contains(PRIVATE_A),
         "user-b's own MCP search returned user-a's memory: {honest}"
+    );
+    assert!(honest["error"].is_null(), "user-b's own search: {honest}");
+    assert!(
+        !outsider["error"].is_null(),
+        "a non-member was served: {outsider}"
     );
 }

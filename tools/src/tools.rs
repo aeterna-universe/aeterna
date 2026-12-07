@@ -63,6 +63,23 @@ pub trait Tool: Send + Sync + 'static {
     fn description(&self) -> &str;
     fn input_schema(&self) -> Value;
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Call the tool on behalf of an authenticated caller.
+    ///
+    /// `ctx` is the caller's context as the server resolved it (tenant,
+    /// user, roles and agent from its own records, and the memory scope of
+    /// the request, which a serialised context cannot carry). The server
+    /// also writes `ctx` into `params` as `tenantContext`; tools whose
+    /// result depends on the memory scope override this to use `ctx`
+    /// directly. The default ignores `ctx` and calls [`Tool::call`].
+    async fn call_as(
+        &self,
+        ctx: &mk_core::types::TenantContext,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let _ = ctx;
+        self.call(params).await
+    }
 }
 
 /// Error codes for tool execution failures.
@@ -285,6 +302,20 @@ impl ToolRegistry {
             .get(name)
             .ok_or(format!("Tool {} not found", name))?;
         tool.call(params).await
+    }
+
+    /// [`Self::call`] on behalf of an authenticated caller ([`Tool::call_as`]).
+    pub async fn call_as(
+        &self,
+        name: &str,
+        ctx: &mk_core::types::TenantContext,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or(format!("Tool {} not found", name))?;
+        tool.call_as(ctx, params).await
     }
 
     pub fn list_tools(&self) -> Vec<ToolDefinition> {

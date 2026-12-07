@@ -1,5 +1,5 @@
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
@@ -7,7 +7,7 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tools::server::{JsonRpcRequest, McpServer};
+use tools::server::{JsonRpcRequest, McpCaller, McpServer};
 
 use super::AppState;
 use super::plugin_auth::validate_plugin_bearer;
@@ -48,49 +48,121 @@ async fn handle_message(
     headers: HeaderMap,
     Json(request): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    // Extract authenticated caller tenant from plugin bearer token (if plugin auth enabled).
-    // When auth is enabled and a valid bearer is present, pass the tenant as a constraint
-    // so the dispatcher can reject payloads that assert a broader scope.
-    let caller_tenant: Option<String> = if state.app.plugin_auth_state.config.enabled {
-        state
-            .app
-            .plugin_auth_state
+    if request.method != "tools/call" {
+        return Json(state.server.handle_request(request).await);
+    }
+    match mcp_caller(&state.app, &headers, &request).await {
+        Ok(caller) => Json(state.server.handle_request_for(request, &caller).await),
+        Err(error) => Json(tools::server::JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: request.id,
+            result: None,
+            error: Some(error),
+        }),
+    }
+}
+
+/// The authenticated caller of a `tools/call`, resolved exactly as for the
+/// HTTP API ([`super::authenticated_tenant_context`]): the user from the
+/// credential, the tenant membership-checked, the roles the user holds in
+/// the tenant from the server's records. Nothing is taken from the payload
+/// except, without any auth provider (local development), the tenant and
+/// user it names when no `X-Tenant-ID` / `X-User-Id` header does.
+///
+/// The tenant is the plugin token's tenant claim when the bearer is a
+/// plugin token, otherwise `X-Tenant-ID`, otherwise the payload's.
+async fn mcp_caller(
+    app: &AppState,
+    headers: &HeaderMap,
+    request: &JsonRpcRequest,
+) -> Result<McpCaller, tools::server::JsonRpcError> {
+    let payload = request.params.as_ref().and_then(|p| p.get("tenantContext"));
+    let payload_field = |snake: &str, camel: &str| {
+        payload
+            .and_then(|ctx| ctx.get(snake).or_else(|| ctx.get(camel)))
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let token_tenant = if app.plugin_auth_state.config.enabled {
+        app.plugin_auth_state
             .config
             .jwt_secret
             .as_deref()
-            .and_then(|secret| validate_plugin_bearer(&headers, secret))
+            .and_then(|secret| validate_plugin_bearer(headers, secret))
             .map(|identity| identity.tenant_id)
     } else {
         None
     };
-    // The caller's user, from the same token: the payload may not name
-    // another user (memory visibility is per user, design D5).
-    let caller_user = match &caller_tenant {
-        Some(_) => match super::resolve_identity(&state.app, &headers).await {
-            Ok((user_id, _, _)) => Some(user_id),
-            Err(_) => {
-                return Json(tools::server::JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: request.id,
-                    result: None,
-                    error: Some(tools::server::JsonRpcError::unauthorized(
-                        "Authenticated identity is not provisioned",
-                    )),
-                });
-            }
-        },
-        None => None,
+    let any_provider = app.plugin_auth_state.config.enabled || app.k8s_auth_config.enabled;
+    let mut effective = headers.clone();
+    // The tenant the caller targets, as for HTTP: the `X-Tenant-ID` header,
+    // else the payload's tenant, else the token's tenant claim. Membership
+    // in it is checked by the shared resolution below.
+    let hint = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| payload_field("tenant_id", "tenantId"))
+        .or(token_tenant);
+    if let Some(hint) = &hint
+        && let Ok(value) = HeaderValue::from_str(hint)
+    {
+        effective.insert("x-tenant-id", value);
+    }
+    if !any_provider
+        && !headers.contains_key("x-user-id")
+        && let Some(user) = payload_field("user_id", "userId")
+        && let Ok(value) = HeaderValue::from_str(&user)
+    {
+        effective.insert("x-user-id", value);
+    }
+    let context = match super::authenticated_tenant_context(app, &effective).await {
+        Ok(ctx) => ctx,
+        Err(response) => return Err(rpc_error(response).await),
     };
+    let mut tenant_names = vec![context.tenant_id.as_str().to_string()];
+    tenant_names.extend(hint);
+    if let Ok(Some(record)) = app
+        .tenant_store
+        .get_tenant(context.tenant_id.as_str())
+        .await
+    {
+        tenant_names.push(record.slug);
+    }
+    Ok(McpCaller {
+        context,
+        tenant_names,
+        agent_authenticated: false,
+    })
+}
 
-    let response = state
-        .server
-        .handle_request_as(
-            request,
-            caller_tenant.as_deref(),
-            caller_user.as_ref().map(mk_core::types::UserId::as_str),
-        )
-        .await;
-    Json(response)
+/// The JSON-RPC error for an HTTP error response of the shared auth and
+/// scope resolution: 401 and 403 are `unauthorized` (-32003), 404 is
+/// `not found` (-32004), 400 `invalid params`, anything else internal. The
+/// HTTP error code and status travel in `data`.
+async fn rpc_error(response: axum::response::Response) -> tools::server::JsonRpcError {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_default();
+    let message = body["message"]
+        .as_str()
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or("error"))
+        .to_string();
+    let code = match status.as_u16() {
+        401 | 403 => -32003,
+        404 => -32004,
+        400 => -32602,
+        _ => -32000,
+    };
+    tools::server::JsonRpcError {
+        code,
+        message,
+        data: Some(serde_json::json!({"status": status.as_u16(), "error": body["error"]})),
+    }
 }
 
 #[cfg(test)]
