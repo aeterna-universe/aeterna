@@ -80,10 +80,13 @@ impl LifecycleManager {
             self.shutdown_rx.clone(),
             rc.clone(),
             {
-                move || async move {
-                    backup_api::cleanup_expired_export_jobs().await;
-                    backup_api::cleanup_expired_import_jobs().await;
-                    backup_api::cleanup_temp_files().await;
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    async move {
+                        backup_api::cleanup_expired_jobs(state.postgres.pool()).await;
+                        backup_api::cleanup_temp_files().await;
+                    }
                 }
             },
         );

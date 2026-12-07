@@ -5,7 +5,7 @@
 //! query PostgreSQL, write NDJSON files into a tar.gz archive via the
 //! `aeterna-backup` crate, and optionally upload to S3.
 
-use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,12 +23,11 @@ use mk_core::traits::TenantConfigProvider;
 use mk_core::types::{Role, TenantContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::RwLock;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{AppState, authenticated_tenant_context};
 
-const JOB_STATE_TTL_SECS: u64 = 86400;
 const TEMP_FILE_MAX_AGE_SECS: u64 = 7200;
 
 // ---------------------------------------------------------------------------
@@ -58,7 +57,7 @@ pub struct EntityCountsResponse {
     pub governance_events: u64,
 }
 
-/// A single export job tracked in memory or Redis.
+/// A single export job, kept in the `backup_jobs` table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportJob {
@@ -71,424 +70,21 @@ pub struct ExportJob {
     pub target: String,
     pub progress_pct: u8,
     pub entity_counts: EntityCountsResponse,
+    /// Bucket holding the archive once the job completed.
+    pub archive_bucket: Option<String>,
+    /// Object key of the archive in `archive_bucket`, under
+    /// `{prefix}/{tenant_id}/exports/`.
     pub archive_path: Option<String>,
     pub error: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
 }
 
-/// In-memory store for export jobs (V1).
-pub struct ExportJobStore {
-    jobs: RwLock<HashMap<String, ExportJob>>,
-}
-
-impl Default for ExportJobStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ExportJobStore {
-    pub fn new() -> Self {
-        Self {
-            jobs: RwLock::new(HashMap::new()),
-        }
-    }
-
-    async fn insert(&self, job: ExportJob) {
-        self.jobs.write().await.insert(job.job_id.clone(), job);
-    }
-
-    async fn get(&self, job_id: &str) -> Option<ExportJob> {
-        self.jobs.read().await.get(job_id).cloned()
-    }
-
-    async fn update_status(&self, job_id: &str, status: JobStatus) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = status;
-        }
-    }
-
-    async fn update_progress(&self, job_id: &str, pct: u8) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.progress_pct = pct;
-        }
-    }
-
-    async fn update_counts(&self, job_id: &str, counts: EntityCountsResponse) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.entity_counts = counts;
-        }
-    }
-
-    async fn complete(&self, job_id: &str, archive_path: String) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = JobStatus::Completed;
-            job.progress_pct = 100;
-            job.archive_path = Some(archive_path);
-            job.completed_at = Some(chrono::Utc::now().to_rfc3339());
-        }
-    }
-
-    async fn fail(&self, job_id: &str, error: String) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = JobStatus::Failed;
-            job.error = Some(error);
-            job.completed_at = Some(chrono::Utc::now().to_rfc3339());
-        }
-    }
-
-    async fn list_all(&self) -> Vec<ExportJob> {
-        self.jobs.read().await.values().cloned().collect()
-    }
-
-    /// Remove archive files for jobs completed more than `max_age` ago.
-    ///
-    /// Returns the number of archive files deleted.
-    async fn cleanup_archive_files(&self, max_age: std::time::Duration) -> usize {
-        let now = chrono::Utc::now();
-        let mut cleaned = 0usize;
-        let jobs = self.jobs.read().await;
-        for job in jobs.values() {
-            if job.status != JobStatus::Completed {
-                continue;
-            }
-            let completed_at = match &job.completed_at {
-                Some(ts) => ts,
-                None => continue,
-            };
-            let Ok(completed) = chrono::DateTime::parse_from_rfc3339(completed_at) else {
-                continue;
-            };
-            let elapsed = now.signed_duration_since(completed);
-            if elapsed.num_seconds() < max_age.as_secs() as i64 {
-                continue;
-            }
-            if let Some(path_str) = &job.archive_path {
-                let path = std::path::PathBuf::from(path_str);
-                // Only remove local files, not S3 keys
-                if path.exists() && tokio::fs::remove_file(&path).await.is_ok() {
-                    tracing::info!(
-                        job_id = %job.job_id,
-                        path = %path_str,
-                        "Cleaned up local archive file"
-                    );
-                    cleaned += 1;
-                }
-            }
-        }
-        cleaned
-    }
-
-    /// Remove job records for completed/failed jobs older than `max_age`,
-    /// and cancelled jobs immediately (regardless of age).
-    ///
-    /// Returns the number of job records removed.
-    async fn cleanup_job_records(&self, max_age: std::time::Duration) -> usize {
-        let now = chrono::Utc::now();
-        let mut to_remove = Vec::new();
-        {
-            let jobs = self.jobs.read().await;
-            for job in jobs.values() {
-                match job.status {
-                    JobStatus::Cancelled => {
-                        to_remove.push(job.job_id.clone());
-                    }
-                    JobStatus::Completed | JobStatus::Failed => {
-                        let completed_at = match &job.completed_at {
-                            Some(ts) => ts,
-                            None => continue,
-                        };
-                        let Ok(completed) = chrono::DateTime::parse_from_rfc3339(completed_at)
-                        else {
-                            continue;
-                        };
-                        let elapsed = now.signed_duration_since(completed);
-                        if elapsed.num_seconds() >= max_age.as_secs() as i64 {
-                            to_remove.push(job.job_id.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let count = to_remove.len();
-        if !to_remove.is_empty() {
-            let mut jobs = self.jobs.write().await;
-            for id in &to_remove {
-                jobs.remove(id);
-            }
-            tracing::info!(count, "Cleaned up expired/cancelled job records");
-        }
-        count
-    }
-
-    /// Mark a completed job for cleanup by setting `completed_at` to now if
-    /// it was not already set.
-    async fn mark_for_cleanup(&self, job_id: &str) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id)
-            && job.completed_at.is_none()
-        {
-            job.completed_at = Some(chrono::Utc::now().to_rfc3339());
-        }
-    }
-}
-
-/// Redis-backed export job store for multi-instance deployments.
-pub struct RedisExportJobStore {
-    store: storage::RedisStore,
-}
-
-impl RedisExportJobStore {
-    pub fn new(conn: std::sync::Arc<redis::aio::ConnectionManager>) -> Self {
-        Self {
-            store: storage::RedisStore::new(conn, "aeterna:export_jobs"),
-        }
-    }
-
-    async fn insert(&self, job: ExportJob) {
-        if let Err(e) = self
-            .store
-            .set(&job.job_id, &job, Some(JOB_STATE_TTL_SECS))
-            .await
-        {
-            tracing::error!("Redis export job insert failed: {e}");
-        }
-    }
-
-    async fn get(&self, job_id: &str) -> Option<ExportJob> {
-        self.store.get(job_id).await.ok().flatten()
-    }
-
-    async fn update_status(&self, job_id: &str, status: JobStatus) {
-        let _ = self
-            .store
-            .update::<ExportJob>(job_id, |j| j.status = status, Some(JOB_STATE_TTL_SECS))
-            .await;
-    }
-
-    async fn update_progress(&self, job_id: &str, pct: u8) {
-        let _ = self
-            .store
-            .update::<ExportJob>(job_id, |j| j.progress_pct = pct, Some(JOB_STATE_TTL_SECS))
-            .await;
-    }
-
-    async fn update_counts(&self, job_id: &str, counts: EntityCountsResponse) {
-        let _ = self
-            .store
-            .update::<ExportJob>(
-                job_id,
-                |j| j.entity_counts = counts,
-                Some(JOB_STATE_TTL_SECS),
-            )
-            .await;
-    }
-
-    async fn complete(&self, job_id: &str, archive_path: String) {
-        let _ = self
-            .store
-            .update::<ExportJob>(
-                job_id,
-                |j| {
-                    j.status = JobStatus::Completed;
-                    j.progress_pct = 100;
-                    j.archive_path = Some(archive_path);
-                    j.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                },
-                Some(JOB_STATE_TTL_SECS),
-            )
-            .await;
-    }
-
-    async fn fail(&self, job_id: &str, error: String) {
-        let _ = self
-            .store
-            .update::<ExportJob>(
-                job_id,
-                |j| {
-                    j.status = JobStatus::Failed;
-                    j.error = Some(error);
-                    j.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                },
-                Some(JOB_STATE_TTL_SECS),
-            )
-            .await;
-    }
-
-    async fn list_all(&self) -> Vec<ExportJob> {
-        self.store.list_all().await.unwrap_or_default()
-    }
-
-    async fn cleanup_archive_files(&self, max_age: std::time::Duration) -> usize {
-        let now = chrono::Utc::now();
-        let mut cleaned = 0usize;
-        let jobs = self.list_all().await;
-        for job in &jobs {
-            if job.status != JobStatus::Completed {
-                continue;
-            }
-            let completed_at = match &job.completed_at {
-                Some(ts) => ts,
-                None => continue,
-            };
-            let Ok(completed) = chrono::DateTime::parse_from_rfc3339(completed_at) else {
-                continue;
-            };
-            let elapsed = now.signed_duration_since(completed);
-            if elapsed.num_seconds() < max_age.as_secs() as i64 {
-                continue;
-            }
-            if let Some(path_str) = &job.archive_path {
-                let path = std::path::PathBuf::from(path_str);
-                if path.exists() && tokio::fs::remove_file(&path).await.is_ok() {
-                    tracing::info!(
-                        job_id = %job.job_id,
-                        path = %path_str,
-                        "Cleaned up local archive file"
-                    );
-                    cleaned += 1;
-                }
-            }
-        }
-        cleaned
-    }
-
-    async fn cleanup_job_records(&self, max_age: std::time::Duration) -> usize {
-        let now = chrono::Utc::now();
-        let jobs = self.list_all().await;
-        let mut count = 0;
-        for job in jobs {
-            let should_remove = match job.status {
-                JobStatus::Cancelled => true,
-                JobStatus::Completed | JobStatus::Failed => {
-                    let completed_at = match &job.completed_at {
-                        Some(ts) => ts,
-                        None => continue,
-                    };
-                    let Ok(completed) = chrono::DateTime::parse_from_rfc3339(completed_at) else {
-                        continue;
-                    };
-                    let elapsed = now.signed_duration_since(completed);
-                    elapsed.num_seconds() >= max_age.as_secs() as i64
-                }
-                _ => false,
-            };
-            if should_remove {
-                let _ = self.store.delete(&job.job_id).await;
-                count += 1;
-            }
-        }
-        if count > 0 {
-            tracing::info!(count, "Cleaned up expired/cancelled job records");
-        }
-        count
-    }
-
-    async fn mark_for_cleanup(&self, job_id: &str) {
-        let _ = self
-            .store
-            .update::<ExportJob>(
-                job_id,
-                |j| {
-                    if j.completed_at.is_none() {
-                        j.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                    }
-                },
-                Some(JOB_STATE_TTL_SECS),
-            )
-            .await;
-    }
-}
-
-/// Export job store backend: in-memory (single instance) or Redis (multi instance).
-pub enum ExportJobStoreBackend {
-    InMemory(ExportJobStore),
-    Redis(RedisExportJobStore),
-}
-
-impl ExportJobStoreBackend {
-    pub async fn insert(&self, job: ExportJob) {
-        match self {
-            Self::InMemory(s) => s.insert(job).await,
-            Self::Redis(s) => s.insert(job).await,
-        }
-    }
-    pub async fn get(&self, job_id: &str) -> Option<ExportJob> {
-        match self {
-            Self::InMemory(s) => s.get(job_id).await,
-            Self::Redis(s) => s.get(job_id).await,
-        }
-    }
-    pub async fn update_status(&self, job_id: &str, status: JobStatus) {
-        match self {
-            Self::InMemory(s) => s.update_status(job_id, status).await,
-            Self::Redis(s) => s.update_status(job_id, status).await,
-        }
-    }
-    pub async fn update_progress(&self, job_id: &str, pct: u8) {
-        match self {
-            Self::InMemory(s) => s.update_progress(job_id, pct).await,
-            Self::Redis(s) => s.update_progress(job_id, pct).await,
-        }
-    }
-    pub async fn update_counts(&self, job_id: &str, counts: EntityCountsResponse) {
-        match self {
-            Self::InMemory(s) => s.update_counts(job_id, counts).await,
-            Self::Redis(s) => s.update_counts(job_id, counts).await,
-        }
-    }
-    pub async fn complete(&self, job_id: &str, archive_path: String) {
-        match self {
-            Self::InMemory(s) => s.complete(job_id, archive_path).await,
-            Self::Redis(s) => s.complete(job_id, archive_path).await,
-        }
-    }
-    pub async fn fail(&self, job_id: &str, error: String) {
-        match self {
-            Self::InMemory(s) => s.fail(job_id, error).await,
-            Self::Redis(s) => s.fail(job_id, error).await,
-        }
-    }
-    pub async fn list_all(&self) -> Vec<ExportJob> {
-        match self {
-            Self::InMemory(s) => s.list_all().await,
-            Self::Redis(s) => s.list_all().await,
-        }
-    }
-    pub async fn cleanup_archive_files(&self, max_age: std::time::Duration) -> usize {
-        match self {
-            Self::InMemory(s) => s.cleanup_archive_files(max_age).await,
-            Self::Redis(s) => s.cleanup_archive_files(max_age).await,
-        }
-    }
-    pub async fn cleanup_job_records(&self, max_age: std::time::Duration) -> usize {
-        match self {
-            Self::InMemory(s) => s.cleanup_job_records(max_age).await,
-            Self::Redis(s) => s.cleanup_job_records(max_age).await,
-        }
-    }
-    pub async fn mark_for_cleanup(&self, job_id: &str) {
-        match self {
-            Self::InMemory(s) => s.mark_for_cleanup(job_id).await,
-            Self::Redis(s) => s.mark_for_cleanup(job_id).await,
-        }
-    }
-}
-
-// The job store lives for the server lifetime.
-// Initialized at startup via `init_job_stores` based on whether Redis is available.
-static JOB_STORE: std::sync::OnceLock<ExportJobStoreBackend> = std::sync::OnceLock::new();
-
-fn export_store() -> &'static ExportJobStoreBackend {
-    JOB_STORE.get_or_init(|| ExportJobStoreBackend::InMemory(ExportJobStore::new()))
-}
-
 // ---------------------------------------------------------------------------
 // Import job model
 // ---------------------------------------------------------------------------
 
-/// A single import job tracked in memory or Redis.
+/// A single import job, kept in the `backup_jobs` table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportJob {
@@ -519,340 +115,252 @@ pub struct ImportConflict {
     pub resolution: String,
 }
 
-/// In-memory store for import jobs (V1).
-pub struct ImportJobStore {
-    jobs: RwLock<HashMap<String, ImportJob>>,
+// ---------------------------------------------------------------------------
+// Job store (Postgres, shared by every replica)
+// ---------------------------------------------------------------------------
+
+/// A job document kept in the `backup_jobs` table (migration 049).
+trait BackupJob: Serialize + serde::de::DeserializeOwned + Send + Sync + Unpin + 'static {
+    /// The table's `kind` column.
+    const KIND: &'static str;
+    fn job_id(&self) -> &str;
+    fn tenant_id(&self) -> &str;
 }
 
-impl Default for ImportJobStore {
-    fn default() -> Self {
-        Self::new()
+impl BackupJob for ExportJob {
+    const KIND: &'static str = "export";
+    fn job_id(&self) -> &str {
+        &self.job_id
+    }
+    fn tenant_id(&self) -> &str {
+        &self.tenant_id
     }
 }
 
-impl ImportJobStore {
-    pub fn new() -> Self {
-        Self {
-            jobs: RwLock::new(HashMap::new()),
+impl BackupJob for ImportJob {
+    const KIND: &'static str = "import";
+    fn job_id(&self) -> &str {
+        &self.job_id
+    }
+    fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
+/// Export or import jobs in Postgres, so that a job started on one replica
+/// is seen, polled, cancelled and downloaded on every other.
+struct JobStore<'a, T> {
+    pool: &'a PgPool,
+    kind: PhantomData<fn() -> T>,
+}
+
+fn exports(pool: &PgPool) -> JobStore<'_, ExportJob> {
+    JobStore {
+        pool,
+        kind: PhantomData,
+    }
+}
+
+fn imports(pool: &PgPool) -> JobStore<'_, ImportJob> {
+    JobStore {
+        pool,
+        kind: PhantomData,
+    }
+}
+
+/// Jobs returned by one listing, newest first.
+const LIST_LIMIT: i64 = 200;
+
+impl<T: BackupJob> JobStore<'_, T> {
+    async fn insert(&self, job: &T) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO backup_jobs (job_id, kind, tenant_id, job) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(job.job_id())
+        .bind(T::KIND)
+        .bind(job.tenant_id())
+        .bind(sqlx::types::Json(job))
+        .execute(self.pool)
+        .await
+        .map(|_| ())
+    }
+
+    async fn get(&self, job_id: &str) -> Result<Option<T>, sqlx::Error> {
+        let row: Option<(sqlx::types::Json<T>,)> =
+            sqlx::query_as("SELECT job FROM backup_jobs WHERE job_id = $1 AND kind = $2")
+                .bind(job_id)
+                .bind(T::KIND)
+                .fetch_optional(self.pool)
+                .await?;
+        Ok(row.map(|(job,)| job.0))
+    }
+
+    /// The jobs of `tenant_id`, newest first.
+    async fn list_tenant(&self, tenant_id: &str) -> Result<Vec<T>, sqlx::Error> {
+        let rows: Vec<(sqlx::types::Json<T>,)> = sqlx::query_as(
+            "SELECT job FROM backup_jobs WHERE kind = $1 AND tenant_id = $2
+             ORDER BY created_at DESC LIMIT $3",
+        )
+        .bind(T::KIND)
+        .bind(tenant_id)
+        .bind(LIST_LIMIT)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(job,)| job.0).collect())
+    }
+
+    /// Apply `change` to the job under a row lock (a cancel on one replica
+    /// and the progress of the running job on another touch the same row).
+    /// Returns whether the job exists.
+    async fn update(
+        &self,
+        job_id: &str,
+        change: impl FnOnce(&mut T) + Send,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(sqlx::types::Json<T>,)> = sqlx::query_as(
+            "SELECT job FROM backup_jobs WHERE job_id = $1 AND kind = $2 FOR UPDATE",
+        )
+        .bind(job_id)
+        .bind(T::KIND)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((sqlx::types::Json(mut job),)) = row else {
+            return Ok(false);
+        };
+        change(&mut job);
+        sqlx::query(
+            "UPDATE backup_jobs SET job = $3, updated_at = now() WHERE job_id = $1 AND kind = $2",
+        )
+        .bind(job_id)
+        .bind(T::KIND)
+        .bind(sqlx::types::Json(&job))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Like [`Self::update`] for progress reporting from a running job:
+    /// a failure is logged, not returned.
+    async fn record(&self, job_id: &str, what: &str, change: impl FnOnce(&mut T) + Send) {
+        if let Err(e) = self.update(job_id, change).await {
+            tracing::error!(job_id, kind = T::KIND, error = %e, "recording {what} failed");
         }
     }
 
-    async fn insert(&self, job: ImportJob) {
-        self.jobs.write().await.insert(job.job_id.clone(), job);
+    /// Delete cancelled jobs, and completed or failed jobs last changed
+    /// more than `max_age` ago. Returns the number of jobs deleted.
+    async fn remove_expired(&self, max_age: std::time::Duration) -> Result<u64, sqlx::Error> {
+        let secs = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
+        sqlx::query(
+            "DELETE FROM backup_jobs WHERE kind = $1 AND (
+                 job->>'status' = 'cancelled'
+                 OR (job->>'status' IN ('completed', 'failed')
+                     AND updated_at < now() - make_interval(secs => $2::double precision)))",
+        )
+        .bind(T::KIND)
+        .bind(secs)
+        .execute(self.pool)
+        .await
+        .map(|r| r.rows_affected())
     }
+}
 
-    async fn get(&self, job_id: &str) -> Option<ImportJob> {
-        self.jobs.read().await.get(job_id).cloned()
-    }
-
+impl JobStore<'_, ExportJob> {
     async fn update_status(&self, job_id: &str, status: JobStatus) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = status;
-        }
+        self.record(job_id, "status", move |j| {
+            if j.status != JobStatus::Cancelled {
+                j.status = status;
+            }
+        })
+        .await;
     }
 
     async fn update_progress(&self, job_id: &str, pct: u8) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.progress_pct = pct;
-        }
+        self.record(job_id, "progress", |j| j.progress_pct = pct)
+            .await;
     }
 
     async fn update_counts(&self, job_id: &str, counts: EntityCountsResponse) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.entity_counts = counts;
-        }
+        self.record(job_id, "counts", |j| j.entity_counts = counts)
+            .await;
     }
 
-    async fn set_conflicts(&self, job_id: &str, conflicts: Vec<ImportConflict>) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.conflicts = conflicts;
-        }
-    }
-
-    async fn complete(&self, job_id: &str) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = JobStatus::Completed;
-            job.progress_pct = 100;
-            job.completed_at = Some(chrono::Utc::now().to_rfc3339());
-        }
+    async fn complete(&self, job_id: &str, bucket: String, key: String) {
+        self.record(job_id, "completion", |j| {
+            if j.status != JobStatus::Cancelled {
+                j.status = JobStatus::Completed;
+                j.progress_pct = 100;
+                j.archive_bucket = Some(bucket);
+                j.archive_path = Some(key);
+                j.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+        })
+        .await;
     }
 
     async fn fail(&self, job_id: &str, error: String) {
-        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
-            job.status = JobStatus::Failed;
-            job.error = Some(error);
-            job.completed_at = Some(chrono::Utc::now().to_rfc3339());
-        }
+        self.record(job_id, "failure", |j| {
+            if j.status != JobStatus::Cancelled {
+                j.status = JobStatus::Failed;
+                j.error = Some(error);
+                j.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+        })
+        .await;
     }
 
-    async fn list_all(&self) -> Vec<ImportJob> {
-        self.jobs.read().await.values().cloned().collect()
-    }
-
-    /// Remove import job records for completed/failed jobs older than `max_age`,
-    /// and cancelled jobs immediately.
-    ///
-    /// Returns the number of job records removed.
-    async fn cleanup_job_records(&self, max_age: std::time::Duration) -> usize {
-        let now = chrono::Utc::now();
-        let mut to_remove = Vec::new();
-        {
-            let jobs = self.jobs.read().await;
-            for job in jobs.values() {
-                match job.status {
-                    JobStatus::Cancelled => {
-                        to_remove.push(job.job_id.clone());
-                    }
-                    JobStatus::Completed | JobStatus::Failed => {
-                        let completed_at = match &job.completed_at {
-                            Some(ts) => ts,
-                            None => continue,
-                        };
-                        let Ok(completed) = chrono::DateTime::parse_from_rfc3339(completed_at)
-                        else {
-                            continue;
-                        };
-                        let elapsed = now.signed_duration_since(completed);
-                        if elapsed.num_seconds() >= max_age.as_secs() as i64 {
-                            to_remove.push(job.job_id.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let count = to_remove.len();
-        if !to_remove.is_empty() {
-            let mut jobs = self.jobs.write().await;
-            for id in &to_remove {
-                jobs.remove(id);
-            }
-            tracing::info!(count, "Cleaned up expired/cancelled import job records");
-        }
-        count
+    async fn is_cancelled(&self, job_id: &str) -> bool {
+        matches!(self.get(job_id).await, Ok(Some(j)) if j.status == JobStatus::Cancelled)
     }
 }
 
-/// Redis-backed import job store for multi-instance deployments.
-pub struct RedisImportJobStore {
-    store: storage::RedisStore,
-}
-
-impl RedisImportJobStore {
-    pub fn new(conn: std::sync::Arc<redis::aio::ConnectionManager>) -> Self {
-        Self {
-            store: storage::RedisStore::new(conn, "aeterna:import_jobs"),
-        }
-    }
-
-    async fn insert(&self, job: ImportJob) {
-        if let Err(e) = self
-            .store
-            .set(&job.job_id, &job, Some(JOB_STATE_TTL_SECS))
-            .await
-        {
-            tracing::error!("Redis import job insert failed: {e}");
-        }
-    }
-
-    async fn get(&self, job_id: &str) -> Option<ImportJob> {
-        self.store.get(job_id).await.ok().flatten()
-    }
-
+impl JobStore<'_, ImportJob> {
     async fn update_status(&self, job_id: &str, status: JobStatus) {
-        let _ = self
-            .store
-            .update::<ImportJob>(job_id, |j| j.status = status, Some(JOB_STATE_TTL_SECS))
-            .await;
+        self.record(job_id, "status", move |j| {
+            if j.status != JobStatus::Cancelled {
+                j.status = status;
+            }
+        })
+        .await;
     }
 
     async fn update_progress(&self, job_id: &str, pct: u8) {
-        let _ = self
-            .store
-            .update::<ImportJob>(job_id, |j| j.progress_pct = pct, Some(JOB_STATE_TTL_SECS))
+        self.record(job_id, "progress", |j| j.progress_pct = pct)
             .await;
     }
 
     async fn update_counts(&self, job_id: &str, counts: EntityCountsResponse) {
-        let _ = self
-            .store
-            .update::<ImportJob>(
-                job_id,
-                |j| j.entity_counts = counts,
-                Some(JOB_STATE_TTL_SECS),
-            )
+        self.record(job_id, "counts", |j| j.entity_counts = counts)
             .await;
     }
 
     async fn set_conflicts(&self, job_id: &str, conflicts: Vec<ImportConflict>) {
-        let _ = self
-            .store
-            .update::<ImportJob>(
-                job_id,
-                |j| j.conflicts = conflicts,
-                Some(JOB_STATE_TTL_SECS),
-            )
+        self.record(job_id, "conflicts", |j| j.conflicts = conflicts)
             .await;
     }
 
     async fn complete(&self, job_id: &str) {
-        let _ = self
-            .store
-            .update::<ImportJob>(
-                job_id,
-                |j| {
-                    j.status = JobStatus::Completed;
-                    j.progress_pct = 100;
-                    j.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                },
-                Some(JOB_STATE_TTL_SECS),
-            )
-            .await;
+        self.record(job_id, "completion", |j| {
+            if j.status != JobStatus::Cancelled {
+                j.status = JobStatus::Completed;
+                j.progress_pct = 100;
+                j.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+        })
+        .await;
     }
 
     async fn fail(&self, job_id: &str, error: String) {
-        let _ = self
-            .store
-            .update::<ImportJob>(
-                job_id,
-                |j| {
-                    j.status = JobStatus::Failed;
-                    j.error = Some(error);
-                    j.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                },
-                Some(JOB_STATE_TTL_SECS),
-            )
-            .await;
-    }
-
-    async fn list_all(&self) -> Vec<ImportJob> {
-        self.store.list_all().await.unwrap_or_default()
-    }
-
-    async fn cleanup_job_records(&self, max_age: std::time::Duration) -> usize {
-        let now = chrono::Utc::now();
-        let jobs = self.list_all().await;
-        let mut count = 0;
-        for job in jobs {
-            let should_remove = match job.status {
-                JobStatus::Cancelled => true,
-                JobStatus::Completed | JobStatus::Failed => {
-                    let completed_at = match &job.completed_at {
-                        Some(ts) => ts,
-                        None => continue,
-                    };
-                    let Ok(completed) = chrono::DateTime::parse_from_rfc3339(completed_at) else {
-                        continue;
-                    };
-                    let elapsed = now.signed_duration_since(completed);
-                    elapsed.num_seconds() >= max_age.as_secs() as i64
-                }
-                _ => false,
-            };
-            if should_remove {
-                let _ = self.store.delete(&job.job_id).await;
-                count += 1;
+        self.record(job_id, "failure", |j| {
+            if j.status != JobStatus::Cancelled {
+                j.status = JobStatus::Failed;
+                j.error = Some(error);
+                j.completed_at = Some(chrono::Utc::now().to_rfc3339());
             }
-        }
-        if count > 0 {
-            tracing::info!(count, "Cleaned up expired/cancelled import job records");
-        }
-        count
-    }
-}
-
-/// Import job store backend: in-memory (single instance) or Redis (multi instance).
-pub enum ImportJobStoreBackend {
-    InMemory(ImportJobStore),
-    Redis(RedisImportJobStore),
-}
-
-impl ImportJobStoreBackend {
-    pub async fn insert(&self, job: ImportJob) {
-        match self {
-            Self::InMemory(s) => s.insert(job).await,
-            Self::Redis(s) => s.insert(job).await,
-        }
-    }
-    pub async fn get(&self, job_id: &str) -> Option<ImportJob> {
-        match self {
-            Self::InMemory(s) => s.get(job_id).await,
-            Self::Redis(s) => s.get(job_id).await,
-        }
-    }
-    pub async fn update_status(&self, job_id: &str, status: JobStatus) {
-        match self {
-            Self::InMemory(s) => s.update_status(job_id, status).await,
-            Self::Redis(s) => s.update_status(job_id, status).await,
-        }
-    }
-    pub async fn update_progress(&self, job_id: &str, pct: u8) {
-        match self {
-            Self::InMemory(s) => s.update_progress(job_id, pct).await,
-            Self::Redis(s) => s.update_progress(job_id, pct).await,
-        }
-    }
-    pub async fn update_counts(&self, job_id: &str, counts: EntityCountsResponse) {
-        match self {
-            Self::InMemory(s) => s.update_counts(job_id, counts).await,
-            Self::Redis(s) => s.update_counts(job_id, counts).await,
-        }
-    }
-    pub async fn set_conflicts(&self, job_id: &str, conflicts: Vec<ImportConflict>) {
-        match self {
-            Self::InMemory(s) => s.set_conflicts(job_id, conflicts).await,
-            Self::Redis(s) => s.set_conflicts(job_id, conflicts).await,
-        }
-    }
-    pub async fn complete(&self, job_id: &str) {
-        match self {
-            Self::InMemory(s) => s.complete(job_id).await,
-            Self::Redis(s) => s.complete(job_id).await,
-        }
-    }
-    pub async fn fail(&self, job_id: &str, error: String) {
-        match self {
-            Self::InMemory(s) => s.fail(job_id, error).await,
-            Self::Redis(s) => s.fail(job_id, error).await,
-        }
-    }
-    pub async fn list_all(&self) -> Vec<ImportJob> {
-        match self {
-            Self::InMemory(s) => s.list_all().await,
-            Self::Redis(s) => s.list_all().await,
-        }
-    }
-    pub async fn cleanup_job_records(&self, max_age: std::time::Duration) -> usize {
-        match self {
-            Self::InMemory(s) => s.cleanup_job_records(max_age).await,
-            Self::Redis(s) => s.cleanup_job_records(max_age).await,
-        }
-    }
-}
-
-static IMPORT_JOBS: std::sync::OnceLock<ImportJobStoreBackend> = std::sync::OnceLock::new();
-
-fn import_store() -> &'static ImportJobStoreBackend {
-    IMPORT_JOBS.get_or_init(|| ImportJobStoreBackend::InMemory(ImportJobStore::new()))
-}
-
-/// Initialize job stores with Redis backing when available.
-///
-/// Must be called once at server startup before any backup API handlers
-/// are invoked. Falls back to in-memory stores if `redis_conn` is `None`.
-pub fn init_job_stores(redis_conn: Option<&std::sync::Arc<redis::aio::ConnectionManager>>) {
-    if let Some(conn) = redis_conn {
-        let _ = JOB_STORE.set(ExportJobStoreBackend::Redis(RedisExportJobStore::new(
-            conn.clone(),
-        )));
-        let _ = IMPORT_JOBS.set(ImportJobStoreBackend::Redis(RedisImportJobStore::new(
-            conn.clone(),
-        )));
-        tracing::info!("Backup job stores initialized with Redis backend");
-    } else {
-        let _ = JOB_STORE.set(ExportJobStoreBackend::InMemory(ExportJobStore::new()));
-        let _ = IMPORT_JOBS.set(ImportJobStoreBackend::InMemory(ImportJobStore::new()));
-        tracing::info!("Backup job stores initialized with in-memory backend");
+        })
+        .await;
     }
 }
 
@@ -860,88 +368,62 @@ pub fn init_job_stores(redis_conn: Option<&std::sync::Arc<redis::aio::Connection
 // Periodic cleanup (called from background task)
 // ---------------------------------------------------------------------------
 
-/// Clean up expired export jobs: remove archive files > 1 hour old,
-/// remove job records > 24 hours old, remove cancelled jobs immediately.
-pub async fn cleanup_expired_export_jobs() {
-    let archive_max_age = std::time::Duration::from_hours(1); // 1 hour
-    let record_max_age = std::time::Duration::from_hours(24); // 24 hours
-
-    let files_cleaned = export_store().cleanup_archive_files(archive_max_age).await;
-    let records_cleaned = export_store().cleanup_job_records(record_max_age).await;
-
-    if files_cleaned > 0 || records_cleaned > 0 {
-        tracing::info!(
-            files_cleaned,
-            records_cleaned,
-            "Export job cleanup completed"
-        );
+/// Delete expired export and import job records: cancelled jobs at once,
+/// completed and failed jobs 24 hours after they ended. Archives in the
+/// backup bucket are kept (their retention is the bucket's lifecycle
+/// policy).
+pub async fn cleanup_expired_jobs(pool: &PgPool) {
+    let max_age = std::time::Duration::from_hours(24);
+    match exports(pool).remove_expired(max_age).await {
+        Ok(n) if n > 0 => tracing::info!(removed = n, "Export job cleanup completed"),
+        Ok(_) => {}
+        Err(e) => tracing::error!(error = %e, "Export job cleanup failed"),
+    }
+    match imports(pool).remove_expired(max_age).await {
+        Ok(n) if n > 0 => tracing::info!(removed = n, "Import job cleanup completed"),
+        Ok(_) => {}
+        Err(e) => tracing::error!(error = %e, "Import job cleanup failed"),
     }
 }
 
-/// Clean up expired import jobs: remove job records > 24 hours old,
-/// remove cancelled jobs immediately.
-pub async fn cleanup_expired_import_jobs() {
-    let record_max_age = std::time::Duration::from_hours(24); // 24 hours
-    let records_cleaned = import_store().cleanup_job_records(record_max_age).await;
-
-    if records_cleaned > 0 {
-        tracing::info!(records_cleaned, "Import job cleanup completed");
-    }
+/// This replica's scratch directory for archives being built or read
+/// (never their final home: archives live in the backup bucket).
+fn scratch_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("AETERNA_BACKUP_LOCAL_DIR")
+            .unwrap_or_else(|_| "/tmp/aeterna-backup-scratch".to_string()),
+    )
 }
 
-/// Clean up stale temp files in the backup export directory.
-///
-/// Removes any `.tar.gz` files that are not referenced by active export jobs.
+/// Remove scratch archives (`.gz`) older than two hours, left behind by a
+/// replica that stopped in the middle of a job.
 pub async fn cleanup_temp_files() {
-    let local_dir = std::env::var("AETERNA_BACKUP_LOCAL_DIR")
-        .unwrap_or_else(|_| "/tmp/aeterna-exports".to_string());
-    let dir = std::path::PathBuf::from(&local_dir);
-    if !dir.exists() {
+    let dir = scratch_dir();
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return;
-    }
-
-    // Collect active archive paths
-    let active_paths: std::collections::HashSet<String> = export_store()
-        .list_all()
-        .await
-        .into_iter()
-        .filter(|j| j.status == JobStatus::Running || j.status == JobStatus::Pending)
-        .filter_map(|j| j.archive_path)
-        .collect();
-
-    let mut entries = match tokio::fs::read_dir(&dir).await {
-        Ok(e) => e,
-        Err(_) => return,
     };
-
     let mut cleaned = 0usize;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("gz") {
             continue;
         }
-        let path_str = path.to_string_lossy().to_string();
-        if active_paths.contains(&path_str) {
+        let age = tokio::fs::metadata(&path)
+            .await
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .unwrap_or_default();
+        if age < std::time::Duration::from_secs(TEMP_FILE_MAX_AGE_SECS) {
             continue;
         }
-        // Check file age: only clean up files older than 2 hours
-        if let Ok(metadata) = tokio::fs::metadata(&path).await
-            && let Ok(modified) = metadata.modified()
-        {
-            let age = std::time::SystemTime::now()
-                .duration_since(modified)
-                .unwrap_or_default();
-            if age < std::time::Duration::from_secs(TEMP_FILE_MAX_AGE_SECS) {
-                continue;
-            }
-        }
         if tokio::fs::remove_file(&path).await.is_ok() {
-            tracing::info!(path = %path_str, "Cleaned up orphaned temp file");
+            tracing::info!(path = %path.display(), "Cleaned up orphaned scratch archive");
             cleaned += 1;
         }
     }
     if cleaned > 0 {
-        tracing::info!(cleaned, "Temp file cleanup completed");
+        tracing::info!(cleaned, "Scratch archive cleanup completed");
     }
 }
 
@@ -1034,26 +516,39 @@ fn may_manage_job(ctx: &TenantContext, job_tenant: &str) -> bool {
         || (ctx.has_known_role(&Role::TenantAdmin) && ctx.tenant_id.as_str() == job_tenant)
 }
 
-/// The export job `job_id`, if `ctx` may manage it.
-async fn visible_export(ctx: &TenantContext, job_id: &str) -> Option<ExportJob> {
-    export_store()
-        .get(job_id)
-        .await
-        .filter(|job| may_manage_job(ctx, &job.tenant_id))
+/// The job `job_id` of `store`, if `ctx` may manage it (`Ok(None)`
+/// otherwise, also when it does not exist).
+async fn visible_job<T: BackupJob>(
+    store: &JobStore<'_, T>,
+    ctx: &TenantContext,
+    job_id: &str,
+) -> Result<Option<T>, axum::response::Response> {
+    match store.get(job_id).await {
+        Ok(job) => Ok(job.filter(|job| may_manage_job(ctx, job.tenant_id()))),
+        Err(e) => Err(store_error(&e)),
+    }
 }
 
-/// The import job `job_id`, if `ctx` may manage it.
-async fn visible_import(ctx: &TenantContext, job_id: &str) -> Option<ImportJob> {
-    import_store()
-        .get(job_id)
-        .await
-        .filter(|job| may_manage_job(ctx, &job.tenant_id))
+/// The jobs of the tenant `ctx` acts in; none unless `ctx` is a TenantAdmin
+/// or PlatformAdmin.
+async fn listed_jobs<T: BackupJob>(
+    store: &JobStore<'_, T>,
+    ctx: &TenantContext,
+) -> Result<Vec<T>, axum::response::Response> {
+    let tenant = ctx.tenant_id.as_str();
+    if !may_manage_job(ctx, tenant) {
+        return Ok(Vec::new());
+    }
+    store.list_tenant(tenant).await.map_err(|e| store_error(&e))
 }
 
-/// Jobs listed to `ctx`: those of the tenant it acts in, and only for a
-/// TenantAdmin or PlatformAdmin.
-fn listed_to<'a>(ctx: &'a TenantContext) -> impl Fn(&str) -> bool + 'a {
-    move |job_tenant| ctx.tenant_id.as_str() == job_tenant && may_manage_job(ctx, job_tenant)
+fn store_error(e: &sqlx::Error) -> axum::response::Response {
+    tracing::error!(error = %e, "backup job store failed");
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "job_store_error",
+        "Backup job store unavailable",
+    )
 }
 
 /// `POST /api/v1/admin/export` — Initiate an export job.
@@ -1106,12 +601,15 @@ async fn handle_create_export(
         target: req.target.clone(),
         progress_pct: 0,
         entity_counts: EntityCountsResponse::default(),
+        archive_bucket: None,
         archive_path: None,
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
     };
-    export_store().insert(job).await;
+    if let Err(e) = exports(state.postgres.pool()).insert(&job).await {
+        return store_error(&e);
+    }
 
     // Spawn background task
     let bg_state = state.clone();
@@ -1136,7 +634,9 @@ async fn handle_create_export(
 
         if let Err(e) = result {
             tracing::error!(job_id = %bg_job_id, error = %e, "Export job failed");
-            export_store().fail(&bg_job_id, format!("{e:#}")).await;
+            exports(bg_state.postgres.pool())
+                .fail(&bg_job_id, format!("{e:#}"))
+                .await;
         }
     });
 
@@ -1162,13 +662,15 @@ async fn handle_get_export(
         Err(resp) => return resp,
     };
 
-    match visible_export(&ctx, &job_id).await {
-        Some(job) => (StatusCode::OK, Json(json!(job))).into_response(),
-        None => error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
+    match visible_job(&exports(state.postgres.pool()), &ctx, &job_id).await {
+        Ok(Some(job)) => (StatusCode::OK, Json(json!(job))).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
+        Err(resp) => resp,
     }
 }
 
-/// `GET /api/v1/admin/export/{job_id}/download` — Download completed archive.
+/// `GET /api/v1/admin/export/{job_id}/download` — Download the completed
+/// archive from the backup bucket.
 #[tracing::instrument(skip_all, fields(job_id))]
 async fn handle_download_export(
     State(state): State<Arc<AppState>>,
@@ -1180,9 +682,12 @@ async fn handle_download_export(
         Err(resp) => return resp,
     };
 
-    let job = match visible_export(&ctx, &job_id).await {
-        Some(job) => job,
-        None => return error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
+    let job = match visible_job(&exports(state.postgres.pool()), &ctx, &job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found");
+        }
+        Err(resp) => return resp,
     };
 
     if job.status != JobStatus::Completed {
@@ -1193,56 +698,65 @@ async fn handle_download_export(
         );
     }
 
-    let archive_path = match &job.archive_path {
-        Some(path) => PathBuf::from(path),
-        None => {
-            return error_response(
-                StatusCode::GONE,
-                "no_archive",
-                "Archive path not available (uploaded to S3?)",
-            );
-        }
-    };
-
-    if !archive_path.exists() {
+    let (Some(bucket), Some(key)) = (&job.archive_bucket, &job.archive_path) else {
         return error_response(
             StatusCode::GONE,
-            "archive_missing",
-            "Archive file no longer exists on disk",
+            "no_archive",
+            "The job recorded no archive",
         );
-    }
+    };
 
-    let bytes = match tokio::fs::read(&archive_path).await {
+    let bytes = match fetch_archive(&state, &job.tenant_id, bucket, key).await {
         Ok(b) => b,
         Err(e) => {
+            tracing::error!(job_id, error = %format!("{e:#}"), "archive download failed");
             return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "io_error",
-                &format!("Failed to read archive: {e}"),
+                StatusCode::GONE,
+                "archive_missing",
+                "The archive could not be read from the backup bucket",
             );
         }
     };
 
-    let body = Body::from(bytes);
-
-    let filename = archive_path.file_name().map_or_else(
-        || format!("{job_id}.tar.gz"),
-        |n| n.to_string_lossy().to_string(),
-    );
-
+    let filename = key
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| format!("{job_id}.tar.gz"), str::to_string);
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, "application/gzip".parse().unwrap());
     headers.insert(
-        header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{filename}\"")
-            .parse()
-            .unwrap(),
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/gzip"),
     );
+    if let Ok(value) =
+        header::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
 
-    // Mark this job for cleanup so the periodic task picks it up sooner
-    export_store().mark_for_cleanup(&job_id).await;
+    (StatusCode::OK, headers, Body::from(bytes)).into_response()
+}
 
-    (StatusCode::OK, headers, body).into_response()
+/// The archive `key` in `bucket`, read with the backup destination of
+/// `tenant_id` (its endpoint, region and credentials).
+async fn fetch_archive(
+    state: &AppState,
+    tenant_id: &str,
+    bucket: &str,
+    key: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let Some(ExportDestination::S3 {
+        region,
+        endpoint,
+        force_path_style,
+        ..
+    }) = resolve_export_destination(state, tenant_id).await
+    else {
+        anyhow::bail!("no backup bucket is configured");
+    };
+    let client =
+        s3::create_s3_client(region.as_deref(), endpoint.as_deref(), force_path_style).await?;
+    s3::read_archive(&client, bucket, key).await
 }
 
 /// `DELETE /api/v1/admin/export/{job_id}` — Cancel an export job.
@@ -1257,27 +771,40 @@ async fn handle_cancel_export(
         Err(resp) => return resp,
     };
 
-    match visible_export(&ctx, &job_id).await {
-        Some(job) if job.status == JobStatus::Pending || job.status == JobStatus::Running => {
-            export_store()
-                .update_status(&job_id, JobStatus::Cancelled)
-                .await;
-            (
-                StatusCode::OK,
-                Json(json!({"jobId": job_id, "status": "cancelled"})),
-            )
-                .into_response()
+    let store = exports(state.postgres.pool());
+    match visible_job(&store, &ctx, &job_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found");
         }
-        Some(_) => error_response(
+        Err(resp) => return resp,
+    }
+    let mut cancelled = false;
+    let updated = store
+        .update(&job_id, |job| {
+            if matches!(job.status, JobStatus::Pending | JobStatus::Running) {
+                job.status = JobStatus::Cancelled;
+                cancelled = true;
+            }
+        })
+        .await;
+    match updated {
+        Err(e) => store_error(&e),
+        Ok(_) if cancelled => (
+            StatusCode::OK,
+            Json(json!({"jobId": job_id, "status": "cancelled"})),
+        )
+            .into_response(),
+        Ok(_) => error_response(
             StatusCode::CONFLICT,
             "not_cancellable",
             "Job is already completed, failed, or cancelled",
         ),
-        None => error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
     }
 }
 
-/// `GET /api/v1/admin/exports` — List recent export jobs.
+/// `GET /api/v1/admin/exports` — List recent export jobs of the caller's
+/// tenant (TenantAdmin or PlatformAdmin; others see none).
 #[tracing::instrument(skip_all)]
 async fn handle_list_exports(
     State(state): State<Arc<AppState>>,
@@ -1288,14 +815,10 @@ async fn handle_list_exports(
         Err(resp) => return resp,
     };
 
-    let listed = listed_to(&ctx);
-    let jobs: Vec<ExportJob> = export_store()
-        .list_all()
-        .await
-        .into_iter()
-        .filter(|job| listed(&job.tenant_id))
-        .collect();
-    (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response()
+    match listed_jobs(&exports(state.postgres.pool()), &ctx).await {
+        Ok(jobs) => (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1348,7 +871,9 @@ async fn handle_create_import(
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
     };
-    import_store().insert(job).await;
+    if let Err(e) = imports(state.postgres.pool()).insert(&job).await {
+        return store_error(&e);
+    }
 
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
@@ -1371,7 +896,9 @@ async fn handle_create_import(
 
         if let Err(e) = result {
             tracing::error!(job_id = %bg_job_id, error = %e, "Import job failed");
-            import_store().fail(&bg_job_id, format!("{e:#}")).await;
+            imports(bg_state.postgres.pool())
+                .fail(&bg_job_id, format!("{e:#}"))
+                .await;
         }
     });
 
@@ -1398,9 +925,10 @@ async fn handle_get_import(
         Err(resp) => return resp,
     };
 
-    match visible_import(&ctx, &job_id).await {
-        Some(job) => (StatusCode::OK, Json(json!(job))).into_response(),
-        None => error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found"),
+    match visible_job(&imports(state.postgres.pool()), &ctx, &job_id).await {
+        Ok(Some(job)) => (StatusCode::OK, Json(json!(job))).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found"),
+        Err(resp) => resp,
     }
 }
 
@@ -1425,11 +953,12 @@ async fn handle_confirm_import(
         );
     }
 
-    let original = match visible_import(&ctx, &job_id).await {
-        Some(job) => job,
-        None => {
+    let original = match visible_job(&imports(state.postgres.pool()), &ctx, &job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => {
             return error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found");
         }
+        Err(resp) => return resp,
     };
 
     if !original.dry_run || original.status != JobStatus::Completed {
@@ -1456,7 +985,9 @@ async fn handle_confirm_import(
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
     };
-    import_store().insert(new_job).await;
+    if let Err(e) = imports(state.postgres.pool()).insert(&new_job).await {
+        return store_error(&e);
+    }
 
     (
         StatusCode::ACCEPTED,
@@ -1481,14 +1012,10 @@ async fn handle_list_imports(
         Err(resp) => return resp,
     };
 
-    let listed = listed_to(&ctx);
-    let jobs: Vec<ImportJob> = import_store()
-        .list_all()
-        .await
-        .into_iter()
-        .filter(|job| listed(&job.tenant_id))
-        .collect();
-    (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response()
+    match listed_jobs(&imports(state.postgres.pool()), &ctx).await {
+        Ok(jobs) => (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 #[tracing::instrument(skip_all)]
@@ -1547,9 +1074,13 @@ async fn handle_admin_stats(
 // Export execution
 // ---------------------------------------------------------------------------
 
-/// Resolve the export destination from tenant config, falling back to env
-/// vars, then to local filesystem.
-async fn resolve_export_destination(state: &AppState, tenant_id: &str) -> ExportDestination {
+/// The tenant's backup bucket: the tenant config's `backup_s3_*` fields,
+/// else the platform's `AETERNA_BACKUP_S3_*` variables. `None` when neither
+/// names a bucket: archives are never kept on a replica's local disk.
+async fn resolve_export_destination(
+    state: &AppState,
+    tenant_id: &str,
+) -> Option<ExportDestination> {
     // 1. Try tenant config
     if let Ok(Some(config)) = state
         .tenant_config_provider
@@ -1576,13 +1107,13 @@ async fn resolve_export_destination(state: &AppState, tenant_id: &str) -> Export
 
         if let Some(bucket) = bucket {
             let force_path_style = endpoint.is_some();
-            return ExportDestination::S3 {
+            return Some(ExportDestination::S3 {
                 bucket,
                 prefix,
                 region,
                 endpoint,
                 force_path_style,
-            };
+            });
         }
     }
 
@@ -1591,24 +1122,21 @@ async fn resolve_export_destination(state: &AppState, tenant_id: &str) -> Export
         let region = std::env::var("AETERNA_BACKUP_S3_REGION").ok();
         let prefix = std::env::var("AETERNA_BACKUP_S3_PREFIX").unwrap_or_default();
         let endpoint = std::env::var("AETERNA_BACKUP_S3_ENDPOINT").ok();
-        return ExportDestination::S3 {
+        return Some(ExportDestination::S3 {
             bucket,
             prefix,
             region,
             endpoint: endpoint.clone(),
             force_path_style: endpoint.is_some(),
-        };
+        });
     }
 
-    // 3. Fall back to local filesystem
-    let local_dir = std::env::var("AETERNA_BACKUP_LOCAL_DIR")
-        .unwrap_or_else(|_| "/tmp/aeterna-exports".to_string());
-    ExportDestination::Local {
-        path: PathBuf::from(local_dir),
-    }
+    None
 }
 
-/// Main export logic — runs inside a spawned Tokio task.
+/// Main export logic — runs inside a spawned Tokio task. The archive is
+/// built in this replica's scratch directory, uploaded to the tenant's
+/// backup bucket and the scratch copy removed, whatever the outcome.
 #[tracing::instrument(skip_all, fields(job_id, tenant_id, target, scope))]
 async fn run_export(
     state: &AppState,
@@ -1619,23 +1147,64 @@ async fn run_export(
     include_audit: bool,
     since: Option<String>,
 ) -> anyhow::Result<()> {
-    export_store()
-        .update_status(job_id, JobStatus::Running)
-        .await;
-    export_store().update_progress(job_id, 5).await;
+    let store = exports(state.postgres.pool());
+    store.update_status(job_id, JobStatus::Running).await;
+    store.update_progress(job_id, 5).await;
 
-    let destination = resolve_export_destination(state, tenant_id).await;
+    let Some(destination) = resolve_export_destination(state, tenant_id).await else {
+        anyhow::bail!(
+            "no backup bucket is configured: set the tenant's backup_s3_bucket \
+             or AETERNA_BACKUP_S3_BUCKET"
+        );
+    };
+    let scratch = scratch_dir();
+    tokio::fs::create_dir_all(&scratch).await?;
+    let local_archive_path = scratch.join(format!("export-{job_id}.tar.gz"));
+    let request = ExportRun {
+        job_id,
+        tenant_id,
+        target,
+        scope,
+        include_audit,
+        since,
+    };
+    let result =
+        build_and_upload_export(state, &store, &request, &destination, &local_archive_path).await;
+    if let Err(e) = tokio::fs::remove_file(&local_archive_path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(job_id, error = %e, "removing the scratch archive failed");
+    }
+    result
+}
 
+/// One export job's parameters.
+struct ExportRun<'a> {
+    job_id: &'a str,
+    tenant_id: &'a str,
+    target: &'a str,
+    scope: &'a str,
+    include_audit: bool,
+    since: Option<String>,
+}
+
+async fn build_and_upload_export(
+    state: &AppState,
+    store: &JobStore<'_, ExportJob>,
+    run: &ExportRun<'_>,
+    destination: &ExportDestination,
+    local_archive_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let ExportRun {
+        job_id,
+        tenant_id,
+        target,
+        scope,
+        include_audit,
+        ref since,
+    } = *run;
     let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
     let scope_label = if scope == "full" { "full" } else { "tenant" };
-
-    // Determine local archive path (always write locally first, then upload if S3)
-    let local_dir = std::env::var("AETERNA_BACKUP_LOCAL_DIR")
-        .unwrap_or_else(|_| "/tmp/aeterna-exports".to_string());
-    let local_base = PathBuf::from(&local_dir);
-    tokio::fs::create_dir_all(&local_base).await?;
-    let archive_filename = format!("{timestamp}-{scope_label}-{target}.tar.gz");
-    let local_archive_path = local_base.join(&archive_filename);
 
     let pool = state.postgres.pool();
 
@@ -1683,21 +1252,21 @@ async fn run_export(
     manifest.backend_snapshots.postgres_txn_start = txn_start.map(|(t,)| t);
 
     // Create archive writer
-    let mut writer = ArchiveWriter::new(&local_archive_path)?;
+    let mut writer = ArchiveWriter::new(local_archive_path)?;
     let mut counts = EntityCounts::default();
 
-    export_store().update_progress(job_id, 10).await;
+    store.update_progress(job_id, 10).await;
 
     // --- Export memories ---
     if target == "all" || target == "memories" {
         let memory_count =
             export_memories(&mut writer, pool, tenant_id, scope, since_epoch).await?;
         counts.memories = memory_count;
-        export_store().update_progress(job_id, 30).await;
+        store.update_progress(job_id, 30).await;
     }
 
     // Check for cancellation
-    if is_cancelled(job_id).await {
+    if store.is_cancelled(job_id).await {
         return Ok(());
     }
 
@@ -1706,10 +1275,10 @@ async fn run_export(
         let knowledge_count =
             export_knowledge(&mut writer, pool, tenant_id, scope, since_epoch).await?;
         counts.knowledge_items = knowledge_count;
-        export_store().update_progress(job_id, 50).await;
+        store.update_progress(job_id, 50).await;
     }
 
-    if is_cancelled(job_id).await {
+    if store.is_cancelled(job_id).await {
         return Ok(());
     }
 
@@ -1720,17 +1289,17 @@ async fn run_export(
         counts.org_units = org_count;
         counts.policies = policy_count;
         counts.role_assignments = role_count;
-        export_store().update_progress(job_id, 70).await;
+        store.update_progress(job_id, 70).await;
 
         if include_audit {
             let event_count =
                 export_governance_events(&mut writer, pool, tenant_id, scope, since_epoch).await?;
             counts.governance_events = event_count;
         }
-        export_store().update_progress(job_id, 80).await;
+        store.update_progress(job_id, 80).await;
     }
 
-    if is_cancelled(job_id).await {
+    if store.is_cancelled(job_id).await {
         return Ok(());
     }
 
@@ -1741,10 +1310,10 @@ async fn run_export(
     writer.add_manifest(&manifest)?;
     let final_path = writer.finalize()?;
 
-    export_store().update_progress(job_id, 90).await;
+    store.update_progress(job_id, 90).await;
 
     // Update counts in the job store
-    export_store()
+    store
         .update_counts(
             job_id,
             EntityCountsResponse {
@@ -1758,34 +1327,24 @@ async fn run_export(
         )
         .await;
 
-    // Upload to S3 if configured
-    let result_path = match &destination {
-        ExportDestination::S3 {
-            bucket,
-            prefix: _,
-            region,
-            endpoint,
-            force_path_style,
-        } => {
-            let client =
-                s3::create_s3_client(region.as_deref(), endpoint.as_deref(), *force_path_style)
-                    .await?;
-
-            let s3_key =
-                destination.archive_key(tenant_id, &timestamp, &format!("{scope_label}-{target}"));
-            s3::upload_archive(&client, bucket, &s3_key, &final_path).await?;
-
-            tracing::info!(bucket, key = %s3_key, "Export archive uploaded to S3");
-
-            // Clean up local file after S3 upload
-            tokio::fs::remove_file(&final_path).await.ok();
-
-            s3_key
-        }
-        ExportDestination::Local { .. } => final_path.to_string_lossy().to_string(),
+    // Upload to the backup bucket, the archive's only home.
+    let ExportDestination::S3 {
+        bucket,
+        region,
+        endpoint,
+        force_path_style,
+        ..
+    } = destination
+    else {
+        anyhow::bail!("the backup destination is not a bucket");
     };
+    let client =
+        s3::create_s3_client(region.as_deref(), endpoint.as_deref(), *force_path_style).await?;
+    let s3_key = destination.archive_key(tenant_id, &timestamp, &format!("{scope_label}-{target}"));
+    s3::upload_archive(&client, bucket, &s3_key, &final_path).await?;
+    tracing::info!(bucket, key = %s3_key, "Export archive uploaded to S3");
 
-    export_store().complete(job_id, result_path).await;
+    store.complete(job_id, bucket.clone(), s3_key).await;
 
     tracing::info!(
         job_id,
@@ -1798,14 +1357,6 @@ async fn run_export(
     );
 
     Ok(())
-}
-
-/// Check if a job has been cancelled.
-async fn is_cancelled(job_id: &str) -> bool {
-    export_store()
-        .get(job_id)
-        .await
-        .is_some_and(|j| j.status == JobStatus::Cancelled)
 }
 
 // ---------------------------------------------------------------------------
@@ -2084,72 +1635,76 @@ async fn export_governance_events(
 // Import execution
 // ---------------------------------------------------------------------------
 
-/// Resolve the archive to a local path, downloading from S3 if needed.
-///
-/// Returns `(local_path, should_cleanup)` — if downloaded from S3 the caller
-/// should remove the temp file after use.
-async fn resolve_archive_path(
+/// The object key an import names: `archive_path` with an optional
+/// `s3://` (or `s3:`) scheme and an optional leading `bucket/`. Local paths
+/// and keys that climb (`..`) are refused, and a key outside the tenant's
+/// prefix (`{prefix}/{tenant_id}/`) is refused unless the caller is a
+/// PlatformAdmin: an import reads only the tenant's own archives.
+fn import_key(
+    archive_path: &str,
+    bucket: &str,
+    prefix: &str,
+    tenant_id: &str,
+    is_platform_admin: bool,
+) -> anyhow::Result<String> {
+    let key = archive_path
+        .strip_prefix("s3://")
+        .or_else(|| archive_path.strip_prefix("s3:"))
+        .unwrap_or(archive_path);
+    let key = key
+        .strip_prefix(&format!("{bucket}/"))
+        .unwrap_or(key)
+        .to_string();
+    anyhow::ensure!(
+        !key.is_empty()
+            && !key.starts_with('/')
+            && !key.starts_with('.')
+            && !key.split('/').any(|part| part == ".."),
+        "archivePath must be an object key in the backup bucket, not a local path"
+    );
+    let tenant_prefix = if prefix.is_empty() {
+        format!("{tenant_id}/")
+    } else {
+        format!("{}/{tenant_id}/", prefix.trim_end_matches('/'))
+    };
+    anyhow::ensure!(
+        is_platform_admin || key.starts_with(&tenant_prefix),
+        "archivePath must be under the tenant's prefix {tenant_prefix}"
+    );
+    Ok(key)
+}
+
+/// Download the archive an import names from the tenant's backup bucket
+/// into this replica's scratch directory; returns the scratch path, which
+/// the caller removes.
+async fn fetch_import_archive(
     state: &AppState,
+    job_id: &str,
     tenant_id: &str,
     archive_path: &str,
-) -> anyhow::Result<(PathBuf, bool)> {
-    // If the path looks like an S3 key (starts with s3:// or lacks a leading /)
-    let is_s3 = archive_path.starts_with("s3://") || archive_path.starts_with("s3:");
-    let is_local = archive_path.starts_with('/') || archive_path.starts_with('.');
-
-    if is_local {
-        let p = PathBuf::from(archive_path);
-        anyhow::ensure!(p.exists(), "Local archive not found: {archive_path}");
-        return Ok((p, false));
-    }
-
-    if is_s3 {
-        // Strip the s3:// prefix to get the key
-        let key = archive_path
-            .strip_prefix("s3://")
-            .or_else(|| archive_path.strip_prefix("s3:"))
-            .unwrap_or(archive_path);
-
-        // Split bucket/key if the key contains the bucket
-        let destination = resolve_export_destination(state, tenant_id).await;
-        match &destination {
-            ExportDestination::S3 {
-                bucket,
-                region,
-                endpoint,
-                force_path_style,
-                ..
-            } => {
-                let client =
-                    s3::create_s3_client(region.as_deref(), endpoint.as_deref(), *force_path_style)
-                        .await?;
-
-                let local_dir = std::env::var("AETERNA_BACKUP_LOCAL_DIR")
-                    .unwrap_or_else(|_| "/tmp/aeterna-imports".to_string());
-                let local_base = PathBuf::from(&local_dir);
-                tokio::fs::create_dir_all(&local_base).await?;
-
-                let filename = key.rsplit('/').next().unwrap_or("import-archive.tar.gz");
-                let local_path = local_base.join(format!(
-                    "import-{}-{filename}",
-                    chrono::Utc::now().format("%Y%m%d%H%M%S")
-                ));
-
-                s3::download_archive(&client, bucket, key, &local_path).await?;
-                Ok((local_path, true))
-            }
-            ExportDestination::Local { .. } => {
-                anyhow::bail!(
-                    "S3 archive path provided but no S3 destination configured for tenant"
-                );
-            }
-        }
-    } else {
-        // Treat as a local path
-        let p = PathBuf::from(archive_path);
-        anyhow::ensure!(p.exists(), "Archive not found: {archive_path}");
-        Ok((p, false))
-    }
+    is_platform_admin: bool,
+) -> anyhow::Result<PathBuf> {
+    let Some(ExportDestination::S3 {
+        bucket,
+        prefix,
+        region,
+        endpoint,
+        force_path_style,
+    }) = resolve_export_destination(state, tenant_id).await
+    else {
+        anyhow::bail!(
+            "no backup bucket is configured: set the tenant's backup_s3_bucket \
+             or AETERNA_BACKUP_S3_BUCKET"
+        );
+    };
+    let key = import_key(archive_path, &bucket, &prefix, tenant_id, is_platform_admin)?;
+    let client =
+        s3::create_s3_client(region.as_deref(), endpoint.as_deref(), force_path_style).await?;
+    let scratch = scratch_dir();
+    tokio::fs::create_dir_all(&scratch).await?;
+    let local_path = scratch.join(format!("import-{job_id}.tar.gz"));
+    s3::download_archive(&client, &bucket, &key, &local_path).await?;
+    Ok(local_path)
 }
 
 /// Main import logic — runs inside a spawned Tokio task.
@@ -2161,20 +1716,37 @@ async fn run_import(
     archive_path: &str,
     mode: &str,
     dry_run: bool,
-    _is_platform_admin: bool,
+    is_platform_admin: bool,
 ) -> anyhow::Result<()> {
-    import_store()
-        .update_status(job_id, JobStatus::Running)
-        .await;
-    import_store().update_progress(job_id, 5).await;
+    let store = imports(state.postgres.pool());
+    store.update_status(job_id, JobStatus::Running).await;
+    store.update_progress(job_id, 5).await;
 
-    // Step 1: Resolve archive to local path (download from S3 if needed)
-    let (local_path, cleanup_after) = resolve_archive_path(state, tenant_id, archive_path).await?;
+    // Step 1: Download the archive from the backup bucket into scratch.
+    let local_path =
+        fetch_import_archive(state, job_id, tenant_id, archive_path, is_platform_admin).await?;
+    let result = import_archive(state, &store, job_id, tenant_id, &local_path, mode, dry_run).await;
+    if let Err(e) = tokio::fs::remove_file(&local_path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(job_id, error = %e, "removing the scratch archive failed");
+    }
+    result
+}
 
-    import_store().update_progress(job_id, 10).await;
+async fn import_archive(
+    state: &AppState,
+    store: &JobStore<'_, ImportJob>,
+    job_id: &str,
+    tenant_id: &str,
+    local_path: &std::path::Path,
+    mode: &str,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    store.update_progress(job_id, 10).await;
 
     // Step 2: Open archive and validate checksums
-    let reader = ArchiveReader::open(&local_path)?;
+    let reader = ArchiveReader::open(local_path)?;
     let mismatches = reader.validate_checksums()?;
     if !mismatches.is_empty() {
         let details: Vec<String> = mismatches
@@ -2193,7 +1765,7 @@ async fn run_import(
         );
     }
 
-    import_store().update_progress(job_id, 15).await;
+    store.update_progress(job_id, 15).await;
 
     // Step 3: Read manifest to understand scope
     let manifest = reader.manifest();
@@ -2219,7 +1791,7 @@ async fn run_import(
             import_memories(&reader, pool, tenant_id, mode, dry_run).await?;
         counts.memories = mem_count;
         all_conflicts.extend(mem_conflicts);
-        import_store().update_progress(job_id, 30).await;
+        store.update_progress(job_id, 30).await;
     }
 
     // Step 5: Import knowledge
@@ -2228,7 +1800,7 @@ async fn run_import(
             import_knowledge(&reader, pool, tenant_id, mode, dry_run).await?;
         counts.knowledge_items = ki_count;
         all_conflicts.extend(ki_conflicts);
-        import_store().update_progress(job_id, 50).await;
+        store.update_progress(job_id, 50).await;
     }
 
     // Step 6: Import governance (org_units, policies, role_assignments)
@@ -2242,7 +1814,7 @@ async fn run_import(
         counts.policies = gov_counts.1;
         counts.role_assignments = gov_counts.2;
         all_conflicts.extend(gov_conflicts);
-        import_store().update_progress(job_id, 70).await;
+        store.update_progress(job_id, 70).await;
     }
 
     // Step 7: Import governance events
@@ -2251,21 +1823,14 @@ async fn run_import(
             import_governance_events(&reader, pool, tenant_id, mode, dry_run).await?;
         counts.governance_events = ev_count;
         all_conflicts.extend(ev_conflicts);
-        import_store().update_progress(job_id, 85).await;
+        store.update_progress(job_id, 85).await;
     }
 
     // Update job store with results
-    import_store().update_counts(job_id, counts.clone()).await;
-    import_store()
-        .set_conflicts(job_id, all_conflicts.clone())
-        .await;
+    store.update_counts(job_id, counts.clone()).await;
+    store.set_conflicts(job_id, all_conflicts.clone()).await;
 
-    // Cleanup temp file if downloaded from S3
-    if cleanup_after {
-        tokio::fs::remove_file(&local_path).await.ok();
-    }
-
-    import_store().complete(job_id).await;
+    store.complete(job_id).await;
 
     tracing::info!(
         job_id,
@@ -2922,6 +2487,53 @@ mod tests {
         assert_eq!(counts.policies, 0);
     }
 
+    fn ctx(tenant: &str, roles: &[Role]) -> TenantContext {
+        TenantContext::new(
+            mk_core::types::TenantId::new(tenant.to_string()).unwrap(),
+            mk_core::types::UserId::new("u1".to_string()).unwrap(),
+        )
+        .with_roles(roles.iter().cloned().map(Into::into).collect())
+    }
+
+    #[test]
+    fn only_the_jobs_tenant_admins_and_platform_admins_manage_a_job() {
+        assert!(may_manage_job(&ctx("t1", &[Role::TenantAdmin]), "t1"));
+        assert!(!may_manage_job(&ctx("t2", &[Role::TenantAdmin]), "t1"));
+        assert!(!may_manage_job(&ctx("t1", &[Role::Developer]), "t1"));
+        assert!(!may_manage_job(&ctx("t1", &[]), "t1"));
+        assert!(may_manage_job(&ctx("t2", &[Role::PlatformAdmin]), "t1"));
+    }
+
+    #[test]
+    fn an_import_reads_only_keys_under_the_tenants_prefix() {
+        let key = |path: &str, admin: bool| import_key(path, "bkt", "pre", "t1", admin);
+        assert_eq!(
+            key("pre/t1/exports/a.tar.gz", false).unwrap(),
+            "pre/t1/exports/a.tar.gz"
+        );
+        assert_eq!(
+            key("s3://bkt/pre/t1/exports/a.tar.gz", false).unwrap(),
+            "pre/t1/exports/a.tar.gz"
+        );
+        assert_eq!(
+            key("s3:pre/t1/exports/a.tar.gz", false).unwrap(),
+            "pre/t1/exports/a.tar.gz"
+        );
+        // Another tenant's archive, a sibling prefix, a climb, local paths.
+        assert!(key("pre/t2/exports/a.tar.gz", false).is_err());
+        assert!(key("pre/t1x/exports/a.tar.gz", false).is_err());
+        assert!(key("pre/t1/../t2/exports/a.tar.gz", false).is_err());
+        assert!(key("/tmp/aeterna-exports/a.tar.gz", false).is_err());
+        assert!(key("./a.tar.gz", false).is_err());
+        assert!(key("", false).is_err());
+        // A PlatformAdmin may restore any archive of the bucket.
+        assert!(key("pre/t2/exports/a.tar.gz", true).is_ok());
+        assert!(key("/etc/passwd", true).is_err());
+        // Without a prefix the tenant id leads the key.
+        assert!(import_key("t1/exports/a.tar.gz", "bkt", "", "t1", false).is_ok());
+        assert!(import_key("t2/exports/a.tar.gz", "bkt", "", "t1", false).is_err());
+    }
+
     #[test]
     fn export_job_serialization() {
         let job = ExportJob {
@@ -2932,6 +2544,7 @@ mod tests {
             target: "all".into(),
             progress_pct: 0,
             entity_counts: EntityCountsResponse::default(),
+            archive_bucket: None,
             archive_path: None,
             error: None,
             created_at: "2026-04-12T12:00:00Z".into(),
@@ -2939,6 +2552,7 @@ mod tests {
         };
         let json = serde_json::to_value(&job).unwrap();
         assert_eq!(json["jobId"], "test-123");
+        assert_eq!(json["tenantId"], "t1");
         assert_eq!(json["status"], "pending");
         assert_eq!(json["progressPct"], 0);
     }
@@ -2961,268 +2575,11 @@ mod tests {
         assert!(!req.include_audit);
     }
 
-    #[tokio::test]
-    async fn job_store_insert_and_get() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "j1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Pending,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 0,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: None,
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-
-        let fetched = store.get("j1").await;
-        assert!(fetched.is_some());
-        assert_eq!(fetched.unwrap().status, JobStatus::Pending);
-    }
-
-    #[tokio::test]
-    async fn job_store_update_status() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "j2".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Pending,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 0,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: None,
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-        store.update_status("j2", JobStatus::Running).await;
-
-        let fetched = store.get("j2").await.unwrap();
-        assert_eq!(fetched.status, JobStatus::Running);
-    }
-
-    #[tokio::test]
-    async fn job_store_complete() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "j3".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Running,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 50,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: None,
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-        store.complete("j3", "/tmp/archive.tar.gz".into()).await;
-
-        let fetched = store.get("j3").await.unwrap();
-        assert_eq!(fetched.status, JobStatus::Completed);
-        assert_eq!(fetched.progress_pct, 100);
-        assert_eq!(fetched.archive_path, Some("/tmp/archive.tar.gz".into()));
-        assert!(fetched.completed_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn job_store_fail() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "j4".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Running,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 30,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: None,
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-        store.fail("j4", "database error".into()).await;
-
-        let fetched = store.get("j4").await.unwrap();
-        assert_eq!(fetched.status, JobStatus::Failed);
-        assert_eq!(fetched.error, Some("database error".into()));
-        assert!(fetched.completed_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn job_store_list_all() {
-        let store = ExportJobStore::new();
-        for i in 0..3 {
-            let job = ExportJob {
-                job_id: format!("list-{i}"),
-                tenant_id: "t1".into(),
-                status: JobStatus::Pending,
-                scope: "tenant".into(),
-                target: "all".into(),
-                progress_pct: 0,
-                entity_counts: EntityCountsResponse::default(),
-                archive_path: None,
-                error: None,
-                created_at: "2026-04-12T00:00:00Z".into(),
-                completed_at: None,
-            };
-            store.insert(job).await;
-        }
-        let all = store.list_all().await;
-        assert_eq!(all.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn job_store_get_nonexistent() {
-        let store = ExportJobStore::new();
-        assert!(store.get("nonexistent").await.is_none());
-    }
-
     #[test]
     fn error_response_helper() {
         let resp = error_response(StatusCode::FORBIDDEN, "forbidden", "Access denied");
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
-
-    #[tokio::test]
-    async fn cleanup_removes_cancelled_jobs_immediately() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "cancelled-1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Cancelled,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 0,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: None,
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-
-        let removed = store
-            .cleanup_job_records(std::time::Duration::from_hours(24))
-            .await;
-        assert_eq!(removed, 1);
-        assert!(store.get("cancelled-1").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn cleanup_retains_recent_completed_jobs() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "recent-1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Completed,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 100,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: Some("/tmp/test.tar.gz".into()),
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: Some(chrono::Utc::now().to_rfc3339()),
-        };
-        store.insert(job).await;
-
-        // Use a 24-hour max age; the job was just completed so it should be retained
-        let removed = store
-            .cleanup_job_records(std::time::Duration::from_hours(24))
-            .await;
-        assert_eq!(removed, 0);
-        assert!(store.get("recent-1").await.is_some());
-    }
-
-    #[tokio::test]
-    async fn cleanup_removes_old_completed_jobs() {
-        let store = ExportJobStore::new();
-        // Simulate a job completed 25 hours ago
-        let old_time = chrono::Utc::now() - chrono::Duration::hours(25);
-        let job = ExportJob {
-            job_id: "old-1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Completed,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 100,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: None,
-            error: None,
-            created_at: "2026-04-11T00:00:00Z".into(),
-            completed_at: Some(old_time.to_rfc3339()),
-        };
-        store.insert(job).await;
-
-        let removed = store
-            .cleanup_job_records(std::time::Duration::from_hours(24))
-            .await;
-        assert_eq!(removed, 1);
-        assert!(store.get("old-1").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn mark_for_cleanup_sets_completed_at() {
-        let store = ExportJobStore::new();
-        let job = ExportJob {
-            job_id: "mark-1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Completed,
-            scope: "tenant".into(),
-            target: "all".into(),
-            progress_pct: 100,
-            entity_counts: EntityCountsResponse::default(),
-            archive_path: Some("/tmp/test.tar.gz".into()),
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-        store.mark_for_cleanup("mark-1").await;
-
-        let fetched = store.get("mark-1").await.unwrap();
-        assert!(fetched.completed_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn import_job_store_cleanup_removes_old_records() {
-        let store = ImportJobStore::new();
-        let old_time = chrono::Utc::now() - chrono::Duration::hours(25);
-        let job = ImportJob {
-            job_id: "imp-old-1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Completed,
-            mode: "merge".into(),
-            dry_run: false,
-            progress_pct: 100,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-11T00:00:00Z".into(),
-            completed_at: Some(old_time.to_rfc3339()),
-        };
-        store.insert(job).await;
-
-        let removed = store
-            .cleanup_job_records(std::time::Duration::from_hours(24))
-            .await;
-        assert_eq!(removed, 1);
-        assert!(store.get("imp-old-1").await.is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // Import-specific tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn import_request_deserialization() {
@@ -3305,207 +2662,5 @@ mod tests {
         assert_eq!(json["entityType"], "knowledge");
         assert_eq!(json["entityId"], "ki-42");
         assert_eq!(json["resolution"], "overwritten");
-    }
-
-    #[tokio::test]
-    async fn import_job_store_insert_and_get() {
-        let store = ImportJobStore::new();
-        let job = ImportJob {
-            job_id: "imp-1".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Pending,
-            mode: "merge".into(),
-            dry_run: false,
-            progress_pct: 0,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-
-        let fetched = store.get("imp-1").await;
-        assert!(fetched.is_some());
-        assert_eq!(fetched.unwrap().status, JobStatus::Pending);
-    }
-
-    #[tokio::test]
-    async fn import_job_store_update_status_and_progress() {
-        let store = ImportJobStore::new();
-        let job = ImportJob {
-            job_id: "imp-2".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Pending,
-            mode: "replace".into(),
-            dry_run: true,
-            progress_pct: 0,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-
-        store.update_status("imp-2", JobStatus::Running).await;
-        store.update_progress("imp-2", 50).await;
-
-        let fetched = store.get("imp-2").await.unwrap();
-        assert_eq!(fetched.status, JobStatus::Running);
-        assert_eq!(fetched.progress_pct, 50);
-    }
-
-    #[tokio::test]
-    async fn import_job_store_set_conflicts() {
-        let store = ImportJobStore::new();
-        let job = ImportJob {
-            job_id: "imp-3".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Running,
-            mode: "merge".into(),
-            dry_run: true,
-            progress_pct: 30,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-
-        let conflicts = vec![
-            ImportConflict {
-                entity_type: "memory".into(),
-                entity_id: "m1".into(),
-                reason: "Record already exists".into(),
-                resolution: "kept_newer".into(),
-            },
-            ImportConflict {
-                entity_type: "memory".into(),
-                entity_id: "m2".into(),
-                reason: "Record already exists".into(),
-                resolution: "overwritten".into(),
-            },
-        ];
-        store.set_conflicts("imp-3", conflicts).await;
-
-        let fetched = store.get("imp-3").await.unwrap();
-        assert_eq!(fetched.conflicts.len(), 2);
-        assert_eq!(fetched.conflicts[0].entity_id, "m1");
-        assert_eq!(fetched.conflicts[1].resolution, "overwritten");
-    }
-
-    #[tokio::test]
-    async fn import_job_store_complete() {
-        let store = ImportJobStore::new();
-        let job = ImportJob {
-            job_id: "imp-4".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Running,
-            mode: "skip_existing".into(),
-            dry_run: false,
-            progress_pct: 80,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-        store.complete("imp-4").await;
-
-        let fetched = store.get("imp-4").await.unwrap();
-        assert_eq!(fetched.status, JobStatus::Completed);
-        assert_eq!(fetched.progress_pct, 100);
-        assert!(fetched.completed_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn import_job_store_fail() {
-        let store = ImportJobStore::new();
-        let job = ImportJob {
-            job_id: "imp-5".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Running,
-            mode: "merge".into(),
-            dry_run: false,
-            progress_pct: 20,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-        store.fail("imp-5", "checksum mismatch".into()).await;
-
-        let fetched = store.get("imp-5").await.unwrap();
-        assert_eq!(fetched.status, JobStatus::Failed);
-        assert_eq!(fetched.error, Some("checksum mismatch".into()));
-        assert!(fetched.completed_at.is_some());
-    }
-
-    #[tokio::test]
-    async fn import_job_store_list_all() {
-        let store = ImportJobStore::new();
-        for i in 0..3 {
-            let job = ImportJob {
-                job_id: format!("imp-list-{i}"),
-                tenant_id: "t1".into(),
-                status: JobStatus::Pending,
-                mode: "merge".into(),
-                dry_run: false,
-                progress_pct: 0,
-                entity_counts: EntityCountsResponse::default(),
-                conflicts: vec![],
-                error: None,
-                created_at: "2026-04-12T00:00:00Z".into(),
-                completed_at: None,
-            };
-            store.insert(job).await;
-        }
-        let all = store.list_all().await;
-        assert_eq!(all.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn import_job_store_get_nonexistent() {
-        let store = ImportJobStore::new();
-        assert!(store.get("nonexistent").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn import_job_store_update_counts() {
-        let store = ImportJobStore::new();
-        let job = ImportJob {
-            job_id: "imp-6".into(),
-            tenant_id: "t1".into(),
-            status: JobStatus::Running,
-            mode: "merge".into(),
-            dry_run: false,
-            progress_pct: 50,
-            entity_counts: EntityCountsResponse::default(),
-            conflicts: vec![],
-            error: None,
-            created_at: "2026-04-12T00:00:00Z".into(),
-            completed_at: None,
-        };
-        store.insert(job).await;
-
-        let counts = EntityCountsResponse {
-            memories: 42,
-            knowledge_items: 10,
-            policies: 3,
-            org_units: 2,
-            role_assignments: 5,
-            governance_events: 7,
-        };
-        store.update_counts("imp-6", counts).await;
-
-        let fetched = store.get("imp-6").await.unwrap();
-        assert_eq!(fetched.entity_counts.memories, 42);
-        assert_eq!(fetched.entity_counts.knowledge_items, 10);
-        assert_eq!(fetched.entity_counts.governance_events, 7);
     }
 }

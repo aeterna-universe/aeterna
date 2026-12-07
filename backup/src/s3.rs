@@ -88,6 +88,33 @@ pub async fn upload_archive(
     Ok(())
 }
 
+/// Read an archive from S3 into memory.
+///
+/// # Arguments
+///
+/// * `client` - Configured S3 client.
+/// * `bucket` - Source bucket name.
+/// * `key` - Object key to read.
+///
+/// # Errors
+///
+/// Returns an error if the object cannot be fetched or its body read.
+pub async fn read_archive(client: &S3Client, bucket: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .context("Failed to download archive from S3")?;
+    let body = resp
+        .body
+        .collect()
+        .await
+        .context("Failed to read S3 response body")?;
+    Ok(body.into_bytes().to_vec())
+}
+
 /// Download an archive from S3 to a local file.
 ///
 /// Creates parent directories if they do not exist.

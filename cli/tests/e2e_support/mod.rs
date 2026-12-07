@@ -1184,3 +1184,60 @@ impl Env {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Object storage (backup archives)
+// ---------------------------------------------------------------------------
+
+pub const S3_BUCKET: &str = "aeterna-backups";
+pub const S3_ACCESS_KEY: &str = "e2eaccess";
+pub const S3_SECRET_KEY: &str = "e2esecret123";
+
+/// An S3-compatible store (MinIO) with the bucket [`S3_BUCKET`].
+pub struct ObjectStore {
+    pub container: ContainerAsync<GenericImage>,
+    pub endpoint: String,
+}
+
+impl ObjectStore {
+    pub async fn start() -> Self {
+        let container = GenericImage::new("bitnamilegacy/minio", "2025.7.23")
+            .with_exposed_port(ContainerPort::Tcp(9000))
+            .with_wait_for(WaitFor::message_on_either_std("API:"))
+            .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)
+            .with_env_var("MINIO_ROOT_PASSWORD", S3_SECRET_KEY)
+            .with_env_var("MINIO_DEFAULT_BUCKETS", S3_BUCKET)
+            .with_startup_timeout(Duration::from_secs(90))
+            .start()
+            .await
+            .expect("start minio container");
+        let port = container
+            .get_host_port_ipv4(9000)
+            .await
+            .expect("minio port");
+        Self {
+            container,
+            endpoint: format!("http://127.0.0.1:{port}"),
+        }
+    }
+
+    /// Server environment that makes this store the platform's backup
+    /// destination.
+    pub fn server_env(&self) -> Vec<(String, String)> {
+        [
+            ("AETERNA_BACKUP_S3_BUCKET", S3_BUCKET),
+            ("AETERNA_BACKUP_S3_ENDPOINT", self.endpoint.as_str()),
+            ("AETERNA_BACKUP_S3_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", S3_ACCESS_KEY),
+            ("AWS_SECRET_ACCESS_KEY", S3_SECRET_KEY),
+            ("AWS_REGION", "us-east-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    pub async fn remove(self) {
+        let _ = self.container.rm().await;
+    }
+}

@@ -32,7 +32,7 @@
 //! the cache falls back to an in-process `DashMap` with the same 60s
 //! TTL semantics, and the "cross-instance" guarantee degrades to
 //! "within this process". This matches the pattern used by
-//! `refresh_store` and `backup_api::init_job_stores`.
+//! `refresh_store`.
 //!
 //! ## What this module does NOT do
 //!

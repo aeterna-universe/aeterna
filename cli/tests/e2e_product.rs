@@ -669,7 +669,7 @@ async fn s6_consolidation_hindsight_and_reversible_compaction() {
     seed_failed_episode(&admin).await;
 
     // Hindsight: exactly one note for the failed episode.
-    eventually("a hindsight note", Duration::from_secs(60), || async {
+    eventually("a hindsight note", Duration::from_mins(1), || async {
         (env.stub.count(PromptKind::Hindsight) >= 1).then_some(())
     })
     .await;
@@ -681,7 +681,7 @@ async fn s6_consolidation_hindsight_and_reversible_compaction() {
 
     // Compaction: one summary replaces the three sources in default search.
     let cluster = seed_cluster(&admin).await;
-    eventually("a compaction summary", Duration::from_secs(60), || async {
+    eventually("a compaction summary", Duration::from_mins(1), || async {
         (env.stub.count(PromptKind::Summary) >= 1).then_some(())
     })
     .await;
@@ -869,7 +869,7 @@ async fn s6_expand_compacted_returns_the_replaced_memories() {
     admin.create_tenant("tenant-a").await;
     let cluster = seed_cluster(&admin).await;
     // Wait until default search returns the summary instead of the sources.
-    let summary_id = eventually("the summary in search", Duration::from_secs(60), || {
+    let summary_id = eventually("the summary in search", Duration::from_mins(1), || {
         let admin = admin.clone();
         async move {
             let items = admin
@@ -1725,7 +1725,7 @@ async fn s9_replay_writes_the_corrective_memory_to_the_raters_own_layer() {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let corrective = eventually("b's corrective memory", Duration::from_secs(60), || {
+    let corrective = eventually("b's corrective memory", Duration::from_mins(1), || {
         let b = b.clone();
         async move {
             let (_, listed) = b
@@ -1911,7 +1911,16 @@ async fn s9_sync_push_and_pull_respect_the_owner() {
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn s9_export_jobs_are_visible_only_to_their_tenants_admins() {
     let env = Env::new("s9_f4_export").await;
-    let server = env.server("server", &ServerOpts::default()).await;
+    let store = ObjectStore::start().await;
+    let server = env
+        .server(
+            "server",
+            &ServerOpts {
+                extra_env: store.server_env(),
+                ..ServerOpts::default()
+            },
+        )
+        .await;
     let (_tenant_id, px, _py, admin, a, _b) = two_project_members(&env, &server).await;
     let (status, body) = a
         .post(
@@ -2008,6 +2017,7 @@ async fn s9_export_jobs_are_visible_only_to_their_tenants_admins() {
         )
         .await;
     drop(server);
+    store.remove().await;
     env.teardown().await;
 
     let listed = |v: &Value| v.to_string().contains(&job);
@@ -2038,4 +2048,156 @@ async fn s9_export_jobs_are_visible_only_to_their_tenants_admins() {
         "{own_list}"
     );
     assert!(!listed(&b_list), "listed in another tenant: {b_list}");
+}
+
+/// Review F4 (storage): export jobs and their archives are shared by every
+/// replica. A job started on one replica is polled, listed and downloaded
+/// on another, without Redis; the archive's final home is the backup
+/// bucket under the tenant's prefix, and no replica keeps a copy on its
+/// local disk. Without a backup bucket an export fails instead of writing
+/// to local disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn s9_export_jobs_and_archives_are_shared_by_replicas() {
+    let env = Env::new("s9_f4_storage").await;
+    let store = ObjectStore::start().await;
+    let scratch = |name: &str| env.dir.join(format!("{name}-scratch"));
+    let opts = |name: &str| {
+        let mut extra_env = store.server_env();
+        extra_env.push((
+            "AETERNA_BACKUP_LOCAL_DIR".to_string(),
+            scratch(name).display().to_string(),
+        ));
+        ServerOpts {
+            no_redis: true,
+            extra_env,
+        }
+    };
+    let r1 = env.server("replica-1", &opts("replica-1")).await;
+    let r2 = env.server("replica-2", &opts("replica-2")).await;
+    let bare = env
+        .server(
+            "no-bucket",
+            &ServerOpts {
+                no_redis: true,
+                extra_env: vec![(
+                    "AETERNA_BACKUP_LOCAL_DIR".to_string(),
+                    scratch("no-bucket").display().to_string(),
+                )],
+            },
+        )
+        .await;
+    let admin1 = Api::new(&r1, ADMIN_LOGIN);
+    let admin2 = Api::new(&r2, ADMIN_LOGIN);
+    let tenant_id = admin1.create_tenant("tenant-a").await;
+
+    let start = |api: &Api| {
+        let api = api.clone();
+        async move {
+            let (status, body) = api
+                .send(
+                    reqwest::Method::POST,
+                    "/admin/export",
+                    Some("tenant-a"),
+                    Some(json!({"target": "all", "scope": "tenant"})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            body["jobId"].as_str().expect("job id").to_string()
+        }
+    };
+    let settled = |api: &Api, job: String| {
+        let api = api.clone();
+        async move {
+            eventually("export to settle", Duration::from_mins(1), || {
+                let api = api.clone();
+                let path = format!("/admin/export/{job}");
+                async move {
+                    let (status, body) = api
+                        .send(reqwest::Method::GET, &path, Some("tenant-a"), None)
+                        .await;
+                    (status == StatusCode::OK
+                        && (body["status"] == "completed" || body["status"] == "failed"))
+                        .then_some(body)
+                }
+            })
+            .await
+        }
+    };
+    let job = start(&admin1).await;
+    let seen_on_r2 = settled(&admin2, job.clone()).await;
+    let (_, listed_on_r2) = admin2
+        .send(
+            reqwest::Method::GET,
+            "/admin/exports",
+            Some("tenant-a"),
+            None,
+        )
+        .await;
+    let download = reqwest::Client::new()
+        .get(format!("{}/api/v1/admin/export/{job}/download", r2.base))
+        .bearer_auth(&admin2.token)
+        .header("X-Tenant-ID", "tenant-a")
+        .send()
+        .await
+        .expect("download");
+    let download_status = download.status();
+    let archive = download.bytes().await.expect("archive bytes");
+    let bare_admin = Api::new(&bare, ADMIN_LOGIN);
+    let bare_job = start(&bare_admin).await;
+    let bare_seen = settled(&bare_admin, bare_job).await;
+    let left_on_disk: Vec<_> = ["replica-1", "replica-2", "no-bucket"]
+        .iter()
+        .flat_map(|name| walk_files(&scratch(name)))
+        .chain(
+            walk_files(std::path::Path::new("/tmp/aeterna-exports"))
+                .into_iter()
+                .filter(|p| p.to_string_lossy().contains(&job)),
+        )
+        .collect();
+    drop((r1, r2, bare));
+    store.remove().await;
+    env.teardown().await;
+
+    assert_eq!(seen_on_r2["status"], "completed", "{seen_on_r2}");
+    assert_eq!(seen_on_r2["tenantId"], tenant_id.as_str(), "{seen_on_r2}");
+    let key = seen_on_r2["archivePath"].as_str().unwrap_or_default();
+    assert!(
+        key.starts_with(&format!("{tenant_id}/exports/")),
+        "archive not under the tenant's prefix in the bucket: {seen_on_r2}"
+    );
+    assert!(listed_on_r2.to_string().contains(&job), "{listed_on_r2}");
+    assert_eq!(
+        download_status,
+        StatusCode::OK,
+        "download on another replica"
+    );
+    assert_eq!(
+        archive.get(..2),
+        Some(&[0x1f, 0x8b][..]),
+        "not a gzip archive"
+    );
+    assert_eq!(bare_seen["status"], "failed", "{bare_seen}");
+    assert!(bare_seen["archivePath"].is_null(), "{bare_seen}");
+    assert!(
+        left_on_disk.is_empty(),
+        "archives on local disk: {left_on_disk:?}"
+    );
+}
+
+/// Every regular file under `dir` (none if it does not exist).
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_files(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }
