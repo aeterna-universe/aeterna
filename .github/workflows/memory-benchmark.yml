@@ -1,0 +1,283 @@
+name: Memory value benchmark (manual)
+
+# Does graph-aware retrieval (and consolidation) answer LongMemEval questions
+# better than plain vector search? Manual only: every run spends real money on
+# the Anthropic API. Method and cost: docs/benchmarks/memory-value.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      questions:
+        description: 'Questions: a number (stratified sample) or "all" (500; exceeds the 6 h hosted-runner limit at the default concurrency)'
+        required: true
+        default: '60'
+        type: string
+      top_k:
+        description: 'Hits per search, the same for every arm'
+        required: true
+        default: '10'
+        type: string
+      arms:
+        description: 'Comma-separated arms (vector is always included)'
+        required: true
+        default: 'vector,graph_intersection,graph_ppr,graph_ppr_consolidated'
+        type: string
+      answer_model:
+        description: 'Answer model (also the server-side linker and compaction model)'
+        required: true
+        default: 'claude-haiku-5-5'
+        type: string
+      judge_model:
+        description: 'Judge model'
+        required: true
+        default: 'claude-sonnet-5-5'
+        type: string
+      max_input_tokens:
+        description: 'Cost guard: stop after this many LLM input tokens (benchmark + server)'
+        required: true
+        default: '100000000'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-benchmark
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # LongMemEval (cleaned), MIT licence. Pinned dataset commit and file.
+  DATASET_REPO: xiaowu0162/longmemeval-cleaned
+  DATASET_REVISION: 98d7416c24c778c2fee6e6f3006e7a073259d48f
+  DATASET_FILE: longmemeval_s_cleaned.json
+  # Must equal AETERNA_COMPACTION_MIN_AGE_SECS below (see the docs: phase-1
+  # searches must finish before memories become eligible for compaction).
+  COMPACTION_MIN_AGE_SECS: '1800'
+  MAX_LLM_CALLS: '60000'
+
+jobs:
+  benchmark:
+    name: LongMemEval value benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aeterna
+          POSTGRES_PASSWORD: bench-only
+          POSTGRES_DB: aeterna_bench
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 20
+      qdrant:
+        image: qdrant/qdrant:v1.12.4
+        ports: ['6333:6333', '6334:6334']
+      tei:
+        # Hugging Face Text Embeddings Inference, CPU build; serves the
+        # OpenAI-compatible POST /v1/embeddings and GET /health.
+        image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1
+        env:
+          MODEL_ID: BAAI/bge-small-en-v1.5
+          REVISION: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+          AUTO_TRUNCATE: 'true'
+        ports: ['8081:80']
+
+    steps:
+      - name: Require ANTHROPIC_API_KEY
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "${ANTHROPIC_API_KEY}" ]; then
+            echo "::error::Repository secret ANTHROPIC_API_KEY is not set; the benchmark cannot run."
+            exit 1
+          fi
+
+      - name: Validate inputs
+        env:
+          IN_QUESTIONS: ${{ inputs.questions }}
+          IN_TOP_K: ${{ inputs.top_k }}
+          IN_ARMS: ${{ inputs.arms }}
+          IN_ANSWER_MODEL: ${{ inputs.answer_model }}
+          IN_JUDGE_MODEL: ${{ inputs.judge_model }}
+          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+        run: |
+          set -euo pipefail
+          [[ "${IN_QUESTIONS}" =~ ^([0-9]+|all)$ ]] || { echo "::error::questions must be a number or all"; exit 1; }
+          [[ "${IN_TOP_K}" =~ ^[0-9]+$ ]] || { echo "::error::top_k must be a number"; exit 1; }
+          [[ "${IN_ARMS}" =~ ^[a-z_,]+$ ]] || { echo "::error::arms must be a comma-separated list"; exit 1; }
+          [[ "${IN_ANSWER_MODEL}" =~ ^[a-z0-9.-]+$ ]] || { echo "::error::invalid answer_model"; exit 1; }
+          [[ "${IN_JUDGE_MODEL}" =~ ^[a-z0-9.-]+$ ]] || { echo "::error::invalid judge_model"; exit 1; }
+          [[ "${IN_MAX_INPUT_TOKENS}" =~ ^[0-9]+$ ]] || { echo "::error::max_input_tokens must be a number"; exit 1; }
+
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build server and benchmark
+        run: cargo build --release -p aeterna -p aeterna-bench
+
+      - name: Wait for the embedding server
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 120); do
+            if curl -sf http://127.0.0.1:8081/health >/dev/null; then break; fi
+            sleep 5
+          done
+          curl -sf http://127.0.0.1:8081/health >/dev/null || { echo "::error::TEI not healthy after 10 minutes"; exit 1; }
+          dim=$(curl -sf http://127.0.0.1:8081/v1/embeddings \
+            -H 'Content-Type: application/json' \
+            -d '{"input": "readiness probe", "model": "bge-small-en-v1.5"}' \
+            | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))')
+          echo "TEI embedding dimension: ${dim}"
+          [ "${dim}" = "384" ] || { echo "::error::expected 384 dimensions, got ${dim}"; exit 1; }
+
+      - name: Download LongMemEval (pinned revision)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/dataset"
+          curl -fsSL --retry 5 --retry-delay 10 \
+            -o "${RUNNER_TEMP}/dataset/${DATASET_FILE}" \
+            "https://huggingface.co/datasets/${DATASET_REPO}/resolve/${DATASET_REVISION}/${DATASET_FILE}"
+          sha256sum "${RUNNER_TEMP}/dataset/${DATASET_FILE}"
+
+      - name: Generate per-run secrets
+        run: |
+          set -euo pipefail
+          jwt="$(openssl rand -hex 32)"
+          kms="$(openssl rand -base64 32)"
+          echo "::add-mask::${jwt}"
+          echo "::add-mask::${kms}"
+          {
+            echo "AETERNA_PLUGIN_AUTH_JWT_SECRET=${jwt}"
+            echo "AETERNA_LOCAL_KMS_KEY=${kms}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Run migrations
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: '5432'
+          PG_DATABASE: aeterna_bench
+          PG_USERNAME: aeterna
+          PG_PASSWORD: bench-only
+        run: ./target/release/aeterna admin migrate up
+
+      - name: Start the server
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AETERNA_ANTHROPIC_MODEL: ${{ inputs.answer_model }}
+          PG_HOST: 127.0.0.1
+          PG_PORT: '5432'
+          PG_DATABASE: aeterna_bench
+          PG_USERNAME: aeterna
+          PG_PASSWORD: bench-only
+          RD_HOST: 127.0.0.1
+          RD_PORT: '6379'
+          QD_HOST: 127.0.0.1
+          QD_PORT: '6333'
+          QD_GRPC_PORT: '6334'
+          # Server LLM (linker, compaction): Anthropic.
+          AETERNA_LLM_PROVIDER: anthropic
+          # Embeddings: TEI through the OpenAI-compatible provider.
+          AETERNA_EMBEDDING_PROVIDER: openai
+          OPENAI_API_KEY: unused-by-tei
+          AETERNA_OPENAI_BASE_URL: http://127.0.0.1:8081/v1
+          AETERNA_OPENAI_EMBEDDING_MODEL: bge-small-en-v1.5
+          AETERNA_OPENAI_EMBEDDING_DIMENSION: '384'
+          AETERNA_PLUGIN_AUTH_ENABLED: 'true'
+          AETERNA_ADMIN_BOOTSTRAP_EMAIL: bench-admin@example.com
+          AETERNA_ADMIN_BOOTSTRAP_PROVIDER: github
+          AETERNA_ADMIN_BOOTSTRAP_PROVIDER_SUBJECT: bench-admin
+          AETERNA_ALLOW_PERMISSIVE_AUTH: dev
+          # Graph: event sourcing + linker, with a budget that does not throttle the run.
+          GR_ENABLED: 'true'
+          GR_DATABASE_PATH: ':memory:'
+          GR_EVENT_SOURCING_ENABLED: 'true'
+          GR_LINKER_ENABLED: 'true'
+          GR_LINKER_LLM_CALLS_PER_HOUR: '1000000'
+          GR_LINKER_CONCURRENCY: '8'
+          GR_LINKER_MAX_INFLIGHT_PER_TENANT: '4'
+          # RLM routing ignores graphMode; it would blur the arms.
+          MK_RLM_ENABLED: 'false'
+          # Consolidation: compaction only, every memory eligible by importance.
+          AETERNA_CONSOLIDATION_ENABLED: 'true'
+          AETERNA_COMPACTION_INTERVAL_SECS: '600'
+          AETERNA_COMPACTION_MIN_AGE_SECS: ${{ env.COMPACTION_MIN_AGE_SECS }}
+          AETERNA_COMPACTION_MAX_IMPORTANCE: '1.0'
+          AETERNA_COMPACTION_LLM_CALLS_PER_HOUR: '100000'
+          AETERNA_HINDSIGHT_REPLAY_ENABLED: 'false'
+          AETERNA_REWARD_PROPOSAL_ENABLED: 'false'
+          HOSTNAME: bench-runner
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/server"
+          export AETERNA_KNOWLEDGE_REPO_PATH="${RUNNER_TEMP}/server/knowledge"
+          nohup ./target/release/aeterna serve --bind 127.0.0.1 --port 8080 --metrics-port 9090 \
+            > "${RUNNER_TEMP}/server/server.log" 2>&1 &
+          echo $! > "${RUNNER_TEMP}/server/pid"
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8080/ready >/dev/null; then echo "server ready"; exit 0; fi
+            sleep 2
+          done
+          echo "::error::server not ready after 3 minutes"
+          tail -n 100 "${RUNNER_TEMP}/server/server.log"
+          exit 1
+
+      - name: Run the benchmark
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          IN_QUESTIONS: ${{ inputs.questions }}
+          IN_TOP_K: ${{ inputs.top_k }}
+          IN_ARMS: ${{ inputs.arms }}
+          IN_ANSWER_MODEL: ${{ inputs.answer_model }}
+          IN_JUDGE_MODEL: ${{ inputs.judge_model }}
+          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+        run: |
+          ./target/release/aeterna-bench \
+            --server-url http://127.0.0.1:8080 \
+            --metrics-url http://127.0.0.1:9090/metrics \
+            --admin-login bench-admin \
+            --dataset "${RUNNER_TEMP}/dataset/${DATASET_FILE}" \
+            --questions "${IN_QUESTIONS}" \
+            --top-k "${IN_TOP_K}" \
+            --arms "${IN_ARMS}" \
+            --answer-model "${IN_ANSWER_MODEL}" \
+            --judge-model "${IN_JUDGE_MODEL}" \
+            --max-input-tokens "${IN_MAX_INPUT_TOKENS}" \
+            --max-llm-calls "${MAX_LLM_CALLS}" \
+            --compaction-min-age-secs "${COMPACTION_MIN_AGE_SECS}" \
+            --concurrency 4 \
+            --out-dir bench-results
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f bench-results/report.md ]; then
+            cat bench-results/report.md >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "No report was written; see the job log and the server log artifact." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Stop the server
+        if: always()
+        run: |
+          if [ -f "${RUNNER_TEMP}/server/pid" ]; then kill "$(cat "${RUNNER_TEMP}/server/pid")" || true; fi
+          mkdir -p bench-results
+          cp "${RUNNER_TEMP}/server/server.log" bench-results/ 2>/dev/null || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-benchmark-results
+          path: bench-results/
+          if-no-files-found: warn
+          retention-days: 30
