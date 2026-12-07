@@ -24,6 +24,11 @@ use super::{AppState, authenticated_tenant_context};
 pub struct ScopeParams {
     #[serde(rename = "projectId", default)]
     pub project_id: Option<String>,
+    /// The project by name, for clients that know only the name: it must
+    /// name exactly one project of the tenant. Not together with
+    /// `projectId`.
+    #[serde(rename = "projectName", default)]
+    pub project_name: Option<String>,
     #[serde(rename = "sessionId", default)]
     pub session_id: Option<String>,
 }
@@ -682,9 +687,22 @@ async fn scoped_context(
     headers: &HeaderMap,
     params: &ScopeParams,
 ) -> Result<mk_core::types::TenantContext, axum::response::Response> {
+    let ctx = tenant_context_from_request(state, headers).await?;
+    apply_scope(state, ctx, params).await
+}
+
+/// Add the memory scope a request names (`params`) to the caller's
+/// context: the session as given, the project (by id, or by a name that
+/// names one project of the tenant) once the caller is found to hold a role
+/// on it, its team and org from the unit hierarchy. Shared by the HTTP
+/// memory API and the MCP transport.
+pub(crate) async fn apply_scope(
+    state: &AppState,
+    mut ctx: mk_core::types::TenantContext,
+    params: &ScopeParams,
+) -> Result<mk_core::types::TenantContext, axum::response::Response> {
     use mk_core::types::UnitType;
 
-    let mut ctx = tenant_context_from_request(state, headers).await?;
     if let Some(session) = &params.session_id {
         if session.trim().is_empty() {
             return Err(error_response(
@@ -695,9 +713,6 @@ async fn scoped_context(
         }
         ctx.scope.session_id = Some(session.clone());
     }
-    let Some(project_id) = &params.project_id else {
-        return Ok(ctx);
-    };
     let internal = |e: storage::postgres::PostgresError| {
         tracing::error!(error = %e, "memory scope lookup failed");
         error_response(
@@ -706,17 +721,44 @@ async fn scoped_context(
             &e.to_string(),
         )
     };
+    let named;
+    let project_id = match (&params.project_id, &params.project_name) {
+        (Some(_), Some(_)) => {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_project",
+                "Give projectId or projectName, not both",
+            ));
+        }
+        (Some(id), None) => id,
+        (None, Some(name)) => {
+            let mut ids = state
+                .postgres
+                .project_ids_named_scoped(&ctx, name)
+                .await
+                .map_err(internal)?;
+            if ids.len() > 1 {
+                return Err(error_response(
+                    StatusCode::CONFLICT,
+                    "ambiguous_project_name",
+                    "More than one project of this tenant has this name; use projectId",
+                ));
+            }
+            let Some(id) = ids.pop() else {
+                return Err(project_not_found());
+            };
+            named = id;
+            &named
+        }
+        (None, None) => return Ok(ctx),
+    };
     let unit = state
         .postgres
         .get_unit_scoped(&ctx, project_id)
         .await
         .map_err(internal)?;
     if !unit.is_some_and(|u| u.unit_type == UnitType::Project) {
-        return Err(error_response(
-            StatusCode::NOT_FOUND,
-            "project_not_found",
-            "No project with this id in this tenant",
-        ));
+        return Err(project_not_found());
     }
     let ancestors = state
         .postgres
@@ -751,6 +793,14 @@ async fn scoped_context(
     ctx.scope.team_id = team_id;
     ctx.scope.org_id = org_id;
     Ok(ctx)
+}
+
+fn project_not_found() -> axum::response::Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        "project_not_found",
+        "No such project in this tenant",
+    )
 }
 
 /// Whether the caller may act in a project: a tenant or platform admin, or

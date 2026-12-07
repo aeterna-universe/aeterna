@@ -884,6 +884,8 @@ drift_alerts = true
 | `AETERNA_TOKEN` | Static bearer token for API authentication | - |
 | `AETERNA_PLUGIN_AUTH_ENABLED` | Enable GitHub OAuth device-flow login | `false` |
 | `AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_ID` | GitHub OAuth App client ID for device flow | - |
+| `AETERNA_PROJECT_ID` | Aeterna project id of memory calls (`projectId`) | (optional) |
+| `AETERNA_PROJECT` | Aeterna project name of memory calls when no id is set (`projectName`; must name one project of the tenant) | worktree directory name |
 | `AETERNA_TEAM` | Team context override | - |
 | `AETERNA_ORG` | Organization context override | - |
 | `AETERNA_USER_ID` | User identity override | - |

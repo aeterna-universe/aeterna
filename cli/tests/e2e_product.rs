@@ -1242,3 +1242,100 @@ async fn s7_mcp_caller_cannot_assert_another_user() {
         "a non-member was served: {outsider}"
     );
 }
+
+/// MCP memory tools take `projectId` / `projectName` and `sessionId` in
+/// their arguments and authorise them exactly like the HTTP API: an unknown
+/// project is not found, a project without a role on it is forbidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s7_mcp_names_a_project_like_http() {
+    let env = Env::new("s7_mcp_project").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    let (_, _, projects) = admin.create_hierarchy("tenant-a", 2).await;
+    let (px, py) = (projects[0].clone(), projects[1].clone());
+    let uid_a = provision_user(&env.pool, "user-a").await;
+    let uid_b = provision_user(&env.pool, "user-b").await;
+    admin.add_project_member("tenant-a", &px, &uid_a).await;
+    admin.add_project_member("tenant-a", &py, &uid_b).await;
+    let a = Api::new(&server, "user-a").without_default_project();
+    let b = Api::new(&server, "user-b").without_default_project();
+    let tenant = json!({"tenant_id": "tenant-a"});
+
+    let added = a
+        .mcp_call(
+            "memory_add",
+            tenant.clone(),
+            json!({"content": PROJECT_X, "layer": "project", "projectId": px}),
+        )
+        .await;
+    let by_id = a
+        .mcp_call(
+            "memory_search",
+            tenant.clone(),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": px}),
+        )
+        .await;
+    let by_name = a
+        .mcp_call(
+            "memory_search",
+            tenant.clone(),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectName": "tenant-a-project-0"}),
+        )
+        .await;
+    let (http_status, http_by_name) = a
+        .post(
+            "/memory/search",
+            Some("tenant-a"),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectName": "tenant-a-project-0"}),
+        )
+        .await;
+    let no_project = a
+        .mcp_call(
+            "memory_add",
+            tenant.clone(),
+            json!({"content": "no project", "layer": "project"}),
+        )
+        .await;
+    let forbidden = b
+        .mcp_call(
+            "memory_search",
+            tenant.clone(),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": px}),
+        )
+        .await;
+    let unknown = a
+        .mcp_call(
+            "memory_search",
+            tenant.clone(),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": "no-such-project"}),
+        )
+        .await;
+    let other_project = b
+        .mcp_call(
+            "memory_search",
+            tenant.clone(),
+            json!({"query": PROJECT_QUERY, "limit": 10, "projectId": py}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+
+    assert!(added["error"].is_null(), "add with projectId: {added}");
+    assert!(by_id.to_string().contains("bluebird"), "{by_id}");
+    assert!(by_name.to_string().contains("bluebird"), "{by_name}");
+    assert_eq!(http_status, StatusCode::OK, "{http_by_name}");
+    assert!(
+        http_by_name.to_string().contains("bluebird"),
+        "{http_by_name}"
+    );
+    assert!(!no_project["error"].is_null(), "{no_project}");
+    assert_eq!(forbidden["error"]["code"], -32003, "{forbidden}");
+    assert_eq!(forbidden["error"]["data"]["error"], "forbidden_project");
+    assert_eq!(unknown["error"]["code"], -32004, "{unknown}");
+    assert!(
+        !other_project.to_string().contains("bluebird"),
+        "{other_project}"
+    );
+}

@@ -68,18 +68,33 @@ pub trait Tool: Send + Sync + 'static {
     ///
     /// `ctx` is the caller's context as the server resolved it (tenant,
     /// user, roles and agent from its own records, and the memory scope of
-    /// the request, which a serialised context cannot carry). The server
-    /// also writes `ctx` into `params` as `tenantContext`; tools whose
-    /// result depends on the memory scope override this to use `ctx`
-    /// directly. The default ignores `ctx` and calls [`Tool::call`].
+    /// the request, which a serialised context cannot carry). For the
+    /// duration of the call [`caller_context`] returns `ctx`, so a tool acts
+    /// in it whatever `tenantContext` the payload holds.
     async fn call_as(
         &self,
         ctx: &mk_core::types::TenantContext,
         params: Value,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        let _ = ctx;
-        self.call(params).await
+        CALLER.scope(ctx.clone(), self.call(params)).await
     }
+}
+
+tokio::task_local! {
+    /// The caller of the tool call running on this task ([`Tool::call_as`]).
+    static CALLER: mk_core::types::TenantContext;
+}
+
+/// The context a tool acts in: the authenticated caller's when the tool runs
+/// through [`Tool::call_as`], else the payload's `tenantContext`.
+///
+/// Only the server sets the caller, so a payload can never supply the
+/// memory scope (project, session, team, org) or replace the caller.
+#[must_use]
+pub fn caller_context(
+    payload: Option<mk_core::types::TenantContext>,
+) -> Option<mk_core::types::TenantContext> {
+    CALLER.try_with(Clone::clone).ok().or(payload)
 }
 
 /// Error codes for tool execution failures.

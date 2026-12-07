@@ -117,7 +117,21 @@ async fn mcp_caller(
     {
         effective.insert("x-user-id", value);
     }
-    let context = match super::authenticated_tenant_context(app, &effective).await {
+    // The memory scope the arguments name, authorised like HTTP.
+    let scope: super::memory_api::ScopeParams = request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("arguments"))
+        .filter(|a| a.is_object())
+        .map(|a| serde_json::from_value(a.clone()))
+        .transpose()
+        .map_err(|e| tools::server::JsonRpcError::invalid_params(e.to_string()))?
+        .unwrap_or_default();
+    let resolved = match super::authenticated_tenant_context(app, &effective).await {
+        Ok(ctx) => super::memory_api::apply_scope(app, ctx, &scope).await,
+        Err(response) => Err(response),
+    };
+    let context = match resolved {
         Ok(ctx) => ctx,
         Err(response) => return Err(rpc_error(response).await),
     };

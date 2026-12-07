@@ -1581,6 +1581,31 @@ impl PostgresBackend {
         .await
     }
 
+    /// Ids of the projects named `name` in `ctx`'s tenant, in id order.
+    pub async fn project_ids_named_scoped(
+        &self,
+        ctx: &TenantContext,
+        name: &str,
+    ) -> Result<Vec<String>, PostgresError> {
+        let name = name.to_string();
+        let tenant_id = ctx.tenant_id.clone();
+        self.with_tenant_context(ctx, move |tx| {
+            Box::pin(async move {
+                let ids = sqlx::query_scalar(
+                    "SELECT id FROM organizational_units
+                     WHERE tenant_id = $1 AND type = 'project' AND name = $2
+                     ORDER BY id",
+                )
+                .bind(tenant_id.as_str())
+                .bind(&name)
+                .fetch_all(&mut **tx)
+                .await?;
+                Ok(ids)
+            })
+        })
+        .await
+    }
+
     pub async fn get_ancestors_scoped(
         &self,
         ctx: &TenantContext,

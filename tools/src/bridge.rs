@@ -54,7 +54,7 @@ impl Tool for SyncNowTool {
         let p: SyncNowparams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         if p.force {
             self.sync_manager.sync_all(ctx).await?;
@@ -108,7 +108,7 @@ impl Tool for SyncStatusTool {
         let p: SyncStatusParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let state = self.sync_manager.get_state(&ctx.tenant_id).await?;
 
@@ -182,7 +182,7 @@ impl Tool for ResolveFederationConflictTool {
         let p: ResolveFederationConflictParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         self.sync_manager
             .resolve_federation_conflict(ctx.tenant_id, &p.upstream_id, &p.resolution)

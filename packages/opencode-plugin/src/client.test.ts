@@ -130,7 +130,9 @@ describe("AeternaClient", () => {
           status: 200,
           statusText: "OK",
           json: () => Promise.resolve(
-            callCount <= 2 ? { sessionId: "s1", project: "p", startedAt: "" } : memoryEntry
+            callCount <= 2
+              ? { sessionId: "s1", project: "p", startedAt: "" }
+              : { memoryId: memoryEntry.id, layer: memoryEntry.layer }
           ),
         });
       });
@@ -169,9 +171,10 @@ describe("AeternaClient", () => {
 
   describe("memorySearch", () => {
     it("returns search results", async () => {
-      const searchResults = [
-        { memory: { id: "m1", content: "test", layer: "session", importance: 0.5, tags: [], createdAt: "", updatedAt: "" }, score: 0.9 },
-      ];
+      const searchResults = {
+        items: [{ id: "m1", content: "test", layer: "Session", metadata: { score: 0.9 } }],
+        total: 1,
+      };
 
       let callCount = 0;
       globalThis.fetch = vi.fn().mockImplementation(() => {
@@ -188,6 +191,73 @@ describe("AeternaClient", () => {
 
       expect(results).toHaveLength(1);
       expect(results[0].score).toBe(0.9);
+    });
+  });
+
+  describe("memory API wire format", () => {
+    function capture(response: unknown) {
+      const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+      globalThis.fetch = vi.fn().mockImplementation((url: string, init: any) => {
+        calls.push({ url, headers: init.headers, body: init.body ? JSON.parse(init.body) : undefined });
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(response) });
+      });
+      return calls;
+    }
+
+    it("adds through /api/v1/memory/add with the project name in the body", async () => {
+      const calls = capture({ memoryId: "mem-9", layer: "project" });
+      const entry = await createClient().memoryAddRemote({
+        content: "a fact",
+        layer: "project",
+        tags: ["t"],
+      });
+      expect(calls[0].url).toBe("http://localhost:8080/api/v1/memory/add");
+      expect(calls[0].body).toMatchObject({ content: "a fact", layer: "project", projectName: "test-project" });
+      expect(calls[0].body.projectId).toBeUndefined();
+      expect(calls[0].body.metadata).toMatchObject({ tags: ["t"] });
+      expect(calls[0].headers["X-Aeterna-Project"]).toBeUndefined();
+      expect(entry.id).toBe("mem-9");
+      expect(entry.content).toBe("a fact");
+      expect(entry.layer).toBe("project");
+    });
+
+    it("sends the project id instead of the name when it is configured", async () => {
+      const calls = capture({ memoryId: "mem-9", layer: "project" });
+      const client = new AeternaClient({
+        project: "test-project",
+        projectId: "0b6f6d3e-project",
+        directory: "/tmp/test",
+        serverUrl: "http://localhost:8080",
+        token: "t",
+      });
+      await client.memoryAddRemote({ content: "a fact", layer: "project" });
+      expect(calls[0].body.projectId).toBe("0b6f6d3e-project");
+      expect(calls[0].body.projectName).toBeUndefined();
+    });
+
+    it("searches through /api/v1/memory/search and maps the items", async () => {
+      const calls = capture({
+        items: [
+          {
+            id: "m1",
+            content: "found",
+            layer: "Project",
+            metadata: { score: 0.8, tags: ["x"] },
+            createdAt: 1700000000,
+            updatedAt: 1700000000,
+          },
+        ],
+        total: 1,
+      });
+      const results = await createClient().memorySearchRemote({ query: "q", limit: 3 });
+      expect(calls[0].url).toBe("http://localhost:8080/api/v1/memory/search");
+      expect(calls[0].body).toMatchObject({ query: "q", limit: 3, projectName: "test-project" });
+      expect(results).toHaveLength(1);
+      expect(results[0].score).toBe(0.8);
+      expect(results[0].memory.id).toBe("m1");
+      expect(results[0].memory.layer).toBe("project");
+      expect(results[0].memory.tags).toEqual(["x"]);
+      expect(results[0].memory.createdAt).toBe(new Date(1700000000 * 1000).toISOString());
     });
   });
 

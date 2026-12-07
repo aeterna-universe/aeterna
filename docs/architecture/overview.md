@@ -53,9 +53,14 @@ only within its tenant:
   `tenantContext` may repeat that tenant and user but not name others
   (`-32003`); its `roles` are ignored. A payload `agent_id` only names an
   agent namespace under the caller's own user (Agent-layer memories of that
-  user and agent); it is never the principal of an authorisation check. MCP
-  cannot carry a project or session (`TenantContext::scope` is not
-  deserialised), so it reaches the Agent, User and Tenant layers only.
+  user and agent); it is never the principal of an authorisation check. The
+  memory and graph tools take `projectId` (or `projectName`) and `sessionId`
+  in their arguments; the transport authorises them with the HTTP code path
+  (`memory_api::apply_scope`) and the tools act in the resolved scope
+  (`tools::caller_context`). `TenantContext::scope` is never deserialised
+  from a payload. Both APIs also accept `projectName` in place of
+  `projectId`: it must name exactly one project of the tenant
+  (`409 ambiguous_project_name` otherwise).
 - **The memory graph** applies the same rule: a memory's graph node carries
   its layer and owner ids, a node is returned only when its memory is
   visible, an edge only when both ends are, and paths never pass through a

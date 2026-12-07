@@ -47,6 +47,42 @@ import type { SyncEngine } from "./local/sync.js";
 
 type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 
+/** A memory as the server's memory API returns it. */
+interface ServerMemoryEntry {
+  id: string;
+  content: string;
+  layer: string;
+  importanceScore?: number | null;
+  metadata?: Record<string, unknown>;
+  /** Unix seconds. */
+  createdAt?: number;
+  /** Unix seconds. */
+  updatedAt?: number;
+}
+
+function isoFromSeconds(seconds?: number): string {
+  return seconds ? new Date(seconds * 1000).toISOString() : "";
+}
+
+function toSearchResult(item: ServerMemoryEntry): MemorySearchResult {
+  const metadata = item.metadata ?? {};
+  const tags = Array.isArray(metadata.tags) ? (metadata.tags as string[]) : [];
+  const score = typeof metadata.score === "number" ? metadata.score : 0;
+  return {
+    memory: {
+      id: item.id,
+      content: item.content,
+      layer: item.layer.toLowerCase() as MemoryLayer,
+      importance: item.importanceScore ?? (typeof metadata.importance === "number" ? metadata.importance : 0.5),
+      tags,
+      createdAt: isoFromSeconds(item.createdAt),
+      updatedAt: isoFromSeconds(item.updatedAt),
+      metadata,
+    },
+    score,
+  };
+}
+
 interface KnowledgeCache {
   results: KnowledgeSearchResult[];
   timestamp: number;
@@ -87,7 +123,6 @@ export class AeternaClient {
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.accessToken}`,
-          "X-Aeterna-Project": this.config.project,
           ...(this.config.team && { "X-Aeterna-Team": this.config.team }),
           ...(this.config.org && { "X-Aeterna-Org": this.config.org }),
           ...(this.sessionContext && {
@@ -173,16 +208,52 @@ export class AeternaClient {
     return this.memoryAddRemote({ ...params, layer });
   }
 
+  /**
+   * The project and session of memory calls, as the server's memory API
+   * takes them: the configured project id, else the project name.
+   */
+  private memoryScope(sessionId?: string): Record<string, string> {
+    const scope: Record<string, string> = this.config.projectId
+      ? { projectId: this.config.projectId }
+      : { projectName: this.config.project };
+    const session = sessionId ?? this.sessionContext?.sessionId;
+    if (session) {
+      scope.sessionId = session;
+    }
+    return scope;
+  }
+
   async memoryAddRemote(params: MemoryAddParams): Promise<MemoryEntry> {
-    const result = await this.request<MemoryEntry>("POST", "/api/v1/memories", {
-      ...params,
-      sessionId: params.sessionId ?? this.sessionContext?.sessionId,
-    });
+    const layer = params.layer ?? "session";
+    const metadata: Record<string, unknown> = { ...(params.metadata ?? {}) };
+    if (params.tags) metadata.tags = params.tags;
+    if (params.importance !== undefined) metadata.importance = params.importance;
+    const result = await this.request<{ memoryId: string; layer: string }>(
+      "POST",
+      "/api/v1/memory/add",
+      {
+        content: params.content,
+        layer,
+        metadata,
+        ...this.memoryScope(params.sessionId),
+      }
+    );
 
     if (!result.ok) {
       throw new Error(`Failed to add memory: ${result.error.message}`);
     }
-    return result.value;
+    const now = new Date().toISOString();
+    return {
+      id: result.value.memoryId,
+      content: params.content,
+      layer: (result.value.layer ?? layer).toLowerCase() as MemoryLayer,
+      importance: params.importance ?? 0.5,
+      tags: params.tags ?? [],
+      createdAt: now,
+      updatedAt: now,
+      sessionId: params.sessionId ?? this.sessionContext?.sessionId,
+      metadata,
+    };
   }
 
   async memorySearch(params: MemorySearchParams): Promise<MemorySearchResult[]> {
@@ -194,19 +265,21 @@ export class AeternaClient {
   }
 
   async memorySearchRemote(params: MemorySearchParams): Promise<MemorySearchResult[]> {
-    const result = await this.request<MemorySearchResult[]>(
+    const result = await this.request<{ items: ServerMemoryEntry[]; total: number }>(
       "POST",
-      "/api/v1/memories/search",
+      "/api/v1/memory/search",
       {
-        ...params,
-        sessionId: params.sessionId ?? this.sessionContext?.sessionId,
+        query: params.query,
+        ...(params.limit !== undefined && { limit: params.limit }),
+        ...(params.threshold !== undefined && { threshold: params.threshold }),
+        ...this.memoryScope(params.sessionId),
       }
     );
 
     if (!result.ok) {
       throw new Error(`Failed to search memories: ${result.error.message}`);
     }
-    return result.value;
+    return (result.value.items ?? []).map(toSearchResult);
   }
 
   async syncPush(payload: SyncPushPayload, options?: { signal?: AbortSignal }): Promise<SyncPushResponse> {

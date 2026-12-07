@@ -338,6 +338,29 @@ The MCP server exposes all 8 Aeterna tools via the MCP protocol.
 }
 ```
 
+### Caller identity and memory scope
+
+On the server's `/mcp/message` transport the caller is resolved like an
+HTTP memory API call: the tenant is the `X-Tenant-ID` header, else
+`tenantContext.tenant_id`, else the token's tenant claim, and the caller must
+hold a role in it. The user comes from the token and the roles from the
+server's role records. A `tenantContext` naming another tenant or user is
+refused (`-32003`); its `roles` are ignored; its `agent_id` only selects an
+agent namespace under the caller's own user.
+
+The memory and graph tools (`memory_add`, `memory_search`, `memory_delete`,
+`memory_feedback`, `memory_optimize`, `graph_query`, ...) take the request's
+memory scope in their arguments, with the same checks as HTTP:
+
+| Argument | Meaning |
+|----------|---------|
+| `projectId` | Project the call acts in; its team and org follow from the hierarchy. Unknown project: `-32004` (`project_not_found`). No role on it: `-32003` (`forbidden_project`). |
+| `projectName` | The project by name, when exactly one project of the tenant has it (`ambiguous_project_name` otherwise). Not together with `projectId`. |
+| `sessionId` | The caller's client session (Session layer). |
+
+Without a project, the Project, Team and Org layers are out of reach (writes
+are refused, reads return nothing).
+
 ### Complete Tool Reference
 
 | Tool | Description | Required Args | Optional Args |
@@ -516,7 +539,7 @@ claim_mappings = { tenant_id = "tenant", department = "org", team = "team" }
 | `tenant_id` | Tenant | Multi-tenant isolation |
 | `department` | Org | Org-level knowledge |
 | `team` | Team | Team-level knowledge |
-| `roles` | RBAC roles | Permission checks |
+| `roles` | Not used | Roles come from the server's role records |
 
 ### Cedar Authorization
 

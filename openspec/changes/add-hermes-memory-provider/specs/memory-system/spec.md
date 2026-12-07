@@ -15,6 +15,25 @@ Memory writes SHALL record the project, team, org and session of the request, al
 - **WHEN** `AETERNA_SCOPED_SEARCH` is false
 - **THEN** the search filter SHALL be the tenant-only filter used before this change
 
+### Requirement: Memory Scope on Every Transport
+The HTTP memory API and the MCP memory and graph tools SHALL accept `projectId` or `projectName`, and `sessionId`, and SHALL authorise them with one shared code path. A project name SHALL resolve only when exactly one project of the tenant has it.
+
+#### Scenario: MCP names a project
+- **WHEN** a member of project P calls `memory_add` over MCP with `projectId` P and layer `project`
+- **THEN** the memory SHALL be stored in project P and a later MCP or HTTP search naming P SHALL find it
+
+#### Scenario: Unknown project over MCP
+- **WHEN** an MCP memory tool names a project id that is not a project of the tenant
+- **THEN** the response SHALL be a JSON-RPC error with code -32004 and error `project_not_found`
+
+#### Scenario: Project without a role over MCP
+- **WHEN** an MCP memory tool names a project on which the caller holds no role
+- **THEN** the response SHALL be a JSON-RPC error with code -32003 and error `forbidden_project`
+
+#### Scenario: Ambiguous project name
+- **WHEN** a request names a project by a name that two projects of the tenant share
+- **THEN** the response SHALL be 409 `ambiguous_project_name`
+
 ### Requirement: Session Layer Storage
 The Session layer SHALL be stored in Redis, keyed by tenant and session, with a TTL refreshed on every write and a per-session entry cap. A search without a session id SHALL NOT search the Session layer.
 

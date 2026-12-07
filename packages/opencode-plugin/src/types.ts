@@ -322,8 +322,14 @@ export interface PluginAuthTokens {
 
 /** Configuration for the Aeterna client */
 export interface AeternaClientConfig {
-  /** Project name for context */
+  /**
+   * Aeterna project name. Sent as `projectName` on memory calls when no
+   * `projectId` is configured; the server resolves it to the one project of
+   * that name in the tenant and checks the caller's role on it.
+   */
   project: string;
+  /** Aeterna project id (`AETERNA_PROJECT_ID`); preferred over the name. */
+  projectId?: string;
   /** Working directory */
   directory: string;
   /** Aeterna server URL (defaults to AETERNA_SERVER_URL env var) */
