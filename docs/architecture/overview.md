@@ -12,6 +12,51 @@ The Memory-Knowledge System is a hierarchical storage and governed knowledge fra
 6. **Org**: Shared across an organization.
 7. **Tenant**: Shared across the entire tenant.
 
+## Memory visibility (owner scope)
+
+Every memory is stamped on write with its owner: `tenant_id`, `user_id`,
+`agent_id`, and the `session_id`, `project_id`, `team_id` and `org_id` of the
+writing request (`memory/src/scope.rs`). A memory in layer L is visible only
+to a request whose identifier for L's scope equals the memory's, and always
+only within its tenant:
+
+| Layer   | Visible when                                                       |
+| ------- | ------------------------------------------------------------------ |
+| Agent   | same user and same agent (no agent matches only no agent)          |
+| User    | same user                                                          |
+| Session | same user and same session                                         |
+| Project | same project                                                       |
+| Team    | same team                                                          |
+| Org     | same org                                                           |
+| Tenant  | same tenant                                                        |
+
+- A request without a layer's identifier sees nothing of that layer and
+  cannot write to it (`400 missing_identifier` over HTTP).
+- The rule is applied in every provider read path (search, list, get,
+  update, delete, payload patch) of the Qdrant and mock providers, so get,
+  feedback, delete and uncompact of another owner's memory behave as "not
+  found". Qdrant stores the owner ids as top-level, keyword-indexed payload
+  fields; they are authoritative over the metadata copies.
+- **Memories written before this rule** have no owner fields and are
+  therefore visible only in the Tenant layer. There is no compatibility
+  flag; re-import them through an owner's context to make them visible again.
+- **Where the scope comes from.** Over HTTP the tenant comes from
+  `X-Tenant-ID` (membership checked) and the user from the token. `projectId`
+  and `sessionId` are optional body fields (query parameters for
+  `POST /memory/{id}/uncompact`). The project must be a project of the tenant
+  on which the caller holds a role (on it, its team or its org) unless the
+  caller is a tenant or platform admin (`403 forbidden_project`); its team and
+  org are derived from the unit hierarchy. HTTP has no agent identity. Over
+  MCP the payload `tenantContext` may not name another user than the token's
+  (`-32003`), and it cannot carry a project or session at all
+  (`TenantContext::scope` is not deserialised), so MCP reaches the Agent,
+  User and Tenant layers only.
+- **System jobs** (linker, compaction, hindsight replay) read with an
+  all-owners context that cannot write, partition their work by owner, and
+  write through the owner's context. The linker links two memories only when
+  each is visible to the other's owner and both are private (agent, user,
+  session) or both shared (project, team, org, tenant).
+
 ## 4-Type Knowledge Repository
 1. **ADR (Architectural Decision Record)**: Captures technical decisions.
 2. **Policy**: Governs behavior and compliance.
@@ -34,8 +79,9 @@ The Memory-Knowledge System is a hierarchical storage and governed knowledge fra
 
 `cli/src/server/bootstrap.rs` registers one `QdrantProvider` per layer
 (`agent`, `user`, `project`, `team`, `org`, `tenant`) on the `MemoryManager`,
-using a separate collection per layer (`{QD_COLLECTION}_{layer}`). Qdrant
-search filters on tenant only, so layers must not share a collection.
+using a separate collection per layer (`{QD_COLLECTION}_{layer}`). Each read
+filters on the tenant and on the owner fields of the layer (see
+[Memory visibility](#memory-visibility-owner-scope)).
 
 - Enabled when `QD_HOST` is set and a platform embedding provider is
   configured (its dimension sizes the collections). Otherwise the server still

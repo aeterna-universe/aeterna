@@ -179,6 +179,31 @@ Rejected alternatives:
 
 Rejected alternative: **a filter only in the plug-in.** Clients cannot enforce isolation.
 
+**Implementation status (owner-scope fix).** The isolation part of D5 is in
+place, ahead of the rest of this change, because without it memories leaked
+between users and projects of one tenant:
+
+- `TenantContext.scope` (`MemoryScope`) carries session, project, team and org.
+  It is never deserialised from a payload. `projectId`/`sessionId` are read
+  from the HTTP body (query for uncompact); the project is authorised against
+  the caller's roles (`403 forbidden_project`) and team/org are derived from
+  the unit hierarchy per request (no cache yet).
+- Writes stamp the owner keys (`memory/src/scope.rs`); `project_id`,
+  `team_id` and `org_id` are reserved metadata keys. Qdrant keeps them as
+  top-level keyword-indexed payload fields.
+- The owner condition applies to search, list, get, update, delete and patch
+  in the Qdrant and mock providers, and to graph retrieval (which starts from
+  filtered hits), the linker, compaction, zoom-in/uncompact and hindsight
+  replay. Writing to a layer without its identifier is refused
+  (`missing_identifier`), and searching it returns nothing.
+- **No rollout flag.** `AETERNA_SCOPED_SEARCH` was not added: the filter is
+  always on. Points written before it lack the owner keys and are visible
+  only in the Tenant layer.
+- The MCP transport now refuses a payload `user_id` other than the token's.
+- Not yet done: the agent from the credential (HTTP has no agent identity),
+  the D6 Session provider, the team/org cache, and owner filtering of the MCP
+  graph tools and RLM drill-down, which read the tenant graph directly.
+
 ### D6. Session layer: Redis provider with TTL
 
 A new `RedisSessionProvider` in `memory/src/providers/redis_session.rs`:

@@ -93,6 +93,13 @@ For each tenant, the job:
    (see [Deterministic ids](#deterministic-ids)).
 9. Writes a corrective memory to the target layer (`AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER`,
    default `project`) with importance `0.6` and `metadata.kind = "corrective"`.
+   The episode's owner is the user (and agent) of its earliest negative reward,
+   with the session, project, team and org of the rated memory. Only that
+   user's events and the memories visible to the owner go into the prompt
+   (two users can share an episode id through a client session id), and the
+   corrective memory is written as the owner. When the owner has no
+   identifier for the target layer (e.g. no project), it goes to the owner's
+   User layer.
    The write uses a deterministic id, so a retry overwrites instead of duplicating.
 10. Sets the ledger row to `done` with the corrective memory id as `result_ref`.
 
@@ -111,6 +118,12 @@ candidate when all of these hold:
 - Its `created_at` is older than `AETERNA_COMPACTION_MIN_AGE_SECS` (default 604800).
 - Its `importance_score` is below `AETERNA_COMPACTION_MAX_IMPORTANCE` (default 0.5).
 - It has no `compacted_into` and is not itself a summary.
+
+Clusters never mix owners: candidates are grouped by owner (user and agent
+for private layers, the project for the Project layer, and so on; see
+[Memory visibility](overview.md#memory-visibility-owner-scope)) and the
+summary is written as that owner, so it is visible exactly where its sources
+were. `uncompact` of a summary the caller cannot see is `404`.
 
 Candidates come from one provider page (at most 1000 per layer). Clustering is
 greedy, in `(created_at, id)` order. A seed's same-layer neighbours with cosine
@@ -375,6 +388,9 @@ Metric labels never carry `tenant_id`.
   is known at reward time). Replay message patterns therefore come from reward reasoning.
 - **Episode ids are heuristic.** Clients do not send a session id, so episode grouping
   uses the agent or user and the time window.
+- **Proposals publish shared memories.** A proposed team or org memory becomes
+  a pull request against the tenant knowledge repository, readable tenant-wide
+  once merged. This is reviewed, but it does cross the memory's scope.
 - **Proposal de-duplication.** `submit_once` cannot see closed pull requests. The ledger
   is the only "never twice" guard.
 - **Zoom-in scope.** The RLM search path does not run zoom-in.
