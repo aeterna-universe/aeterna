@@ -51,6 +51,10 @@ only within its tenant:
   (`-32003`), and it cannot carry a project or session at all
   (`TenantContext::scope` is not deserialised), so MCP reaches the Agent,
   User and Tenant layers only.
+- **The memory graph** applies the same rule: a memory's graph node carries
+  its layer and owner ids, a node is returned only when its memory is
+  visible, an edge only when both ends are, and paths never pass through a
+  hidden node (see [Graph storage](graph-storage.md#owner-scope-design-d5)).
 - **System jobs** (linker, compaction, hindsight replay) read with an
   all-owners context that cannot write, partition their work by owner, and
   write through the owner's context. The linker links two memories only when

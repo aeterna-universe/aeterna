@@ -655,7 +655,8 @@ mod tests {
                 GraphNode {
                     id: (*id).to_string(),
                     label: "memory".to_string(),
-                    properties: serde_json::json!({"layer": "Project"}),
+                    // Tenant layer: visible to every caller of the tenant.
+                    properties: serde_json::json!({"layer": "Tenant"}),
                     tenant_id: TENANT.to_string(),
                     memory_id: Some((*id).to_string()),
                 },

@@ -2133,16 +2133,29 @@ pub mod tests {
     async fn graph_manager_with_default(
         default_mode: config::GraphRetrievalDefaultMode,
     ) -> MemoryManager {
+        graph_manager_with_owners(default_mode, "p1").await
+    }
+
+    /// [`graph_manager_with_default`] with the graph node of `b` owned by
+    /// project `b_project` (the memories themselves are all in `p1`).
+    async fn graph_manager_with_owners(
+        default_mode: config::GraphRetrievalDefaultMode,
+        b_project: &str,
+    ) -> MemoryManager {
         let ctx = test_ctx();
         let graph = Arc::new(DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap());
         for id in ["a", "b", "gold"] {
+            let project = if id == "b" { b_project } else { "p1" };
             graph
                 .add_node(
                     ctx.clone(),
                     GraphNode {
                         id: id.to_string(),
                         label: "memory".to_string(),
-                        properties: serde_json::json!({"layer": "Project"}),
+                        properties: serde_json::json!({
+                            "layer": "Project",
+                            "owner": {"project_id": project},
+                        }),
                         tenant_id: "test-tenant".to_string(),
                         memory_id: Some(id.to_string()),
                     },
@@ -2282,6 +2295,35 @@ pub mod tests {
         assert_eq!(gold.metadata["graph"]["viaGraph"], true);
         assert_eq!(gold.metadata["graph"]["mode"], "ppr");
         assert_eq!(results[0].metadata["graph"]["viaGraph"], false);
+    }
+
+    /// Design D5 on graph retrieval: a node the caller may not see is not
+    /// walked through, so `gold` (reached only via `b`, a node of another
+    /// project) is not surfaced and nothing names `b`.
+    #[tokio::test]
+    async fn graph_rerank_does_not_walk_through_a_hidden_node() {
+        let m = graph_manager_with_owners(config::GraphRetrievalDefaultMode::default(), "p2").await;
+        for mode in [
+            GraphRetrievalMode::FixedDepth,
+            GraphRetrievalMode::AnchorIntersection,
+            GraphRetrievalMode::Ppr,
+        ] {
+            let (results, _) = m
+                .search_text_with_graph(
+                    test_ctx(),
+                    "query words here",
+                    3,
+                    0.0,
+                    hit_filter(),
+                    None,
+                    Some(mode),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ids: Vec<&str> = results.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, vec!["a"], "{mode:?}");
+        }
     }
 
     #[tokio::test]

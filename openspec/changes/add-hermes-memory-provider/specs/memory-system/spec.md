@@ -71,6 +71,21 @@ The HTTP API SHALL expose the graph neighbours of a memory, limited to depth 2. 
 - **WHEN** the caller requests neighbours of a memory outside its scope
 - **THEN** the response SHALL be 404
 
+### Requirement: Owner-Scoped Memory Graph Reads
+Every read of the memory graph on behalf of a caller SHALL return a memory's node only when the memory is visible to the caller, an edge only when both of its endpoints are visible, and a path only when every node on it is visible. The memory's layer and owner ids SHALL be stored on its node and carried in the graph event log.
+
+#### Scenario: Neighbour in another project
+- **WHEN** memory A of project X is linked to memory B of project Y and a member of X only requests A's neighbours
+- **THEN** B, its node id, content hash and the edge's rationale SHALL NOT be returned
+
+#### Scenario: Path through a hidden memory
+- **WHEN** the only path from A to C passes through a memory the caller cannot see
+- **THEN** path finding SHALL return no path
+
+#### Scenario: Hidden node is indistinguishable from an unknown one
+- **WHEN** the caller requests the neighbours of, or a path to, a memory it cannot see
+- **THEN** the response SHALL be the same as for a node id that does not exist
+
 ## MODIFIED Requirements
 
 ### Requirement: Memory Add Operation

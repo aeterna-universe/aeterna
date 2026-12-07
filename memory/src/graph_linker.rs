@@ -106,6 +106,9 @@ pub struct LinkCandidate {
     pub similarity: f32,
     /// Creation time, Unix seconds.
     pub created_at: i64,
+    /// The memory's stamped owner ids ([`crate::scope::owner_ids`]), copied
+    /// onto its graph node so graph reads apply the memory's visibility.
+    pub owner: std::collections::BTreeMap<String, String>,
 }
 
 /// Which way a proposed relation points.
@@ -551,8 +554,9 @@ fn memory_node(ctx: &TenantContext, c: &LinkCandidate) -> GraphNode {
         id: c.memory_id.clone(),
         label: "memory".to_string(),
         properties: serde_json::json!({
-            "layer": c.layer.to_string(),
+            storage::graph::NODE_LAYER_KEY: c.layer.to_string(),
             "content_hash": content_hash(&c.content),
+            storage::graph::NODE_OWNER_KEY: c.owner,
         }),
         tenant_id: ctx.tenant_id.to_string(),
         memory_id: Some(c.memory_id.clone()),
@@ -994,6 +998,7 @@ impl NeighbourSource for ManagerNeighbourSource {
         let owner = crate::scope::owner_context(ctx, &entry);
         Ok(Some(LinkSubject {
             candidate: LinkCandidate {
+                owner: crate::scope::owner_ids(&entry),
                 memory_id: entry.id,
                 layer: entry.layer,
                 content: entry.content,
@@ -1049,6 +1054,7 @@ impl NeighbourSource for ManagerNeighbourSource {
                 continue;
             }
             let cand = LinkCandidate {
+                owner: crate::scope::owner_ids(&e),
                 memory_id: e.id.clone(),
                 layer: e.layer,
                 content: e.content,
@@ -1299,6 +1305,7 @@ mod tests {
             content: content.to_string(),
             similarity: sim,
             created_at,
+            owner: [("project_id".to_string(), "p1".to_string())].into(),
         }
     }
 
@@ -1615,6 +1622,11 @@ mod tests {
         assert_eq!(dep.1.label, "memory");
         assert_eq!(dep.1.memory_id.as_deref(), Some("old"));
         assert_eq!(dep.1.properties["layer"], "Project");
+        assert_eq!(
+            dep.1.properties["owner"],
+            serde_json::json!({"project_id": "p1"}),
+            "the node carries its memory's owner ids"
+        );
         assert!(
             dep.1.properties["content_hash"]
                 .as_str()
@@ -2108,6 +2120,7 @@ mod tests {
             content: String::new(),
             similarity: 1.0,
             created_at: 0,
+            owner: std::collections::BTreeMap::new(),
         };
         let got = source
             .top_k(&owner("u1", "p1"), &[1.0, 0.0], &me, 8, 0.0)

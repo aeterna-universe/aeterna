@@ -200,9 +200,18 @@ between users and projects of one tenant:
   always on. Points written before it lack the owner keys and are visible
   only in the Tenant layer.
 - The MCP transport now refuses a payload `user_id` other than the token's.
+- The memory graph applies the same rule. The linker copies a memory's
+  layer and owner ids onto its node (`properties.layer`,
+  `properties.owner`), so the ids travel in the event log and every replica
+  filters identically. `storage::graph::node_visible` is checked in
+  `search_nodes`, `get_neighbors`, `find_path` and `load_subgraph`: hidden
+  nodes are dropped, edges need both ends visible, and path search only
+  walks visible nodes (a hidden end answers like an unknown node). This
+  covers the MCP graph tools, the RLM drill-down and graph re-ranking. A
+  post-filter by visible memory ids was rejected: it cannot stop a path or a
+  PPR walk from crossing a hidden node without loading every node anyway.
 - Not yet done: the agent from the credential (HTTP has no agent identity),
-  the D6 Session provider, the team/org cache, and owner filtering of the MCP
-  graph tools and RLM drill-down, which read the tenant graph directly.
+  the D6 Session provider and the team/org cache.
 
 ### D6. Session layer: Redis provider with TTL
 

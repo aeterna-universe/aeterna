@@ -306,6 +306,7 @@ mod tests {
             content: format!("content of {id}"),
             similarity,
             created_at: 1_700_000_000,
+            owner: [("project_id".to_string(), "p1".to_string())].into(),
         }
     }
 

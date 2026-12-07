@@ -121,7 +121,48 @@ For symmetric relations the endpoints are sorted first. Helper:
 `storage::graph::deterministic_edge_id`.
 
 Memory nodes use `id = memory_id`, `label = "memory"`, `memory_id = Some(memory_id)`,
-and `properties = {"layer", "content_hash"}`.
+and `properties = {"layer", "content_hash", "owner"}`. `owner` holds the
+memory's stamped owner ids (`user_id`, `agent_id`, `session_id`, `project_id`,
+`team_id`, `org_id`, those it has).
+
+## Owner scope (design D5)
+
+Graph reads apply the memory visibility rule
+([overview](overview.md#memory-visibility-owner-scope)) to memory nodes:
+
+- A node with a `memory_id` is visible to a caller exactly when the memory is:
+  `properties.layer` and `properties.owner` are checked with the same rule
+  the memory providers use (`mk_core::visibility`). A memory node without a
+  layer is visible only to system jobs; one without owner ids only in the
+  Tenant layer. Nodes without a `memory_id` carry no owner.
+- An edge (and its rationale) is returned only when both endpoints are
+  visible. `get_neighbors` of a hidden node returns nothing, exactly as for an
+  unknown node.
+- `find_path` searches only through visible nodes. A path through a hidden
+  node is not returned, and a hidden start or end gives the same empty
+  result as an unknown node or no path.
+- `load_subgraph` (graph re-ranking) admits only visible nodes, so ranking
+  and the `supersededBy` / `conflictsWith` annotations never involve a
+  hidden memory.
+- `search_nodes` applies the limit after dropping hidden nodes.
+
+The filter is applied in the store (`storage::graph::node_visible`) on every
+read, from data that arrives through the node's `add_node` event. All
+replicas therefore see the same nodes for the same caller; no per-pod state
+is involved. The graph linker reads with an all-owners context and writes
+the owner ids it reads from each memory. Nodes written before this rule
+have no owner ids and become visible again (to their owners) when the
+linker next writes them.
+
+The MCP tools `graph_query`, `graph_neighbors` and `graph_path`, the RLM
+drill-down and graph re-ranking all read through these methods with the
+caller's context.
+
+The separate tables `graph_nodes` / `graph_edges` used by the MCP tools
+`graph_link`, `graph_unlink`, `graph_traverse`, `graph_find_path`,
+`graph_violations`, `graph_implementations`, `graph_context` and
+`graph_related` (`tools/src/graph`) are not created by the server; those
+tools fail on every call and hold no memory data.
 
 ## Schema versions
 

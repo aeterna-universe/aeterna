@@ -2697,7 +2697,7 @@ mod tests {
                         GraphNode {
                             id: id.to_string(),
                             label: "memory".to_string(),
-                            properties: json!({}),
+                            properties: json!({"layer": "Tenant"}),
                             tenant_id: "test-tenant".to_string(),
                             memory_id: Some(id.to_string()),
                         },
@@ -2733,6 +2733,67 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             v
+        }
+
+        /// A store where `a` and `c` are User-layer memories of the caller
+        /// ([`test_ctx`]) and `b` is another user's: a -> b -> c.
+        async fn owner_scoped() -> Arc<DuckDbGraphStore> {
+            let store = Arc::new(DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap());
+            let mut system = test_ctx();
+            system.scope = mk_core::types::MemoryScope::all_owners();
+            for (id, layer, owner) in [
+                ("a", "User", json!({"user_id": "test-user"})),
+                ("b", "User", json!({"user_id": "someone-else"})),
+                ("c", "User", json!({"user_id": "test-user"})),
+            ] {
+                store
+                    .add_node(
+                        system.clone(),
+                        GraphNode {
+                            id: id.to_string(),
+                            label: "memory".to_string(),
+                            properties: json!({"layer": layer, "content_hash": "h", "owner": owner}),
+                            tenant_id: "test-tenant".to_string(),
+                            memory_id: Some(id.to_string()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            for (id, from, to) in [("e-ab", "a", "b"), ("e-bc", "b", "c")] {
+                let mut e = GraphEdge::new(id, from, to, EdgeRelation::RelatedTo, "test-tenant");
+                e.valid_from = chrono::DateTime::from_timestamp(1_000_000_000, 0);
+                e.properties = json!({"rationale": "secret rationale"});
+                store.add_edge(system.clone(), e).await.unwrap();
+            }
+            store
+        }
+
+        #[tokio::test]
+        async fn graph_tools_hide_memories_the_caller_cannot_see() {
+            let store = owner_scoped().await;
+            let found = GraphQueryTool::new(store.clone())
+                .call(params(json!({"query": "memory", "limit": 50})))
+                .await
+                .unwrap();
+            assert_eq!(found["totalCount"], 2, "{found}");
+            assert!(!found.to_string().contains("someone-else"), "{found}");
+            let neighbours = GraphNeighborsTool::new(store.clone())
+                .call(params(json!({"nodeId": "a"})))
+                .await
+                .unwrap();
+            assert_eq!(neighbours["count"], 0, "{neighbours}");
+            let hidden = GraphNeighborsTool::new(store.clone())
+                .call(params(json!({"nodeId": "b"})))
+                .await
+                .unwrap();
+            assert_eq!(hidden["count"], 0, "{hidden}");
+            assert!(!hidden.to_string().contains("secret rationale"));
+            let path = GraphPathTool::new(store)
+                .call(params(json!({"sourceId": "a", "targetId": "c"})))
+                .await
+                .unwrap();
+            assert_eq!(path["found"], false, "a path through b leaks b: {path}");
         }
 
         #[tokio::test]
