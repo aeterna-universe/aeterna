@@ -597,7 +597,13 @@ impl McpServer {
                     Err(e) => {
                         let error_str = e.to_string();
                         error!(tool = %name, error = %error_str, "Tool call failed");
-                        let rpc_error = if error_str.contains("not found") {
+                        let rpc_error = if error_str.starts_with("Memory ")
+                            && error_str.contains(" not found")
+                        {
+                            // A memory the caller cannot see: the same
+                            // "not found" as the transport's own 404s.
+                            JsonRpcError::not_found(error_str)
+                        } else if error_str.contains("not found") {
                             JsonRpcError::method_not_found(error_str)
                         } else if e.is::<serde_json::Error>()
                             || error_str.contains("Validation error")
@@ -810,6 +816,15 @@ impl JsonRpcError {
     pub fn method_not_found(message: impl Into<String>) -> Self {
         Self {
             code: -32601,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// A resource (e.g. a memory) that does not exist for the caller.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: -32004,
             message: message.into(),
             data: None,
         }

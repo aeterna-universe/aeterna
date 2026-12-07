@@ -1255,13 +1255,26 @@ impl MemoryManager {
 
     /// The most recent trajectory events (at most 1000) of `memory_id`,
     /// oldest first, read from the shared trajectory store. A store error is
-    /// logged and yields an empty list.
+    /// logged and yields an empty list, as does a memory that `ctx` cannot
+    /// see in any layer (the store itself is only tenant-scoped, and the
+    /// events carry other users' feedback reasoning).
     #[tracing::instrument(skip_all, fields(memory_id))]
     pub async fn get_trajectories(
         &self,
         ctx: &TenantContext,
         memory_id: &str,
     ) -> Vec<mk_core::types::MemoryTrajectoryEvent> {
+        let layers: Vec<MemoryLayer> = self.providers.read().await.keys().copied().collect();
+        let mut visible = false;
+        for layer in layers {
+            if let Ok(Some(_)) = self.get_from_layer(ctx.clone(), layer, memory_id).await {
+                visible = true;
+                break;
+            }
+        }
+        if !visible {
+            return Vec::new();
+        }
         match self.trajectory_store.for_memory(ctx, memory_id, 1000).await {
             Ok(records) => records
                 .into_iter()
@@ -1548,16 +1561,20 @@ impl MemoryManager {
         provider.get(ctx, id).await
     }
 
-    #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
-    /// Delete `id` from `layer` if it exists in the caller's tenant, as
-    /// [`MemoryManager::delete_from_layer`] does. Returns `false`, deleting
-    /// nothing, when the tenant has no such memory, including when the id
-    /// belongs to another tenant.
+    /// Delete memory `id` from `layer`, with its graph node and any
+    /// compaction summary derived from it.
+    ///
+    /// Returns `false`, changing nothing at all, when `id` is not a memory
+    /// of `layer` visible to `ctx` (unknown, another tenant's, or another
+    /// owner's): the provider read, the graph cascade and the compaction
+    /// cleanup are all skipped, so a caller cannot reach state derived from
+    /// a memory it cannot see.
     ///
     /// # Errors
     /// No provider for `layer`, or a provider, graph-cascade or compaction
     /// cleanup failure.
-    pub async fn delete_existing_from_layer(
+    #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
+    pub async fn delete_from_layer(
         &self,
         ctx: mk_core::types::TenantContext,
         layer: MemoryLayer,
@@ -1566,16 +1583,6 @@ impl MemoryManager {
         if self.get_from_layer(ctx.clone(), layer, id).await?.is_none() {
             return Ok(false);
         }
-        self.delete_from_layer(ctx, layer, id).await?;
-        Ok(true)
-    }
-
-    pub async fn delete_from_layer(
-        &self,
-        ctx: mk_core::types::TenantContext,
-        layer: MemoryLayer,
-        id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1603,7 +1610,7 @@ impl MemoryManager {
         // after a failure here converges, because membership is removed last.
         self.on_source_deleted(&ctx, id).await?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Replace `entry` in `layer` (provider `update`).
@@ -1669,9 +1676,19 @@ impl MemoryManager {
         let Some((_, summary_layer)) = members.first().cloned() else {
             return Ok(false);
         };
+        // The membership table is per tenant; only a caller who can see the
+        // summary (its owner, `crate::scope`) may revert it. Anyone else
+        // gets the same answer as for an unknown summary, before any
+        // permission check could tell the two apart.
+        if self
+            .get_from_layer(ctx.clone(), summary_layer, summary_id)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
         // Reverting recreates the sources, so it needs the same permission as
-        // adding to the layer. Checked after the membership lookup so an
-        // unknown summary stays a plain "not found".
+        // adding to the layer.
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(ctx, "memory:add", summary_layer.to_string().as_str())
@@ -1679,16 +1696,6 @@ impl MemoryManager {
                 .map_err(|e| anyhow::anyhow!("{}", e))?
         {
             return Err("Permission denied".into());
-        }
-        // The membership table is per tenant; only a caller who can see the
-        // summary (its owner, `crate::scope`) may revert it. Anyone else
-        // gets the same answer as for an unknown summary.
-        if self
-            .get_from_layer(ctx.clone(), summary_layer, summary_id)
-            .await?
-            .is_none()
-        {
-            return Ok(false);
         }
 
         if let Some(key) = cluster_key_of(summary_id)
@@ -1747,8 +1754,9 @@ impl MemoryManager {
     /// source, the summary derived from it is deleted and the remaining
     /// sources are un-hidden; if `id` was itself a summary, its sources are
     /// un-hidden. Membership rows are removed last. No-op without
-    /// compaction support.
-    pub async fn on_source_deleted(
+    /// compaction support. Only for a memory the caller was just found to
+    /// see (see [`Self::delete_from_layer`]).
+    pub(crate) async fn on_source_deleted(
         &self,
         ctx: &TenantContext,
         id: &str,
@@ -1939,7 +1947,7 @@ pub mod tests {
         );
         assert!(
             !memory
-                .delete_existing_from_layer(b, MemoryLayer::User, &id)
+                .delete_from_layer(b, MemoryLayer::User, &id)
                 .await
                 .unwrap()
         );
@@ -2157,7 +2165,7 @@ pub mod tests {
             UserId::from_str("test-user").expect("user"),
         );
         assert!(
-            !m.delete_existing_from_layer(other, MemoryLayer::Project, &id)
+            !m.delete_from_layer(other, MemoryLayer::Project, &id)
                 .await
                 .expect("foreign delete")
         );
@@ -2169,12 +2177,12 @@ pub mod tests {
             "the foreign delete removed the memory"
         );
         assert!(
-            !m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, "nope")
+            !m.delete_from_layer(test_ctx(), MemoryLayer::Project, "nope")
                 .await
                 .expect("unknown delete")
         );
         assert!(
-            m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, &id)
+            m.delete_from_layer(test_ctx(), MemoryLayer::Project, &id)
                 .await
                 .expect("own delete")
         );
@@ -2184,6 +2192,25 @@ pub mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    /// Review F1: deleting a memory the caller cannot see is a no-op also
+    /// for the derived state: the graph node and its edges survive.
+    #[tokio::test]
+    async fn delete_of_an_unseen_memory_leaves_its_graph_node() {
+        let m = graph_manager_with_owners(config::GraphRetrievalDefaultMode::Off, "p1").await;
+        let mut outsider = test_ctx();
+        outsider.scope.project_id = Some("p2".to_string());
+        assert!(
+            !m.delete_from_layer(outsider, MemoryLayer::Project, "a")
+                .await
+                .expect("delete")
+        );
+        let neighbours = m
+            .get_graph_neighbors(test_ctx(), "a")
+            .await
+            .expect("neighbours");
+        assert_eq!(neighbours.len(), 1, "the edge of 'a' was removed");
     }
 
     /// G4: `threshold` drops vector hits whose similarity is below it.
@@ -2828,6 +2855,11 @@ pub mod tests {
         let events = m.get_trajectories(&test_ctx(), &id).await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].operation, mk_core::types::MemoryOperation::Add);
+        // Review F1 audit: the events of a memory another owner cannot see
+        // are not served to that owner.
+        let mut outsider = test_ctx();
+        outsider.scope.project_id = Some("p2".to_string());
+        assert!(m.get_trajectories(&outsider, &id).await.is_empty());
         assert_eq!(
             m.trajectory_store()
                 .operation_count(&test_ctx())

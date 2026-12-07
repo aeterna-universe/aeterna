@@ -264,9 +264,15 @@ impl Tool for MemoryDeleteTool {
             _ => return Err(format!("Unknown layer: {}", p.layer).into()),
         };
 
-        self.memory_manager
+        // A memory the caller cannot see is "not found", as over HTTP, and
+        // nothing derived from it changes.
+        if !self
+            .memory_manager
             .delete_from_layer(ctx, layer, &p.memory_id)
-            .await?;
+            .await?
+        {
+            return Err(format!("Memory {} not found in layer {:?}", p.memory_id, layer).into());
+        }
 
         Ok(json!({
             "success": true,

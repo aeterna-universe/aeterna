@@ -2405,9 +2405,30 @@ mod tests {
         let memory = MemoryManager::new()
             .with_compaction(store.clone(), ledger, ZoomInConfig::default())
             .with_auth_service(deny.clone());
+        memory
+            .register_provider(
+                MemoryLayer::Project,
+                Arc::new(crate::providers::MockProvider::new()),
+            )
+            .await;
+        // The summary exists and the caller sees it: only the permission
+        // is missing.
+        memory
+            .add_to_layer(
+                member("u1", "p1"),
+                MemoryLayer::Project,
+                MemoryEntry {
+                    id: "cmp_abc".to_string(),
+                    content: "summary".to_string(),
+                    layer: MemoryLayer::Project,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("summary");
 
         let err = memory
-            .uncompact(&ctx(), "cmp_abc")
+            .uncompact(&member("u1", "p1"), "cmp_abc")
             .await
             .expect_err("denied");
         assert!(err.to_string().contains("Permission denied"), "{err}");
@@ -2425,7 +2446,19 @@ mod tests {
             1
         );
         // An unknown summary is a plain "not found", with no permission check.
-        assert!(!memory.uncompact(&ctx(), "cmp_none").await.expect("unknown"));
+        assert!(
+            !memory
+                .uncompact(&member("u1", "p1"), "cmp_none")
+                .await
+                .expect("unknown")
+        );
+        // So is a summary the caller cannot see (another project's).
+        assert!(
+            !memory
+                .uncompact(&member("u2", "p2"), "cmp_abc")
+                .await
+                .expect("unseen")
+        );
         assert_eq!(deny.checked.lock().expect("checked").len(), 1);
     }
 

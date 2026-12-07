@@ -508,7 +508,7 @@ async fn delete_handler(
 
     match state
         .memory_manager
-        .delete_existing_from_layer(ctx, layer, &memory_id)
+        .delete_from_layer(ctx, layer, &memory_id)
         .await
     {
         // Unknown in this tenant (also: another tenant's id): nothing was

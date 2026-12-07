@@ -1548,3 +1548,124 @@ async fn s8_add_takes_the_time_the_memory_happened() {
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
     assert!(created("from the future").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Scenario 9: attacks from the isolation review
+// ---------------------------------------------------------------------------
+
+/// Tenant `tenant-a` with one org, one team, projects `px` and `py`;
+/// `user-a` a developer of `px`, `user-b` of `py`. Returns the tenant id,
+/// the projects and the two clients (without a default project).
+async fn two_project_members(
+    env: &Env,
+    server: &Server,
+) -> (String, String, String, Api, Api, Api) {
+    let admin = Api::new(server, ADMIN_LOGIN);
+    let tenant_id = admin.create_tenant("tenant-a").await;
+    let (_, _, projects) = admin.create_hierarchy("tenant-a", 2).await;
+    let (px, py) = (projects[0].clone(), projects[1].clone());
+    let uid_a = provision_user(&env.pool, "user-a").await;
+    let uid_b = provision_user(&env.pool, "user-b").await;
+    admin.add_project_member("tenant-a", &px, &uid_a).await;
+    admin.add_project_member("tenant-a", &py, &uid_b).await;
+    let a = Api::new(server, "user-a").without_default_project();
+    let b = Api::new(server, "user-b").without_default_project();
+    (tenant_id, px, py, admin, a, b)
+}
+
+/// Review F1: an MCP `memory_delete` of a memory the caller cannot see is
+/// "not found" and has no side effect: no graph node is soft-deleted and
+/// no compaction membership is touched. Also for a service token holding
+/// `memory:delete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_mcp_delete_of_an_unseen_memory_is_not_found_and_changes_nothing() {
+    let env = Env::new("s9_f1_delete").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, py, admin, a, b) = two_project_members(&env, &server).await;
+    let mut ids = Vec::new();
+    for text in [ANCHOR, LINKED] {
+        let (status, body) = a
+            .post(
+                "/memory/add",
+                Some("tenant-a"),
+                json!({"content": text, "layer": "project", "projectId": px}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ids.push(body["memoryId"].as_str().expect("id").to_string());
+    }
+    wait_jobs_settled(&env.pool, &tenant_id, 2).await;
+    let linked = ids[1].clone();
+    let events_before = graph_events(&env.pool, &tenant_id).await.len();
+    assert!(events_before > 0, "no graph events to protect");
+
+    let tenant = json!({"tenant_id": "tenant-a"});
+    let as_user = b
+        .mcp_call(
+            "memory_delete",
+            tenant.clone(),
+            json!({"memoryId": linked, "layer": "user"}),
+        )
+        .await;
+    let as_project = b
+        .mcp_call(
+            "memory_delete",
+            tenant.clone(),
+            json!({"memoryId": linked, "layer": "project", "projectId": py}),
+        )
+        .await;
+    let svc = Api::with_token(
+        &server,
+        &admin
+            .mint_service_token(&tenant_id, &["memory:delete"])
+            .await,
+    );
+    let as_service = svc
+        .mcp_call(
+            "memory_delete",
+            json!({"tenant_id": tenant_id}),
+            json!({"memoryId": linked, "layer": "agent"}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let events_after = graph_events(&env.pool, &tenant_id).await;
+    let (status, listed) = a
+        .post(
+            "/memory/list",
+            Some("tenant-a"),
+            json!({"layer": "project", "projectId": px, "limit": 10}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+
+    for (who, resp) in [
+        ("user layer", &as_user),
+        ("other project", &as_project),
+        ("service token", &as_service),
+    ] {
+        assert!(
+            resp["result"].is_null() && !resp["error"].is_null(),
+            "{who}: delete of an unseen memory answered success: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], -32004, "{who}: {resp}");
+    }
+    let deletes: Vec<_> = events_after
+        .iter()
+        .filter(|(k, _)| k == "soft_delete_node")
+        .collect();
+    assert!(
+        deletes.is_empty(),
+        "an unseen delete soft-deleted graph nodes: {deletes:?}"
+    );
+    assert_eq!(events_after.len(), events_before, "graph log changed");
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["items"]
+            .as_array()
+            .is_some_and(|items| find(items, &linked).is_some()),
+        "{listed}"
+    );
+}
