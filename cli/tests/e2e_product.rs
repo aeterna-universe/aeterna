@@ -1529,6 +1529,15 @@ async fn s8_add_takes_the_time_the_memory_happened() {
             json!({"content": "x", "layer": "user", "timestamp": "last tuesday"}),
         )
         .await;
+    // Review F8: a time before the Unix epoch is refused too.
+    let (ancient_status, ancient_body) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": "from year one", "layer": "user",
+                   "timestamp": "0001-01-01T00:00:00Z"}),
+        )
+        .await;
     let (_, listed) = a
         .post(
             "/memory/list",
@@ -1555,6 +1564,21 @@ async fn s8_add_takes_the_time_the_memory_happened() {
     assert!(!mcp_future["error"].is_null(), "{mcp_future}");
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
     assert!(created("from the future").is_none());
+    assert_eq!(ancient_status, StatusCode::BAD_REQUEST, "{ancient_body}");
+    assert_eq!(ancient_body["error"], "invalid_timestamp");
+    assert!(created("from year one").is_none());
+    let ingested = items
+        .iter()
+        .find(|i| {
+            i["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("new office"))
+        })
+        .and_then(|i| i["metadata"]["ingested_at"].as_i64());
+    assert!(
+        ingested.is_some_and(|t| t > 1_681_168_020),
+        "the ingestion time is kept apart from the event time: {listed}"
+    );
 }
 
 // ---------------------------------------------------------------------------

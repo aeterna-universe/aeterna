@@ -277,8 +277,16 @@ impl CompactionJob {
         self
     }
 
+    /// A memory's age counts from when it was stored
+    /// ([`crate::providers::INGESTED_AT_KEY`], else `created_at`), not from
+    /// the event time a client may have backdated.
     fn is_candidate(&self, e: &MemoryEntry, now: i64) -> bool {
-        e.created_at < now - self.config.min_age_secs
+        let ingested = e
+            .metadata
+            .get(crate::providers::INGESTED_AT_KEY)
+            .and_then(serde_json::Value::as_i64)
+            .map_or(e.created_at, |t| t.max(e.created_at));
+        ingested < now - self.config.min_age_secs
             && e.importance_score.unwrap_or(0.5) < self.config.max_importance
             && !is_compacted(e)
             && !is_summary(e)
@@ -1181,6 +1189,42 @@ mod tests {
         assert_eq!(clusters[0].len(), 3);
         assert!(clusters[0].iter().all(|m| m.id != "far"));
         assert!(greedy_clusters(&c[..2], 0.85, 3, 20).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_backdated_memory_waits_min_age_from_its_ingestion() {
+        let f = Fixture::new().await;
+        for (i, emb) in SIMILAR.iter().take(3).enumerate() {
+            // Happened long ago (`created_at`), but written a minute ago.
+            let mut e = entry(&format!("b{}", i + 1), *emb);
+            e.metadata.insert(
+                crate::providers::INGESTED_AT_KEY.to_string(),
+                serde_json::json!(NOW - 60),
+            );
+            f.memory
+                .add_to_layer(writer(), MemoryLayer::Project, e)
+                .await
+                .expect("add");
+        }
+        let report = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(
+            report,
+            TenantReport::default(),
+            "backdating skipped the wait"
+        );
+        assert_eq!(f.llm_calls(), 0);
+
+        f.time.store(NOW + 8 * 86_400, AtomicOrdering::SeqCst);
+        let report = f
+            .job()
+            .run_for_tenant(&ctx(), &deadline())
+            .await
+            .expect("run");
+        assert_eq!(report.items_done, 1);
     }
 
     #[tokio::test]

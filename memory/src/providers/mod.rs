@@ -17,6 +17,12 @@ pub const REWARD_KEY: &str = "reward";
 /// Metadata key of the last reward reasoning (`record_reward`).
 pub const REWARD_REASONING_KEY: &str = "reward_reasoning";
 
+/// Metadata key of the time (Unix seconds) the server stored a memory. A
+/// memory's `created_at` is when the event happened, which a client may
+/// backdate; age-based processing (compaction's minimum age) counts from
+/// this key instead.
+pub const INGESTED_AT_KEY: &str = "ingested_at";
+
 /// Metadata keys that [`MemoryProviderAdapter::patch`] may change. A
 /// provider that stores metadata as one blob (Qdrant) keeps these keys as
 /// separate, authoritative fields so they can be updated in place.
@@ -42,8 +48,9 @@ pub const PATCHABLE_METADATA_KEYS: [&str; 3] =
 ///   `source_episode`, `hindsight_note_id`, `failed_memory_ids`;
 /// * promotion (`promotion/mod.rs`): `original_memory_id`, `promoted_at`,
 ///   `promotion_score`, `access_count`, `last_accessed_at`;
-/// * search annotations: `score` (similarity), `graph` (graph re-ranking).
-pub const RESERVED_METADATA_KEYS: [&str; 26] = [
+/// * search annotations: `score` (similarity), `graph` (graph re-ranking);
+/// * ingestion time: `ingested_at` ([`INGESTED_AT_KEY`]).
+pub const RESERVED_METADATA_KEYS: [&str; 27] = [
     "tenant_id",
     "user_id",
     "agent_id",
@@ -70,6 +77,7 @@ pub const RESERVED_METADATA_KEYS: [&str; 26] = [
     "last_accessed_at",
     "score",
     "graph",
+    INGESTED_AT_KEY,
 ];
 
 /// The keys among `keys` that are in [`RESERVED_METADATA_KEYS`], sorted and

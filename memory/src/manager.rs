@@ -177,6 +177,9 @@ fn check_occurred_at(
     at: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), String> {
+    if at.timestamp() < 0 {
+        return Err("timestamp is before 1970-01-01T00:00:00Z".to_string());
+    }
     if at > now + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS) {
         return Err(format!(
             "timestamp is in the future (more than {MAX_FUTURE_SKEW_SECS}s ahead of the server)"
@@ -554,8 +557,10 @@ impl MemoryManager {
     /// `occurred_at`; `updated_at` is the time of the request.
     ///
     /// # Errors
-    /// As [`MemoryManager::add_with_metadata`], and `occurred_at` later than
-    /// now plus [`MAX_FUTURE_SKEW_SECS`] ("timestamp is in the future").
+    /// As [`MemoryManager::add_with_metadata`], and `occurred_at` before
+    /// 1970-01-01 UTC or later than now plus [`MAX_FUTURE_SKEW_SECS`]
+    /// ("timestamp is in the future"). The time of the request is kept in
+    /// the [`crate::providers::INGESTED_AT_KEY`] metadata key.
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
     pub async fn add_at(
         &self,
@@ -590,6 +595,11 @@ impl MemoryManager {
             .ok_or("Embedding service not configured")?;
         let vector = embedding_service.embed(content).await?;
 
+        let mut metadata = metadata;
+        metadata.insert(
+            crate::providers::INGESTED_AT_KEY.to_string(),
+            serde_json::json!(now.timestamp()),
+        );
         let entry = MemoryEntry {
             id: uuid::Uuid::new_v4().to_string(),
             content: content.to_string(),
@@ -2081,6 +2091,52 @@ pub mod tests {
         assert!(parse_occurred_at("last tuesday", now).is_err());
         let ahead = (now + chrono::Duration::hours(1)).to_rfc3339();
         assert!(parse_occurred_at(&ahead, now).is_err());
+        // Nothing before the Unix epoch.
+        assert!(parse_occurred_at("1970-01-01T00:00:00Z", now).is_ok());
+        assert!(parse_occurred_at("1969-12-31T23:59:59Z", now).is_err());
+        assert!(parse_occurred_at("0001-01-01T00:00:00Z", now).is_err());
+    }
+
+    #[tokio::test]
+    async fn add_records_the_ingestion_time_apart_from_the_event_time() {
+        let m = manager_with_provider().await;
+        let mut ctx = TenantContext::new(
+            mk_core::types::TenantId::new("t".to_string()).unwrap(),
+            mk_core::types::UserId::new("u".to_string()).unwrap(),
+        );
+        ctx.scope.project_id = Some("p".to_string());
+        let long_ago = chrono::DateTime::from_timestamp(1_000_000_000, 0).unwrap();
+        let before = chrono::Utc::now().timestamp();
+        let id = m
+            .add_at(
+                ctx.clone(),
+                "an old event",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(long_ago),
+            )
+            .await
+            .expect("add");
+        let stored = m
+            .get_from_layer(ctx.clone(), MemoryLayer::Project, &id)
+            .await
+            .unwrap()
+            .expect("stored");
+        assert_eq!(stored.created_at, 1_000_000_000);
+        let ingested = stored.metadata[crate::providers::INGESTED_AT_KEY]
+            .as_i64()
+            .expect("ingested_at");
+        assert!(ingested >= before, "{ingested} < {before}");
+        // A client cannot set it.
+        let forged = HashMap::from([(
+            crate::providers::INGESTED_AT_KEY.to_string(),
+            serde_json::json!(0),
+        )]);
+        assert!(
+            m.add_at(ctx, "x", MemoryLayer::Project, forged, None)
+                .await
+                .is_err()
+        );
     }
 
     async fn manager_with_provider() -> MemoryManager {
