@@ -957,24 +957,33 @@ pub async fn bridge_sync_to_governance(
     pool: &PgPool,
     tenant_id: Uuid,
 ) -> IdpSyncResult<(usize, usize)> {
-    let tenant_uuid_expr =
-        format!("uuid_generate_v5('6ba7b810-9dad-11d1-80b4-00c04fd430c8'::UUID, '{tenant_id}')");
-    let _ = tenant_uuid_expr;
+    // governance_roles has no unique key for a grant, so the existence check
+    // and the insert run under a per-tenant transaction lock: replicas that
+    // bridge the same tenant at once insert each grant once.
+    let mut tx = pool.begin().await.map_err(IdpSyncError::DatabaseError)?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('aeterna:idp_bridge:' || $1::text, 0))",
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(IdpSyncError::DatabaseError)?;
 
+    // A membership grants its role on the team: the row names the tenant and
+    // the team (054: at most one of org, team and project).
     let roles_created = sqlx::query_scalar::<_, i64>(
         r"
         WITH synced AS (
             INSERT INTO governance_roles (
                 principal_type, principal_id, role,
-                tenant_id, org_id, team_id,
+                tenant_id, team_id,
                 granted_by, granted_at
             )
-            SELECT
+            SELECT DISTINCT
                 'user',
                 u.id,
                 m.role,
-                NULL::UUID,
-                o.id,
+                o.tenant_id,
                 t.id,
                 u.id,
                 NOW()
@@ -983,23 +992,27 @@ pub async fn bridge_sync_to_governance(
             JOIN teams t ON t.id = m.team_id AND t.deleted_at IS NULL
             JOIN organizations o ON o.id = t.org_id AND o.deleted_at IS NULL
             WHERE o.tenant_id = $1
-            ON CONFLICT (
-                principal_type, principal_id, role,
-                COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::UUID),
-                COALESCE(org_id, '00000000-0000-0000-0000-000000000000'::UUID),
-                COALESCE(team_id, '00000000-0000-0000-0000-000000000000'::UUID),
-                COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::UUID)
-            )
-            DO NOTHING
+              AND NOT EXISTS (
+                  SELECT 1 FROM governance_roles g
+                  WHERE g.principal_type = 'user'
+                    AND g.principal_id = u.id
+                    AND g.role = m.role
+                    AND g.tenant_id = o.tenant_id
+                    AND g.team_id = t.id
+                    AND g.org_id IS NULL
+                    AND g.project_id IS NULL
+                    AND g.revoked_at IS NULL
+              )
             RETURNING 1
         )
         SELECT COUNT(*) FROM synced
         ",
     )
     .bind(tenant_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(IdpSyncError::DatabaseError)?;
+    tx.commit().await.map_err(IdpSyncError::DatabaseError)?;
 
     let user_roles_created = sqlx::query_scalar::<_, i64>(
         r"
