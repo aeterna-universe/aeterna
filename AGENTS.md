@@ -280,7 +280,7 @@ Aeterna runs as a Kubernetes ReplicaSet. Agents connecting via MCP or A2A must a
 - **Request routing is non-sticky** -- consecutive requests from the same agent may hit different replicas. Do not assume in-process state persists between requests.
 - **Memory operations are immediately consistent** -- writes to PostgreSQL/Qdrant are visible to all replicas immediately.
 - **Cache staleness window** -- provider registry and quota caches have TTL (1h and 5min respectively). A config change may take up to TTL to propagate to all replicas.
-- **Export/import jobs** -- job state is stored in Redis, so polling from any replica works. Download requests are served from S3, not local filesystem.
+- **Export/import jobs** -- job state is stored in the Postgres `backup_jobs` table, so polling from any replica works. Archives (exports and uploaded imports) live in the S3 backup bucket, never on a replica's disk; downloads are served from S3.
 - **WebSocket connections are per-replica** -- if a replica restarts, WebSocket clients must reconnect (potentially to a different replica).
 
 ---

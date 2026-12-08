@@ -733,6 +733,50 @@ impl Server {
 }
 
 // ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+/// Output of one `aeterna` CLI run.
+#[derive(Debug)]
+pub struct CliRun {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CliRun {
+    /// The JSON document the command printed on stdout (`--json`).
+    pub fn json(&self) -> Value {
+        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "CLI printed no JSON ({e}): stdout={} stderr={}",
+                self.stdout, self.stderr
+            )
+        })
+    }
+}
+
+/// Run the `aeterna` CLI against `server` as `login` (a minted bearer
+/// token in `AETERNA_API_TOKEN`), with `home` as its home directory.
+pub async fn run_cli(server: &Server, login: &str, home: &Path, args: &[&str]) -> CliRun {
+    std::fs::create_dir_all(home).expect("cli home");
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_aeterna"));
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("AETERNA_SERVER_URL", &server.base)
+        .env("AETERNA_API_TOKEN", mint_token(login))
+        .current_dir(home);
+    let out = cmd.output().await.expect("run aeterna cli");
+    CliRun {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // API client
 // ---------------------------------------------------------------------------
 

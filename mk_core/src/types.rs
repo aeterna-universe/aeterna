@@ -1367,6 +1367,61 @@ impl Default for MemoryEntry {
     }
 }
 
+/// How a backup restore treats a memory whose id is already stored for the
+/// same tenant.
+///
+/// # Examples
+///
+/// ```
+/// use mk_core::types::RestoreMode;
+/// assert_eq!("skip_existing".parse::<RestoreMode>(), Ok(RestoreMode::SkipExisting));
+/// assert!("upsert".parse::<RestoreMode>().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    /// Keep whichever copy was updated last.
+    Merge,
+    /// The archived copy replaces the stored one.
+    Replace,
+    /// The stored copy is kept.
+    SkipExisting,
+}
+
+impl std::str::FromStr for RestoreMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "merge" => Ok(Self::Merge),
+            "replace" => Ok(Self::Replace),
+            "skip_existing" => Ok(Self::SkipExisting),
+            other => Err(format!(
+                "unknown restore mode {other:?}: expected merge, replace or skip_existing"
+            )),
+        }
+    }
+}
+
+/// What restoring one archived memory did (or, in a dry run, would do).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The archived memory was written; `replaced` when it overwrote a
+    /// stored copy of the same tenant.
+    Written {
+        /// Whether a stored copy was overwritten.
+        replaced: bool,
+    },
+    /// A stored copy of the same tenant was kept (skip mode, or merge with
+    /// a stored copy at least as recent).
+    KeptExisting,
+    /// The id is taken by another tenant's memory, which is never
+    /// overwritten.
+    ForeignTenant,
+    /// The provider cannot restore memories.
+    Unsupported,
+}
+
 /// A partial update of one stored memory: only the named fields change,
 /// every other field of the stored entry is left as it is.
 ///

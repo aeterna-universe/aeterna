@@ -299,6 +299,27 @@ pub trait MemoryProviderAdapter: Send + Sync {
         patch.apply_to(&mut entry);
         self.update(ctx, entry).await
     }
+
+    /// Write an archived memory back for `tenant_id` (backup import),
+    /// keeping the owner stamps it carries. The entry's tenant is set to
+    /// `tenant_id` whatever the archive says, and an id stored for another
+    /// tenant is never overwritten ([`RestoreOutcome::ForeignTenant`]). With
+    /// `dry_run` nothing is written; the outcome says what would happen.
+    ///
+    /// The default reports [`RestoreOutcome::Unsupported`].
+    ///
+    /// [`RestoreOutcome::ForeignTenant`]: crate::types::RestoreOutcome::ForeignTenant
+    /// [`RestoreOutcome::Unsupported`]: crate::types::RestoreOutcome::Unsupported
+    async fn restore(
+        &self,
+        tenant_id: &crate::types::TenantId,
+        entry: crate::types::MemoryEntry,
+        mode: crate::types::RestoreMode,
+        dry_run: bool,
+    ) -> Result<crate::types::RestoreOutcome, Self::Error> {
+        let _ = (tenant_id, entry, mode, dry_run);
+        Ok(crate::types::RestoreOutcome::Unsupported)
+    }
 }
 
 #[async_trait]

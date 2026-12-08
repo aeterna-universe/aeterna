@@ -76,6 +76,10 @@ pub struct EntityCounts {
     pub promotion_requests: u64,
     /// Number of governance audit events.
     pub governance_events: u64,
+    /// Number of vector-store memories (with embeddings and owner stamps).
+    /// Absent in archives written before vector memories were exported.
+    #[serde(default)]
+    pub vector_memories: u64,
 }
 
 /// Point-in-time identifiers captured from each backend during export.
@@ -139,6 +143,7 @@ mod tests {
                 role_assignments: 6,
                 promotion_requests: 0,
                 governance_events: 7,
+                vector_memories: 8,
             },
             file_checksums: HashMap::from([("memories.ndjson".to_string(), "abc123".to_string())]),
             backend_snapshots: BackendSnapshots {

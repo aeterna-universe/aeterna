@@ -479,3 +479,83 @@ async fn add_does_not_overwrite_another_owners_point() {
         .expect("still there");
     assert_eq!(kept.content, "alice's update");
 }
+
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn restore_keeps_owner_stamps_and_never_takes_another_tenants_id() {
+    use mk_core::types::{RestoreMode, RestoreOutcome};
+    let p = provider().await;
+    let owner = as_user("live-restore", "alice", "px");
+    let id = p
+        .add(owner.clone(), entry("restored-1", MemoryLayer::Project, None))
+        .await
+        .expect("add");
+    let mut all = ctx("live-restore");
+    all.scope = MemoryScope::all_owners();
+    let (archived, _) = p
+        .list(all, MemoryLayer::Project, 10, None)
+        .await
+        .expect("list");
+    let archived = archived.into_iter().find(|e| e.id == id).expect("listed");
+    p.delete(owner.clone(), &id).await.expect("delete");
+
+    let tenant = TenantId::new("live-restore".to_string()).expect("tenant");
+    // Dry run writes nothing.
+    let dry = p
+        .restore(&tenant, archived.clone(), RestoreMode::Merge, true)
+        .await
+        .expect("dry run");
+    assert_eq!(dry, RestoreOutcome::Written { replaced: false });
+    assert!(p.get(owner.clone(), &id).await.expect("get").is_none());
+
+    let done = p
+        .restore(&tenant, archived.clone(), RestoreMode::Merge, false)
+        .await
+        .expect("restore");
+    assert_eq!(done, RestoreOutcome::Written { replaced: false });
+    let back = p.get(owner.clone(), &id).await.expect("get").expect("restored");
+    assert_eq!(back.content, archived.content);
+    assert!(
+        p.get(as_user("live-restore", "bob", "py"), &id)
+            .await
+            .expect("get as bob")
+            .is_none(),
+        "owner stamps survive the restore: another project cannot see it"
+    );
+
+    // Same tenant: skip keeps, merge keeps an equally recent copy, replace
+    // overwrites.
+    let mut changed = archived.clone();
+    changed.content = "changed".to_string();
+    assert_eq!(
+        p.restore(&tenant, changed.clone(), RestoreMode::SkipExisting, false)
+            .await
+            .expect("skip"),
+        RestoreOutcome::KeptExisting
+    );
+    assert_eq!(
+        p.restore(&tenant, changed.clone(), RestoreMode::Merge, false)
+            .await
+            .expect("merge"),
+        RestoreOutcome::KeptExisting
+    );
+    assert_eq!(
+        p.restore(&tenant, changed.clone(), RestoreMode::Replace, false)
+            .await
+            .expect("replace"),
+        RestoreOutcome::Written { replaced: true }
+    );
+    let back = p.get(owner.clone(), &id).await.expect("get").expect("kept");
+    assert_eq!(back.content, "changed");
+
+    // Another tenant restoring the same archive cannot take the id.
+    let other = TenantId::new("live-restore-other".to_string()).expect("tenant");
+    assert_eq!(
+        p.restore(&other, archived.clone(), RestoreMode::Replace, false)
+            .await
+            .expect("foreign"),
+        RestoreOutcome::ForeignTenant
+    );
+    let back = p.get(owner, &id).await.expect("get").expect("still there");
+    assert_eq!(back.content, "changed");
+}

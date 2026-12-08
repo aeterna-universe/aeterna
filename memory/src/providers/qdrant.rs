@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch, RestoreMode, RestoreOutcome};
 use qdrant_client::{
     Qdrant,
     qdrant::{
@@ -520,6 +520,32 @@ fn same_owner(stored: &MemoryEntry, incoming: &MemoryEntry) -> bool {
         && crate::scope::owner_key(stored) == crate::scope::owner_key(incoming)
 }
 
+/// What restoring `incoming` for `tenant` does when `stored` is the point
+/// its id maps to: another tenant's point (or another id mapping to the
+/// same point) is never overwritten; a copy of the same tenant is kept or
+/// replaced according to `mode`.
+pub(crate) fn restore_decision(
+    stored: Option<&MemoryEntry>,
+    incoming: &MemoryEntry,
+    tenant: &str,
+    mode: RestoreMode,
+) -> RestoreOutcome {
+    let Some(stored) = stored else {
+        return RestoreOutcome::Written { replaced: false };
+    };
+    let stored_tenant = stored.metadata.get("tenant_id").and_then(Value::as_str);
+    if stored.id != incoming.id || stored_tenant != Some(tenant) {
+        return RestoreOutcome::ForeignTenant;
+    }
+    match mode {
+        RestoreMode::SkipExisting => RestoreOutcome::KeptExisting,
+        RestoreMode::Merge if stored.updated_at >= incoming.updated_at => {
+            RestoreOutcome::KeptExisting
+        }
+        RestoreMode::Merge | RestoreMode::Replace => RestoreOutcome::Written { replaced: true },
+    }
+}
+
 /// Importance stored in a point payload: a finite number, else `None`
 /// (entries written before the field existed have none).
 fn importance_from_payload(value: Option<Value>) -> Option<f32> {
@@ -680,6 +706,33 @@ impl MemoryProviderAdapter for QdrantProvider {
             None => String::new(),
         });
         Ok((entries?, next_cursor))
+    }
+
+    /// Writes the archived `entry` for `tenant_id` with the owner stamps it
+    /// carries (see [`restore_decision`]).
+    async fn restore(
+        &self,
+        tenant_id: &mk_core::types::TenantId,
+        entry: MemoryEntry,
+        mode: RestoreMode,
+        dry_run: bool,
+    ) -> Result<RestoreOutcome, Self::Error> {
+        self.ensure_collection().await?;
+        let mut entry = entry;
+        entry
+            .metadata
+            .insert("tenant_id".to_string(), json!(tenant_id.as_str()));
+        // Read-side scores are not part of the memory.
+        entry.metadata.remove("score");
+        if entry.embedding.is_none() {
+            return Err(format!("archived memory {} has no embedding", entry.id).into());
+        }
+        let stored = self.stored_entry(&entry.id).await?;
+        let outcome = restore_decision(stored.as_ref(), &entry, tenant_id.as_str(), mode);
+        if matches!(outcome, RestoreOutcome::Written { .. }) && !dry_run {
+            self.upsert(&entry).await?;
+        }
+        Ok(outcome)
     }
 
     /// In-place payload update (`set_payload` / `delete_payload`), each
@@ -1432,5 +1485,60 @@ mod tests {
         let result = provider.point_to_entry(point);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().to_string(), "Point missing vector");
+    }
+
+    fn restorable(id: &str, tenant: &str, updated_at: i64) -> MemoryEntry {
+        let mut e = MemoryEntry {
+            id: id.to_string(),
+            updated_at,
+            ..Default::default()
+        };
+        e.metadata.insert("tenant_id".to_string(), json!(tenant));
+        e
+    }
+
+    #[test]
+    fn restore_never_overwrites_another_tenants_point() {
+        let stored = restorable("m1", "tenant-a", 1);
+        let incoming = restorable("m1", "tenant-b", 5);
+        for mode in [RestoreMode::Merge, RestoreMode::Replace, RestoreMode::SkipExisting] {
+            assert_eq!(
+                restore_decision(Some(&stored), &incoming, "tenant-b", mode),
+                RestoreOutcome::ForeignTenant
+            );
+        }
+        // Another id mapping to the same point is not this memory either.
+        let other_id = restorable("m2", "tenant-b", 1);
+        assert_eq!(
+            restore_decision(Some(&other_id), &incoming, "tenant-b", RestoreMode::Replace),
+            RestoreOutcome::ForeignTenant
+        );
+    }
+
+    #[test]
+    fn restore_modes_decide_over_the_same_tenants_copy() {
+        let stored = restorable("m1", "t", 10);
+        let older = restorable("m1", "t", 5);
+        let newer = restorable("m1", "t", 20);
+        assert_eq!(
+            restore_decision(None, &older, "t", RestoreMode::SkipExisting),
+            RestoreOutcome::Written { replaced: false }
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &newer, "t", RestoreMode::SkipExisting),
+            RestoreOutcome::KeptExisting
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &older, "t", RestoreMode::Merge),
+            RestoreOutcome::KeptExisting
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &newer, "t", RestoreMode::Merge),
+            RestoreOutcome::Written { replaced: true }
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &older, "t", RestoreMode::Replace),
+            RestoreOutcome::Written { replaced: true }
+        );
     }
 }

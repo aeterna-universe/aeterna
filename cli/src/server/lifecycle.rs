@@ -20,6 +20,7 @@ use super::backup_api;
 
 const RETENTION_PURGE_INTERVAL_SECS: u64 = 86400;
 const JOB_CLEANUP_INTERVAL_SECS: u64 = 3600;
+const BACKUP_ARCHIVE_RETENTION_INTERVAL_SECS: u64 = 86400;
 const REMEDIATION_EXPIRY_INTERVAL_SECS: u64 = 86400;
 const DLQ_CLEANUP_INTERVAL_SECS: u64 = 86400;
 const IMPORTANCE_DECAY_INTERVAL_SECS: u64 = 3600;
@@ -169,6 +170,28 @@ impl LifecycleManager {
         );
 
         let mut task_count = 6;
+
+        // Backup archive retention — daily, on one replica: deletes export
+        // and import archives older than AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS
+        // (default 30; 0 keeps them).
+        if backup_api::archive_retention().is_some() {
+            let scheduled = Self::spawn_task_with_required_lock(
+                "backup_archive_retention",
+                Duration::from_secs(BACKUP_ARCHIVE_RETENTION_INTERVAL_SECS),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                {
+                    let state = state.clone();
+                    move || {
+                        let state = state.clone();
+                        async move {
+                            backup_api::sweep_expired_archives(&state).await;
+                        }
+                    }
+                },
+            );
+            task_count += usize::from(scheduled);
+        }
 
         // Graph linker queue maintenance. Both tasks REQUIRE the distributed
         // lock: without Redis they are not scheduled at all rather than

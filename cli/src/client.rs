@@ -255,6 +255,8 @@ pub struct AeternaClient {
     /// Optional explicit target tenant for PlatformAdmin cross-tenant operations.
     /// When set, injected as `X-Admin-Target-Tenant` header on every request.
     target_tenant: Option<String>,
+    /// Tenant to act in, sent as `X-Tenant-ID` when set.
+    tenant: Option<String>,
 }
 
 impl AeternaClient {
@@ -297,6 +299,7 @@ impl AeternaClient {
                     profile_name: profile_name.clone(),
                     access_token: tok.to_string(),
                     target_tenant: None,
+                    tenant: None,
                 });
             }
             // Empty value in env is treated as "unset" — falling
@@ -326,6 +329,7 @@ impl AeternaClient {
             profile_name: profile_name.clone(),
             access_token,
             target_tenant: None,
+            tenant: None,
         })
     }
 
@@ -343,15 +347,49 @@ impl AeternaClient {
         self
     }
 
+    /// Return this client acting in `tenant` (sent as `X-Tenant-ID`).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+
+    /// The tenant headers of every request.
+    fn tenant_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref t) = self.target_tenant {
+            req = req.header("x-target-tenant-id", t.as_str());
+        }
+        if let Some(ref t) = self.tenant {
+            req = req.header("x-tenant-id", t.as_str());
+        }
+        req
+    }
+
+    /// Make an authenticated POST request with a raw body of `content_type`.
+    pub async fn post_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Response> {
+        let req = self
+            .inner
+            .post(format!("{}{}", self.server_url, path))
+            .bearer_auth(&self.access_token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        self.tenant_headers(req)
+            .send()
+            .await
+            .with_context(|| format!("POST {path} failed"))
+    }
+
     /// Make an authenticated GET request.
     pub async fn get(&self, path: &str) -> Result<Response> {
         let mut req = self
             .inner
             .get(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("GET {path} failed"))
@@ -364,9 +402,7 @@ impl AeternaClient {
             .post(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("POST {path} failed"))
@@ -378,9 +414,7 @@ impl AeternaClient {
             .inner
             .delete(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("DELETE {path} failed"))
@@ -392,9 +426,7 @@ impl AeternaClient {
             .delete(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("DELETE {path} failed"))
@@ -439,9 +471,7 @@ impl AeternaClient {
             .put(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("PUT {path} failed"))
@@ -458,9 +488,7 @@ impl AeternaClient {
             .patch(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("PATCH {path} failed"))

@@ -2076,6 +2076,291 @@ async fn s9_export_jobs_are_visible_only_to_their_tenants_admins() {
     assert!(!listed(&b_list), "listed in another tenant: {b_list}");
 }
 
+/// Backup round trip through the CLI: `aeterna admin export` writes a
+/// tenant archive (sync-store rows and vector-store memories with their
+/// owner stamps), `aeterna admin import` uploads it and the server imports
+/// it in merge, replace and skip-existing mode, with dry run. A developer
+/// cannot import, and another tenant's admin importing the archive cannot
+/// change anything of the exporting tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn s9_backup_round_trip_through_the_cli() {
+    let env = Env::new("s9_backup_round_trip").await;
+    let store = ObjectStore::start().await;
+    let server = env
+        .server(
+            "server",
+            &ServerOpts {
+                extra_env: store.server_env(),
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+    let (tenant_a, px, _py, admin, a, _b) = two_project_members(&env, &server).await;
+    let home = env.dir.join("cli-home");
+    let archive = env.dir.join("tenant-a.tar.gz");
+    let archive_arg = archive.display().to_string();
+
+    // A vector-store memory of user-a in project x, and two sync entries.
+    let canary = "backup restore canary aardvark";
+    let (status, body) = a
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({"content": canary, "layer": "project", "projectId": px}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let memory_id = body["memoryId"].as_str().expect("memory id").to_string();
+    let visible = |api: &Api| {
+        let api = api.clone();
+        let px = px.clone();
+        let memory_id = memory_id.clone();
+        async move {
+            let items = api
+                .search(
+                    "tenant-a",
+                    json!({"query": canary, "limit": 20, "projectId": px}),
+                )
+                .await;
+            find(&items, &memory_id).cloned()
+        }
+    };
+    let stored = visible(&a).await.expect("memory visible to user-a");
+    let owner_stamp = stored["metadata"]["user_id"].clone();
+    assert!(owner_stamp.is_string(), "{stored}");
+    let now = chrono::Utc::now().timestamp_millis();
+    let note = uuid::Uuid::new_v4().to_string();
+    let push = |content: &str, at: i64| {
+        let a = a.clone();
+        let body = json!({
+            "entries": [sync_entry(&note, "user", content, at)],
+            "device_id": "dev-1",
+        });
+        async move {
+            let (status, body) = a
+                .send(reqwest::Method::POST, "/sync/push", Some("tenant-a"), Some(body))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let note_content = || {
+        let pool = env.pool.clone();
+        let note = note.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT tenant_id, content, user_id FROM memory_entries WHERE id = $1",
+            )
+            .bind(note)
+            .fetch_one(&pool)
+            .await
+            .expect("sync entry")
+        }
+    };
+    push("sync note original", now).await;
+    let original_owner = note_content().await.2;
+    assert!(original_owner.is_some(), "the sync entry is owner-stamped");
+
+    let export = run_cli(
+        &server,
+        ADMIN_LOGIN,
+        &home,
+        &[
+            "admin", "export", "--tenant", "tenant-a", "--output", &archive_arg, "--json",
+        ],
+    )
+    .await;
+    assert!(export.success, "export: {export:?}");
+    let exported = export.json();
+    assert!(archive.exists(), "{exported}");
+    assert!(
+        exported["entityCounts"]["vectorMemories"].as_u64() >= Some(1),
+        "{exported}"
+    );
+    assert!(exported["entityCounts"]["memories"].as_u64() >= Some(1), "{exported}");
+
+    // Lose the vector memory, change the sync entry.
+    let (status, body) = a
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/memory/{memory_id}"),
+            Some("tenant-a"),
+            Some(json!({"layer": "project", "projectId": px})),
+        )
+        .await;
+    assert!(status.is_success(), "delete: {body}");
+    push("sync note changed", now + 10_000).await;
+    assert!(visible(&a).await.is_none(), "deleted before the import");
+
+    let import = |login: &'static str, tenant: &'static str, mode: &'static str, dry: bool| {
+        let server = &server;
+        let home = home.clone();
+        let archive_arg = archive_arg.clone();
+        async move {
+            let mut args = vec![
+                "admin", "import", archive_arg.as_str(), "--tenant", tenant, "--mode", mode,
+                "--json",
+            ];
+            if dry {
+                args.push("--dry-run");
+            }
+            run_cli(server, login, &home, &args).await
+        }
+    };
+
+    // A developer cannot import.
+    let refused = import("user-a", "tenant-a", "replace", false).await;
+    assert!(!refused.success, "developer import: {refused:?}");
+    assert!(
+        format!("{}{}", refused.stdout, refused.stderr).contains("403"),
+        "{refused:?}"
+    );
+
+    // Dry run: reports, writes nothing.
+    let dry = import(ADMIN_LOGIN, "tenant-a", "merge", true).await;
+    assert!(dry.success, "dry run: {dry:?}");
+    let dry = dry.json();
+    assert_eq!(dry["entityCounts"]["vectorMemories"], 1, "{dry}");
+    assert!(visible(&a).await.is_none(), "dry run wrote: {dry}");
+    assert_eq!(note_content().await.1, "sync note changed");
+
+    // Skip existing: the lost memory comes back with its owner, the
+    // changed entry is kept.
+    let skip = import(ADMIN_LOGIN, "tenant-a", "skip-existing", false).await;
+    assert!(skip.success, "skip: {skip:?}");
+    let skip = skip.json();
+    assert_eq!(skip["entityCounts"]["vectorMemories"], 1, "{skip}");
+    let restored = visible(&a).await.expect("memory restored for user-a");
+    assert_eq!(restored["content"], canary, "{restored}");
+    assert_eq!(restored["metadata"]["project_id"], px.as_str(), "{restored}");
+    assert_eq!(restored["metadata"]["user_id"], owner_stamp, "{restored}");
+    assert_eq!(note_content().await.1, "sync note changed");
+
+    // Replace: the archived entry overwrites the changed one, owner kept.
+    let replace = import(ADMIN_LOGIN, "tenant-a", "replace", false).await;
+    assert!(replace.success, "replace: {replace:?}");
+    let (tenant, content, owner) = note_content().await;
+    assert_eq!((tenant.as_str(), content.as_str()), (tenant_a.as_str(), "sync note original"));
+    assert_eq!(owner, original_owner, "owner stamp survives the round trip");
+
+    // Merge: a newer stored entry is kept.
+    push("sync note newest", now + 20_000).await;
+    let merge = import(ADMIN_LOGIN, "tenant-a", "merge", false).await;
+    assert!(merge.success, "merge: {merge:?}");
+    assert_eq!(note_content().await.1, "sync note newest");
+
+    // Another tenant's admin imports tenant-a's archive into tenant-b:
+    // nothing of tenant-a changes, and every taken id is a conflict.
+    let tenant_b = admin.create_tenant("tenant-b").await;
+    let uid_c = provision_user(&env.pool, "user-c").await;
+    let (status, body) = admin
+        .post(
+            "/admin/roles/grant",
+            Some("tenant-b"),
+            json!({
+                "userId": uid_c, "role": "TenantAdmin",
+                "resourceType": "tenant", "resourceId": tenant_b,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "grant: {body}");
+    let roles_b_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE tenant_id = $1")
+            .bind(&tenant_b)
+            .fetch_one(&env.pool)
+            .await
+            .expect("count roles");
+    let foreign = import("user-c", "tenant-b", "replace", false).await;
+    assert!(foreign.success, "foreign import: {foreign:?}");
+    let foreign = foreign.json();
+    let conflicts = foreign["conflicts"].as_array().cloned().unwrap_or_default();
+    for id in [note.as_str(), memory_id.as_str()] {
+        assert!(
+            conflicts.iter().any(|c| c["entityId"] == id
+                && c["reason"].as_str().is_some_and(|r| r.contains("another tenant"))),
+            "{id} not reported as another tenant's: {foreign}"
+        );
+    }
+    assert_eq!(foreign["entityCounts"]["vectorMemories"], 0, "{foreign}");
+    let (tenant, content, owner) = note_content().await;
+    assert_eq!(
+        (tenant.as_str(), content.as_str()),
+        (tenant_a.as_str(), "sync note newest")
+    );
+    assert_eq!(owner, original_owner);
+    let restored = visible(&a).await.expect("tenant-a memory untouched");
+    assert_eq!(restored["content"], canary);
+    let roles_b_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE tenant_id = $1")
+            .bind(&tenant_b)
+            .fetch_one(&env.pool)
+            .await
+            .expect("count roles");
+    assert_eq!(
+        roles_b_before, roles_b_after,
+        "tenant-a's role assignments were copied into tenant-b: {foreign}"
+    );
+
+    // Archive retention: the sweep the lifecycle task runs deletes only the
+    // tenant's export and import archives older than the cutoff.
+    for (k, v) in store.server_env() {
+        if k.starts_with("AWS_") {
+            // SAFETY: the e2e suite runs one test at a time.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+    let s3 = aeterna_backup::s3::create_s3_client(Some("us-east-1"), Some(&store.endpoint), true)
+        .await
+        .expect("s3 client");
+    let bucket = store
+        .server_env()
+        .into_iter()
+        .find(|(k, _)| k == "AETERNA_BACKUP_S3_BUCKET")
+        .map(|(_, v)| v)
+        .expect("bucket");
+    let keys = |prefix: String| {
+        let s3 = s3.clone();
+        let bucket = bucket.clone();
+        async move {
+            let listed = s3
+                .list_objects_v2()
+                .bucket(bucket)
+                .prefix(prefix)
+                .send()
+                .await
+                .expect("list");
+            listed
+                .contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_string))
+                .collect::<Vec<_>>()
+        }
+    };
+    let a_keys = keys(format!("{tenant_a}/")).await;
+    assert!(
+        a_keys.iter().any(|k| k.contains("/exports/")) && a_keys.iter().any(|k| k.contains("/imports/")),
+        "{a_keys:?}"
+    );
+    let now = chrono::Utc::now().timestamp();
+    let kept = aeterna_backup::s3::delete_expired_archives(&s3, &bucket, &format!("{tenant_a}/"), now - 3600)
+        .await
+        .expect("sweep");
+    assert_eq!(kept, 0, "nothing is older than an hour");
+    let deleted = aeterna_backup::s3::delete_expired_archives(&s3, &bucket, &format!("{tenant_a}/"), now + 60)
+        .await
+        .expect("sweep");
+    assert_eq!(deleted as usize, a_keys.len(), "{a_keys:?}");
+    assert!(keys(format!("{tenant_a}/")).await.is_empty());
+    assert!(
+        !keys(format!("{tenant_b}/")).await.is_empty(),
+        "another tenant's prefix is not swept"
+    );
+
+    drop(server);
+    store.remove().await;
+    env.teardown().await;
+}
+
 /// Review F4 (storage): export jobs and their archives are shared by every
 /// replica. A job started on one replica is polled, listed and downloaded
 /// on another, without Redis; the archive's final home is the backup

@@ -181,8 +181,25 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
   reads the object from the bucket.
 - An import reads its archive from the tenant's backup bucket only: server-local
   paths are refused, and a TenantAdmin may name only keys under `<prefix>/<tenant>/`
-  (a PlatformAdmin may restore any key of the bucket).
-- Archives stay in the bucket until removed by the bucket's lifecycle rules.
+  (a PlatformAdmin may restore any key of the bucket). `aeterna admin import` uploads
+  the archive instead (`POST /api/v1/admin/import` with an `application/gzip` body,
+  query `mode` = `merge` | `replace` | `skip_existing`, `dryRun`); the server stores it
+  at `<prefix>/<tenant>/imports/<job>.tar.gz` (limit `AETERNA_BACKUP_MAX_UPLOAD_BYTES`,
+  default 512 MiB) and imports it. Confirming a dry run runs the import it reported.
+- An import writes into the caller's tenant only. A row or memory whose id is stored
+  for another tenant is never overwritten (reported as a conflict); references
+  (units, parents, role scopes) must resolve inside the tenant; PlatformAdmin role
+  rows are imported only by a PlatformAdmin. Owner columns and owner stamps
+  (`user_id`, `project_id`, ... of memories) are kept as archived. Only a
+  PlatformAdmin restoring a full-instance archive keeps the archived tenants.
+- An archive contains the Postgres tables (memories, knowledge items, units, unit
+  policies, role assignments, governance events) and the vector-store memories of
+  every layer (`vector_memories.ndjson`, with their owner stamps).
+- Archive retention: a lifecycle task (one replica at a time, under a Postgres
+  advisory lock) deletes export and import archives older than
+  `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30; `0` disables the sweep) once a
+  day, under every tenant's prefix of its backup bucket (platform default or the
+  tenant's own destination).
 
 **Adding a new entity type to backup**:
 1. Add the entity to `EntityCounts` in `backup/src/manifest.rs`.

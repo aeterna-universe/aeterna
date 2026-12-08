@@ -14,18 +14,19 @@ use aeterna_backup::destination::ExportDestination;
 use aeterna_backup::manifest::{BackupManifest, EntityCounts, ExportScope};
 use aeterna_backup::s3;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use mk_core::traits::TenantConfigProvider;
-use mk_core::types::{Role, TenantContext};
+use mk_core::types::{RestoreMode, Role, TenantContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::backup_tables::{self, ImportTarget};
 use super::{AppState, authenticated_tenant_context};
 
 const TEMP_FILE_MAX_AGE_SECS: u64 = 7200;
@@ -49,12 +50,16 @@ pub enum JobStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityCountsResponse {
+    /// Rows of `memory_entries` (the sync store).
     pub memories: u64,
     pub knowledge_items: u64,
     pub policies: u64,
     pub org_units: u64,
     pub role_assignments: u64,
     pub governance_events: u64,
+    /// Memories of the vector store (every layer with a provider).
+    #[serde(default)]
+    pub vector_memories: u64,
 }
 
 /// A single export job, kept in the `backup_jobs` table.
@@ -96,6 +101,11 @@ pub struct ImportJob {
     /// Import mode: `"merge"`, `"replace"`, or `"skip_existing"`.
     pub mode: String,
     pub dry_run: bool,
+    /// Object key of the archive in the tenant's backup bucket (an upload
+    /// is stored under `{prefix}/{tenant_id}/imports/`). A confirmation
+    /// of a dry run imports the same archive.
+    #[serde(default)]
+    pub archive_path: Option<String>,
     pub progress_pct: u8,
     pub entity_counts: EntityCountsResponse,
     pub conflicts: Vec<ImportConflict>,
@@ -370,8 +380,7 @@ impl JobStore<'_, ImportJob> {
 
 /// Delete expired export and import job records: cancelled jobs at once,
 /// completed and failed jobs 24 hours after they ended. Archives in the
-/// backup bucket are kept (their retention is the bucket's lifecycle
-/// policy).
+/// backup bucket are removed separately, by [`sweep_expired_archives`].
 pub async fn cleanup_expired_jobs(pool: &PgPool) {
     let max_age = std::time::Duration::from_hours(24);
     match exports(pool).remove_expired(max_age).await {
@@ -384,6 +393,80 @@ pub async fn cleanup_expired_jobs(pool: &PgPool) {
         Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "Import job cleanup failed"),
     }
+}
+
+/// Default of [`archive_retention`]: 30 days.
+const DEFAULT_ARCHIVE_RETENTION_DAYS: u64 = 30;
+
+/// How long export and import archives stay in the backup bucket:
+/// `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30). `0` keeps them
+/// forever (e.g. when the bucket has its own lifecycle policy).
+pub fn archive_retention() -> Option<std::time::Duration> {
+    let days = std::env::var("AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ARCHIVE_RETENTION_DAYS);
+    (days > 0).then(|| std::time::Duration::from_secs(days * 86_400))
+}
+
+/// Delete export and import archives older than [`archive_retention`]
+/// from every tenant's backup bucket (the tenant's own, else the
+/// platform's), only under that tenant's prefix (`{prefix}/{tenant}/`).
+/// Run by the `backup_archive_retention` lifecycle task, on one replica
+/// (required lock). Returns the number of archives deleted.
+pub async fn sweep_expired_archives(state: &AppState) -> u64 {
+    let Some(retention) = archive_retention() else {
+        return 0;
+    };
+    let cutoff = chrono::Utc::now().timestamp()
+        - i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
+    let tenants: Vec<String> = match sqlx::query_scalar("SELECT id::text FROM tenants")
+        .fetch_all(state.postgres.pool())
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "archive retention: listing tenants failed");
+            return 0;
+        }
+    };
+    let mut deleted = 0u64;
+    for tenant in tenants {
+        let Some(ExportDestination::S3 {
+            bucket,
+            prefix,
+            region,
+            endpoint,
+            force_path_style,
+        }) = resolve_export_destination(state, &tenant).await
+        else {
+            continue;
+        };
+        let key_prefix = if prefix.is_empty() {
+            format!("{tenant}/")
+        } else {
+            format!("{}/{tenant}/", prefix.trim_end_matches('/'))
+        };
+        let swept = async {
+            let client =
+                s3::create_s3_client(region.as_deref(), endpoint.as_deref(), force_path_style)
+                    .await?;
+            s3::delete_expired_archives(&client, &bucket, &key_prefix, cutoff).await
+        }
+        .await;
+        match swept {
+            Ok(n) => deleted += n,
+            Err(e) => tracing::warn!(
+                tenant_id = %tenant,
+                error = %format!("{e:#}"),
+                "archive retention sweep failed"
+            ),
+        }
+    }
+    if deleted > 0 {
+        tracing::info!(deleted, "Expired backup archives deleted");
+    }
+    deleted
 }
 
 /// This replica's scratch directory for archives being built or read
@@ -825,12 +908,174 @@ async fn handle_list_exports(
 // Import handlers
 // ---------------------------------------------------------------------------
 
+/// Query of an archive upload to `POST /api/v1/admin/import`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportUploadParams {
+    /// Import mode (default `merge`).
+    pub mode: Option<String>,
+    /// Detect conflicts without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Default of [`max_upload_bytes`]: 512 MiB.
+const DEFAULT_MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Largest archive `POST /admin/import` accepts as a request body:
+/// `AETERNA_BACKUP_MAX_UPLOAD_BYTES`, default 512 MiB.
+fn max_upload_bytes() -> u64 {
+    std::env::var("AETERNA_BACKUP_MAX_UPLOAD_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES)
+}
+
+/// Largest JSON import request.
+const MAX_JSON_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Whether `headers` announce an archive (`application/gzip`,
+/// `application/x-gzip` or `application/octet-stream`) rather than JSON.
+fn is_archive_upload(headers: &HeaderMap) -> Option<bool> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "application/json" => Some(false),
+        "application/gzip" | "application/x-gzip" | "application/octet-stream" => Some(true),
+        _ => None,
+    }
+}
+
+/// Why an upload was not stored.
+enum UploadError {
+    TooLarge(u64),
+    Failed(anyhow::Error),
+}
+
+/// Stream `body` into `path`, refusing more than `limit` bytes.
+async fn receive_upload(body: Body, path: &std::path::Path, limit: u64) -> Result<u64, UploadError> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| UploadError::Failed(e.into()))?;
+    let mut stream = body.into_data_stream();
+    let mut received = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| UploadError::Failed(anyhow::anyhow!("reading upload: {e}")))?;
+        received += chunk.len() as u64;
+        if received > limit {
+            return Err(UploadError::TooLarge(limit));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| UploadError::Failed(e.into()))?;
+    }
+    file.flush().await.map_err(|e| UploadError::Failed(e.into()))?;
+    Ok(received)
+}
+
+/// Store an uploaded archive in the tenant's backup bucket under
+/// `{prefix}/{tenant}/imports/{job_id}.tar.gz`; returns its key.
+async fn store_upload(
+    state: &AppState,
+    tenant_id: &str,
+    job_id: &str,
+    body: Body,
+) -> Result<String, axum::response::Response> {
+    let Some(ExportDestination::S3 {
+        bucket,
+        prefix,
+        region,
+        endpoint,
+        force_path_style,
+    }) = resolve_export_destination(state, tenant_id).await
+    else {
+        return Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_backup_bucket",
+            "No backup bucket is configured: set the tenant's backup_s3_bucket or AETERNA_BACKUP_S3_BUCKET",
+        ));
+    };
+    let scratch = scratch_dir();
+    if let Err(e) = tokio::fs::create_dir_all(&scratch).await {
+        tracing::error!(error = %e, "creating the scratch directory failed");
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upload_failed",
+            "The archive could not be received",
+        ));
+    }
+    let local = scratch.join(format!("upload-{job_id}.tar.gz"));
+    let received = receive_upload(body, &local, max_upload_bytes()).await;
+    let stored = match received {
+        Ok(_) => {
+            let key = if prefix.is_empty() {
+                format!("{tenant_id}/imports/{job_id}.tar.gz")
+            } else {
+                format!(
+                    "{}/{tenant_id}/imports/{job_id}.tar.gz",
+                    prefix.trim_end_matches('/')
+                )
+            };
+            let uploaded = async {
+                let client = s3::create_s3_client(
+                    region.as_deref(),
+                    endpoint.as_deref(),
+                    force_path_style,
+                )
+                .await?;
+                s3::upload_archive(&client, &bucket, &key, &local).await
+            }
+            .await;
+            uploaded.map(|()| key).map_err(UploadError::Failed)
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = tokio::fs::remove_file(&local).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(job_id, error = %e, "removing the uploaded scratch archive failed");
+    }
+    match stored {
+        Ok(key) => Ok(key),
+        Err(UploadError::TooLarge(limit)) => Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "archive_too_large",
+            &format!("The archive exceeds {limit} bytes (AETERNA_BACKUP_MAX_UPLOAD_BYTES)"),
+        )),
+        Err(UploadError::Failed(e)) => {
+            tracing::error!(job_id, error = %format!("{e:#}"), "storing the uploaded archive failed");
+            Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "upload_failed",
+                "The archive could not be stored in the backup bucket",
+            ))
+        }
+    }
+}
+
 /// `POST /api/v1/admin/import` -- Start an import job.
+///
+/// The body is either a JSON [`ImportRequest`] naming an archive already
+/// in the tenant's backup bucket, or the archive itself
+/// (`Content-Type: application/gzip`, with `?mode=` and `?dryRun=`), which
+/// is stored in the bucket first (`{prefix}/{tenant}/imports/`).
 #[tracing::instrument(skip_all)]
 async fn handle_create_import(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ImportRequest>,
+    Query(params): Query<ImportUploadParams>,
+    body: Body,
 ) -> impl IntoResponse {
     let ctx = match authenticated_tenant_context(&state, &headers).await {
         Ok(ctx) => ctx,
@@ -845,25 +1090,58 @@ async fn handle_create_import(
         );
     }
 
-    let valid_modes = ["merge", "replace", "skip_existing"];
-    if !valid_modes.contains(&req.mode.as_str()) {
+    let Some(upload) = is_archive_upload(&headers) else {
         return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_mode",
-            "mode must be one of: merge, replace, skip_existing",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Send a JSON import request or the archive as application/gzip",
         );
-    }
-
+    };
     let job_id = Uuid::new_v4().to_string();
     let tenant_id = ctx.tenant_id.as_str().to_string();
-    let is_platform_admin = ctx.has_known_role(&Role::PlatformAdmin);
+    let (mode, dry_run, archive_path) = if upload {
+        let mode = params.mode.clone().unwrap_or_else(default_import_mode);
+        if mode.parse::<RestoreMode>().is_err() {
+            return invalid_mode();
+        }
+        match store_upload(&state, &tenant_id, &job_id, body).await {
+            Ok(key) => (mode, params.dry_run, key),
+            Err(resp) => return resp,
+        }
+    } else {
+        let bytes = match axum::body::to_bytes(body, MAX_JSON_REQUEST_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "The import request is too large",
+                );
+            }
+        };
+        let req: ImportRequest = match serde_json::from_slice(&bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &format!("Invalid import request: {e}"),
+                );
+            }
+        };
+        (req.mode, req.dry_run, req.archive_path)
+    };
+    let Ok(restore_mode) = mode.parse::<RestoreMode>() else {
+        return invalid_mode();
+    };
 
     let job = ImportJob {
         job_id: job_id.clone(),
         tenant_id: tenant_id.clone(),
         status: JobStatus::Pending,
-        mode: req.mode.clone(),
-        dry_run: req.dry_run,
+        mode: mode.clone(),
+        dry_run,
+        archive_path: Some(archive_path.clone()),
         progress_pct: 0,
         entity_counts: EntityCountsResponse::default(),
         conflicts: Vec::new(),
@@ -875,42 +1153,36 @@ async fn handle_create_import(
         return store_error(&e);
     }
 
-    let bg_state = state.clone();
-    let bg_job_id = job_id.clone();
-    let bg_archive_path = req.archive_path.clone();
-    let bg_mode = req.mode.clone();
-    let bg_dry_run = req.dry_run;
-    let bg_tenant_id = tenant_id.clone();
-
-    tokio::spawn(async move {
-        let result = run_import(
-            &bg_state,
-            &bg_job_id,
-            &bg_tenant_id,
-            &bg_archive_path,
-            &bg_mode,
-            bg_dry_run,
-            is_platform_admin,
-        )
-        .await;
-
-        if let Err(e) = result {
-            tracing::error!(job_id = %bg_job_id, error = %e, "Import job failed");
-            imports(bg_state.postgres.pool())
-                .fail(&bg_job_id, format!("{e:#}"))
-                .await;
-        }
-    });
+    spawn_import(
+        state.clone(),
+        ImportRun {
+            job_id: job_id.clone(),
+            tenant_id,
+            archive_path: archive_path.clone(),
+            mode: restore_mode,
+            dry_run,
+            platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
+        },
+    );
 
     (
         StatusCode::ACCEPTED,
         Json(json!({
             "jobId": job_id,
             "status": "pending",
-            "dryRun": req.dry_run
+            "dryRun": dry_run,
+            "archivePath": archive_path,
         })),
     )
         .into_response()
+}
+
+fn invalid_mode() -> axum::response::Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_mode",
+        "mode must be one of: merge, replace, skip_existing",
+    )
 }
 
 /// `GET /api/v1/admin/import/{job_id}` -- Poll import job status and conflicts.
@@ -969,8 +1241,18 @@ async fn handle_confirm_import(
         );
     }
 
-    let new_job_id = Uuid::new_v4().to_string();
+    let Some(archive_path) = original.archive_path.clone() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "not_confirmable",
+            "The dry run recorded no archive; start a new import",
+        );
+    };
     let mode = req.mode.unwrap_or(original.mode.clone());
+    let Ok(restore_mode) = mode.parse::<RestoreMode>() else {
+        return invalid_mode();
+    };
+    let new_job_id = Uuid::new_v4().to_string();
 
     let new_job = ImportJob {
         job_id: new_job_id.clone(),
@@ -978,6 +1260,7 @@ async fn handle_confirm_import(
         status: JobStatus::Pending,
         mode,
         dry_run: false,
+        archive_path: Some(archive_path.clone()),
         progress_pct: 0,
         entity_counts: EntityCountsResponse::default(),
         conflicts: Vec::new(),
@@ -989,13 +1272,25 @@ async fn handle_confirm_import(
         return store_error(&e);
     }
 
+    spawn_import(
+        state.clone(),
+        ImportRun {
+            job_id: new_job_id.clone(),
+            tenant_id: original.tenant_id,
+            archive_path: archive_path.clone(),
+            mode: restore_mode,
+            dry_run: false,
+            platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
+        },
+    );
+
     (
         StatusCode::ACCEPTED,
         Json(json!({
             "jobId": new_job_id,
             "status": "pending",
             "dryRun": false,
-            "note": "A new import job has been created with dry_run=false. Submit a new POST /admin/import to supply the archive path and start the real import."
+            "archivePath": archive_path,
         })),
     )
         .into_response()
@@ -1257,53 +1552,64 @@ async fn build_and_upload_export(
 
     store.update_progress(job_id, 10).await;
 
-    // --- Export memories ---
-    if target == "all" || target == "memories" {
-        let memory_count =
-            export_memories(&mut writer, pool, tenant_id, scope, since_epoch).await?;
-        counts.memories = memory_count;
-        store.update_progress(job_id, 30).await;
-    }
-
-    // Check for cancellation
-    if store.is_cancelled(job_id).await {
-        return Ok(());
-    }
-
-    // --- Export knowledge ---
-    if target == "all" || target == "knowledge" {
-        let knowledge_count =
-            export_knowledge(&mut writer, pool, tenant_id, scope, since_epoch).await?;
-        counts.knowledge_items = knowledge_count;
-        store.update_progress(job_id, 50).await;
-    }
-
-    if store.is_cancelled(job_id).await {
-        return Ok(());
-    }
-
-    // --- Export governance ---
-    if target == "all" || target == "governance" {
-        let (org_count, policy_count, role_count) =
-            export_governance(&mut writer, pool, tenant_id, scope).await?;
-        counts.org_units = org_count;
-        counts.policies = policy_count;
-        counts.role_assignments = role_count;
-        store.update_progress(job_id, 70).await;
-
-        if include_audit {
-            let event_count =
-                export_governance_events(&mut writer, pool, tenant_id, scope, since_epoch).await?;
-            counts.governance_events = event_count;
+    // Rows of every tenant for a full-instance export, else the tenant's.
+    let tenant_filter = (scope != "full").then_some(tenant_id);
+    let mut response_counts = EntityCountsResponse::default();
+    let wanted = |spec: &backup_tables::TableSpec| match target {
+        "all" => spec.table != backup_tables::GOVERNANCE_EVENTS.table || include_audit,
+        "memories" => spec.table == backup_tables::MEMORY_ENTRIES.table,
+        "knowledge" => spec.table == backup_tables::KNOWLEDGE_ITEMS.table,
+        "governance" => {
+            [
+                backup_tables::ORG_UNITS.table,
+                backup_tables::UNIT_POLICIES.table,
+                backup_tables::USER_ROLES.table,
+            ]
+            .contains(&spec.table)
+                || (include_audit && spec.table == backup_tables::GOVERNANCE_EVENTS.table)
         }
-        store.update_progress(job_id, 80).await;
+        _ => false,
+    };
+    let mut progress = 10u8;
+    for spec in backup_tables::TABLES {
+        if !wanted(spec) {
+            continue;
+        }
+        let n =
+            backup_tables::export_table(&mut writer, pool, spec, tenant_filter, since_epoch).await?;
+        *backup_tables::count_of(&mut response_counts, spec) = n;
+        progress = progress.saturating_add(10).min(80);
+        store.update_progress(job_id, progress).await;
+        if store.is_cancelled(job_id).await {
+            return Ok(());
+        }
+    }
+
+    // Vector-store memories (all layers with a provider), with their owner
+    // stamps and embeddings. Not incremental: the store keeps no change
+    // feed.
+    if target == "all" || target == "memories" {
+        response_counts.vector_memories = backup_tables::export_vector_memories(
+            &mut writer,
+            pool,
+            &state.memory_manager,
+            tenant_filter,
+        )
+        .await?;
+        store.update_progress(job_id, 85).await;
     }
 
     if store.is_cancelled(job_id).await {
         return Ok(());
     }
 
-    // Update entity counts in the manifest
+    counts.memories = response_counts.memories;
+    counts.knowledge_items = response_counts.knowledge_items;
+    counts.policies = response_counts.policies;
+    counts.org_units = response_counts.org_units;
+    counts.role_assignments = response_counts.role_assignments;
+    counts.governance_events = response_counts.governance_events;
+    counts.vector_memories = response_counts.vector_memories;
     manifest.entity_counts = counts.clone();
 
     // Write manifest and finalize
@@ -1311,21 +1617,7 @@ async fn build_and_upload_export(
     let final_path = writer.finalize()?;
 
     store.update_progress(job_id, 90).await;
-
-    // Update counts in the job store
-    store
-        .update_counts(
-            job_id,
-            EntityCountsResponse {
-                memories: counts.memories,
-                knowledge_items: counts.knowledge_items,
-                policies: counts.policies,
-                org_units: counts.org_units,
-                role_assignments: counts.role_assignments,
-                governance_events: counts.governance_events,
-            },
-        )
-        .await;
+    store.update_counts(job_id, response_counts).await;
 
     // Upload to the backup bucket, the archive's only home.
     let ExportDestination::S3 {
@@ -1357,278 +1649,6 @@ async fn build_and_upload_export(
     );
 
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Per-table export helpers
-// ---------------------------------------------------------------------------
-
-/// Export memory entries to `memories.ndjson`.
-async fn export_memories(
-    writer: &mut ArchiveWriter,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    scope: &str,
-    since: Option<i64>,
-) -> anyhow::Result<u64> {
-    let rows: Vec<serde_json::Value> = if scope == "full" {
-        if let Some(since_ts) = since {
-            sqlx::query_scalar(
-                "SELECT row_to_json(t) FROM (SELECT id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at FROM memory_entries WHERE updated_at >= $1 ORDER BY created_at) t",
-            )
-            .bind(since_ts)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        } else {
-            sqlx::query_scalar(
-                "SELECT row_to_json(t) FROM (SELECT id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at FROM memory_entries ORDER BY created_at) t",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        }
-    } else if let Some(since_ts) = since {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at FROM memory_entries WHERE tenant_id = $1 AND updated_at >= $2 ORDER BY created_at) t",
-        )
-        .bind(tenant_id)
-        .bind(since_ts)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at FROM memory_entries WHERE tenant_id = $1 ORDER BY created_at) t",
-        )
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    let count = rows.len() as u64;
-    if count > 0 {
-        let mut ndjson = writer.create_ndjson_writer("memories.ndjson")?;
-        for row in &rows {
-            ndjson.write_record(row)?;
-        }
-        ndjson.finish()?;
-    }
-
-    tracing::info!(count, "Exported memory entries");
-    Ok(count)
-}
-
-/// Export knowledge items to `knowledge.ndjson`.
-async fn export_knowledge(
-    writer: &mut ArchiveWriter,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    scope: &str,
-    since: Option<i64>,
-) -> anyhow::Result<u64> {
-    let rows: Vec<serde_json::Value> = if scope == "full" {
-        if let Some(since_ts) = since {
-            sqlx::query_scalar(
-                "SELECT row_to_json(t) FROM (SELECT id, tenant_id, type, title, content, tags, properties, created_at, updated_at FROM knowledge_items WHERE updated_at >= $1 ORDER BY updated_at) t",
-            )
-            .bind(since_ts)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        } else {
-            sqlx::query_scalar(
-                "SELECT row_to_json(t) FROM (SELECT id, tenant_id, type, title, content, tags, properties, created_at, updated_at FROM knowledge_items ORDER BY updated_at) t",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        }
-    } else if let Some(since_ts) = since {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, tenant_id, type, title, content, tags, properties, created_at, updated_at FROM knowledge_items WHERE tenant_id = $1 AND updated_at >= $2 ORDER BY updated_at) t",
-        )
-        .bind(tenant_id)
-        .bind(since_ts)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, tenant_id, type, title, content, tags, properties, created_at, updated_at FROM knowledge_items WHERE tenant_id = $1 ORDER BY updated_at) t",
-        )
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    let count = rows.len() as u64;
-    if count > 0 {
-        let mut ndjson = writer.create_ndjson_writer("knowledge.ndjson")?;
-        for row in &rows {
-            ndjson.write_record(row)?;
-        }
-        ndjson.finish()?;
-    }
-
-    tracing::info!(count, "Exported knowledge items");
-    Ok(count)
-}
-
-/// Export organizational units, policies, and role assignments.
-async fn export_governance(
-    writer: &mut ArchiveWriter,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    scope: &str,
-) -> anyhow::Result<(u64, u64, u64)> {
-    // Org units
-    let org_rows: Vec<serde_json::Value> = if scope == "full" {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, name, type, parent_id, tenant_id, metadata, created_at FROM organizational_units ORDER BY created_at) t",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, name, type, parent_id, tenant_id, metadata, created_at FROM organizational_units WHERE tenant_id = $1 ORDER BY created_at) t",
-        )
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    let org_count = org_rows.len() as u64;
-    if org_count > 0 {
-        let mut ndjson = writer.create_ndjson_writer("org_units.ndjson")?;
-        for row in &org_rows {
-            ndjson.write_record(row)?;
-        }
-        ndjson.finish()?;
-    }
-
-    // Policies
-    let policy_rows: Vec<serde_json::Value> = if scope == "full" {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, unit_id, policy, created_at, updated_at FROM unit_policies ORDER BY created_at) t",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT p.id, p.unit_id, p.policy, p.created_at, p.updated_at FROM unit_policies p INNER JOIN organizational_units o ON p.unit_id = o.id WHERE o.tenant_id = $1 ORDER BY p.created_at) t",
-        )
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    let policy_count = policy_rows.len() as u64;
-    if policy_count > 0 {
-        let mut ndjson = writer.create_ndjson_writer("policies.ndjson")?;
-        for row in &policy_rows {
-            ndjson.write_record(row)?;
-        }
-        ndjson.finish()?;
-    }
-
-    // Role assignments
-    let role_rows: Vec<serde_json::Value> = if scope == "full" {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT user_id, tenant_id, unit_id, role, created_at FROM user_roles ORDER BY created_at) t",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT user_id, tenant_id, unit_id, role, created_at FROM user_roles WHERE tenant_id = $1 ORDER BY created_at) t",
-        )
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    let role_count = role_rows.len() as u64;
-    if role_count > 0 {
-        let mut ndjson = writer.create_ndjson_writer("role_assignments.ndjson")?;
-        for row in &role_rows {
-            ndjson.write_record(row)?;
-        }
-        ndjson.finish()?;
-    }
-
-    tracing::info!(
-        org_count,
-        policy_count,
-        role_count,
-        "Exported governance data"
-    );
-    Ok((org_count, policy_count, role_count))
-}
-
-/// Export governance audit events.
-async fn export_governance_events(
-    writer: &mut ArchiveWriter,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    scope: &str,
-    since: Option<i64>,
-) -> anyhow::Result<u64> {
-    let rows: Vec<serde_json::Value> = if scope == "full" {
-        if let Some(since_ts) = since {
-            sqlx::query_scalar(
-                "SELECT row_to_json(t) FROM (SELECT id, event_type, tenant_id, payload, EXTRACT(EPOCH FROM created_at)::BIGINT AS timestamp FROM governance_events WHERE EXTRACT(EPOCH FROM created_at)::BIGINT >= $1 ORDER BY created_at) t",
-            )
-            .bind(since_ts)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        } else {
-            sqlx::query_scalar(
-                "SELECT row_to_json(t) FROM (SELECT id, event_type, tenant_id, payload, EXTRACT(EPOCH FROM created_at)::BIGINT AS timestamp FROM governance_events ORDER BY created_at) t",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        }
-    } else if let Some(since_ts) = since {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, event_type, tenant_id, payload, EXTRACT(EPOCH FROM created_at)::BIGINT AS timestamp FROM governance_events WHERE tenant_id = $1 AND EXTRACT(EPOCH FROM created_at)::BIGINT >= $2 ORDER BY created_at) t",
-        )
-        .bind(tenant_id)
-        .bind(since_ts)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    } else {
-        sqlx::query_scalar(
-            "SELECT row_to_json(t) FROM (SELECT id, event_type, tenant_id, payload, EXTRACT(EPOCH FROM created_at)::BIGINT AS timestamp FROM governance_events WHERE tenant_id = $1 ORDER BY created_at) t",
-        )
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    let count = rows.len() as u64;
-    if count > 0 {
-        let mut ndjson = writer.create_ndjson_writer("governance_events.ndjson")?;
-        for row in &rows {
-            ndjson.write_record(row)?;
-        }
-        ndjson.finish()?;
-    }
-
-    tracing::info!(count, "Exported governance events");
-    Ok(count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,29 +1727,54 @@ async fn fetch_import_archive(
     Ok(local_path)
 }
 
-/// Main import logic — runs inside a spawned Tokio task.
-#[tracing::instrument(skip_all, fields(job_id, tenant_id, mode, dry_run))]
-async fn run_import(
-    state: &AppState,
-    job_id: &str,
-    tenant_id: &str,
-    archive_path: &str,
-    mode: &str,
+/// One import job's parameters.
+#[derive(Debug, Clone)]
+struct ImportRun {
+    job_id: String,
+    tenant_id: String,
+    /// Object key (or `s3://` path) of the archive in the tenant's bucket.
+    archive_path: String,
+    mode: RestoreMode,
     dry_run: bool,
-    is_platform_admin: bool,
-) -> anyhow::Result<()> {
+    /// The caller is a PlatformAdmin: may read any archive of the bucket,
+    /// keeps the tenants of a full-instance archive, and may import
+    /// PlatformAdmin assignments.
+    platform_admin: bool,
+}
+
+/// Start `run` in the background; a failure is recorded on the job.
+fn spawn_import(state: Arc<AppState>, run: ImportRun) {
+    tokio::spawn(async move {
+        if let Err(e) = run_import(&state, &run).await {
+            tracing::error!(job_id = %run.job_id, error = %format!("{e:#}"), "Import job failed");
+            imports(state.postgres.pool())
+                .fail(&run.job_id, format!("{e:#}"))
+                .await;
+        }
+    });
+}
+
+/// Main import logic — runs inside a spawned Tokio task.
+#[tracing::instrument(skip_all, fields(job_id = %run.job_id, tenant_id = %run.tenant_id, dry_run = run.dry_run))]
+async fn run_import(state: &AppState, run: &ImportRun) -> anyhow::Result<()> {
     let store = imports(state.postgres.pool());
-    store.update_status(job_id, JobStatus::Running).await;
-    store.update_progress(job_id, 5).await;
+    store.update_status(&run.job_id, JobStatus::Running).await;
+    store.update_progress(&run.job_id, 5).await;
 
     // Step 1: Download the archive from the backup bucket into scratch.
-    let local_path =
-        fetch_import_archive(state, job_id, tenant_id, archive_path, is_platform_admin).await?;
-    let result = import_archive(state, &store, job_id, tenant_id, &local_path, mode, dry_run).await;
+    let local_path = fetch_import_archive(
+        state,
+        &run.job_id,
+        &run.tenant_id,
+        &run.archive_path,
+        run.platform_admin,
+    )
+    .await?;
+    let result = import_archive(state, &store, run, &local_path).await;
     if let Err(e) = tokio::fs::remove_file(&local_path).await
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(job_id, error = %e, "removing the scratch archive failed");
+        tracing::warn!(job_id = %run.job_id, error = %e, "removing the scratch archive failed");
     }
     result
 }
@@ -1737,12 +1782,10 @@ async fn run_import(
 async fn import_archive(
     state: &AppState,
     store: &JobStore<'_, ImportJob>,
-    job_id: &str,
-    tenant_id: &str,
+    run: &ImportRun,
     local_path: &std::path::Path,
-    mode: &str,
-    dry_run: bool,
 ) -> anyhow::Result<()> {
+    let job_id = run.job_id.as_str();
     store.update_progress(job_id, 10).await;
 
     // Step 2: Open archive and validate checksums
@@ -1764,78 +1807,53 @@ async fn import_archive(
             details.join(", ")
         );
     }
+    let manifest = reader.manifest();
+    anyhow::ensure!(
+        manifest.is_schema_compatible(),
+        "archive schema {} is not compatible with this server",
+        manifest.schema_version
+    );
 
     store.update_progress(job_id, 15).await;
 
-    // Step 3: Read manifest to understand scope
-    let manifest = reader.manifest();
-    let entity_counts = &manifest.entity_counts;
-
-    tracing::info!(
-        memories = entity_counts.memories,
-        knowledge = entity_counts.knowledge_items,
-        policies = entity_counts.policies,
-        org_units = entity_counts.org_units,
-        role_assignments = entity_counts.role_assignments,
-        governance_events = entity_counts.governance_events,
-        "Archive manifest read"
-    );
-
+    let target = ImportTarget {
+        tenant: &run.tenant_id,
+        keep_archived_tenants: run.platform_admin && manifest.scope == ExportScope::FullInstance,
+        platform_admin: run.platform_admin,
+    };
     let pool = state.postgres.pool();
     let mut all_conflicts: Vec<ImportConflict> = Vec::new();
     let mut counts = EntityCountsResponse::default();
-
-    // Step 4: Import memories
-    if entity_counts.memories > 0 {
-        let (mem_count, mem_conflicts) =
-            import_memories(&reader, pool, tenant_id, mode, dry_run).await?;
-        counts.memories = mem_count;
-        all_conflicts.extend(mem_conflicts);
-        store.update_progress(job_id, 30).await;
+    let mut progress = 15u8;
+    for spec in backup_tables::TABLES {
+        let (written, conflicts) =
+            backup_tables::import_table(&reader, pool, spec, target, run.mode, run.dry_run)
+                .await?;
+        *backup_tables::count_of(&mut counts, spec) = written;
+        all_conflicts.extend(conflicts);
+        progress = progress.saturating_add(10).min(80);
+        store.update_progress(job_id, progress).await;
     }
+    let (written, conflicts) = backup_tables::import_vector_memories(
+        &reader,
+        &state.memory_manager,
+        target,
+        run.mode,
+        run.dry_run,
+    )
+    .await?;
+    counts.vector_memories = written;
+    all_conflicts.extend(conflicts);
 
-    // Step 5: Import knowledge
-    if entity_counts.knowledge_items > 0 {
-        let (ki_count, ki_conflicts) =
-            import_knowledge(&reader, pool, tenant_id, mode, dry_run).await?;
-        counts.knowledge_items = ki_count;
-        all_conflicts.extend(ki_conflicts);
-        store.update_progress(job_id, 50).await;
-    }
-
-    // Step 6: Import governance (org_units, policies, role_assignments)
-    if entity_counts.org_units > 0
-        || entity_counts.policies > 0
-        || entity_counts.role_assignments > 0
-    {
-        let (gov_counts, gov_conflicts) =
-            import_governance(&reader, pool, tenant_id, mode, dry_run).await?;
-        counts.org_units = gov_counts.0;
-        counts.policies = gov_counts.1;
-        counts.role_assignments = gov_counts.2;
-        all_conflicts.extend(gov_conflicts);
-        store.update_progress(job_id, 70).await;
-    }
-
-    // Step 7: Import governance events
-    if entity_counts.governance_events > 0 {
-        let (ev_count, ev_conflicts) =
-            import_governance_events(&reader, pool, tenant_id, mode, dry_run).await?;
-        counts.governance_events = ev_count;
-        all_conflicts.extend(ev_conflicts);
-        store.update_progress(job_id, 85).await;
-    }
-
-    // Update job store with results
     store.update_counts(job_id, counts.clone()).await;
     store.set_conflicts(job_id, all_conflicts.clone()).await;
-
     store.complete(job_id).await;
 
     tracing::info!(
         job_id,
-        dry_run,
+        dry_run = run.dry_run,
         memories = counts.memories,
+        vector_memories = counts.vector_memories,
         knowledge = counts.knowledge_items,
         policies = counts.policies,
         org_units = counts.org_units,
@@ -1845,612 +1863,6 @@ async fn import_archive(
     );
 
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Per-table import helpers
-// ---------------------------------------------------------------------------
-
-/// Import memory entries from `memories.ndjson`.
-async fn import_memories(
-    reader: &ArchiveReader,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    mode: &str,
-    dry_run: bool,
-) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
-    let ndjson = match reader.open_ndjson::<serde_json::Value>("memories.ndjson") {
-        Ok(r) => r,
-        Err(_) => return Ok((0, Vec::new())),
-    };
-
-    let records: Vec<serde_json::Value> = ndjson.filter_map(std::result::Result::ok).collect();
-
-    if records.is_empty() {
-        return Ok((0, Vec::new()));
-    }
-
-    let mut conflicts = Vec::new();
-
-    if dry_run {
-        // Collect IDs and check for existing records
-        let ids: Vec<String> = records
-            .iter()
-            .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(String::from))
-            .collect();
-
-        let existing: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT id::text, updated_at::text FROM memory_entries WHERE id = ANY($1) AND tenant_id = $2",
-        )
-        .bind(&ids)
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-
-        for (existing_id, existing_updated) in &existing {
-            let incoming_updated = records
-                .iter()
-                .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(existing_id))
-                .and_then(|r| r.get("updated_at").and_then(|v| v.as_str()));
-
-            let resolution = match mode {
-                "merge" => {
-                    if incoming_updated > existing_updated.as_deref() {
-                        "overwritten"
-                    } else {
-                        "kept_newer"
-                    }
-                }
-                "replace" => "overwritten",
-                "skip_existing" => "skipped",
-                _ => "skipped",
-            };
-
-            conflicts.push(ImportConflict {
-                entity_type: "memory".into(),
-                entity_id: existing_id.clone(),
-                reason: "Record already exists".into(),
-                resolution: resolution.into(),
-            });
-        }
-    } else {
-        // Real import
-        for record in &records {
-            let id = record
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let content = record
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let memory_layer = record
-                .get("memory_layer")
-                .and_then(|v| v.as_str())
-                .unwrap_or("episodic");
-            let importance_score: f64 = record
-                .get("importance_score")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.5);
-            let properties = record
-                .get("properties")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let created_at = record
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let updated_at = record
-                .get("updated_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-
-            let query = match mode {
-                "merge" => sqlx::query(
-                    "INSERT INTO memory_entries (id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz) \
-                         ON CONFLICT (id) DO UPDATE SET \
-                           content = EXCLUDED.content, \
-                           memory_layer = EXCLUDED.memory_layer, \
-                           importance_score = EXCLUDED.importance_score, \
-                           properties = EXCLUDED.properties, \
-                           updated_at = EXCLUDED.updated_at \
-                         WHERE EXCLUDED.updated_at > memory_entries.updated_at",
-                ),
-                "replace" => sqlx::query(
-                    "INSERT INTO memory_entries (id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz) \
-                         ON CONFLICT (id) DO UPDATE SET \
-                           content = EXCLUDED.content, \
-                           memory_layer = EXCLUDED.memory_layer, \
-                           importance_score = EXCLUDED.importance_score, \
-                           properties = EXCLUDED.properties, \
-                           updated_at = EXCLUDED.updated_at",
-                ),
-                _ => {
-                    // skip_existing
-                    sqlx::query(
-                        "INSERT INTO memory_entries (id, tenant_id, content, memory_layer, importance_score, properties, created_at, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz) \
-                         ON CONFLICT (id) DO NOTHING",
-                    )
-                }
-            };
-
-            query
-                .bind(id)
-                .bind(tenant_id)
-                .bind(content)
-                .bind(memory_layer)
-                .bind(importance_score)
-                .bind(&properties)
-                .bind(created_at)
-                .bind(updated_at)
-                .execute(pool)
-                .await?;
-        }
-    }
-
-    let count = records.len() as u64;
-    tracing::info!(count, dry_run, mode, "Imported memory entries");
-    Ok((count, conflicts))
-}
-
-/// Import knowledge items from `knowledge.ndjson`.
-async fn import_knowledge(
-    reader: &ArchiveReader,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    mode: &str,
-    dry_run: bool,
-) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
-    let ndjson = match reader.open_ndjson::<serde_json::Value>("knowledge.ndjson") {
-        Ok(r) => r,
-        Err(_) => return Ok((0, Vec::new())),
-    };
-
-    let records: Vec<serde_json::Value> = ndjson.filter_map(std::result::Result::ok).collect();
-    if records.is_empty() {
-        return Ok((0, Vec::new()));
-    }
-
-    let mut conflicts = Vec::new();
-
-    if dry_run {
-        let ids: Vec<String> = records
-            .iter()
-            .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(String::from))
-            .collect();
-
-        let existing: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT id::text, updated_at::text FROM knowledge_items WHERE id = ANY($1) AND tenant_id = $2",
-        )
-        .bind(&ids)
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-
-        for (existing_id, existing_updated) in &existing {
-            let incoming_updated = records
-                .iter()
-                .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(existing_id))
-                .and_then(|r| r.get("updated_at").and_then(|v| v.as_str()));
-
-            let resolution = match mode {
-                "merge" => {
-                    if incoming_updated > existing_updated.as_deref() {
-                        "overwritten"
-                    } else {
-                        "kept_newer"
-                    }
-                }
-                "replace" => "overwritten",
-                _ => "skipped",
-            };
-
-            conflicts.push(ImportConflict {
-                entity_type: "knowledge".into(),
-                entity_id: existing_id.clone(),
-                reason: "Record already exists".into(),
-                resolution: resolution.into(),
-            });
-        }
-    } else {
-        for record in &records {
-            let id = record
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let r#type = record
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let title = record
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let content = record
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let tags = record
-                .get("tags")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let properties = record
-                .get("properties")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let created_at = record
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let updated_at = record
-                .get("updated_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-
-            let query = match mode {
-                "merge" => sqlx::query(
-                    "INSERT INTO knowledge_items (id, tenant_id, type, title, content, tags, properties, created_at, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz) \
-                         ON CONFLICT (id) DO UPDATE SET \
-                           type = EXCLUDED.type, \
-                           title = EXCLUDED.title, \
-                           content = EXCLUDED.content, \
-                           tags = EXCLUDED.tags, \
-                           properties = EXCLUDED.properties, \
-                           updated_at = EXCLUDED.updated_at \
-                         WHERE EXCLUDED.updated_at > knowledge_items.updated_at",
-                ),
-                "replace" => sqlx::query(
-                    "INSERT INTO knowledge_items (id, tenant_id, type, title, content, tags, properties, created_at, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz) \
-                         ON CONFLICT (id) DO UPDATE SET \
-                           type = EXCLUDED.type, \
-                           title = EXCLUDED.title, \
-                           content = EXCLUDED.content, \
-                           tags = EXCLUDED.tags, \
-                           properties = EXCLUDED.properties, \
-                           updated_at = EXCLUDED.updated_at",
-                ),
-                _ => sqlx::query(
-                    "INSERT INTO knowledge_items (id, tenant_id, type, title, content, tags, properties, created_at, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz) \
-                         ON CONFLICT (id) DO NOTHING",
-                ),
-            };
-
-            query
-                .bind(id)
-                .bind(tenant_id)
-                .bind(r#type)
-                .bind(title)
-                .bind(content)
-                .bind(&tags)
-                .bind(&properties)
-                .bind(created_at)
-                .bind(updated_at)
-                .execute(pool)
-                .await?;
-        }
-    }
-
-    let count = records.len() as u64;
-    tracing::info!(count, dry_run, mode, "Imported knowledge items");
-    Ok((count, conflicts))
-}
-
-/// Import governance data (org_units, policies, role_assignments).
-async fn import_governance(
-    reader: &ArchiveReader,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    mode: &str,
-    dry_run: bool,
-) -> anyhow::Result<((u64, u64, u64), Vec<ImportConflict>)> {
-    let mut all_conflicts = Vec::new();
-
-    // --- Org units ---
-    let org_count = {
-        let ndjson = match reader.open_ndjson::<serde_json::Value>("org_units.ndjson") {
-            Ok(r) => r,
-            Err(_) => return Ok(((0, 0, 0), all_conflicts)),
-        };
-        let records: Vec<serde_json::Value> = ndjson.filter_map(std::result::Result::ok).collect();
-
-        if dry_run {
-            let ids: Vec<String> = records
-                .iter()
-                .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(String::from))
-                .collect();
-            let existing: Vec<(String,)> = sqlx::query_as(
-                "SELECT id::text FROM organizational_units WHERE id = ANY($1) AND tenant_id = $2",
-            )
-            .bind(&ids)
-            .bind(tenant_id)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-
-            for (existing_id,) in &existing {
-                let resolution = if mode == "skip_existing" {
-                    "skipped"
-                } else {
-                    "overwritten"
-                };
-                all_conflicts.push(ImportConflict {
-                    entity_type: "org_unit".into(),
-                    entity_id: existing_id.clone(),
-                    reason: "Record already exists".into(),
-                    resolution: resolution.into(),
-                });
-            }
-        } else {
-            for record in &records {
-                let id = record
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let name = record
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let r#type = record
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let parent_id = record.get("parent_id").and_then(|v| v.as_str());
-                let metadata = record
-                    .get("metadata")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let created_at = record
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-
-                let query = match mode {
-                    "skip_existing" => sqlx::query(
-                        "INSERT INTO organizational_units (id, name, type, parent_id, tenant_id, metadata, created_at) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz) \
-                             ON CONFLICT (id) DO NOTHING",
-                    ),
-                    _ => {
-                        // merge and replace both overwrite for org units (no updated_at)
-                        sqlx::query(
-                            "INSERT INTO organizational_units (id, name, type, parent_id, tenant_id, metadata, created_at) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz) \
-                             ON CONFLICT (id) DO UPDATE SET \
-                               name = EXCLUDED.name, \
-                               type = EXCLUDED.type, \
-                               parent_id = EXCLUDED.parent_id, \
-                               metadata = EXCLUDED.metadata",
-                        )
-                    }
-                };
-
-                query
-                    .bind(id)
-                    .bind(name)
-                    .bind(r#type)
-                    .bind(parent_id)
-                    .bind(tenant_id)
-                    .bind(&metadata)
-                    .bind(created_at)
-                    .execute(pool)
-                    .await?;
-            }
-        }
-
-        records.len() as u64
-    };
-
-    // --- Policies ---
-    let policy_count = {
-        let ndjson = match reader.open_ndjson::<serde_json::Value>("policies.ndjson") {
-            Ok(r) => r,
-            Err(_) => {
-                return Ok(((org_count, 0, 0), all_conflicts));
-            }
-        };
-        let records: Vec<serde_json::Value> = ndjson.filter_map(std::result::Result::ok).collect();
-
-        if !dry_run {
-            for record in &records {
-                let id = record
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let unit_id = record
-                    .get("unit_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let policy = record
-                    .get("policy")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let created_at = record
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let updated_at = record
-                    .get("updated_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-
-                let query = match mode {
-                    "merge" => sqlx::query(
-                        "INSERT INTO unit_policies (id, unit_id, policy, created_at, updated_at) \
-                             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz) \
-                             ON CONFLICT (id) DO UPDATE SET \
-                               policy = EXCLUDED.policy, \
-                               updated_at = EXCLUDED.updated_at \
-                             WHERE EXCLUDED.updated_at > unit_policies.updated_at",
-                    ),
-                    "replace" => sqlx::query(
-                        "INSERT INTO unit_policies (id, unit_id, policy, created_at, updated_at) \
-                             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz) \
-                             ON CONFLICT (id) DO UPDATE SET \
-                               policy = EXCLUDED.policy, \
-                               updated_at = EXCLUDED.updated_at",
-                    ),
-                    _ => sqlx::query(
-                        "INSERT INTO unit_policies (id, unit_id, policy, created_at, updated_at) \
-                             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz) \
-                             ON CONFLICT (id) DO NOTHING",
-                    ),
-                };
-
-                query
-                    .bind(id)
-                    .bind(unit_id)
-                    .bind(&policy)
-                    .bind(created_at)
-                    .bind(updated_at)
-                    .execute(pool)
-                    .await?;
-            }
-        }
-
-        records.len() as u64
-    };
-
-    // --- Role assignments ---
-    let role_count = {
-        let ndjson = match reader.open_ndjson::<serde_json::Value>("role_assignments.ndjson") {
-            Ok(r) => r,
-            Err(_) => {
-                return Ok(((org_count, policy_count, 0), all_conflicts));
-            }
-        };
-        let records: Vec<serde_json::Value> = ndjson.filter_map(std::result::Result::ok).collect();
-
-        if !dry_run {
-            for record in &records {
-                let user_id = record
-                    .get("user_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let unit_id = record.get("unit_id").and_then(|v| v.as_str());
-                let role = record
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let created_at = record
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-
-                // user_roles likely has a composite key (user_id, tenant_id, unit_id, role)
-                let query = match mode {
-                    "skip_existing" => sqlx::query(
-                        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
-                             VALUES ($1, $2, $3, $4, $5::timestamptz) \
-                             ON CONFLICT DO NOTHING",
-                    ),
-                    _ => sqlx::query(
-                        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
-                             VALUES ($1, $2, $3, $4, $5::timestamptz) \
-                             ON CONFLICT DO NOTHING",
-                    ),
-                };
-
-                query
-                    .bind(user_id)
-                    .bind(tenant_id)
-                    .bind(unit_id)
-                    .bind(role)
-                    .bind(created_at)
-                    .execute(pool)
-                    .await?;
-            }
-        }
-
-        records.len() as u64
-    };
-
-    tracing::info!(
-        org_count,
-        policy_count,
-        role_count,
-        dry_run,
-        "Imported governance data"
-    );
-    Ok(((org_count, policy_count, role_count), all_conflicts))
-}
-
-/// Import governance events from `governance_events.ndjson`.
-async fn import_governance_events(
-    reader: &ArchiveReader,
-    pool: &sqlx::PgPool,
-    tenant_id: &str,
-    mode: &str,
-    dry_run: bool,
-) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
-    let ndjson = match reader.open_ndjson::<serde_json::Value>("governance_events.ndjson") {
-        Ok(r) => r,
-        Err(_) => return Ok((0, Vec::new())),
-    };
-
-    let records: Vec<serde_json::Value> = ndjson.filter_map(std::result::Result::ok).collect();
-    if records.is_empty() {
-        return Ok((0, Vec::new()));
-    }
-
-    let conflicts = Vec::new();
-
-    if !dry_run {
-        for record in &records {
-            let id = record
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let event_type = record
-                .get("event_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let payload = record
-                .get("payload")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let timestamp = record
-                .get("timestamp")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-
-            let query = match mode {
-                "skip_existing" => sqlx::query(
-                    "INSERT INTO governance_events (id, event_type, tenant_id, payload, timestamp) \
-                         VALUES ($1, $2, $3, $4, $5::timestamptz) \
-                         ON CONFLICT (id) DO NOTHING",
-                ),
-                _ => sqlx::query(
-                    "INSERT INTO governance_events (id, event_type, tenant_id, payload, timestamp) \
-                         VALUES ($1, $2, $3, $4, $5::timestamptz) \
-                         ON CONFLICT (id) DO UPDATE SET \
-                           event_type = EXCLUDED.event_type, \
-                           payload = EXCLUDED.payload, \
-                           timestamp = EXCLUDED.timestamp",
-                ),
-            };
-
-            query
-                .bind(id)
-                .bind(event_type)
-                .bind(tenant_id)
-                .bind(&payload)
-                .bind(timestamp)
-                .execute(pool)
-                .await?;
-        }
-    }
-
-    let count = records.len() as u64;
-    tracing::info!(count, dry_run, mode, "Imported governance events");
-    Ok((count, conflicts))
 }
 
 // ---------------------------------------------------------------------------
@@ -2468,6 +1880,35 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_retention_defaults_to_30_days_and_0_disables_it() {
+        // Env vars are process-wide: one test sets and restores them.
+        let key = "AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS";
+        let saved = std::env::var(key).ok();
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::remove_var(key) };
+        assert_eq!(
+            archive_retention(),
+            Some(std::time::Duration::from_secs(30 * 86_400))
+        );
+        unsafe { std::env::set_var(key, "7") };
+        assert_eq!(
+            archive_retention(),
+            Some(std::time::Duration::from_secs(7 * 86_400))
+        );
+        unsafe { std::env::set_var(key, "0") };
+        assert_eq!(archive_retention(), None);
+        unsafe { std::env::set_var(key, "soon") };
+        assert_eq!(
+            archive_retention(),
+            Some(std::time::Duration::from_secs(30 * 86_400))
+        );
+        match saved {
+            Some(v) => unsafe { std::env::set_var(key, v) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+    }
 
     #[test]
     fn job_status_serialization() {
@@ -2627,6 +2068,7 @@ mod tests {
             status: JobStatus::Running,
             mode: "merge".into(),
             dry_run: true,
+            archive_path: Some("t1/imports/imp-123.tar.gz".into()),
             progress_pct: 42,
             entity_counts: EntityCountsResponse::default(),
             conflicts: vec![ImportConflict {

@@ -1,4 +1,3 @@
-use aeterna_backup::archive::ArchiveReader;
 use aeterna_backup::validate::validate_archive;
 use clap::{Args, Subcommand, ValueEnum};
 use context::ContextResolver;
@@ -169,29 +168,32 @@ pub struct AdminDriftArgs {
 
 #[derive(Args)]
 pub struct AdminExportArgs {
-    /// What to export (memories, knowledge, policies, config, all)
+    /// What to export: all, memories, knowledge, governance (`policies` is
+    /// an alias of governance)
     #[arg(short, long, default_value = "all")]
     pub target: String,
 
-    /// Output file path
+    /// Output file path (a tar.gz archive)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Export format (json, yaml, tar)
-    #[arg(long, default_value = "json")]
-    pub format: ExportFormat,
+    /// Export scope: `tenant` (the tenant acted in) or `full` (every
+    /// tenant; PlatformAdmin only)
+    #[arg(long, default_value = "tenant")]
+    pub scope: String,
 
-    /// Include audit logs in export
+    /// Include governance audit events in export
     #[arg(long)]
     pub include_audit: bool,
 
-    /// Filter by layer (tenant, org, team, project)
+    /// Tenant to export (sent as X-Tenant-ID; default: the profile's
+    /// tenant, `AETERNA_TENANT_ID`)
     #[arg(long)]
-    pub layer: Option<String>,
+    pub tenant: Option<String>,
 
-    /// Compress output (gzip)
-    #[arg(long)]
-    pub compress: bool,
+    /// Seconds to wait for the server-side job
+    #[arg(long, default_value_t = 600)]
+    pub timeout_secs: u64,
 
     /// Output result as JSON (for scripting)
     #[arg(long)]
@@ -200,20 +202,30 @@ pub struct AdminExportArgs {
 
 #[derive(Args)]
 pub struct AdminImportArgs {
-    /// Input file path
+    /// Archive to import (as written by `aeterna admin export`)
     pub input: PathBuf,
 
     /// Import mode (merge, replace, skip-existing)
     #[arg(long, default_value = "merge")]
     pub mode: ImportMode,
 
-    /// Dry run - validate without importing
+    /// Dry run - report what the import would write and its conflicts
+    /// without writing
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Skip validation (not recommended)
+    /// Skip the local archive validation before upload (not recommended)
     #[arg(long)]
     pub skip_validation: bool,
+
+    /// Tenant to import into (sent as X-Tenant-ID; default: the profile's
+    /// tenant, `AETERNA_TENANT_ID`)
+    #[arg(long)]
+    pub tenant: Option<String>,
+
+    /// Seconds to wait for the server-side job
+    #[arg(long, default_value_t = 600)]
+    pub timeout_secs: u64,
 
     /// Output as JSON
     #[arg(long)]
@@ -221,17 +233,22 @@ pub struct AdminImportArgs {
 }
 
 #[derive(Clone, Debug, ValueEnum)]
-pub enum ExportFormat {
-    Json,
-    Yaml,
-    Tar,
-}
-
-#[derive(Clone, Debug, ValueEnum)]
 pub enum ImportMode {
     Merge,
     Replace,
     SkipExisting,
+}
+
+impl ImportMode {
+    /// The mode as the import API names it.
+    #[must_use]
+    pub fn as_api_str(&self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Replace => "replace",
+            Self::SkipExisting => "skip_existing",
+        }
+    }
 }
 
 #[derive(Args)]
@@ -964,132 +981,182 @@ async fn run_drift(args: AdminDriftArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_export(args: AdminExportArgs) -> anyhow::Result<()> {
-    let resolver = ContextResolver::new();
-    let _ctx = resolver.resolve()?;
+/// The export target the server knows `target` as.
+fn export_api_target(target: &str) -> anyhow::Result<&'static str> {
+    match target {
+        "all" => Ok("all"),
+        "memories" => Ok("memories"),
+        "knowledge" => Ok("knowledge"),
+        "governance" | "policies" => Ok("governance"),
+        other => anyhow::bail!(
+            "unknown export target {other:?}: expected all, memories, knowledge or governance"
+        ),
+    }
+}
 
-    let output_path = args.output.unwrap_or_else(|| {
+/// Client of the configured server acting in `tenant` (else the profile's
+/// tenant).
+async fn backup_client(tenant: Option<String>) -> anyhow::Result<crate::client::AeternaClient> {
+    let resolved = crate::profile::load_resolved(None, None)?;
+    let client = crate::client::AeternaClient::from_profile(&resolved).await?;
+    Ok(match tenant.or_else(|| resolved.tenant_id.clone()) {
+        Some(t) => client.with_tenant(t),
+        None => client,
+    })
+}
+
+/// The JSON body of `resp`, or an error naming the HTTP status and body.
+async fn json_or_error(resp: reqwest::Response, what: &str) -> anyhow::Result<serde_json::Value> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("{what} failed: HTTP {status}: {text}");
+    }
+    serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{what}: invalid response: {e}"))
+}
+
+/// Poll the backup job at `path` until it completes, fails or is
+/// cancelled; returns its last state.
+async fn wait_for_backup_job(
+    client: &crate::client::AeternaClient,
+    path: &str,
+    timeout: Duration,
+    quiet: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let started = std::time::Instant::now();
+    let mut last_pct = None;
+    loop {
+        let job = json_or_error(client.get(path).await?, "polling the job").await?;
+        let status = job["status"].as_str().unwrap_or_default();
+        if !quiet {
+            let pct = job["progressPct"].as_u64();
+            if pct != last_pct {
+                eprintln!("  {status} {}%", pct.unwrap_or(0));
+                last_pct = pct;
+            }
+        }
+        if matches!(status, "completed" | "failed" | "cancelled") {
+            return Ok(job);
+        }
+        if started.elapsed() > timeout {
+            anyhow::bail!(
+                "the job did not finish within {}s (last status: {status})",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn print_counts(counts: &serde_json::Value) {
+    for (label, key) in [
+        ("Memories (sync store)", "memories"),
+        ("Memories (vector store)", "vectorMemories"),
+        ("Knowledge items", "knowledgeItems"),
+        ("Org units", "orgUnits"),
+        ("Policies", "policies"),
+        ("Role assignments", "roleAssignments"),
+        ("Governance events", "governanceEvents"),
+    ] {
+        println!("  {label:<26}{}", counts[key].as_u64().unwrap_or(0));
+    }
+}
+
+async fn run_export(args: AdminExportArgs) -> anyhow::Result<()> {
+    let target = export_api_target(&args.target)?;
+    let output_path = args.output.clone().unwrap_or_else(|| {
         let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
         PathBuf::from(format!("aeterna_export_{timestamp}.tar.gz"))
     });
-
-    let server_url = std::env::var("AETERNA_SERVER_URL").ok();
-
-    if let Some(url) = &server_url {
-        // Server-based export: call the admin export API.
-        // B2 §7.7 — route through `tagged_http_client()` so the audit
-        // row for the export POST records `via=cli`.
-        let client = crate::client::tagged_http_client();
-        let api_url = format!("{url}/api/v1/admin/export");
-
-        if !args.json {
-            output::header("Data Export");
-            println!();
-            println!("  Server:  {url}");
-            println!("  Target:  {}", args.target);
-            println!("  Output:  {}", output_path.display());
-            println!();
-            println!("  Requesting export from server...");
-        }
-
-        match client
-            .post(&api_url)
-            .json(&json!({
-                "target": args.target,
-                "include_audit": args.include_audit,
-                "layer": args.layer,
-            }))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await?;
-                std::fs::write(&output_path, &bytes)?;
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "success": true,
-                            "output_path": output_path.to_string_lossy(),
-                            "size_bytes": bytes.len(),
-                        }))?
-                    );
-                } else {
-                    output::success(&format!(
-                        "Export saved to {} ({} bytes)",
-                        output_path.display(),
-                        bytes.len()
-                    ));
-                }
+    let client = match backup_client(args.tenant.clone()).await {
+        Ok(c) => c,
+        Err(e) => {
+            if !args.json {
+                crate::ux_error::server_not_connected().display();
             }
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "success": false,
-                            "error": "server_error",
-                            "status": status.as_u16(),
-                            "message": body,
-                        }))?
-                    );
-                } else {
-                    ux_error::UxError::new("Export failed: server returned an error")
-                        .why(format!("HTTP {status}: {body}"))
-                        .fix("Check server logs for details")
-                        .display();
-                }
-                anyhow::bail!("Server export failed with HTTP {status}");
-            }
-            Err(e) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "success": false,
-                            "error": "connection_error",
-                            "message": e.to_string(),
-                        }))?
-                    );
-                } else {
-                    ux_error::UxError::new("Cannot reach Aeterna server for export")
-                        .why(format!("Connection error: {e}"))
-                        .fix("Verify the server is running and AETERNA_SERVER_URL is correct")
-                        .suggest("aeterna serve")
-                        .display();
-                }
-                anyhow::bail!("Failed to connect to server: {e}");
-            }
+            return Err(e.context("Export requires a configured, reachable server"));
         }
-    } else {
-        if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "success": false,
-                    "error": "server_not_connected",
-                    "message": "AETERNA_SERVER_URL is not set. Export requires a running server.",
-                }))?
-            );
-        } else {
-            ux_error::UxError::new("Cannot export: server not connected")
-                .why("AETERNA_SERVER_URL is not set")
-                .fix("Start the Aeterna server and set AETERNA_SERVER_URL")
-                .suggest("aeterna serve")
-                .display();
-        }
-        anyhow::bail!("Export requires a running server (AETERNA_SERVER_URL not set)");
+    };
+
+    if !args.json {
+        output::header("Data Export");
+        println!();
+        println!("  Server:  {}", client.server_url());
+        println!("  Target:  {target}");
+        println!("  Output:  {}", output_path.display());
+        println!();
     }
 
+    let started = json_or_error(
+        client
+            .post(
+                "/api/v1/admin/export",
+                &json!({
+                    "target": target,
+                    "scope": args.scope,
+                    "includeAudit": args.include_audit,
+                }),
+            )
+            .await?,
+        "starting the export",
+    )
+    .await?;
+    let job_id = started["jobId"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("the server returned no job id: {started}"))?
+        .to_string();
+    let job = wait_for_backup_job(
+        &client,
+        &format!("/api/v1/admin/export/{job_id}"),
+        Duration::from_secs(args.timeout_secs),
+        args.json,
+    )
+    .await?;
+    if job["status"] != "completed" {
+        anyhow::bail!(
+            "export job {job_id} {}: {}",
+            job["status"].as_str().unwrap_or("ended"),
+            job["error"].as_str().unwrap_or("no error recorded")
+        );
+    }
+
+    let resp = client
+        .get(&format!("/api/v1/admin/export/{job_id}/download"))
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("downloading the archive failed: HTTP {status}: {body}");
+    }
+    let bytes = resp.bytes().await?;
+    std::fs::write(&output_path, &bytes)?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "success": true,
+                "jobId": job_id,
+                "outputPath": output_path.to_string_lossy(),
+                "sizeBytes": bytes.len(),
+                "archivePath": job["archivePath"],
+                "entityCounts": job["entityCounts"],
+            }))?
+        );
+    } else {
+        output::subheader("Entity Counts");
+        print_counts(&job["entityCounts"]);
+        println!();
+        output::success(&format!(
+            "Export saved to {} ({} bytes)",
+            output_path.display(),
+            bytes.len()
+        ));
+    }
     Ok(())
 }
 
 async fn run_import(args: AdminImportArgs) -> anyhow::Result<()> {
-    let resolver = ContextResolver::new();
-    let _ctx = resolver.resolve()?;
-
     if !args.input.exists() {
         ux_error::UxError::new(format!("Import file not found: {}", args.input.display()))
             .why("The specified import file does not exist")
@@ -1099,207 +1166,135 @@ async fn run_import(args: AdminImportArgs) -> anyhow::Result<()> {
         crate::exit_code::ExitCode::Usage.exit();
     }
 
-    // Open and validate the archive using the backup crate.
-    let report = if args.skip_validation {
-        None
-    } else {
-        Some(validate_archive(&args.input)?)
-    };
-
-    // If validation failed, report and bail.
-    if let Some(ref rpt) = report
-        && !rpt.valid
-    {
-        if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "success": false,
-                    "error": "validation_failed",
-                    "manifest_ok": rpt.manifest_ok,
-                    "schema_compatible": rpt.schema_compatible,
-                    "checksum_mismatches": rpt.checksum_mismatches.len(),
-                    "errors": rpt.errors,
-                }))?
-            );
-        } else {
-            ux_error::UxError::new("Archive validation failed")
-                .why(rpt.errors.join("; "))
-                .fix("Ensure the archive is not corrupted")
-                .fix("Re-export from the source instance")
-                .display();
-        }
-        anyhow::bail!("Archive validation failed: {}", rpt.errors.join("; "));
-    }
-
-    // Read the manifest from the archive for display.
-    let reader = ArchiveReader::open(&args.input)?;
-    let manifest = reader.manifest();
-
-    if args.json {
-        let output_val = json!({
-            "input_path": args.input.to_string_lossy(),
-            "mode": format!("{:?}", args.mode).to_lowercase(),
-            "dry_run": args.dry_run,
-            "archive": {
-                "schema_version": manifest.schema_version,
-                "source_instance": manifest.source_instance,
-                "created_at": manifest.created_at,
-                "scope": manifest.scope,
-                "incremental": manifest.incremental,
-            },
-            "entity_counts": {
-                "memories": manifest.entity_counts.memories,
-                "knowledge_items": manifest.entity_counts.knowledge_items,
-                "policies": manifest.entity_counts.policies,
-                "org_units": manifest.entity_counts.org_units,
-                "graph_nodes": manifest.entity_counts.graph_nodes,
-                "graph_edges": manifest.entity_counts.graph_edges,
-            },
-            "file_checksums": manifest.file_checksums.len(),
-            "validation": report.as_ref().map(|r| json!({
-                "valid": r.valid,
-                "manifest_ok": r.manifest_ok,
-                "schema_compatible": r.schema_compatible,
-            })),
-        });
-        println!("{}", serde_json::to_string_pretty(&output_val)?);
-    } else {
-        output::header("Data Import");
-        println!();
-
-        println!("  Input:            {}", args.input.display());
-        println!("  Mode:             {:?}", args.mode);
-        if args.dry_run {
-            println!("  Status:           DRY RUN (no changes will be made)");
-        }
-        println!();
-
-        output::subheader("Archive Details");
-        println!("  Schema version:   {}", manifest.schema_version);
-        println!("  Source instance:   {}", manifest.source_instance);
-        println!("  Created at:       {}", manifest.created_at);
-        println!("  Incremental:      {}", manifest.incremental);
-        println!("  Data files:       {}", manifest.file_checksums.len());
-        println!();
-
-        output::subheader("Entity Counts");
-        println!("  Memories:         {}", manifest.entity_counts.memories);
-        println!(
-            "  Knowledge items:  {}",
-            manifest.entity_counts.knowledge_items
-        );
-        println!("  Policies:         {}", manifest.entity_counts.policies);
-        println!("  Org units:        {}", manifest.entity_counts.org_units);
-        println!("  Graph nodes:      {}", manifest.entity_counts.graph_nodes);
-        println!("  Graph edges:      {}", manifest.entity_counts.graph_edges);
-        println!();
-
-        if let Some(ref rpt) = report {
-            output::subheader("Validation");
-            println!(
-                "  Manifest:    {}",
-                if rpt.manifest_ok { "OK" } else { "FAIL" }
-            );
-            println!(
-                "  Schema:      {}",
-                if rpt.schema_compatible {
-                    "compatible"
-                } else {
-                    "INCOMPATIBLE"
-                }
-            );
-            println!(
-                "  Checksums:   {}",
-                if rpt.checksum_mismatches.is_empty() {
-                    "all verified".to_string()
-                } else {
-                    format!("{} mismatch(es)", rpt.checksum_mismatches.len())
-                }
-            );
-            println!();
-        }
-    }
-
-    if args.dry_run {
-        if !args.json {
-            output::success("Dry-run validation complete. Archive is valid.");
-            output::hint("Remove --dry-run to execute import against a running server.");
-        }
-    } else {
-        // Actual import requires a server connection.
-        let server_url = std::env::var("AETERNA_SERVER_URL").ok();
-        if let Some(url) = server_url {
-            // B2 §7.7 — import POST also carries the CLI identity
-            // headers via the shared tagged client builder.
-            let client = crate::client::tagged_http_client();
-            let archive_bytes = std::fs::read(&args.input)?;
-            let mode_str = format!("{:?}", args.mode).to_lowercase();
-            let api_url = format!("{url}/api/v1/admin/import?mode={mode_str}");
-
-            let result: Result<reqwest::Response, reqwest::Error> = client
-                .post(&api_url)
-                .header("content-type", "application/gzip")
-                .body(archive_bytes)
-                .send()
-                .await;
-
-            match result {
-                Ok(resp) if resp.status().is_success() => {
-                    if args.json {
-                        let body = resp.text().await.unwrap_or_default();
-                        println!("{body}");
-                    } else {
-                        output::success("Import completed successfully.");
-                    }
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    if !args.json {
-                        ux_error::UxError::new("Import failed: server returned an error")
-                            .why(format!("HTTP {status}: {body}"))
-                            .fix("Check server logs for details")
-                            .display();
-                    }
-                    anyhow::bail!("Server import failed with HTTP {status}");
-                }
-                Err(e) => {
-                    if !args.json {
-                        ux_error::UxError::new("Cannot reach Aeterna server for import")
-                            .why(format!("Connection error: {e}"))
-                            .fix("Verify the server is running and AETERNA_SERVER_URL is correct")
-                            .suggest("aeterna serve")
-                            .display();
-                    }
-                    anyhow::bail!("Failed to connect to server: {e}");
-                }
-            }
-        } else {
+    if !args.skip_validation {
+        let report = validate_archive(&args.input)?;
+        if !report.valid {
             if args.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "success": false,
-                        "error": "server_not_connected",
-                        "message": "Import requires a live Aeterna server connection. Use --dry-run to validate offline."
+                        "error": "validation_failed",
+                        "manifest_ok": report.manifest_ok,
+                        "schema_compatible": report.schema_compatible,
+                        "checksum_mismatches": report.checksum_mismatches.len(),
+                        "errors": report.errors,
                     }))?
                 );
             } else {
-                ux_error::UxError::new("Cannot import: server not connected")
-                    .why("Import writes to the live memory and knowledge backends")
-                    .fix("Start the Aeterna server: aeterna serve")
-                    .fix("Ensure AETERNA_SERVER_URL is set and the server is reachable")
-                    .fix("Use --dry-run to validate the import file without connecting")
-                    .suggest("aeterna admin import --dry-run <file>")
+                ux_error::UxError::new("Archive validation failed")
+                    .why(report.errors.join("; "))
+                    .fix("Ensure the archive is not corrupted")
+                    .fix("Re-export from the source instance")
                     .display();
             }
-            anyhow::bail!(
-                "Aeterna server not connected. Set AETERNA_SERVER_URL and ensure the server is running."
-            );
+            anyhow::bail!("Archive validation failed: {}", report.errors.join("; "));
         }
     }
 
+    let client = match backup_client(args.tenant.clone()).await {
+        Ok(c) => c,
+        Err(e) => {
+            if !args.json {
+                ux_error::UxError::new("Cannot import: server not connected")
+                    .why("Import writes to the live memory and knowledge backends")
+                    .fix("Ensure AETERNA_SERVER_URL is set and the server is reachable")
+                    .suggest("aeterna admin backup validate <file>")
+                    .display();
+            }
+            return Err(e.context("Import requires a configured, reachable server"));
+        }
+    };
+
+    let mode = args.mode.as_api_str();
+    if !args.json {
+        output::header("Data Import");
+        println!();
+        println!("  Server:  {}", client.server_url());
+        println!("  Input:   {}", args.input.display());
+        println!("  Mode:    {mode}");
+        if args.dry_run {
+            println!("  Status:  DRY RUN (no changes will be made)");
+        }
+        println!();
+    }
+
+    let archive = std::fs::read(&args.input)?;
+    let started = json_or_error(
+        client
+            .post_bytes(
+                &format!("/api/v1/admin/import?mode={mode}&dryRun={}", args.dry_run),
+                "application/gzip",
+                archive,
+            )
+            .await?,
+        "uploading the archive",
+    )
+    .await?;
+    let job_id = started["jobId"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("the server returned no job id: {started}"))?
+        .to_string();
+    let job = wait_for_backup_job(
+        &client,
+        &format!("/api/v1/admin/import/{job_id}"),
+        Duration::from_secs(args.timeout_secs),
+        args.json,
+    )
+    .await?;
+    let completed = job["status"] == "completed";
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "success": completed,
+                "jobId": job_id,
+                "dryRun": args.dry_run,
+                "mode": mode,
+                "status": job["status"],
+                "error": job["error"],
+                "entityCounts": job["entityCounts"],
+                "conflicts": job["conflicts"],
+            }))?
+        );
+    } else {
+        output::subheader(if args.dry_run {
+            "Would Write"
+        } else {
+            "Written"
+        });
+        print_counts(&job["entityCounts"]);
+        let conflicts = job["conflicts"].as_array().cloned().unwrap_or_default();
+        if !conflicts.is_empty() {
+            println!();
+            output::subheader(&format!("Conflicts ({})", conflicts.len()));
+            for c in &conflicts {
+                println!(
+                    "  {} {}: {} ({})",
+                    c["entityType"].as_str().unwrap_or_default(),
+                    c["entityId"].as_str().unwrap_or_default(),
+                    c["reason"].as_str().unwrap_or_default(),
+                    c["resolution"].as_str().unwrap_or_default(),
+                );
+            }
+        }
+        println!();
+        if completed {
+            output::success(if args.dry_run {
+                "Dry run complete; nothing was written."
+            } else {
+                "Import complete."
+            });
+        }
+    }
+    if !completed {
+        anyhow::bail!(
+            "import job {job_id} {}: {}",
+            job["status"].as_str().unwrap_or("ended"),
+            job["error"].as_str().unwrap_or("no error recorded")
+        );
+    }
     Ok(())
 }
 
@@ -1828,13 +1823,6 @@ mod tests {
     }
 
     #[test]
-    fn test_export_format_values() {
-        let _json = ExportFormat::Json;
-        let _yaml = ExportFormat::Yaml;
-        let _tar = ExportFormat::Tar;
-    }
-
-    #[test]
     fn test_import_mode_values() {
         let _merge = ImportMode::Merge;
         let _replace = ImportMode::Replace;
@@ -1968,76 +1956,28 @@ mod tests {
     }
 
     #[test]
-    fn test_admin_export_args_defaults() {
-        let args = AdminExportArgs {
-            target: "all".to_string(),
-            output: None,
-            format: ExportFormat::Json,
-            include_audit: false,
-            layer: None,
-            compress: false,
-            json: false,
-        };
-        assert_eq!(args.target, "all");
-        assert!(args.output.is_none());
-        assert!(!args.include_audit);
-        assert!(!args.compress);
+    fn export_targets_map_to_the_api_targets() {
+        assert_eq!(export_api_target("all").unwrap(), "all");
+        assert_eq!(export_api_target("memories").unwrap(), "memories");
+        assert_eq!(export_api_target("knowledge").unwrap(), "knowledge");
+        assert_eq!(export_api_target("policies").unwrap(), "governance");
+        assert_eq!(export_api_target("governance").unwrap(), "governance");
+        assert!(export_api_target("config").is_err());
     }
 
     #[test]
-    fn test_admin_export_args_full_options() {
-        let args = AdminExportArgs {
-            target: "memories".to_string(),
-            output: Some(PathBuf::from("/backup/export.tar.gz")),
-            format: ExportFormat::Tar,
-            include_audit: true,
-            layer: Some("tenant".to_string()),
-            compress: true,
-            json: true,
-        };
-        assert_eq!(args.target, "memories");
-        assert!(args.output.is_some());
-        assert!(args.include_audit);
-        assert!(args.compress);
-        assert_eq!(args.layer, Some("tenant".to_string()));
-    }
-
-    #[test]
-    fn test_admin_import_args_defaults() {
-        let args = AdminImportArgs {
-            input: PathBuf::from("/backup/export.json"),
-            mode: ImportMode::Merge,
-            dry_run: false,
-            skip_validation: false,
-            json: false,
-        };
-        assert_eq!(args.input, PathBuf::from("/backup/export.json"));
-        assert!(!args.dry_run);
-        assert!(!args.skip_validation);
-    }
-
-    #[test]
-    fn test_admin_import_args_replace_mode() {
-        let args = AdminImportArgs {
-            input: PathBuf::from("/backup/export.json"),
-            mode: ImportMode::Replace,
-            dry_run: true,
-            skip_validation: false,
-            json: true,
-        };
-        assert!(args.dry_run);
-    }
-
-    #[test]
-    fn test_admin_import_args_skip_existing() {
-        let args = AdminImportArgs {
-            input: PathBuf::from("/backup/export.json"),
-            mode: ImportMode::SkipExisting,
-            dry_run: false,
-            skip_validation: true,
-            json: false,
-        };
-        assert!(args.skip_validation);
+    fn import_modes_use_the_api_names() {
+        assert_eq!(ImportMode::Merge.as_api_str(), "merge");
+        assert_eq!(ImportMode::Replace.as_api_str(), "replace");
+        assert_eq!(ImportMode::SkipExisting.as_api_str(), "skip_existing");
+        for mode in [ImportMode::Merge, ImportMode::Replace, ImportMode::SkipExisting] {
+            assert!(
+                mode.as_api_str()
+                    .parse::<mk_core::types::RestoreMode>()
+                    .is_ok(),
+                "the server accepts {mode:?}"
+            );
+        }
     }
 
     #[test]

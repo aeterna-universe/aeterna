@@ -1900,6 +1900,28 @@ impl MemoryManager {
         provider.list(ctx, layer, limit, cursor).await
     }
 
+    /// Restore an archived memory into its layer for `tenant_id`
+    /// (provider `restore`): the owner stamps it carries are kept, its
+    /// tenant is `tenant_id`, and another tenant's memory is never
+    /// overwritten.
+    ///
+    /// # Errors
+    /// No provider for the entry's layer, or a provider failure.
+    #[tracing::instrument(skip_all, fields(layer = ?entry.layer, id = %entry.id))]
+    pub async fn restore_to_layer(
+        &self,
+        tenant_id: &mk_core::types::TenantId,
+        entry: MemoryEntry,
+        mode: mk_core::types::RestoreMode,
+        dry_run: bool,
+    ) -> Result<mk_core::types::RestoreOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let provider = providers
+            .get(&entry.layer)
+            .ok_or_else(|| format!("No provider for layer {:?}", entry.layer))?;
+        provider.restore(tenant_id, entry, mode, dry_run).await
+    }
+
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
     pub async fn list_all_from_layer(
         &self,
