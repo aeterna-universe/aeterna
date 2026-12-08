@@ -1365,6 +1365,10 @@ async fn resolve_unit_scope(
     ctx: &TenantContext,
     unit_id: &str,
 ) -> Result<String, axum::response::Response> {
+    // A tenant-scope grant is held on the tenant itself, which has no unit.
+    if unit_id == ctx.tenant_id.as_str() {
+        return Ok("tenant".to_string());
+    }
     match state.postgres.get_unit_scoped(ctx, unit_id).await {
         Ok(Some(unit)) => Ok(match unit.unit_type {
             UnitType::Organization => format!("org:{}", unit.id),
