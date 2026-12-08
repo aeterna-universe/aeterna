@@ -745,3 +745,30 @@ async fn s10_service_tokens_are_bound_to_their_tenant() {
     assert_eq!(s, StatusCode::OK, "instance token reads other: {b}");
     w.teardown().await;
 }
+
+/// F11: `/admin/stats` needs TenantAdmin and shows only that tenant's
+/// numbers; the instance's tenant count is for a PlatformAdmin.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn s10_admin_stats_need_a_tenant_admin() {
+    let w = World::build("s10-stats").await;
+    let (s, b) = w
+        .api("bob")
+        .send(Method::GET, "/admin/stats", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "member reads stats: {b}");
+    let (s, b) = w
+        .api("tadmin")
+        .send(Method::GET, "/admin/stats", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "tenant admin reads stats: {b}");
+    assert!(b.get("tenantCount").is_none(), "instance count leaked: {b}");
+    assert!(b["memoryCount"].is_number(), "{b}");
+    let (s, b) = w
+        .admin
+        .send(Method::GET, "/admin/stats", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "platform admin reads stats: {b}");
+    assert!(b["tenantCount"].as_i64().unwrap_or(0) >= 2, "{b}");
+    w.teardown().await;
+}

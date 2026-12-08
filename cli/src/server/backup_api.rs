@@ -1343,18 +1343,14 @@ async fn handle_admin_stats(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    // Tenant numbers are for the tenant's administrators; the instance's
+    // tenant count only for a PlatformAdmin.
+    let (ctx, caller) = match crate::server::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
     let pool = state.postgres.pool();
     let tenant_id = ctx.tenant_id.as_str();
-
-    let tenant_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE status != 'inactive'")
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0);
 
     let user_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT u.id) FROM users u JOIN user_roles ur ON ur.user_id = u.id WHERE ur.tenant_id = $1",
@@ -1378,16 +1374,20 @@ async fn handle_admin_stats(
             .await
             .unwrap_or(0);
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "tenantCount": tenant_count,
-            "userCount": user_count,
-            "memoryCount": memory_count,
-            "knowledgeCount": knowledge_count,
-        })),
-    )
-        .into_response()
+    let mut stats = json!({
+        "userCount": user_count,
+        "memoryCount": memory_count,
+        "knowledgeCount": knowledge_count,
+    });
+    if caller.is_platform_admin() {
+        let tenant_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE status != 'inactive'")
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0);
+        stats["tenantCount"] = json!(tenant_count);
+    }
+    (StatusCode::OK, Json(stats)).into_response()
 }
 
 // ---------------------------------------------------------------------------

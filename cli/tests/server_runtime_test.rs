@@ -3749,7 +3749,7 @@ async fn admin_stats_returns_counts() {
                 .method("GET")
                 .uri("/api/v1/admin/stats")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3764,8 +3764,8 @@ async fn admin_stats_returns_counts() {
     )
     .unwrap();
     assert!(
-        body["tenantCount"].is_number(),
-        "tenantCount must be a number"
+        body.get("tenantCount").is_none(),
+        "the instance's tenant count is for a PlatformAdmin"
     );
     assert!(body["userCount"].is_number(), "userCount must be a number");
     assert!(
