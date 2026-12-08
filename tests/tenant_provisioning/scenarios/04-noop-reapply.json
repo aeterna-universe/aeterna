@@ -22,7 +22,7 @@
     "secretReferences": {
       "webhook-signing-key": {
         "logicalName": "webhook-signing-key",
-        "ownership": "Tenant",
+        "ownership": "Platform",
         "kind": "k8s",
         "name": "acme-webhook-secrets",
         "key": "signing-key",

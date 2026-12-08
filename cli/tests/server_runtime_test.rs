@@ -472,7 +472,7 @@ fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) ->
             sub: github_login.to_string(),
             idp_provider: "github".to_string(),
             tenant_id: tenant_id.to_string(),
-            iss: "aeterna-test".to_string(),
+            iss: "aeterna".to_string(),
             aud: vec![PluginTokenClaims::AUDIENCE.to_string()],
             iat: now,
             exp: now + 3600,
@@ -639,6 +639,11 @@ async fn server_mcp_message_route_can_call_registered_tool() {
                 .method("POST")
                 .uri("/mcp/message")
                 .header("content-type", "application/json")
+                // Every tool has a role floor: the caller (dev-header mode
+                // here) holds a role in the tenant.
+                .header("x-user-id", "system")
+                .header("x-user-role", "viewer")
+                .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "jsonrpc": "2.0",
@@ -670,7 +675,7 @@ async fn server_mcp_message_route_can_call_registered_tool() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["jsonrpc"], "2.0");
     assert_eq!(json["id"], 2);
-    assert_eq!(json["result"]["success"], true);
+    assert_eq!(json["result"]["success"], true, "{json}");
     let entries = json["result"]["entries"].as_array().unwrap();
     assert!(!entries.is_empty(), "{json}");
     assert_eq!(entries[0]["path"], "specs/example.md");
@@ -1000,6 +1005,12 @@ async fn session_start_accepts_valid_plugin_bearer_and_returns_github_login() {
     .execute(state.postgres.pool())
     .await
     .expect("seed users row");
+    let octocat_id: String = sqlx::query_scalar(
+        "SELECT id::text FROM users WHERE idp_provider = 'github' AND idp_subject = 'octocat'",
+    )
+    .fetch_one(state.postgres.pool())
+    .await
+    .expect("octocat id");
     let app = router::build_router(state);
     let token = mint_test_plugin_bearer(secret, "tenant-7", "octocat");
 
@@ -1027,7 +1038,8 @@ async fn session_start_accepts_valid_plugin_bearer_and_returns_github_login() {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["userId"], "octocat");
+    // The session belongs to the Aeterna user the token resolves to.
+    assert_eq!(json["userId"], octocat_id.as_str());
     assert_eq!(json["project"], "auth-test");
     assert!(!json["sessionId"].as_str().unwrap().is_empty());
 }
@@ -5356,7 +5368,7 @@ async fn wiring_list_requires_platform_admin() {
     )
     .unwrap();
     assert_eq!(body["error"], "forbidden");
-    assert_eq!(body["message"], "PlatformAdmin role required");
+    assert_eq!(body["message"], "forbidden: PlatformAdmin role required");
 }
 
 #[tokio::test]

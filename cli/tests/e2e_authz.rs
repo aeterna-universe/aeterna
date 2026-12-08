@@ -2029,6 +2029,8 @@ async fn r3_f3_server_refuses_to_start_without_an_auth_provider() {
         extra_env: vec![
             ("AETERNA_PLUGIN_AUTH_ENABLED".into(), "false".into()),
             ("AETERNA_AUTH_BACKEND".into(), "cedar".into()),
+            // Not the development flag the allow-all e2e run sets.
+            ("AETERNA_ALLOW_PERMISSIVE_AUTH".into(), String::new()),
         ],
         ..ServerOpts::default()
     };

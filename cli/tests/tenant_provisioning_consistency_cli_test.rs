@@ -180,7 +180,7 @@ fn mint_jwt() -> String {
         sub: GITHUB_LOGIN.to_string(),
         idp_provider: "github".to_string(),
         tenant_id: "default".to_string(),
-        iss: "aeterna-test".to_string(),
+        iss: "aeterna".to_string(),
         aud: vec![PluginTokenClaims::AUDIENCE.to_string()],
         iat: now,
         exp: now + 3600,
