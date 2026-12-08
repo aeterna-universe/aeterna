@@ -1429,9 +1429,12 @@ impl MemoryManager {
     }
 
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    /// Promotes the caller's important memories of `layer` to the next layer
+    /// up (Agent to User, Session to Project) and returns the new ids.
+    /// Other layers have no target and promote nothing.
     pub async fn promote_important_memories(
         &self,
-        _ctx: TenantContext,
+        ctx: TenantContext,
         layer: MemoryLayer,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         use crate::promotion::PromotionService;
@@ -1441,11 +1444,14 @@ impl MemoryManager {
             self.knowledge_manager
                 .clone()
                 .ok_or("Knowledge manager not configured")?,
-        );
+        )
+        .with_config(self.config.clone());
 
-        promotion_service.optimize_layer(layer).await?;
+        let promoted = promotion_service
+            .promote_layer_memories(ctx, layer, &mk_core::types::LayerIdentifiers::default())
+            .await?;
 
-        Ok(vec![])
+        Ok(promoted)
     }
 
     #[tracing::instrument(skip_all, fields(limit))]
@@ -1965,6 +1971,71 @@ pub mod tests {
             ..Default::default()
         };
         ctx
+    }
+
+    /// Promoting a layer copies its important memories to the next layer
+    /// up, as the caller, and returns the new ids; unimportant ones stay.
+    #[tokio::test]
+    async fn promote_important_memories_promotes_session_to_project() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(knowledge::repository::GitRepository::new(temp_dir.path()).unwrap());
+        let km = Arc::new(knowledge::manager::KnowledgeManager::new(
+            repo,
+            Arc::new(knowledge::governance::GovernanceEngine::new()),
+        ));
+        let memory = manager_with_provider().await.with_knowledge_manager(km);
+        memory
+            .register_provider(
+                MemoryLayer::Session,
+                Arc::new(crate::providers::MockProvider::new()),
+            )
+            .await;
+        let mut ctx = test_ctx();
+        ctx.scope.session_id = Some("s1".to_string());
+
+        let mut important = MemoryEntry {
+            id: "important".to_string(),
+            content: "payment API requires an idempotency key".to_string(),
+            layer: MemoryLayer::Session,
+            ..Default::default()
+        };
+        important
+            .metadata
+            .insert("score".to_string(), serde_json::json!(1.0));
+        important
+            .metadata
+            .insert("access_count".to_string(), serde_json::json!(10));
+        let trivial = MemoryEntry {
+            id: "trivial".to_string(),
+            content: "said hello".to_string(),
+            layer: MemoryLayer::Session,
+            ..Default::default()
+        };
+        memory
+            .add_to_layer(ctx.clone(), MemoryLayer::Session, important)
+            .await
+            .unwrap();
+        memory
+            .add_to_layer(ctx.clone(), MemoryLayer::Session, trivial)
+            .await
+            .unwrap();
+
+        let promoted = memory
+            .promote_important_memories(ctx.clone(), MemoryLayer::Session)
+            .await
+            .unwrap();
+
+        assert_eq!(promoted.len(), 1);
+        let copy = memory
+            .get_from_layer(ctx, MemoryLayer::Project, &promoted[0])
+            .await
+            .unwrap()
+            .expect("promoted memory is in the Project layer");
+        assert_eq!(copy.content, "payment API requires an idempotency key");
+        assert_eq!(
+            copy.metadata.get("original_memory_id"),
+            Some(&serde_json::json!("important"))
+        );
     }
 
     /// A write to a layer whose identifier the caller lacks is refused
