@@ -2584,6 +2584,10 @@ impl mk_core::traits::EventPublisher for PostgresBackend {
 impl StorageBackend for PostgresBackend {
     type Error = PostgresError;
 
+    fn grant_store(&self) -> Option<&dyn mk_core::authz::GrantStore> {
+        Some(self)
+    }
+
     async fn store(&self, ctx: TenantContext, key: &str, value: &[u8]) -> Result<(), Self::Error> {
         sqlx::query(
             "INSERT INTO sync_state (id, tenant_id, data, updated_at)

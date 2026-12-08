@@ -1,0 +1,322 @@
+//! End-to-end authorisation tests of the administration plane.
+//!
+//! Every request carries a real plugin bearer token (the production
+//! authentication path, not dev headers) against the real `aeterna serve`
+//! binary and real Postgres, Redis and Qdrant containers.
+//!
+//! World (built by [`World::build`]): tenant `acme` with `org1 > team1 >
+//! {p1, p2}` and `org2 > team2 > p3`, tenant `other` with `orgb > teamb >
+//! pb`. Users: alice (Developer on p1), bob (Developer on p2), carol (Admin
+//! on p3 only), tadmin (TenantAdmin of acme), dave (Developer on pb), eve
+//! (TenantAdmin of other), and the bootstrapped platform admin.
+//!
+//! ```text
+//! cargo test -p aeterna --test e2e_authz -- --ignored --test-threads=1
+//! # the same tests against the shipped Cedar policies:
+//! AETERNA_E2E_AUTH_BACKEND=cedar cargo test -p aeterna --test e2e_authz -- --ignored --test-threads=1
+//! ```
+
+mod e2e_support;
+
+use e2e_support::*;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+struct World {
+    env: Env,
+    server: Server,
+    admin: Api,
+    acme: String,
+    other: String,
+    org1: String,
+    team1: String,
+    p1: String,
+    p2: String,
+    org2: String,
+    p3: String,
+    pb: String,
+    alice: String,
+    bob: String,
+    carol: String,
+    dave: String,
+    eve: String,
+    tadmin: String,
+}
+
+impl World {
+    async fn build(name: &str) -> Self {
+        Self::build_with(name, &ServerOpts::default()).await
+    }
+
+    async fn build_with(name: &str, opts: &ServerOpts) -> Self {
+        let env = Env::new(name).await;
+        let server = env.server("server", opts).await;
+        let admin = Api::new(&server, ADMIN_LOGIN);
+        let acme = admin.create_tenant("acme").await;
+        let other = admin.create_tenant("other").await;
+        let org1 = admin
+            .create_unit("acme", "/org", json!({"name": "org1"}))
+            .await;
+        let team1 = admin
+            .create_unit("acme", "/team", json!({"name": "team1", "orgId": org1}))
+            .await;
+        let p1 = admin
+            .create_unit("acme", "/project", json!({"name": "p1", "teamId": team1}))
+            .await;
+        let p2 = admin
+            .create_unit("acme", "/project", json!({"name": "p2", "teamId": team1}))
+            .await;
+        let org2 = admin
+            .create_unit("acme", "/org", json!({"name": "org2"}))
+            .await;
+        let team2 = admin
+            .create_unit("acme", "/team", json!({"name": "team2", "orgId": org2}))
+            .await;
+        let p3 = admin
+            .create_unit("acme", "/project", json!({"name": "p3", "teamId": team2}))
+            .await;
+        let orgb = admin
+            .create_unit("other", "/org", json!({"name": "orgb"}))
+            .await;
+        let teamb = admin
+            .create_unit("other", "/team", json!({"name": "teamb", "orgId": orgb}))
+            .await;
+        let pb = admin
+            .create_unit("other", "/project", json!({"name": "pb", "teamId": teamb}))
+            .await;
+        let alice = provision_user(&env.pool, "alice").await;
+        let bob = provision_user(&env.pool, "bob").await;
+        let carol = provision_user(&env.pool, "carol").await;
+        let dave = provision_user(&env.pool, "dave").await;
+        let eve = provision_user(&env.pool, "eve").await;
+        let tadmin = provision_user(&env.pool, "tadmin").await;
+        admin.add_project_member("acme", &p1, &alice).await;
+        admin.add_project_member("acme", &p2, &bob).await;
+        admin.add_project_member("other", &pb, &dave).await;
+        for (tenant, user, role, rtype, rid) in [
+            ("acme", &carol, "Admin", "project", &p3),
+            ("acme", &tadmin, "TenantAdmin", "tenant", &acme),
+            ("other", &eve, "TenantAdmin", "tenant", &other),
+        ] {
+            let (s, b) = admin
+                .post(
+                    "/admin/roles/grant",
+                    Some(tenant),
+                    json!({"userId": user, "role": role, "resourceType": rtype, "resourceId": rid}),
+                )
+                .await;
+            assert_eq!(s, StatusCode::OK, "grant {role} to {user}: {b}");
+        }
+        Self {
+            env,
+            server,
+            admin,
+            acme,
+            other,
+            org1,
+            team1,
+            p1,
+            p2,
+            org2,
+            p3,
+            pb,
+            alice,
+            bob,
+            carol,
+            dave,
+            eve,
+            tadmin,
+        }
+    }
+
+    fn api(&self, login: &str) -> Api {
+        Api::new(&self.server, login).without_default_project()
+    }
+
+    async fn roles_of(&self, user: &str) -> Vec<(String, String, String)> {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT tenant_id, unit_id, lower(role) FROM user_roles WHERE user_id = $1 ORDER BY 1, 2, 3",
+        )
+        .bind(user)
+        .fetch_all(&self.env.pool)
+        .await
+        .expect("roles")
+    }
+
+    async fn teardown(self) {
+        drop(self.server);
+        self.env.teardown().await;
+    }
+}
+
+/// Whether a JSON-RPC response is an error (or a tool result marked failed).
+fn mcp_refused(resp: &Value) -> bool {
+    resp.get("error").is_some_and(|e| !e.is_null())
+        || resp["result"]["isError"].as_bool() == Some(true)
+        || resp["result"]["success"].as_bool() == Some(false)
+}
+
+fn ctx(tenant: &str) -> Value {
+    json!({"tenant_id": tenant})
+}
+
+// ---------------------------------------------------------------------------
+// F1 / F4: MCP governance tools
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_members_cannot_escalate_through_mcp_governance_tools() {
+    let w = World::build("s10_mcp_governance").await;
+    let bob = w.api("bob");
+    let before = w.roles_of(&w.bob).await;
+
+    // F1: PlatformAdmin, a role in another tenant's unit, Admin on a sibling project.
+    for (unit, role) in [
+        ("__root__", "PlatformAdmin"),
+        (w.pb.as_str(), "admin"),
+        (w.acme.as_str(), "TenantAdmin"),
+        (w.p1.as_str(), "admin"),
+        (w.p2.as_str(), "admin"),
+    ] {
+        let resp = bob
+            .mcp_call(
+                "governance_role_assign",
+                ctx("acme"),
+                json!({"user_id": w.bob, "unit_id": unit, "role": role}),
+            )
+            .await;
+        assert!(mcp_refused(&resp), "bob assigned {role} on {unit}: {resp}");
+    }
+    let resp = bob
+        .mcp_call(
+            "governance_role_remove",
+            ctx("acme"),
+            json!({"user_id": w.tadmin, "unit_id": w.acme, "role": "TenantAdmin"}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "bob removed tadmin's role: {resp}");
+    assert_eq!(w.roles_of(&w.bob).await, before, "bob's roles changed");
+    let (status, _) = bob
+        .send(Method::GET, "/admin/tenants", Some("acme"), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "bob lists tenants");
+
+    // F4: unit creation, policy changes, audit reads.
+    let resp = bob
+        .mcp_call(
+            "governance_unit_create",
+            ctx("acme"),
+            json!({"name": "rogue-org", "unit_type": "organization"}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "bob created an org: {resp}");
+    let resp = bob
+        .mcp_call(
+            "governance_unit_create",
+            ctx("acme"),
+            json!({"name": "rogue-team", "unit_type": "team", "parent_id": w.org1}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "bob created a team: {resp}");
+    for unit in [w.acme.as_str(), w.p1.as_str(), w.p2.as_str()] {
+        let resp = bob
+            .mcp_call(
+                "governance_policy_add",
+                ctx("acme"),
+                json!({"unit_id": unit, "policy": {
+                    "id": format!("rogue-{unit}"), "name": "rogue", "description": null,
+                    "layer": "Project", "mode": "Optional", "merge_strategy": "Merge",
+                    "rules": [], "metadata": {}
+                }}),
+            )
+            .await;
+        assert!(mcp_refused(&resp), "bob added a policy on {unit}: {resp}");
+    }
+    let resp = bob
+        .mcp_call("governance_audit_list", ctx("acme"), json!({}))
+        .await;
+    assert!(mcp_refused(&resp), "bob listed the audit log: {resp}");
+    let resp = bob
+        .mcp_call(
+            "governance_configure",
+            ctx("acme"),
+            json!({"tenant_id": w.acme, "approval_mode": "single", "min_approvers": 0}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "bob configured governance: {resp}");
+    let resp = bob
+        .mcp_call(
+            "governance_principal_role_assign",
+            ctx("acme"),
+            json!({"principal_type": "user", "principal_id": w.bob, "role": "admin",
+                   "tenant_id": w.acme, "granted_by": w.bob}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "bob assigned a governance role: {resp}");
+
+    // The tenant admin may do all of it, in its own tenant only.
+    let ta = w.api("tadmin");
+    let resp = ta
+        .mcp_call(
+            "governance_role_assign",
+            ctx("acme"),
+            json!({"user_id": w.bob, "unit_id": w.p2, "role": "techlead"}),
+        )
+        .await;
+    assert!(!mcp_refused(&resp), "tenant admin assign: {resp}");
+    let resp = ta
+        .mcp_call(
+            "governance_role_assign",
+            ctx("acme"),
+            json!({"user_id": w.bob, "unit_id": "__root__", "role": "PlatformAdmin"}),
+        )
+        .await;
+    assert!(
+        mcp_refused(&resp),
+        "tenant admin granted PlatformAdmin: {resp}"
+    );
+    let resp = ta
+        .mcp_call(
+            "governance_unit_create",
+            ctx("acme"),
+            json!({"name": "ta-org", "unit_type": "organization"}),
+        )
+        .await;
+    assert!(!mcp_refused(&resp), "tenant admin unit create: {resp}");
+    let resp = ta
+        .mcp_call("governance_audit_list", ctx("acme"), json!({}))
+        .await;
+    assert!(!mcp_refused(&resp), "tenant admin audit list: {resp}");
+    let resp = ta
+        .mcp_call(
+            "governance_role_assign",
+            ctx("acme"),
+            json!({"user_id": w.bob, "unit_id": w.pb, "role": "developer"}),
+        )
+        .await;
+    assert!(
+        mcp_refused(&resp),
+        "tenant admin reached another tenant: {resp}"
+    );
+
+    // A unit admin may grant on its own project, not elsewhere.
+    let carol = w.api("carol");
+    let resp = carol
+        .mcp_call(
+            "governance_role_assign",
+            ctx("acme"),
+            json!({"user_id": w.alice, "unit_id": w.p3, "role": "developer"}),
+        )
+        .await;
+    assert!(!mcp_refused(&resp), "carol on p3: {resp}");
+    let resp = carol
+        .mcp_call(
+            "governance_role_assign",
+            ctx("acme"),
+            json!({"user_id": w.carol, "unit_id": w.p1, "role": "developer"}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "carol on p1: {resp}");
+    w.teardown().await;
+}

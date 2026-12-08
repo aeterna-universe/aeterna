@@ -1,5 +1,6 @@
 pub mod account_store;
 pub mod approval_workflow;
+pub mod authz_store;
 pub mod budget_storage;
 pub mod cascade;
 pub mod code_graph;

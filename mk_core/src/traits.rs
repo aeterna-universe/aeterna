@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 pub trait StorageBackend: Send + Sync {
     type Error;
 
+    /// The role store used to authorise privileged operations
+    /// ([`crate::authz`]). `None` (the default) makes every privileged
+    /// operation through this backend fail closed.
+    fn grant_store(&self) -> Option<&dyn crate::authz::GrantStore> {
+        None
+    }
+
     async fn store(
         &self,
         ctx: crate::types::TenantContext,

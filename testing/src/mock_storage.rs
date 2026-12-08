@@ -81,8 +81,100 @@ impl MockStorageBackend {
     }
 }
 
+/// The mock's role rows and units serve as its role store, so tools under
+/// test are authorised exactly as against Postgres.
+#[async_trait]
+impl mk_core::authz::GrantStore for MockStorageBackend {
+    async fn grants_in_tenant(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<(String, RoleIdentifier)>, mk_core::authz::AuthzError> {
+        let prefix = format!("{user_id}:{tenant_id}:");
+        Ok(self
+            .roles
+            .iter()
+            .filter_map(|e| {
+                e.key()
+                    .strip_prefix(&prefix)
+                    .map(|unit| (unit.to_string(), e.value().clone()))
+            })
+            .flat_map(|(unit, roles)| roles.into_iter().map(move |r| (unit.clone(), r)))
+            .collect())
+    }
+
+    async fn is_instance_platform_admin(
+        &self,
+        user_id: &str,
+    ) -> Result<bool, mk_core::authz::AuthzError> {
+        let key = format!(
+            "{user_id}:{root}:{root}",
+            root = mk_core::types::INSTANCE_SCOPE_TENANT_ID
+        );
+        Ok(self.roles.get(&key).is_some_and(|roles| {
+            roles.iter().any(|r| {
+                matches!(
+                    r,
+                    RoleIdentifier::Known(mk_core::types::Role::PlatformAdmin)
+                )
+            })
+        }))
+    }
+
+    async fn unit_chain(
+        &self,
+        tenant_id: &str,
+        unit_id: &str,
+    ) -> Result<Option<Vec<String>>, mk_core::authz::AuthzError> {
+        let mut chain = Vec::new();
+        let mut current = Some(unit_id.to_string());
+        while let Some(id) = current {
+            if id == tenant_id {
+                break;
+            }
+            let Some(unit) = self.units.get(&id).map(|u| u.clone()) else {
+                return Ok(None);
+            };
+            if unit.tenant_id.as_str() != tenant_id || chain.len() > 16 {
+                return Ok(None);
+            }
+            chain.push(id);
+            current = unit.parent_id.clone();
+        }
+        chain.push(tenant_id.to_string());
+        Ok(Some(chain))
+    }
+
+    async fn tenant_admin_count(
+        &self,
+        tenant_id: &str,
+    ) -> Result<usize, mk_core::authz::AuthzError> {
+        let mut users: Vec<String> = self
+            .roles
+            .iter()
+            .filter(|e| {
+                e.value()
+                    .iter()
+                    .any(|r| matches!(r, RoleIdentifier::Known(mk_core::types::Role::TenantAdmin)))
+            })
+            .filter_map(|e| {
+                let mut parts = e.key().splitn(3, ':');
+                let user = parts.next()?.to_string();
+                (parts.next()? == tenant_id).then_some(user)
+            })
+            .collect();
+        users.sort();
+        users.dedup();
+        Ok(users.len())
+    }
+}
+
 #[async_trait]
 impl StorageBackend for MockStorageBackend {
+    fn grant_store(&self) -> Option<&dyn mk_core::authz::GrantStore> {
+        Some(self)
+    }
+
     type Error = PostgresError;
 
     async fn store(&self, ctx: TenantContext, key: &str, value: &[u8]) -> Result<(), Self::Error> {
