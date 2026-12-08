@@ -1501,7 +1501,11 @@ mod tests {
     fn restore_never_overwrites_another_tenants_point() {
         let stored = restorable("m1", "tenant-a", 1);
         let incoming = restorable("m1", "tenant-b", 5);
-        for mode in [RestoreMode::Merge, RestoreMode::Replace, RestoreMode::SkipExisting] {
+        for mode in [
+            RestoreMode::Merge,
+            RestoreMode::Replace,
+            RestoreMode::SkipExisting,
+        ] {
             assert_eq!(
                 restore_decision(Some(&stored), &incoming, "tenant-b", mode),
                 RestoreOutcome::ForeignTenant

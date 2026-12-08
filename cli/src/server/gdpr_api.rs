@@ -67,7 +67,11 @@ async fn admin_tenant(
         ));
     }
     if req.user_id.trim().is_empty() {
-        return Err(error(StatusCode::BAD_REQUEST, "invalid_request", "userId is required"));
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "userId is required",
+        ));
     }
     Ok(ctx.tenant_id)
 }
@@ -92,7 +96,11 @@ async fn handle_export(
         Ok(e) => e,
         Err(e) => {
             tracing::error!(error = %e, "GDPR export failed");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "export_failed", "Export failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "export_failed",
+                "Export failed",
+            );
         }
     };
     match memory::owner_data::memories_of_user(&state.memory_manager, &tenant, &req.user_id).await {
@@ -108,7 +116,11 @@ async fn handle_export(
         }
         Err(e) => {
             tracing::error!(error = %e, "GDPR export of vector memories failed");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "export_failed", "Export failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "export_failed",
+                "Export failed",
+            );
         }
     }
     (StatusCode::OK, Json(json!(export))).into_response()
@@ -127,18 +139,28 @@ async fn handle_erase(
     let gdpr = gdpr_storage(&state);
     // Vector store first: its ids come from the store itself, and a retry
     // after a partial failure finds the rest.
-    let erased =
-        match memory::owner_data::erase_memories_of_user(&state.memory_manager, &tenant, &req.user_id)
-            .await
-        {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::error!(error = %e, "GDPR erasure of vector memories failed");
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "erase_failed", "Erasure failed");
-            }
-        };
+    let erased = match memory::owner_data::erase_memories_of_user(
+        &state.memory_manager,
+        &tenant,
+        &req.user_id,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!(error = %e, "GDPR erasure of vector memories failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "erase_failed",
+                "Erasure failed",
+            );
+        }
+    };
     let redis = state.redis_conn.as_deref();
-    match gdpr.delete_user_data(tenant.as_str(), &req.user_id, redis).await {
+    match gdpr
+        .delete_user_data(tenant.as_str(), &req.user_id, redis)
+        .await
+    {
         Ok(result) => (
             StatusCode::OK,
             Json(json!({
@@ -149,7 +171,11 @@ async fn handle_erase(
             .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "GDPR erasure failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "erase_failed", "Erasure failed")
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "erase_failed",
+                "Erasure failed",
+            )
         }
     }
 }

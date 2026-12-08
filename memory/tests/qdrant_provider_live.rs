@@ -487,7 +487,10 @@ async fn restore_keeps_owner_stamps_and_never_takes_another_tenants_id() {
     let p = provider().await;
     let owner = as_user("live-restore", "alice", "px");
     let id = p
-        .add(owner.clone(), entry("restored-1", MemoryLayer::Project, None))
+        .add(
+            owner.clone(),
+            entry("restored-1", MemoryLayer::Project, None),
+        )
         .await
         .expect("add");
     let mut all = ctx("live-restore");
@@ -513,7 +516,11 @@ async fn restore_keeps_owner_stamps_and_never_takes_another_tenants_id() {
         .await
         .expect("restore");
     assert_eq!(done, RestoreOutcome::Written { replaced: false });
-    let back = p.get(owner.clone(), &id).await.expect("get").expect("restored");
+    let back = p
+        .get(owner.clone(), &id)
+        .await
+        .expect("get")
+        .expect("restored");
     assert_eq!(back.content, archived.content);
     assert!(
         p.get(as_user("live-restore", "bob", "py"), &id)

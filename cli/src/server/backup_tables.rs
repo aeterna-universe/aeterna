@@ -336,7 +336,12 @@ pub(crate) enum RowOutcome {
     Conflict(ImportConflict),
 }
 
-fn conflict(spec: &TableSpec, id: String, reason: impl Into<String>, resolution: &str) -> RowOutcome {
+fn conflict(
+    spec: &TableSpec,
+    id: String,
+    reason: impl Into<String>,
+    resolution: &str,
+) -> RowOutcome {
     RowOutcome::Conflict(ImportConflict {
         entity_type: spec.entity.to_string(),
         entity_id: id,
@@ -362,7 +367,8 @@ fn key_label(spec: &TableSpec, row: &Value) -> String {
 fn role_grants_platform_admin(row: &Value) -> bool {
     let role = row["role"].as_str().unwrap_or_default();
     let unit = row["unit_id"].as_str().unwrap_or_default();
-    role.replace(['_', '-'], "").eq_ignore_ascii_case("platformadmin")
+    role.replace(['_', '-'], "")
+        .eq_ignore_ascii_case("platformadmin")
         || unit == mk_core::types::INSTANCE_SCOPE_TENANT_ID
 }
 
@@ -389,10 +395,18 @@ async fn import_row(
     dry_run: bool,
 ) -> RowOutcome {
     let Some(obj) = row.as_object_mut() else {
-        return conflict(spec, String::new(), "archived row is not an object", "failed");
+        return conflict(
+            spec,
+            String::new(),
+            "archived row is not an object",
+            "failed",
+        );
     };
     if spec.tenant == TenantOf::Column && !target.keep_archived_tenants {
-        obj.insert("tenant_id".to_string(), Value::String(target.tenant.to_string()));
+        obj.insert(
+            "tenant_id".to_string(),
+            Value::String(target.tenant.to_string()),
+        );
     }
     let id = key_label(spec, &row);
     // The tenant the row is written for.
@@ -471,9 +485,7 @@ async fn write_row(
         .await?;
 
     if let Some(cond) = spec.references {
-        let sql = format!(
-            "SELECT {cond} FROM json_populate_record(NULL::{table}, $1::json) r"
-        );
+        let sql = format!("SELECT {cond} FROM json_populate_record(NULL::{table}, $1::json) r");
         let inside: bool = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(row)
             .bind(row_tenant)
@@ -530,20 +542,31 @@ async fn write_row(
         })
         .unwrap_or_default();
     cols.sort_unstable();
-    let col_list = cols.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(", ");
+    let col_list = cols
+        .iter()
+        .map(|c| quoted(c))
+        .collect::<Vec<_>>()
+        .join(", ");
     let updates = cols
         .iter()
         .filter(|c| !spec.keys.contains(c))
         .map(|c| format!("{q} = EXCLUDED.{q}", q = quoted(c)))
         .collect::<Vec<_>>();
-    let conflict_keys = spec.keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
+    let conflict_keys = spec
+        .keys
+        .iter()
+        .map(|k| quoted(k))
+        .collect::<Vec<_>>()
+        .join(", ");
     let on_conflict = if updates.is_empty() {
         "DO NOTHING".to_string()
     } else {
         // Never update a row of another tenant, even one inserted after
         // the check above.
         let guard = match spec.tenant {
-            TenantOf::Column => format!(" WHERE {table}.tenant_id::text = EXCLUDED.tenant_id::text"),
+            TenantOf::Column => {
+                format!(" WHERE {table}.tenant_id::text = EXCLUDED.tenant_id::text")
+            }
             TenantOf::Unit => String::new(),
         };
         format!("DO UPDATE SET {}{guard}", updates.join(", "))
@@ -552,7 +575,10 @@ async fn write_row(
         "INSERT INTO {table} ({col_list}) SELECT {col_list} FROM \
          json_populate_record(NULL::{table}, $1::json) ON CONFLICT ({conflict_keys}) {on_conflict}"
     );
-    let written = sqlx::query(AssertSqlSafe(sql)).bind(row).execute(&mut *tx).await?;
+    let written = sqlx::query(AssertSqlSafe(sql))
+        .bind(row)
+        .execute(&mut *tx)
+        .await?;
     if written.rows_affected() == 0 && !existed {
         return Ok(Err((
             "the id belongs to another tenant".to_string(),
@@ -614,7 +640,13 @@ pub(crate) async fn import_rows(
             RowOutcome::Conflict(c) => conflicts.push(c),
         }
     }
-    tracing::info!(table = spec.table, written, conflicts = conflicts.len(), dry_run, "Imported table");
+    tracing::info!(
+        table = spec.table,
+        written,
+        conflicts = conflicts.len(),
+        dry_run,
+        "Imported table"
+    );
     Ok((written, conflicts))
 }
 
@@ -683,7 +715,11 @@ pub(crate) async fn import_vector_memories(
                 },
             ),
             Ok(RestoreOutcome::ForeignTenant) => {
-                report(id, "the id belongs to another tenant".to_string(), "skipped");
+                report(
+                    id,
+                    "the id belongs to another tenant".to_string(),
+                    "skipped",
+                );
             }
             Ok(RestoreOutcome::Unsupported) => report(
                 id,
@@ -693,7 +729,12 @@ pub(crate) async fn import_vector_memories(
             Err(e) => report(id, e.to_string(), "failed"),
         }
     }
-    tracing::info!(written, conflicts = conflicts.len(), dry_run, "Imported vector memories");
+    tracing::info!(
+        written,
+        conflicts = conflicts.len(),
+        dry_run,
+        "Imported vector memories"
+    );
     Ok((written, conflicts))
 }
 
@@ -704,8 +745,15 @@ mod tests {
 
     #[test]
     fn platform_admin_grants_are_recognised_in_any_spelling() {
-        for role in ["PlatformAdmin", "platformadmin", "platform_admin", "PLATFORM-ADMIN"] {
-            assert!(role_grants_platform_admin(&json!({"role": role, "unit_id": "t"})));
+        for role in [
+            "PlatformAdmin",
+            "platformadmin",
+            "platform_admin",
+            "PLATFORM-ADMIN",
+        ] {
+            assert!(role_grants_platform_admin(
+                &json!({"role": role, "unit_id": "t"})
+            ));
         }
         assert!(role_grants_platform_admin(
             &json!({"role": "developer", "unit_id": "__root__"})
@@ -790,7 +838,10 @@ mod tests {
         .expect("import");
         assert_eq!(written, 0);
         assert_eq!(conflicts[0].resolution, "skipped");
-        assert!(conflicts[0].reason.contains("another tenant"), "{conflicts:?}");
+        assert!(
+            conflicts[0].reason.contains("another tenant"),
+            "{conflicts:?}"
+        );
         assert_eq!(content_of(pool, "m-shared").await.1, "original");
 
         // Same tenant: skip keeps, merge takes the newer row (dry run first).
@@ -830,7 +881,11 @@ mod tests {
         assert_eq!(written, 1);
         assert_eq!(
             content_of(pool, "m-shared").await,
-            ("t-a".to_string(), "hijacked".to_string(), Some("alice".to_string()))
+            (
+                "t-a".to_string(),
+                "hijacked".to_string(),
+                Some("alice".to_string())
+            )
         );
 
         // A deleted row comes back with its owner, under the importing
@@ -854,7 +909,11 @@ mod tests {
         assert_eq!(written, 1);
         assert_eq!(
             content_of(pool, "m-shared").await,
-            ("t-a".to_string(), "original".to_string(), Some("alice".to_string()))
+            (
+                "t-a".to_string(),
+                "original".to_string(),
+                Some("alice".to_string())
+            )
         );
     }
 

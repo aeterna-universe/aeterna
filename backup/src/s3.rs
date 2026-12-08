@@ -236,7 +236,8 @@ pub async fn delete_archive(client: &S3Client, bucket: &str, key: &str) -> anyho
 /// anything else in the bucket is never a candidate.
 #[must_use]
 pub fn is_expired_archive(key: &str, modified_secs: i64, cutoff_secs: i64) -> bool {
-    let in_archive_dir = key.contains("/exports/") || key.contains("/imports/")
+    let in_archive_dir = key.contains("/exports/")
+        || key.contains("/imports/")
         || key.starts_with("exports/")
         || key.starts_with("imports/");
     in_archive_dir && key.ends_with(".tar.gz") && modified_secs < cutoff_secs
@@ -273,7 +274,9 @@ pub async fn delete_expired_archives(
             }
             match delete_archive(client, bucket, key).await {
                 Ok(()) => deleted += 1,
-                Err(e) => tracing::warn!(bucket, key, error = %format!("{e:#}"), "deleting an expired archive failed"),
+                Err(e) => {
+                    tracing::warn!(bucket, key, error = %format!("{e:#}"), "deleting an expired archive failed")
+                }
             }
         }
         match resp.next_continuation_token() {

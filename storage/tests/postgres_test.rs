@@ -886,12 +886,7 @@ async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
     let ctx = TenantContext::new(tenant_id.clone(), user_id.clone());
 
     backend
-        .assign_role_scoped(
-            &ctx,
-            &user_id,
-            tenant_id.as_str(),
-            Role::TenantAdmin.into(),
-        )
+        .assign_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
         .await
         .expect("tenant-scope grant");
 

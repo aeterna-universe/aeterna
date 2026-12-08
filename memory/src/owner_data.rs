@@ -31,8 +31,8 @@ const PAGE: usize = 256;
 
 /// A system context of `tenant` (it owns no memory).
 fn system_ctx(tenant: &TenantId) -> Result<TenantContext, BoxError> {
-    let user = UserId::new("system:data-subject-request".to_string())
-        .ok_or("invalid system user id")?;
+    let user =
+        UserId::new("system:data-subject-request".to_string()).ok_or("invalid system user id")?;
     Ok(TenantContext::new(tenant.clone(), user))
 }
 
@@ -94,7 +94,10 @@ pub async fn erase_memories_of_user(
     let mut erased = Vec::new();
     for entry in memories_of_user(manager, tenant, user_id).await? {
         let ctx = crate::scope::owner_context(&base, &entry);
-        if manager.delete_from_layer(ctx, entry.layer, &entry.id).await? {
+        if manager
+            .delete_from_layer(ctx, entry.layer, &entry.id)
+            .await?
+        {
             erased.push(entry.id);
         }
     }
@@ -141,9 +144,13 @@ mod tests {
         let alice = ctx("t1", "alice", "px");
         let bob = ctx("t1", "bob", "px");
         let other_tenant = ctx("t2", "alice", "px");
-        m.add_to_layer(alice.clone(), MemoryLayer::User, entry("a-user", MemoryLayer::User))
-            .await
-            .expect("add");
+        m.add_to_layer(
+            alice.clone(),
+            MemoryLayer::User,
+            entry("a-user", MemoryLayer::User),
+        )
+        .await
+        .expect("add");
         m.add_to_layer(
             alice.clone(),
             MemoryLayer::Project,
@@ -151,9 +158,13 @@ mod tests {
         )
         .await
         .expect("add");
-        m.add_to_layer(bob.clone(), MemoryLayer::Project, entry("b-project", MemoryLayer::Project))
-            .await
-            .expect("add");
+        m.add_to_layer(
+            bob.clone(),
+            MemoryLayer::Project,
+            entry("b-project", MemoryLayer::Project),
+        )
+        .await
+        .expect("add");
         m.add_to_layer(
             other_tenant.clone(),
             MemoryLayer::User,
@@ -172,10 +183,17 @@ mod tests {
         found.sort();
         assert_eq!(found, vec!["a-project", "a-user"]);
 
-        let mut erased = erase_memories_of_user(&m, &t1, "alice").await.expect("erase");
+        let mut erased = erase_memories_of_user(&m, &t1, "alice")
+            .await
+            .expect("erase");
         erased.sort();
         assert_eq!(erased, vec!["a-project", "a-user"]);
-        assert!(memories_of_user(&m, &t1, "alice").await.expect("after").is_empty());
+        assert!(
+            memories_of_user(&m, &t1, "alice")
+                .await
+                .expect("after")
+                .is_empty()
+        );
         // Bob's memory and alice's memory of another tenant stay.
         assert!(
             m.get_from_layer(bob, MemoryLayer::Project, "b-project")

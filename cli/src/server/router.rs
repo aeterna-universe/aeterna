@@ -16,9 +16,9 @@ use tower_http::trace::TraceLayer;
 
 use super::auth_middleware::AuthenticationLayer;
 use super::{
-    AppState, admin_sync, backup_api, bootstrap_api, gdpr_api, govern_api, graph_digest_api, health,
-    knowledge_api, lifecycle_api, manifest_api, mcp_transport, memory_api, org_api, plugin_auth,
-    project_api, role_grants, service_tokens, sessions, sync, team_api, tenant_api,
+    AppState, admin_sync, backup_api, bootstrap_api, gdpr_api, govern_api, graph_digest_api,
+    health, knowledge_api, lifecycle_api, manifest_api, mcp_transport, memory_api, org_api,
+    plugin_auth, project_api, role_grants, service_tokens, sessions, sync, team_api, tenant_api,
     tenant_events_api, tenant_wiring_api, user_api, webhooks,
 };
 

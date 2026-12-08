@@ -418,8 +418,8 @@ pub async fn sweep_expired_archives(state: &AppState) -> u64 {
     let Some(retention) = archive_retention() else {
         return 0;
     };
-    let cutoff = chrono::Utc::now().timestamp()
-        - i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
+    let cutoff =
+        chrono::Utc::now().timestamp() - i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
     let tenants: Vec<String> = match sqlx::query_scalar("SELECT id::text FROM tenants")
         .fetch_all(state.postgres.pool())
         .await
@@ -962,7 +962,11 @@ enum UploadError {
 }
 
 /// Stream `body` into `path`, refusing more than `limit` bytes.
-async fn receive_upload(body: Body, path: &std::path::Path, limit: u64) -> Result<u64, UploadError> {
+async fn receive_upload(
+    body: Body,
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<u64, UploadError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(path)
@@ -971,7 +975,8 @@ async fn receive_upload(body: Body, path: &std::path::Path, limit: u64) -> Resul
     let mut stream = body.into_data_stream();
     let mut received = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| UploadError::Failed(anyhow::anyhow!("reading upload: {e}")))?;
+        let chunk =
+            chunk.map_err(|e| UploadError::Failed(anyhow::anyhow!("reading upload: {e}")))?;
         received += chunk.len() as u64;
         if received > limit {
             return Err(UploadError::TooLarge(limit));
@@ -980,7 +985,9 @@ async fn receive_upload(body: Body, path: &std::path::Path, limit: u64) -> Resul
             .await
             .map_err(|e| UploadError::Failed(e.into()))?;
     }
-    file.flush().await.map_err(|e| UploadError::Failed(e.into()))?;
+    file.flush()
+        .await
+        .map_err(|e| UploadError::Failed(e.into()))?;
     Ok(received)
 }
 
@@ -1028,12 +1035,9 @@ async fn store_upload(
                 )
             };
             let uploaded = async {
-                let client = s3::create_s3_client(
-                    region.as_deref(),
-                    endpoint.as_deref(),
-                    force_path_style,
-                )
-                .await?;
+                let client =
+                    s3::create_s3_client(region.as_deref(), endpoint.as_deref(), force_path_style)
+                        .await?;
                 s3::upload_archive(&client, &bucket, &key, &local).await
             }
             .await;
@@ -1575,8 +1579,8 @@ async fn build_and_upload_export(
         if !wanted(spec) {
             continue;
         }
-        let n =
-            backup_tables::export_table(&mut writer, pool, spec, tenant_filter, since_epoch).await?;
+        let n = backup_tables::export_table(&mut writer, pool, spec, tenant_filter, since_epoch)
+            .await?;
         *backup_tables::count_of(&mut response_counts, spec) = n;
         progress = progress.saturating_add(10).min(80);
         store.update_progress(job_id, progress).await;
@@ -1827,8 +1831,7 @@ async fn import_archive(
     let mut progress = 15u8;
     for spec in backup_tables::TABLES {
         let (written, conflicts) =
-            backup_tables::import_table(&reader, pool, spec, target, run.mode, run.dry_run)
-                .await?;
+            backup_tables::import_table(&reader, pool, spec, target, run.mode, run.dry_run).await?;
         *backup_tables::count_of(&mut counts, spec) = written;
         all_conflicts.extend(conflicts);
         progress = progress.saturating_add(10).min(80);

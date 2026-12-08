@@ -83,7 +83,10 @@ async fn export_anonymise_and_erase_one_users_data() {
     seed(&pool, &tenant, &bob, &tag_b).await;
     seed(&pool, &other_tenant, &alice, &tag_c).await;
 
-    let export = gdpr.export_user_data(&tenant, &alice).await.expect("export");
+    let export = gdpr
+        .export_user_data(&tenant, &alice)
+        .await
+        .expect("export");
     assert_eq!(export.memories.len(), 1, "{:?}", export.memories);
     assert_eq!(export.memories[0]["id"], format!("mem-{tag_a}"));
     assert_eq!(export.memories[0]["user_id"], alice.as_str());
@@ -140,7 +143,11 @@ async fn export_anonymise_and_erase_one_users_data() {
         }
     };
     assert_eq!(remaining(format!("mem-{tag_a}")).await, 0);
-    assert_eq!(remaining(format!("mem-{tag_b}")).await, 1, "bob's data stays");
+    assert_eq!(
+        remaining(format!("mem-{tag_b}")).await,
+        1,
+        "bob's data stays"
+    );
     assert_eq!(
         remaining(format!("mem-{tag_c}")).await,
         1,

@@ -2139,7 +2139,12 @@ async fn s9_backup_round_trip_through_the_cli() {
         });
         async move {
             let (status, body) = a
-                .send(reqwest::Method::POST, "/sync/push", Some("tenant-a"), Some(body))
+                .send(
+                    reqwest::Method::POST,
+                    "/sync/push",
+                    Some("tenant-a"),
+                    Some(body),
+                )
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
         }
@@ -2166,7 +2171,13 @@ async fn s9_backup_round_trip_through_the_cli() {
         ADMIN_LOGIN,
         &home,
         &[
-            "admin", "export", "--tenant", "tenant-a", "--output", &archive_arg, "--json",
+            "admin",
+            "export",
+            "--tenant",
+            "tenant-a",
+            "--output",
+            &archive_arg,
+            "--json",
         ],
     )
     .await;
@@ -2177,7 +2188,10 @@ async fn s9_backup_round_trip_through_the_cli() {
         exported["entityCounts"]["vectorMemories"].as_u64() >= Some(1),
         "{exported}"
     );
-    assert!(exported["entityCounts"]["memories"].as_u64() >= Some(1), "{exported}");
+    assert!(
+        exported["entityCounts"]["memories"].as_u64() >= Some(1),
+        "{exported}"
+    );
 
     // Lose the vector memory, change the sync entry.
     let (status, body) = a
@@ -2198,7 +2212,13 @@ async fn s9_backup_round_trip_through_the_cli() {
         let archive_arg = archive_arg.clone();
         async move {
             let mut args = vec![
-                "admin", "import", archive_arg.as_str(), "--tenant", tenant, "--mode", mode,
+                "admin",
+                "import",
+                archive_arg.as_str(),
+                "--tenant",
+                tenant,
+                "--mode",
+                mode,
                 "--json",
             ];
             if dry {
@@ -2232,7 +2252,11 @@ async fn s9_backup_round_trip_through_the_cli() {
     assert_eq!(skip["entityCounts"]["vectorMemories"], 1, "{skip}");
     let restored = visible(&a).await.expect("memory restored for user-a");
     assert_eq!(restored["content"], canary, "{restored}");
-    assert_eq!(restored["metadata"]["project_id"], px.as_str(), "{restored}");
+    assert_eq!(
+        restored["metadata"]["project_id"],
+        px.as_str(),
+        "{restored}"
+    );
     assert_eq!(restored["metadata"]["user_id"], owner_stamp, "{restored}");
     assert_eq!(note_content().await.1, "sync note changed");
 
@@ -2240,7 +2264,10 @@ async fn s9_backup_round_trip_through_the_cli() {
     let replace = import(ADMIN_LOGIN, "tenant-a", "replace", false).await;
     assert!(replace.success, "replace: {replace:?}");
     let (tenant, content, owner) = note_content().await;
-    assert_eq!((tenant.as_str(), content.as_str()), (tenant_a.as_str(), "sync note original"));
+    assert_eq!(
+        (tenant.as_str(), content.as_str()),
+        (tenant_a.as_str(), "sync note original")
+    );
     assert_eq!(owner, original_owner, "owner stamp survives the round trip");
 
     // Merge: a newer stored entry is kept.
@@ -2277,7 +2304,9 @@ async fn s9_backup_round_trip_through_the_cli() {
     for id in [note.as_str(), memory_id.as_str()] {
         assert!(
             conflicts.iter().any(|c| c["entityId"] == id
-                && c["reason"].as_str().is_some_and(|r| r.contains("another tenant"))),
+                && c["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("another tenant"))),
             "{id} not reported as another tenant's: {foreign}"
         );
     }
@@ -2338,17 +2367,28 @@ async fn s9_backup_round_trip_through_the_cli() {
     };
     let a_keys = keys(format!("{tenant_a}/")).await;
     assert!(
-        a_keys.iter().any(|k| k.contains("/exports/")) && a_keys.iter().any(|k| k.contains("/imports/")),
+        a_keys.iter().any(|k| k.contains("/exports/"))
+            && a_keys.iter().any(|k| k.contains("/imports/")),
         "{a_keys:?}"
     );
     let now = chrono::Utc::now().timestamp();
-    let kept = aeterna_backup::s3::delete_expired_archives(&s3, &bucket, &format!("{tenant_a}/"), now - 3600)
-        .await
-        .expect("sweep");
+    let kept = aeterna_backup::s3::delete_expired_archives(
+        &s3,
+        &bucket,
+        &format!("{tenant_a}/"),
+        now - 3600,
+    )
+    .await
+    .expect("sweep");
     assert_eq!(kept, 0, "nothing is older than an hour");
-    let deleted = aeterna_backup::s3::delete_expired_archives(&s3, &bucket, &format!("{tenant_a}/"), now + 60)
-        .await
-        .expect("sweep");
+    let deleted = aeterna_backup::s3::delete_expired_archives(
+        &s3,
+        &bucket,
+        &format!("{tenant_a}/"),
+        now + 60,
+    )
+    .await
+    .expect("sweep");
     assert_eq!(deleted as usize, a_keys.len(), "{a_keys:?}");
     assert!(keys(format!("{tenant_a}/")).await.is_empty());
     assert!(
@@ -2387,7 +2427,10 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
     let b_mem = add(&b, "gdpr bystander memory okapi", &py).await;
     wait_jobs_settled(&env.pool, &tenant_id, 3).await;
     let items = a
-        .search("tenant-a", json!({"query": "okapi", "limit": 10, "projectId": px}))
+        .search(
+            "tenant-a",
+            json!({"query": "okapi", "limit": 10, "projectId": px}),
+        )
         .await;
     let user_a = find(&items, &a_mem).expect("visible")["metadata"]["user_id"]
         .as_str()
@@ -2426,7 +2469,11 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
     assert_eq!(status, StatusCode::OK, "{export}");
     let ids = |v: &Value| -> Vec<String> {
         v.as_array()
-            .map(|a| a.iter().filter_map(|e| e["id"].as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e["id"].as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let mut exported = ids(&export["vector_memories"]);
@@ -2434,7 +2481,10 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
     let mut expected = vec![a_mem.clone(), a_linked.clone()];
     expected.sort();
     assert_eq!(exported, expected, "{export}");
-    assert!(export["vector_memories"][0]["embedding"].is_null(), "{export}");
+    assert!(
+        export["vector_memories"][0]["embedding"].is_null(),
+        "{export}"
+    );
     assert_eq!(ids(&export["memories"]), vec![note.clone()], "{export}");
 
     let (status, erased) = admin
@@ -2450,15 +2500,25 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
         serde_json::from_value(erased["erasedVectorMemoryIds"].clone()).expect("erased ids");
     erased_ids.sort();
     assert_eq!(erased_ids, expected, "{erased}");
-    assert_eq!(erased["result"]["deleted_memory_ids"], json!([note]), "{erased}");
+    assert_eq!(
+        erased["result"]["deleted_memory_ids"],
+        json!([note]),
+        "{erased}"
+    );
 
     let after = a
-        .search("tenant-a", json!({"query": "okapi", "limit": 10, "projectId": px}))
+        .search(
+            "tenant-a",
+            json!({"query": "okapi", "limit": 10, "projectId": px}),
+        )
         .await;
     assert!(find(&after, &a_mem).is_none(), "{after:?}");
     assert!(find(&after, &a_linked).is_none(), "{after:?}");
     let bystander = b
-        .search("tenant-a", json!({"query": "okapi", "limit": 10, "projectId": py}))
+        .search(
+            "tenant-a",
+            json!({"query": "okapi", "limit": 10, "projectId": py}),
+        )
         .await;
     assert!(find(&bystander, &b_mem).is_some(), "user-b's memory stays");
     let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_entries WHERE id = $1")
@@ -2475,7 +2535,10 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
         .filter(|(_, p)| p.to_string().contains(&a_mem))
         .map(|(k, _)| k)
         .collect();
-    assert!(!of_memory.is_empty(), "no graph events of the memory: {events:?}");
+    assert!(
+        !of_memory.is_empty(),
+        "no graph events of the memory: {events:?}"
+    );
     assert!(
         of_memory.iter().any(|k| k.as_str() == "soft_delete_node"),
         "the erased memory's graph node was not deleted: {of_memory:?}"
@@ -2517,10 +2580,20 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
         .send(reqwest::Method::GET, "/admin/tenants", None, None)
         .await;
     let (render, render_body) = reader
-        .send(reqwest::Method::GET, "/admin/tenants/tenant-a/manifest", None, None)
+        .send(
+            reqwest::Method::GET,
+            "/admin/tenants/tenant-a/manifest",
+            None,
+            None,
+        )
         .await;
     let (diff, diff_body) = differ
-        .send(reqwest::Method::POST, "/admin/tenants/diff", None, Some(json!({})))
+        .send(
+            reqwest::Method::POST,
+            "/admin/tenants/diff",
+            None,
+            Some(json!({})),
+        )
         .await;
     let (create, create_body) = reader
         .send(
@@ -2543,7 +2616,11 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
     assert_eq!(no_cap_body["error"], "missing_capability", "{no_cap_body}");
     assert_eq!(render, StatusCode::FORBIDDEN, "{render_body}");
     assert_eq!(render_body["error"], "missing_capability", "{render_body}");
-    assert_ne!(diff, StatusCode::FORBIDDEN, "diff passed authorisation: {diff_body}");
+    assert_ne!(
+        diff,
+        StatusCode::FORBIDDEN,
+        "diff passed authorisation: {diff_body}"
+    );
     assert_ne!(diff, StatusCode::UNAUTHORIZED, "{diff_body}");
     for (status, body) in [(create, &create_body), (grants, &grants_body)] {
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

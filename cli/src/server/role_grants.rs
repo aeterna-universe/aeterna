@@ -173,8 +173,7 @@ async fn handle_grant_role(
     // no foreign key: a tenant grant is stored on the tenant id, a unit
     // grant on the unit. Check here that the resource is what the request
     // says it is, in the caller's tenant.
-    match grant_target_matches(&state, &ctx.tenant_id, &req.resource_type, &req.resource_id).await
-    {
+    match grant_target_matches(&state, &ctx.tenant_id, &req.resource_type, &req.resource_id).await {
         Ok(true) => {}
         Ok(false) => {
             return error_response(
