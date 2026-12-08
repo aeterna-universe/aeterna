@@ -432,29 +432,47 @@ mod privilege_escalation_prevention {
 
     #[tokio::test]
     async fn test_agent_cannot_escalate_to_user_permissions() {
+        // Delegation is by capability: an agent is its own principal and
+        // holds only what is granted to the agent. Acting for a user who
+        // may do everything gives it nothing more.
         let policies = r#"
             permit(principal == Aeterna::Agent::"agent-x", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
-            permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
             permit(principal == Aeterna::User::"admin", action, resource);
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, ROLE_SCHEMA).unwrap();
-        let ctx = create_agent_ctx("tenant1", "developer", "agent-x");
+        let for_admin = create_agent_ctx("tenant1", "admin", "agent-x");
 
         assert!(
             authorizer
-                .check_permission(&ctx, "Edit", "Memory::\"user-layer\"")
+                .check_permission(&for_admin, "Edit", "Memory::\"user-layer\"")
                 .await
                 .unwrap(),
             "Agent SHOULD have the permissions granted to it"
         );
-
         assert!(
             !authorizer
-                .check_permission(&ctx, "Admin", "Unit::\"any\"")
+                .check_permission(&for_admin, "Admin", "Unit::\"any\"")
                 .await
                 .unwrap(),
-            "Agent should NOT escalate beyond delegated user"
+            "Agent acting for an admin must NOT inherit the admin's permissions"
+        );
+        assert!(
+            !authorizer
+                .check_permission(&for_admin, "Delete", "Memory::\"user-layer\"")
+                .await
+                .unwrap(),
+            "Agent must NOT gain an action granted only to its user"
+        );
+
+        // An agent with no grant of its own gets nothing from its user.
+        let ungranted = create_agent_ctx("tenant1", "admin", "agent-y");
+        assert!(
+            !authorizer
+                .check_permission(&ungranted, "Edit", "Memory::\"user-layer\"")
+                .await
+                .unwrap(),
+            "Agent without a grant of its own must be denied"
         );
     }
 

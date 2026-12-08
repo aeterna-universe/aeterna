@@ -4021,16 +4021,15 @@ async fn govern_approve_reject_path_order() {
         )
         .await
         .unwrap();
-    assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    // The route matched: an unknown request id is the handler's own 404.
+    // The route matched and the handler ran: an unknown request id is the
+    // handler's own 404, not the router's empty one.
     let status = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    if status == StatusCode::NOT_FOUND {
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"], "request_not_found");
-    }
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "request_not_found");
 
     // /govern/reject/{id} must be routable (not 404 / 405)
     let resp = app
@@ -4050,16 +4049,15 @@ async fn govern_approve_reject_path_order() {
         )
         .await
         .unwrap();
-    assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    // The route matched: an unknown request id is the handler's own 404.
+    // The route matched and the handler ran: an unknown request id is the
+    // handler's own 404, not the router's empty one.
     let status = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    if status == StatusCode::NOT_FOUND {
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"], "request_not_found");
-    }
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "request_not_found");
 }
 
 /// #44.d §2.5 — GET /govern/audit with the full `?tenant=` grammar.
