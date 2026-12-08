@@ -1209,7 +1209,16 @@ mod tests {
 
     #[test]
     fn parse_since_rejects_malformed_values() {
-        for value in ["", "d", "0d", "-1d", "notadate", "7w", "1.5h", "99999999999d"] {
+        for value in [
+            "",
+            "d",
+            "0d",
+            "-1d",
+            "notadate",
+            "7w",
+            "1.5h",
+            "99999999999d",
+        ] {
             assert!(parse_since(value).is_err(), "{value} must be rejected");
         }
     }

@@ -3454,7 +3454,10 @@ async fn govern_status_config_audit_and_pending() {
     .unwrap();
     // The effective config is the storage row shape (snake_case), which
     // is what `aeterna govern status/configure` reads.
-    assert!(config_before["approval_mode"].is_string(), "{config_before}");
+    assert!(
+        config_before["approval_mode"].is_string(),
+        "{config_before}"
+    );
 
     // govern/config PUT – update min_approvers
     let resp = app

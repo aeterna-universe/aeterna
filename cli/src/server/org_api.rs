@@ -261,12 +261,18 @@ async fn create_org(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    Json(req): Json<CreateOrgRequest>,
+    // Extracted as a Result so the §5.8 scope guard runs before body
+    // validation: a malformed body must not mask the write rejection.
+    body: Result<Json<CreateOrgRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     // #44.d §5.8 — block write-with-?tenant=* (see user_api for rationale).
     if let Some(resp) = super::context::reject_cross_tenant_write(raw_query.as_deref(), "/org") {
         return resp;
     }
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let ctx = match require_admin_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
