@@ -3596,3 +3596,113 @@ async fn r3_role_grants_and_revokes_are_audited() {
     );
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Review 4
+// ---------------------------------------------------------------------------
+
+/// R1: a create never overwrites an existing item, whatever unit it names,
+/// and never changes the owner of an existing path: not through
+/// `/knowledge/create`, `/knowledge/batch`, or a rename through `PUT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_r1_knowledge_create_never_takes_over_an_existing_item() {
+    let w = World::build("r4_r1_knowledge").await;
+    let carol = w.api("carol");
+    let alice = w.api("alice");
+    let (s, b) = carol
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "CAROL ORIGINAL decision", "path": "adr/carol.md", "layer": "project", "projectId": w.p3}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // The same path through create, naming alice's own project.
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "ALICE OVERWROTE", "path": "adr/carol.md", "layer": "project", "projectId": w.p1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "create over carol's item: {b}");
+    // At another layer the id would shadow carol's item.
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "ALICE SHADOW", "path": "adr/carol.md", "layer": "team", "teamId": w.team1}),
+        )
+        .await;
+    assert!(
+        s == StatusCode::CONFLICT || s == StatusCode::FORBIDDEN,
+        "create of carol's path at another layer: {s} {b}"
+    );
+    // Through batch.
+    let (s, b) = alice
+        .post(
+            "/knowledge/batch",
+            Some("acme"),
+            json!({"operations": [{"action": "create", "content": "ALICE BATCH", "path": "adr/carol.md", "layer": "project", "projectId": w.p1}]}),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        b["results"][0]["success"],
+        json!(false),
+        "batch create over carol's item: {b}"
+    );
+    // Through a rename of alice's own item onto carol's path.
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "alice p1", "path": "adr/alice.md", "layer": "project", "projectId": w.p1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = alice
+        .send(
+            Method::PUT,
+            "/knowledge/adr%2Falice.md",
+            Some("acme"),
+            Some(json!({"path": "adr/carol.md", "content": "ALICE RENAMED"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "rename onto carol's item: {b}");
+
+    // Carol's item is unchanged and still hers.
+    let (s, b) = carol
+        .send(
+            Method::GET,
+            "/knowledge/adr%2Fcarol.md/metadata",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["author"], json!(w.carol), "author changed: {b}");
+    let (s, b) = carol
+        .post(
+            "/knowledge/query",
+            Some("acme"),
+            json!({"query": "decision", "layers": ["project"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let text = b.to_string();
+    assert!(text.contains("CAROL ORIGINAL"), "carol's content gone: {b}");
+    assert!(!text.contains("ALICE"), "alice's content stored: {b}");
+    let (s, b) = carol
+        .send(
+            Method::PUT,
+            "/knowledge/adr%2Fcarol.md",
+            Some("acme"),
+            Some(json!({"content": "carol edit"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "carol locked out of her item: {b}");
+    w.teardown().await;
+}
