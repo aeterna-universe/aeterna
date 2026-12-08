@@ -3,6 +3,9 @@
  *
  * Shared types for the plugin, matching the Aeterna Rust backend API.
  */
+/** Layer of an add that names none. The server registers no Session-layer
+ * provider, and the User layer needs no project. */
+export const DEFAULT_MEMORY_LAYER = "user";
 /** Default plugin configuration */
 export const DEFAULT_CONFIG = {
     capture: {
