@@ -119,7 +119,7 @@ Each protected handler calls, in order:
 2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 missing_capability` on miss — then the tenant binding of §2.1.1 (`403 forbidden_tenant`)
 3. If `None` (user call): the PlatformAdmin role check
 
-Validator state (principal + scopes + revocation flag) is cached in Redis with a short TTL; mint and revoke operations warm/evict the cache eagerly (see `mint_handler`, `revoke_handler` in `server::auth::service_tokens`).
+Nothing about a service token is cached: every request reads its `agents` row (status, tenant, capabilities, expiry) from Postgres, which all replicas share, so a revocation (`DELETE /api/v1/auth/tokens/{id}`, `revoke_handler` in `cli/src/server/service_tokens.rs`) is refused by every replica on the next request, with or without Redis.
 
 ### 2.5 Audit
 

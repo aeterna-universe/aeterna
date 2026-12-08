@@ -1493,3 +1493,64 @@ async fn s10_backup_jobs_of_a_dead_replica_are_recovered_once() {
     w.teardown().await;
     store.remove().await;
 }
+
+/// F13: revoking a service token on one replica takes effect on every
+/// replica at once, with or without a shared Redis, even where the token
+/// was just used (and so cached).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker"]
+async fn s10_service_token_revocation_reaches_every_replica_at_once() {
+    for no_redis in [true, false] {
+        let opts = ServerOpts {
+            no_redis,
+            ..ServerOpts::default()
+        };
+        let w = World::build_with("s10_svc_revoke", &opts).await;
+        let replica2 = w.env.server("replica-2", &opts).await;
+        let (s, minted) = w
+            .admin
+            .send(
+                Method::POST,
+                "/auth/tokens",
+                Some("default"),
+                Some(json!({"name": "svc-revoke", "tenantId": "acme",
+                            "capabilities": ["tenants:read"]})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{minted}");
+        let token = minted["token"].as_str().expect("token");
+        let token_id = minted["tokenId"].as_str().expect("token id");
+        let on_r1 = Api::with_token(&w.server, token);
+        let on_r2 = Api::with_token(&replica2, token);
+        for api in [&on_r1, &on_r2] {
+            let (s, b) = api
+                .send(Method::GET, "/admin/tenants/acme", None, None)
+                .await;
+            assert_eq!(s, StatusCode::OK, "live token (redis: {}): {b}", !no_redis);
+        }
+
+        let (s, b) = w
+            .admin
+            .send(
+                Method::DELETE,
+                &format!("/auth/tokens/{token_id}"),
+                Some("default"),
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "revoke: {b}");
+        for (name, api) in [("replica-1", &on_r1), ("replica-2", &on_r2)] {
+            let (s, b) = api
+                .send(Method::GET, "/admin/tenants/acme", None, None)
+                .await;
+            assert_eq!(
+                s,
+                StatusCode::UNAUTHORIZED,
+                "revoked token accepted on {name} (redis: {}): {b}",
+                !no_redis
+            );
+        }
+        drop(replica2);
+        w.teardown().await;
+    }
+}

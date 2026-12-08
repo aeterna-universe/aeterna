@@ -11,48 +11,31 @@
 //!
 //! 1. Short-circuit on non-service tokens (`token_type != "service"`).
 //! 2. Extract the agent UUID from the `sub` claim.
-//! 3. Consult the [`RevocationCache`] (§10.3: 60s TTL).
-//!    - Cache hit + fresh + `status='active'` → build principal.
-//!    - Cache hit + `status='revoked'` → reject 401 `token_revoked`.
-//!    - Cache miss OR stale entry → fall through to Postgres.
-//! 4. Postgres read of `agents` row; rehydrate cache; branch on status.
+//! 3. Read the `agents` row from Postgres and branch on its status,
+//!    expiry and tenant.
 //!
-//! ## §10.3 cross-instance revocation cache
+//! ## Revocation across replicas
 //!
-//! The cache is backed by Redis/Dragonfly when `AppState.redis_conn`
-//! is `Some` — the production multi-instance mode. Revocation from
-//! any instance is a single `DEL revocation:agent:<uuid>` and is
-//! observed by every other instance on its next lookup, with zero
-//! staleness. The 60s TTL (`EX 60`) on the key is a second line of
-//! defence: even without an explicit revoke, any Postgres-side state
-//! drift (e.g. an admin updating `agents.status` via SQL) becomes
-//! visible within one TTL window.
-//!
-//! When `redis_conn` is `None` — local dev, single-instance tests —
-//! the cache falls back to an in-process `DashMap` with the same 60s
-//! TTL semantics, and the "cross-instance" guarantee degrades to
-//! "within this process". This matches the pattern used by
-//! `refresh_store`.
+//! There is no cache: every request bearing a service token reads its
+//! `agents` row (one primary-key lookup in the database every replica
+//! shares). A revocation (`agents.status = 'revoked'`) therefore takes
+//! effect on every replica for the next request, with or without Redis.
+//! An earlier per-replica cache let a revoked token keep working for up
+//! to 60s on replicas that had just seen it (and indefinitely racy with
+//! Redis: a replica re-warming the entry after the revoke's `DEL`).
 //!
 //! ## What this module does NOT do
 //!
 //! - JWT decode — that's `plugin_auth::validate_plugin_bearer`; we
 //!   accept already-decoded [`PluginIdentity`].
 //! - Capability enforcement is right here: [`require_capability`].
-//! - Issuance — that's `service_tokens::mint_handler`, which warms
-//!   this cache on a successful mint.
-//! - Revocation write — that's `service_tokens::revoke_handler`,
-//!   which calls [`RevocationCache::invalidate`] after the DB update.
-
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+//! - Issuance — that's `service_tokens::mint_handler`.
+//! - Revocation write — that's `service_tokens::revoke_handler`.
 
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
@@ -60,31 +43,9 @@ use uuid::Uuid;
 use crate::server::AppState;
 use crate::server::plugin_auth::{PluginIdentity, PluginTokenClaims};
 
-/// 60s cross-instance bounded-staleness window (B2 §10.3).
-pub const REVOCATION_CACHE_TTL: Duration = Duration::from_mins(1);
-
-/// Redis key namespace for the revocation cache. Kept narrow so a
-/// `SCAN revocation:agent:*` surfaces exactly these entries during
-/// ops debugging.
-const REDIS_KEY_PREFIX: &str = "revocation:agent:";
-
-fn redis_key(agent_id: Uuid) -> String {
-    format!("{REDIS_KEY_PREFIX}{agent_id}")
-}
-
-/// Cached snapshot of the `agents` columns that gate a request.
-///
-/// Kept intentionally narrow — only the fields that drive the
-/// validation branches — so a cache entry stays under ~200 bytes
-/// when serialized and we never fall into the "cache the whole ORM
-/// object" trap.
-///
-/// `Serialize`/`Deserialize` are for the Redis payload; the
-/// in-memory fallback wraps this in [`InMemoryEntry`] alongside an
-/// `Instant` for local TTL tracking (Redis's `EX` handles TTL
-/// natively, so the Redis payload carries no timestamp).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedAgent {
+/// The `agents` columns that gate a request.
+#[derive(Debug, Clone)]
+pub struct AgentRecord {
     pub status: AgentStatus,
     pub tenant_id: Uuid,
     pub capabilities: Vec<String>,
@@ -95,8 +56,7 @@ pub struct CachedAgent {
 /// Postgres; we only care about the two terminal values for gating
 /// and collapse anything else into `Unknown` so a bad write cannot
 /// accidentally grant access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentStatus {
     Active,
     Revoked,
@@ -113,175 +73,9 @@ impl AgentStatus {
     }
 }
 
-#[derive(Debug, Clone)]
-struct InMemoryEntry {
-    data: CachedAgent,
-    cached_at: Instant,
-}
-
-/// TTL-bounded cache of service-agent validation state.
-///
-/// Prefers Redis/Dragonfly (multi-instance, zero-staleness revokes);
-/// falls back to a process-local `DashMap` when no Redis connection
-/// is configured.
-#[derive(Debug)]
-pub struct RevocationCache {
-    /// Multi-instance backing store. When `Some`, wins over `local`.
-    redis: Option<Arc<redis::aio::ConnectionManager>>,
-    /// Single-instance fallback. Always populated — unused in HA
-    /// mode, drives everything in dev/tests.
-    local: DashMap<Uuid, InMemoryEntry>,
-}
-
-impl Default for RevocationCache {
-    fn default() -> Self {
-        Self {
-            redis: None,
-            local: DashMap::new(),
-        }
-    }
-}
-
-impl RevocationCache {
-    /// Construct a cache that uses Redis/Dragonfly when `redis_conn`
-    /// is `Some`, falling back to process-local state otherwise.
-    pub fn new(redis_conn: Option<Arc<redis::aio::ConnectionManager>>) -> Self {
-        Self {
-            redis: redis_conn,
-            local: DashMap::new(),
-        }
-    }
-
-    /// Insert a fresh snapshot, overwriting any existing entry, and
-    /// set the 60s TTL.
-    ///
-    /// Called by `mint_handler` (avoid cold-read on first request)
-    /// and by [`validate_service_token`] on a cache miss after the
-    /// Postgres fallback.
-    pub async fn warm(&self, agent_id: Uuid, entry: CachedAgent) {
-        if let Some(conn) = self.redis.as_ref() {
-            let mut conn = conn.as_ref().clone();
-            let payload = match serde_json::to_string(&entry) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, agent_id = %agent_id, "Failed to serialize cached agent; skipping warm");
-                    return;
-                }
-            };
-            let result: Result<(), redis::RedisError> = redis::cmd("SET")
-                .arg(redis_key(agent_id))
-                .arg(payload)
-                .arg("EX")
-                .arg(REVOCATION_CACHE_TTL.as_secs())
-                .query_async(&mut conn)
-                .await;
-            if let Err(e) = result {
-                // Redis hiccup: log and fall through to local cache
-                // so subsequent requests still see the warmed entry
-                // on this instance. DB re-read covers the rest.
-                tracing::warn!(error = %e, agent_id = %agent_id, "Redis SET failed; warming local cache only");
-                self.local.insert(
-                    agent_id,
-                    InMemoryEntry {
-                        data: entry,
-                        cached_at: Instant::now(),
-                    },
-                );
-            }
-        } else {
-            self.local.insert(
-                agent_id,
-                InMemoryEntry {
-                    data: entry,
-                    cached_at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    /// Remove an entry across every instance that shares the Redis
-    /// backend.
-    ///
-    /// `DEL` is synchronous w.r.t. other clients: once this returns,
-    /// no other instance's `GET revocation:agent:<uuid>` will hit.
-    /// The local fallback is also cleared so a single-instance
-    /// deployment observes the same semantics.
-    pub async fn invalidate(&self, agent_id: Uuid) {
-        if let Some(conn) = self.redis.as_ref() {
-            let mut conn = conn.as_ref().clone();
-            let result: Result<i64, redis::RedisError> = redis::cmd("DEL")
-                .arg(redis_key(agent_id))
-                .query_async(&mut conn)
-                .await;
-            if let Err(e) = result {
-                tracing::error!(error = %e, agent_id = %agent_id, "Redis DEL failed during revocation cache invalidate");
-            }
-        }
-        self.local.remove(&agent_id);
-    }
-
-    /// Read the snapshot if it exists and is fresh.
-    ///
-    /// Returns `None` on miss, on aged-out local entries, and on
-    /// Redis errors (fail-open to the Postgres path, never grant
-    /// access on infra hiccup). Aged-out local entries are left in
-    /// place — the next DB-read path overwrites them — to keep the
-    /// hot path lock-free.
-    pub async fn get(&self, agent_id: Uuid) -> Option<CachedAgent> {
-        if let Some(conn) = self.redis.as_ref() {
-            let mut conn = conn.as_ref().clone();
-            let payload: Result<Option<String>, redis::RedisError> = redis::cmd("GET")
-                .arg(redis_key(agent_id))
-                .query_async(&mut conn)
-                .await;
-            match payload {
-                Ok(Some(s)) => match serde_json::from_str::<CachedAgent>(&s) {
-                    Ok(entry) => return Some(entry),
-                    Err(e) => {
-                        // Poisoned entry: delete it so the next
-                        // request re-reads from Postgres cleanly.
-                        tracing::error!(
-                            error = %e,
-                            agent_id = %agent_id,
-                            "Corrupt revocation cache entry in Redis; deleting",
-                        );
-                        let _: Result<i64, _> = redis::cmd("DEL")
-                            .arg(redis_key(agent_id))
-                            .query_async(&mut conn)
-                            .await;
-                        return None;
-                    }
-                },
-                Ok(None) => return None,
-                Err(e) => {
-                    tracing::warn!(error = %e, agent_id = %agent_id, "Redis GET failed; falling through to Postgres");
-                    return None;
-                }
-            }
-        }
-
-        let entry = self.local.get(&agent_id)?;
-        if entry.cached_at.elapsed() > REVOCATION_CACHE_TTL {
-            return None;
-        }
-        Some(entry.data.clone())
-    }
-
-    /// `true` when the cache is backed by Redis/Dragonfly. Exposed
-    /// for /status-style introspection.
-    pub fn is_distributed(&self) -> bool {
-        self.redis.is_some()
-    }
-
-    #[cfg(test)]
-    fn local_len(&self) -> usize {
-        self.local.len()
-    }
-}
-
 /// Fully-validated service principal. Produced only when the token
 /// passed every §10.5 check: signature, `token_type='service'`,
-/// agent row exists, `status='active'`, not expired, and the cached
+/// agent row exists, `status='active'`, not expired, and the stored
 /// `tenant_id` matches the claim's `tenant_id`.
 #[derive(Debug, Clone)]
 pub struct ServicePrincipal {
@@ -335,15 +129,7 @@ pub async fn validate_service_token(
         )
     })?;
 
-    let cache = &state.revocation_cache;
-    let snapshot = match cache.get(agent_id).await {
-        Some(cached) => cached,
-        None => {
-            let fresh = read_agent_from_db(state, agent_id).await?;
-            cache.warm(agent_id, fresh.clone()).await;
-            fresh
-        }
-    };
+    let snapshot = read_agent_from_db(state, agent_id).await?;
 
     match snapshot.status {
         AgentStatus::Revoked => Err(error_response(
@@ -428,7 +214,7 @@ pub fn require_capability(principal: Option<&ServicePrincipal>, cap: &str) -> Re
     }
 }
 
-async fn read_agent_from_db(state: &AppState, agent_id: Uuid) -> Result<CachedAgent, Response> {
+async fn read_agent_from_db(state: &AppState, agent_id: Uuid) -> Result<AgentRecord, Response> {
     let row = sqlx::query(
         r#"
         SELECT status, tenant_id, capabilities, expires_at
@@ -480,7 +266,7 @@ async fn read_agent_from_db(state: &AppState, agent_id: Uuid) -> Result<CachedAg
         _ => Vec::new(),
     };
 
-    Ok(CachedAgent {
+    Ok(AgentRecord {
         status: AgentStatus::from_db(&status_str),
         tenant_id,
         capabilities,
@@ -494,22 +280,13 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> Response {
 }
 
 // ============================================================================
-// Tests — in-memory fallback path only. Redis-backed behaviour is
-// covered by integration tests that stand up a real Dragonfly.
+// Tests — revocation across replicas is covered by the e2e suite
+// (`s10_service_token_revocation_reaches_every_replica_at_once`).
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn make_entry(status: AgentStatus) -> CachedAgent {
-        CachedAgent {
-            status,
-            tenant_id: Uuid::nil(),
-            capabilities: vec!["memory:read".to_string()],
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        }
-    }
 
     #[test]
     fn agent_status_from_db_is_strict() {
@@ -521,120 +298,6 @@ mod tests {
         assert_eq!(AgentStatus::from_db("pending"), AgentStatus::Unknown);
         assert_eq!(AgentStatus::from_db("Active"), AgentStatus::Unknown);
         assert_eq!(AgentStatus::from_db("disabled"), AgentStatus::Unknown);
-    }
-
-    #[test]
-    fn cached_agent_round_trips_through_json() {
-        // Redis payload is JSON — any change to `CachedAgent` must
-        // keep ser/de symmetric or live cache entries become
-        // undecodable on deploy.
-        let e = make_entry(AgentStatus::Active);
-        let s = serde_json::to_string(&e).unwrap();
-        let back: CachedAgent = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.status, AgentStatus::Active);
-        assert_eq!(back.tenant_id, e.tenant_id);
-        assert_eq!(back.capabilities, e.capabilities);
-    }
-
-    #[test]
-    fn agent_status_serializes_lowercase() {
-        // Redis keys are long-lived; if we renamed the enum and let
-        // serde emit PascalCase, every live cache entry from the
-        // previous deploy would become un-parseable. Pin the
-        // rename_all contract.
-        assert_eq!(
-            serde_json::to_string(&AgentStatus::Active).unwrap(),
-            "\"active\""
-        );
-        assert_eq!(
-            serde_json::to_string(&AgentStatus::Revoked).unwrap(),
-            "\"revoked\""
-        );
-    }
-
-    #[tokio::test]
-    async fn local_cache_warm_and_get_round_trip() {
-        let cache = RevocationCache::new(None);
-        assert!(!cache.is_distributed());
-        let id = Uuid::new_v4();
-        assert!(cache.get(id).await.is_none(), "cold cache must miss");
-        cache.warm(id, make_entry(AgentStatus::Active)).await;
-        let got = cache.get(id).await.expect("warm entry must be visible");
-        assert_eq!(got.status, AgentStatus::Active);
-        assert_eq!(cache.local_len(), 1);
-    }
-
-    #[tokio::test]
-    async fn local_cache_honours_ttl_window() {
-        let cache = RevocationCache::new(None);
-        let id = Uuid::new_v4();
-        // Backdate the in-memory entry to simulate an aged-out
-        // record without sleeping 60s in tests.
-        cache.warm(id, make_entry(AgentStatus::Active)).await;
-        if let Some(mut entry) = cache.local.get_mut(&id) {
-            entry.cached_at = Instant::now() - Duration::from_secs(61);
-        }
-        assert!(
-            cache.get(id).await.is_none(),
-            "stale entry beyond TTL must return None"
-        );
-    }
-
-    #[tokio::test]
-    async fn local_cache_invalidate_removes_entry() {
-        let cache = RevocationCache::new(None);
-        let id = Uuid::new_v4();
-        cache.warm(id, make_entry(AgentStatus::Active)).await;
-        assert!(cache.get(id).await.is_some());
-        cache.invalidate(id).await;
-        assert!(
-            cache.get(id).await.is_none(),
-            "invalidated entry must not resurface"
-        );
-        assert_eq!(cache.local_len(), 0);
-    }
-
-    #[tokio::test]
-    async fn local_cache_revoked_status_survives_lookup() {
-        // A revoked snapshot still resolves by get() — the status is
-        // the signal. The validator uses this to 401 without a DB
-        // re-read.
-        let cache = RevocationCache::new(None);
-        let id = Uuid::new_v4();
-        cache.warm(id, make_entry(AgentStatus::Revoked)).await;
-        let got = cache
-            .get(id)
-            .await
-            .expect("revoked entry must be retrievable");
-        assert_eq!(got.status, AgentStatus::Revoked);
-    }
-
-    #[test]
-    fn redis_key_prefix_is_stable() {
-        // The key prefix is operator-visible via `SCAN`. Changing it
-        // orphans every live cache entry on deploy — a deliberate
-        // edit, not an accident.
-        assert_eq!(REDIS_KEY_PREFIX, "revocation:agent:");
-        let id = Uuid::nil();
-        assert_eq!(
-            redis_key(id),
-            "revocation:agent:00000000-0000-0000-0000-000000000000"
-        );
-    }
-
-    #[test]
-    fn cache_is_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<RevocationCache>();
-        assert_send_sync::<std::sync::Arc<RevocationCache>>();
-    }
-
-    #[test]
-    fn revocation_cache_ttl_is_sixty_seconds() {
-        // §10.3 contract: pin the TTL so any future change is a
-        // deliberate, reviewable edit, not a silent widening of the
-        // staleness window.
-        assert_eq!(REVOCATION_CACHE_TTL, Duration::from_mins(1));
     }
 
     fn make_principal(scopes: Vec<&str>) -> ServicePrincipal {
