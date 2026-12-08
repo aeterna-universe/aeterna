@@ -1266,10 +1266,10 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Platform",
-                        "unit_type": "organization",
+                        "unit_type": "Organization",
                         "parent_id": null,
                         "metadata": {},
-                        "source_owner": "admin"
+                        "source_owner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1285,7 +1285,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
     )
     .unwrap();
     let unit_id = create_json["unit"]["id"].as_str().unwrap().to_string();
-    assert_eq!(create_json["unit"]["unitType"], "organization");
+    assert_eq!(create_json["unit"]["unitType"], "Organization");
 
     let assign_response = app
         .clone()
@@ -1316,7 +1316,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
     )
     .unwrap();
     assert_eq!(assign_json["membership"]["userId"], "tenant-member");
-    assert_eq!(assign_json["membership"]["role"], "developer");
+    assert_eq!(assign_json["membership"]["role"], "Developer");
 
     let list_response = app
         .clone()
@@ -1344,7 +1344,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
             .unwrap()
             .iter()
             .any(|member| {
-                member["user_id"] == "tenant-member" && member["role"] == "developer"
+                member["user_id"] == "tenant-member" && member["role"] == "Developer"
             })
     );
 
@@ -1422,10 +1422,10 @@ async fn tenant_admin_hierarchy_rejects_platform_admin_role_assignment() {
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Security",
-                        "unit_type": "organization",
+                        "unit_type": "Organization",
                         "parent_id": null,
                         "metadata": {},
-                        "source_owner": "admin"
+                        "source_owner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1478,8 +1478,15 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
-    let tenant_id = TenantId::new("default".to_string()).unwrap();
-    let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    let tenant_uuid = state
+        .tenant_store
+        .get_tenant("default")
+        .await
+        .unwrap()
+        .expect("default tenant")
+        .id
+        .as_str()
+        .to_string();
     let app = router::build_router(state);
     let principal = "11111111-2222-3333-4444-555555555555";
 
@@ -1515,7 +1522,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
     .unwrap();
     assert_eq!(assign_json["principal"], principal);
     assert_eq!(assign_json["principalType"], "user");
-    assert_eq!(assign_json["role"], "architect");
+    assert_eq!(assign_json["role"], "Architect");
     assert_eq!(assign_json["scope"], "tenant");
 
     let list_response = app
@@ -1538,11 +1545,15 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             .unwrap(),
     )
     .unwrap();
-    assert!(list_json.as_array().unwrap().iter().any(|entry| {
-        entry["principal"] == principal
-            && entry["role"] == "architect"
-            && entry["scope"] == "tenant"
-    }));
+    assert!(
+        list_json.as_array().unwrap().iter().any(|entry| {
+            // Listed grants name the tenant they are held on.
+            entry["principal"] == principal
+                && entry["role"] == "Architect"
+                && entry["scope"] == format!("tenant:{tenant_uuid}").as_str()
+        }),
+        "assigned role is listed: {list_json}"
+    );
 
     let revoke_response = app
         .clone()
@@ -1593,7 +1604,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| { entry["principal"] == principal && entry["role"] == "architect" })
+            .any(|entry| { entry["principal"] == principal && entry["role"] == "Architect" })
     );
 }
 
@@ -1696,7 +1707,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(deactivate_json["tenant"]["status"], "inactive");
+    assert_eq!(deactivate_json["tenant"]["status"], "Inactive");
 }
 
 #[tokio::test]
@@ -1723,15 +1734,15 @@ async fn tenant_repo_binding_set_and_show() {
                 .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "local",
-                        "local_path": "/tmp/binding-tenant",
+                        "kind": "Local",
+                        "localPath": "/tmp/binding-tenant",
                         "branch": "main",
-                        "branch_policy": "directCommit",
-                        "credential_kind": "none",
-                        "credential_ref": null,
-                        "github_owner": null,
-                        "github_repo": null,
-                        "source_owner": "admin"
+                        "branchPolicy": "DirectCommit",
+                        "credentialKind": "None",
+                        "credentialRef": null,
+                        "githubOwner": null,
+                        "githubRepo": null,
+                        "sourceOwner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1746,8 +1757,8 @@ async fn tenant_repo_binding_set_and_show() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(set_json["binding"]["kind"], "local");
-    assert_eq!(set_json["binding"]["sourceOwner"], "admin");
+    assert_eq!(set_json["binding"]["kind"], "Local");
+    assert_eq!(set_json["binding"]["sourceOwner"], "Admin");
 
     let show_response = app
         .clone()
@@ -1769,8 +1780,8 @@ async fn tenant_repo_binding_set_and_show() {
     )
     .unwrap();
     assert_eq!(show_json["binding"]["localPath"], "/tmp/binding-tenant");
-    assert_eq!(show_json["binding"]["branchPolicy"], "directCommit");
-    assert_eq!(show_json["binding"]["sourceOwner"], "admin");
+    assert_eq!(show_json["binding"]["branchPolicy"], "DirectCommit");
+    assert_eq!(show_json["binding"]["sourceOwner"], "Admin");
 }
 
 #[tokio::test]
@@ -1818,15 +1829,15 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
                 .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "local",
-                        "local_path": "/tmp/validate-tenant",
+                        "kind": "Local",
+                        "localPath": "/tmp/validate-tenant",
                         "branch": "main",
-                        "branch_policy": "directCommit",
-                        "credential_kind": "none",
-                        "credential_ref": null,
-                        "github_owner": null,
-                        "github_repo": null,
-                        "source_owner": "admin"
+                        "branchPolicy": "DirectCommit",
+                        "credentialKind": "None",
+                        "credentialRef": null,
+                        "githubOwner": null,
+                        "githubRepo": null,
+                        "sourceOwner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1842,7 +1853,7 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
     )
     .unwrap();
     assert_eq!(validate_json["valid"], true);
-    assert_eq!(validate_json["binding"]["sourceOwner"], "admin");
+    assert_eq!(validate_json["binding"]["sourceOwner"], "Admin");
 }
 
 #[tokio::test]
@@ -1869,16 +1880,16 @@ async fn tenant_repo_binding_rejects_invalid_credential_ref() {
                 .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "github",
-                        "local_path": null,
-                        "remote_url": "https://github.com/acme/knowledge.git",
+                        "kind": "GitHub",
+                        "localPath": null,
+                        "remoteUrl": "https://github.com/acme/knowledge.git",
                         "branch": "main",
-                        "branch_policy": "requirePullRequest",
-                        "credential_kind": "githubApp",
-                        "credential_ref": "raw-secret-material",
-                        "github_owner": "acme",
-                        "github_repo": "knowledge",
-                        "source_owner": "admin"
+                        "branchPolicy": "RequirePullRequest",
+                        "credentialKind": "GitHubApp",
+                        "credentialRef": "raw-secret-material",
+                        "githubOwner": "acme",
+                        "githubRepo": "knowledge",
+                        "sourceOwner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1960,7 +1971,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Shared GitHub App",
-                        "providerKind": "githubApp",
+                        "providerKind": "GitHubApp",
                         "appId": 12345,
                         "installationId": 67890,
                         "pemSecretRef": "local/github-app-pem",
@@ -2023,15 +2034,15 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "github",
+                        "kind": "GitHub",
                         "remoteUrl": "https://github.com/acme/knowledge.git",
                         "branch": "main",
                         "branchPolicy": "RequirePullRequest",
-                        "credentialKind": "githubApp",
+                        "credentialKind": "GitHubApp",
                         "credentialRef": null,
                         "githubOwner": "acme",
                         "githubRepo": "knowledge",
-                        "sourceOwner": "admin",
+                        "sourceOwner": "Admin",
                         "gitProviderConnectionId": connection_id
                     }))
                     .unwrap(),
@@ -2099,15 +2110,15 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "github",
+                        "kind": "GitHub",
                         "remoteUrl": "https://github.com/acme/knowledge.git",
                         "branch": "main",
                         "branchPolicy": "RequirePullRequest",
-                        "credentialKind": "githubApp",
+                        "credentialKind": "GitHubApp",
                         "credentialRef": null,
                         "githubOwner": "acme",
                         "githubRepo": "knowledge",
-                        "sourceOwner": "admin",
+                        "sourceOwner": "Admin",
                         "gitProviderConnectionId": connection_id
                     }))
                     .unwrap(),
@@ -3138,13 +3149,21 @@ async fn team_crud_and_member_lifecycle() {
 // ─── Test 5: user roles grant/revoke (no users table needed) ─────────────────
 
 #[tokio::test]
-async fn user_roles_grant_revoke_and_unsupported_schema() {
+async fn user_roles_grant_revoke_and_user_endpoints() {
     let Some((state, _tmp)) = test_app_state().await else {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
-    let tenant_id = TenantId::new("default".to_string()).unwrap();
-    let tenant_id = seed_company_unit(&state, &tenant_id).await;
+    // A tenant-scope grant is held on the resolved tenant itself.
+    let tenant_id = state
+        .tenant_store
+        .get_tenant("default")
+        .await
+        .unwrap()
+        .expect("default tenant")
+        .id
+        .as_str()
+        .to_string();
     let app = router::build_router(state);
 
     // list_user_roles – no roles yet (just ensures handler runs; no users table needed)
@@ -3197,7 +3216,7 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
     )
     .unwrap();
     assert_eq!(body["userId"], "alice");
-    assert_eq!(body["role"], "developer");
+    assert_eq!(body["role"], "Developer");
     assert_eq!(body["unitId"], tenant_id.as_str());
 
     // list_user_roles – alice now has developer role
@@ -3223,7 +3242,7 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
     )
     .unwrap();
     assert!(body.as_array().unwrap().iter().any(|r| {
-        r["role"].as_str() == Some("developer") && r["unit_id"].as_str() == Some(tenant_id.as_str())
+        r["role"].as_str() == Some("Developer") && r["unitId"].as_str() == Some(tenant_id.as_str())
     }));
 
     // revoke_user_role – success
@@ -3267,7 +3286,7 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // list_users – returns 503 service_unavailable when no users table exists
+    // The migrated schema has the users table: the user endpoints serve it.
     let resp = app
         .clone()
         .oneshot(
@@ -3282,16 +3301,16 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "user_schema_unsupported");
+    assert!(body.is_array(), "user list is an array: {body}");
 
-    // show_user – also returns 503 without users table
+    // show_user – alice holds roles but has no users row
     let resp = app
         .clone()
         .oneshot(
@@ -3306,9 +3325,10 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // invite_user – also returns 503 without users table
+    // invite_user – creates the user and a pending tenant-scope invitation
+    let email = format!("{}@example.com", uuid::Uuid::new_v4().simple());
     let resp = app
         .clone()
         .oneshot(
@@ -3320,13 +3340,22 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    serde_json::to_vec(&json!({ "email": "new@example.com" })).unwrap(),
+                    serde_json::to_vec(&json!({ "email": email })).unwrap(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["invitation"]["email"], email.as_str());
+    assert_eq!(body["invitation"]["scope"], "tenant");
+    assert_eq!(body["invitation"]["status"], "pending");
 }
 
 // ─── Test 6: govern status, config, audit and pending ────────────────────────
