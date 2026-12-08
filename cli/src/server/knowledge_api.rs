@@ -197,6 +197,10 @@ pub struct MetadataResponse {
     pub updated_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// The user who created the item (a pseudonym once that user's data
+    /// was erased).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -473,7 +477,7 @@ async fn create_handler(
         },
         summaries: Default::default(),
         commit_hash: None,
-        author: None,
+        author: Some(ctx.user_id.as_str().to_string()),
         updated_at: 0,
     };
 
@@ -665,7 +669,7 @@ async fn batch_handler(
                     metadata: metadata_with_tags(create_req.tags, serde_json::Map::new()),
                     summaries: Default::default(),
                     commit_hash: None,
-                    author: None,
+                    author: Some(ctx.user_id.as_str().to_string()),
                     updated_at: 0,
                 };
                 let id = entry.path.clone();
@@ -799,6 +803,7 @@ async fn metadata_handler(
                     } else {
                         Some(tags_from_metadata(&entry.metadata))
                     },
+                    author: entry.author,
                 }),
             )
                 .into_response()

@@ -129,7 +129,7 @@ async fn export_anonymise_and_erase_one_users_data() {
         .expect("erase");
     assert_eq!(deleted.deleted_memory_ids, vec![format!("mem-{tag_a}")]);
     assert_eq!(deleted.deleted_memory_count, 1);
-    assert_eq!(deleted.deleted_knowledge_count, 1);
+    assert_eq!(deleted.reassigned_knowledge_count, 1);
     assert_eq!(deleted.deleted_trajectory_event_count, 1);
 
     let remaining = |id: String| {
@@ -268,4 +268,155 @@ async fn erasure_removes_derived_text_and_pseudonymises_audit_records() {
         1,
         "another tenant's audit is not changed"
     );
+}
+
+/// F2/F10: an erasure changes only whole values equal to the subject's id,
+/// scrubs the copies of the deleted `users` row from the referential audit
+/// log, reassigns authored knowledge to the pseudonym (a keyed HMAC, the
+/// same on every erasure of the subject), and leaves a tombstone.
+#[tokio::test]
+async fn erasure_replaces_whole_values_and_leaves_a_tombstone() {
+    let Some((gdpr, pool)) = storage().await else {
+        eprintln!("skipping: requires Docker (Postgres)");
+        return;
+    };
+    let tenant = unique_id("gdpr-whole");
+    let alice = uuid::Uuid::new_v4().to_string();
+    let email = format!("{}@example.test", unique_id("alice"));
+    sqlx::query("INSERT INTO users (id, email, name) VALUES ($1::uuid, $2, 'Alice Subject')")
+        .bind(&alice)
+        .bind(&email)
+        .execute(&pool)
+        .await
+        .expect("seed user");
+    sqlx::query("UPDATE users SET name = 'Alice S.' WHERE id = $1::uuid")
+        .bind(&alice)
+        .execute(&pool)
+        .await
+        .expect("update user");
+    seed(&pool, &tenant, &alice, &unique_id("w")).await;
+    // Text that merely contains the id, or a key equal to it, is not the
+    // subject's id and stays as it is.
+    let containing = format!("prefix-{alice}");
+    let details = serde_json::json!({
+        "actor": alice, "note": containing, alice.clone(): "key", "list": [alice, "other"]
+    });
+    let audit_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO governance_audit_log (action, actor_type, target_id, details) \
+         VALUES ('approved', 'user', $1, $2) RETURNING id",
+    )
+    .bind(&containing)
+    .bind(&details)
+    .fetch_one(&pool)
+    .await
+    .expect("seed audit");
+
+    let expected = gdpr.pseudonym(&tenant, &alice).await.expect("pseudonym");
+    assert_eq!(
+        expected,
+        gdpr.pseudonym(&tenant, &alice).await.expect("again"),
+        "the pseudonym is stable"
+    );
+    assert_ne!(
+        expected,
+        gdpr.pseudonym(&unique_id("elsewhere"), &alice)
+            .await
+            .expect("other tenant"),
+        "the pseudonym depends on the tenant"
+    );
+
+    let result = gdpr
+        .delete_user_data(&tenant, &alice, None)
+        .await
+        .expect("erase");
+    assert_eq!(result.pseudonym, expected);
+
+    let (target, after): (String, serde_json::Value) =
+        sqlx::query_as("SELECT target_id, details FROM governance_audit_log WHERE id = $1")
+            .bind(audit_id)
+            .fetch_one(&pool)
+            .await
+            .expect("audit row");
+    assert_eq!(
+        target, containing,
+        "a value containing the id is not changed"
+    );
+    assert_eq!(
+        after,
+        serde_json::json!({
+            "actor": expected, "note": containing, alice.clone(): "key",
+            "list": [expected, "other"]
+        })
+    );
+
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM referential_audit_log t \
+         WHERE strpos(t::text, $1) > 0 OR strpos(t::text, 'Alice S') > 0 \
+            OR strpos(t::text, $2) > 0",
+    )
+    .bind(&email)
+    .bind(&alice)
+    .fetch_one(&pool)
+    .await
+    .expect("referential");
+    assert_eq!(leaked, 0, "the referential audit log keeps the user row");
+
+    let author: Option<String> = sqlx::query_scalar(
+        "SELECT properties->>'created_by' FROM knowledge_items WHERE tenant_id = $1",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await
+    .expect("knowledge stays");
+    assert_eq!(author.as_deref(), Some(expected.as_str()));
+
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM gdpr_erasures WHERE tenant_id = $1 AND pseudonym = $2",
+    )
+    .bind(&tenant)
+    .bind(&expected)
+    .fetch_one(&pool)
+    .await
+    .expect("tombstone");
+    assert_eq!(tombstones, 1);
+    assert!(
+        gdpr.is_erased(&tenant, &alice).await.expect("is_erased"),
+        "the subject is known to be erased"
+    );
+}
+
+/// F7: erasing the last TenantAdmin of a tenant is refused and changes
+/// nothing.
+#[tokio::test]
+async fn erasing_the_last_tenant_admin_is_refused() {
+    let Some((gdpr, pool)) = storage().await else {
+        eprintln!("skipping: requires Docker (Postgres)");
+        return;
+    };
+    let tenant = unique_id("gdpr-admin");
+    let admin = unique_id("admin");
+    let tag = unique_id("adm");
+    seed(&pool, &tenant, &admin, &tag).await;
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role) VALUES ($1, $2, $2, 'tenantadmin')",
+    )
+    .bind(&admin)
+    .bind(&tenant)
+    .execute(&pool)
+    .await
+    .expect("seed admin");
+    let err = gdpr
+        .delete_user_data(&tenant, &admin, None)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, storage::gdpr::GdprError::LastTenantAdmin),
+        "{err:?}"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_entries WHERE id = $1")
+        .bind(format!("mem-{tag}"))
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(left, 1, "nothing was erased");
 }

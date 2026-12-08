@@ -4,31 +4,41 @@
 //! - `POST /api/v1/admin/gdpr/export` `{"userId": …}`
 //! - `POST /api/v1/admin/gdpr/erase` `{"userId": …}`
 //!
-//! Both need TenantAdmin of the tenant (or PlatformAdmin). `userId` is the
-//! id memories are stamped with (`user_id`, the caller's user id at write
-//! time).
+//! Both need TenantAdmin of the tenant on stored roles (or PlatformAdmin).
+//! `userId` must be the id of an existing user who is a member of (holds a
+//! role in) that tenant: `400` for anything that is not a user id, `404` for
+//! a user who is not a member. Erasing the tenant's last TenantAdmin is
+//! refused (`409`).
 //!
 //! Erasure, in the tenant:
 //!
 //! - the vector store: every memory the user wrote, in every layer, with
-//!   its graph node and compaction state ([`memory::owner_data`]);
+//!   its graph node and compaction state, and every copy promoted from one
+//!   of them ([`memory::owner_data`]);
 //! - Postgres ([`storage::gdpr`]): deletes the sync store rows
-//!   (`memory_entries`), knowledge items the user authored, the trajectory
-//!   history, the graph link jobs of the user's memories, the hindsight
-//!   notes and error signatures derived from the user's episodes, consents
-//!   and role assignments; the `users` identity itself once the user holds
-//!   no role in any tenant;
+//!   (`memory_entries`), the trajectory history, the graph link jobs of the
+//!   user's memories, the hindsight notes and error signatures derived from
+//!   the user's episodes, consents and role assignments; the `users`
+//!   identity itself once the user holds no role in any tenant, with the
+//!   copies of that row in `referential_audit_log`;
 //! - audit and governance records (`governance_events`,
-//!   `governance_audit_log`, `approval_requests`, `gdpr_audit_logs`, and
-//!   `referential_audit_log` once the identity is erased) keep their trail,
-//!   but every occurrence of the user's id is replaced by a random pseudonym
-//!   drawn for this erasure (the same within it, so records still link, and
-//!   linked to nothing else); the erasure is logged under the pseudonym;
+//!   `governance_audit_log`, `approval_requests`, `gdpr_audit_logs`, and the
+//!   instance-wide ones once the identity is erased) keep their trail: every
+//!   value equal to the user's id (whole values only, never substrings) is
+//!   replaced by a pseudonym, a keyed HMAC of (tenant, user id) under the
+//!   instance's key, so it is the same on every erasure and links to nothing
+//!   else; the erasure is logged under the pseudonym;
+//! - knowledge the user authored (repository items and `knowledge_items`)
+//!   stays the tenant's, attributed to the pseudonym;
+//! - a tombstone (`gdpr_erasures`, pseudonym only) makes archive import drop
+//!   the subject's records, so restoring an older backup does not bring them
+//!   back;
 //! - Redis: the user's cached keys (when Redis is configured).
 //!
 //! Not covered: hindsight notes written before their owner was recorded
 //! (migration 057), free text in which another user typed the subject's
-//! name, and backup archives, which expire with the archive retention
+//! name, the history of the knowledge repository, and backup archives
+//! themselves, which expire with the archive retention
 //! (`AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS`).
 
 use std::sync::Arc;
@@ -38,12 +48,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
-use mk_core::types::Role;
 use serde::Deserialize;
 use serde_json::json;
 use storage::gdpr::{GdprOperations, PostgresGdprStorage};
 
-use super::{AppState, authenticated_tenant_context};
+use super::AppState;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,29 +71,54 @@ fn error(status: StatusCode, code: &str, message: &str) -> axum::response::Respo
     (status, Json(json!({"error": code, "message": message}))).into_response()
 }
 
+fn last_tenant_admin() -> axum::response::Response {
+    error(
+        StatusCode::CONFLICT,
+        "last_tenant_admin",
+        "refusing to erase the last TenantAdmin of the tenant",
+    )
+}
+
 /// The tenant to act in, if the caller may handle its data-subject
-/// requests.
+/// requests (TenantAdmin of the tenant, on stored roles, or PlatformAdmin)
+/// and the subject is an existing user who is a member of that tenant.
+///
+/// The subject is checked before anything is read or changed: `400` for a
+/// value that is not a user id, `404` for a user who is not a member of the
+/// tenant (an unknown id, a member of another tenant).
 async fn admin_tenant(
     state: &AppState,
     headers: &HeaderMap,
     req: &DataSubjectRequest,
 ) -> Result<mk_core::types::TenantId, axum::response::Response> {
-    let ctx = authenticated_tenant_context(state, headers).await?;
-    if !ctx.has_known_role(&Role::TenantAdmin) && !ctx.has_known_role(&Role::PlatformAdmin) {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "TenantAdmin role required for data-subject requests",
-        ));
-    }
-    if req.user_id.trim().is_empty() {
+    let (ctx, _caller) = super::authz::require_tenant_admin(state, headers).await?;
+    let subject = req.user_id.trim();
+    if uuid::Uuid::parse_str(subject).is_err() || subject != req.user_id {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "userId is required",
+            "userId must be the id of a user",
         ));
     }
-    Ok(ctx.tenant_id)
+    match gdpr_storage(state)
+        .is_member(ctx.tenant_id.as_str(), subject)
+        .await
+    {
+        Ok(true) => Ok(ctx.tenant_id),
+        Ok(false) => Err(error(
+            StatusCode::NOT_FOUND,
+            "subject_not_found",
+            "No member of this tenant has that user id",
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "GDPR subject lookup failed");
+            Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "subject_lookup_failed",
+                "The subject could not be looked up",
+            ))
+        }
+    }
 }
 
 /// The GDPR store; its tables are created by migration 052.
@@ -148,6 +182,23 @@ async fn handle_erase(
         Err(resp) => return resp,
     };
     let gdpr = gdpr_storage(&state);
+    // The database refuses to remove the last TenantAdmin at commit
+    // (migration 059); refuse before the vector store is touched.
+    match gdpr
+        .is_last_tenant_admin(tenant.as_str(), &req.user_id)
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => return last_tenant_admin(),
+        Err(e) => {
+            tracing::error!(error = %e, "GDPR last-admin check failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "erase_failed",
+                "Erasure failed",
+            );
+        }
+    }
     // Vector store first: its ids come from the store itself, and a retry
     // after a partial failure finds the rest.
     let erased = match memory::owner_data::erase_memories_of_user(
@@ -172,14 +223,35 @@ async fn handle_erase(
         .delete_user_data(tenant.as_str(), &req.user_id, redis)
         .await
     {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({
-                "result": result,
-                "erasedVectorMemoryIds": erased,
-            })),
-        )
-            .into_response(),
+        Ok(result) => {
+            // Knowledge the subject authored stays the tenant's, attributed
+            // to the pseudonym.
+            let reassigned = match state
+                .knowledge_manager
+                .reassign_author(&tenant, &req.user_id, &result.pseudonym)
+                .await
+            {
+                Ok(paths) => paths,
+                Err(e) => {
+                    tracing::error!(error = %e, "GDPR reassignment of knowledge failed");
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "erase_failed",
+                        "Erasure failed",
+                    );
+                }
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "result": result,
+                    "erasedVectorMemoryIds": erased,
+                    "reassignedKnowledgePaths": reassigned,
+                })),
+            )
+                .into_response()
+        }
+        Err(storage::gdpr::GdprError::LastTenantAdmin) => last_tenant_admin(),
         Err(e) => {
             tracing::error!(error = %e, "GDPR erasure failed");
             error(

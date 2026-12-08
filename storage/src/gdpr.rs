@@ -56,6 +56,20 @@ pub enum GdprError {
 
     #[error("Cache deletion error: {0}")]
     CacheDeletion(String),
+
+    /// The subject is the tenant's last TenantAdmin (migration 059).
+    #[error("refusing to erase the last TenantAdmin of the tenant")]
+    LastTenantAdmin,
+}
+
+impl GdprError {
+    fn from_commit(err: sqlx::Error) -> Self {
+        if crate::postgres::is_last_tenant_admin(&err) {
+            Self::LastTenantAdmin
+        } else {
+            Self::Database(err)
+        }
+    }
 }
 
 /// Result of a GDPR right-to-be-forgotten deletion
@@ -67,7 +81,14 @@ pub struct GdprDeleteResult {
     /// Memory IDs deleted from PostgreSQL — callers must also delete these from Qdrant
     pub deleted_memory_ids: Vec<String>,
     pub deleted_memory_count: u64,
-    pub deleted_knowledge_count: u64,
+    /// Knowledge items (`knowledge_items`) the user authored, now attributed
+    /// to the pseudonym.
+    pub reassigned_knowledge_count: u64,
+    /// The pseudonym the subject's id was replaced with in the audit trail:
+    /// a keyed HMAC of (tenant, user id), so the same on every erasure of the
+    /// subject in the tenant.
+    #[serde(default)]
+    pub pseudonym: String,
     /// Rows of `memory_trajectory_events` (the user's retrieval and reward
     /// history) deleted.
     #[serde(default)]
@@ -430,8 +451,11 @@ const AUDIT_TABLES: [&str; 5] = [
     "approval_requests",
 ];
 
-/// Rewrite every occurrence of `subject` in the audit tables (text, JSON,
-/// text-array and UUID columns) to `pseudonym`.
+/// Rewrite every value equal to `subject` in the audit tables (text, JSON,
+/// text-array and UUID columns) to `pseudonym`. Only whole values change:
+/// text equal to the id, JSON string values equal to it
+/// (`aeterna_jsonb_replace_value`, migration 060), array elements equal to
+/// it; never substrings or JSON keys.
 async fn pseudonymise_records(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
@@ -440,6 +464,7 @@ async fn pseudonymise_records(
     identity_erased: bool,
 ) -> Result<(), GdprError> {
     let subject_is_uuid = Uuid::parse_str(subject).is_ok();
+    let pseudonym_is_uuid = Uuid::parse_str(pseudonym).is_ok();
     for table in AUDIT_TABLES {
         let columns: Vec<(String, String)> = sqlx::query_as(
             "SELECT column_name::text, udt_name::text FROM information_schema.columns \
@@ -463,20 +488,23 @@ async fn pseudonymise_records(
             }
             let col = format!("\"{}\"", column.replace('"', "\"\""));
             let set = match udt.as_str() {
-                "text" | "varchar" => {
-                    format!("{col} = replace({col}, $1, $2) WHERE strpos({col}, $1) > 0")
-                }
-                "jsonb" | "json" => format!(
-                    "{col} = replace({col}::text, $1, $2)::{udt} WHERE strpos({col}::text, $1) > 0"
+                "text" | "varchar" => format!("{col} = $2 WHERE {col} = $1"),
+                "jsonb" => format!(
+                    "{col} = aeterna_jsonb_replace_value({col}, $1, $2) \
+                     WHERE strpos({col}::text, to_jsonb($1::text)::text) > 0"
                 ),
-                "uuid" if subject_is_uuid => {
+                "json" => format!(
+                    "{col} = aeterna_jsonb_replace_value({col}::jsonb, $1, $2)::json \
+                     WHERE strpos({col}::text, to_jsonb($1::text)::text) > 0"
+                ),
+                "uuid" if subject_is_uuid && pseudonym_is_uuid => {
                     format!("{col} = $2::uuid WHERE {col}::text = $1")
                 }
                 "_text" | "_varchar" => format!(
                     "{col} = array_replace({col}, $1::{elem}, $2::{elem}) WHERE $1::{elem} = ANY({col})",
                     elem = &udt[1..]
                 ),
-                "_uuid" if subject_is_uuid => format!(
+                "_uuid" if subject_is_uuid && pseudonym_is_uuid => format!(
                     "{col} = array_replace({col}, $1::uuid, $2::uuid) WHERE $1 = ANY({col}::text[])"
                 ),
                 _ => continue,
@@ -490,7 +518,155 @@ async fn pseudonymise_records(
                 .await?;
         }
     }
+    if identity_erased {
+        // The audit trigger of `users` (migration 009) copied the whole row
+        // (name, email, IdP subject, settings) into `old_values` and
+        // `new_values` on every change, including the deletion above. Those
+        // copies are the identity itself: only the pseudonymous id stays.
+        sqlx::query(
+            "UPDATE referential_audit_log SET \
+                 old_values = CASE WHEN old_values IS NULL THEN NULL \
+                                   ELSE jsonb_build_object('id', $2::text, 'erased', true) END, \
+                 new_values = CASE WHEN new_values IS NULL THEN NULL \
+                                   ELSE jsonb_build_object('id', $2::text, 'erased', true) END, \
+                 actor_email = NULL \
+             WHERE entity_type = 'users' AND (entity_id::text = $1 OR entity_id::text = $2)",
+        )
+        .bind(subject)
+        .bind(pseudonym)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
+}
+
+/// The instance's pseudonym key, created by the first caller (migration
+/// 060).
+async fn pseudonym_key(conn: &mut sqlx::PgConnection) -> Result<Vec<u8>, GdprError> {
+    let fresh: [u8; 32] = rand::random();
+    sqlx::query(
+        "INSERT INTO gdpr_pseudonym_key (id, key) VALUES (TRUE, $1) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(fresh.as_slice())
+    .execute(&mut *conn)
+    .await?;
+    Ok(
+        sqlx::query_scalar("SELECT key FROM gdpr_pseudonym_key WHERE id")
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+/// HMAC-SHA256 of (tenant, subject) under `key`, as a UUID (the first 16
+/// bytes, version and variant bits set), so it fits the UUID columns that
+/// hold user ids.
+fn pseudonym_of(key: &[u8], tenant: &str, subject: &str) -> Result<String, GdprError> {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key)
+        .map_err(|e| GdprError::AnonymizationFailed(e.to_string()))?;
+    mac.update(tenant.as_bytes());
+    mac.update(&[0]);
+    mac.update(subject.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Ok(uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string())
+}
+
+impl PostgresGdprStorage {
+    /// The pseudonym of `subject` in `tenant` (see [`GdprDeleteResult::pseudonym`]).
+    ///
+    /// # Errors
+    /// The key cannot be read or created.
+    pub async fn pseudonym(&self, tenant_id: &str, subject: &str) -> Result<String, GdprError> {
+        let mut conn = self.pool.acquire().await?;
+        let key = pseudonym_key(&mut conn).await?;
+        pseudonym_of(&key, tenant_id, subject)
+    }
+
+    /// Whether `subject` was erased from `tenant_id` (a tombstone exists).
+    ///
+    /// # Errors
+    /// The key or the tombstones cannot be read.
+    pub async fn is_erased(&self, tenant_id: &str, subject: &str) -> Result<bool, GdprError> {
+        let pseudonym = self.pseudonym(tenant_id, subject).await?;
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM gdpr_erasures WHERE tenant_id = $1 AND pseudonym = $2",
+        )
+        .bind(tenant_id)
+        .bind(&pseudonym)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// The tombstone check for archive import: a function telling whether a
+    /// user id of `tenant_id` was erased, with the key and the tenant's
+    /// tombstones read once.
+    ///
+    /// # Errors
+    /// The key or the tombstones cannot be read.
+    pub async fn erased_subjects(
+        &self,
+        tenant_id: &str,
+    ) -> Result<impl Fn(&str) -> bool + Send + Sync + 'static, GdprError> {
+        let mut conn = self.pool.acquire().await?;
+        let key = pseudonym_key(&mut conn).await?;
+        let tombstones: std::collections::HashSet<String> =
+            sqlx::query_scalar("SELECT pseudonym FROM gdpr_erasures WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
+        let tenant = tenant_id.to_string();
+        Ok(move |subject: &str| {
+            !tombstones.is_empty()
+                && pseudonym_of(&key, &tenant, subject).is_ok_and(|p| tombstones.contains(&p))
+        })
+    }
+
+    /// Whether `subject` holds a role in `tenant_id` (is a member).
+    ///
+    /// # Errors
+    /// The role table cannot be read.
+    pub async fn is_member(&self, tenant_id: &str, subject: &str) -> Result<bool, GdprError> {
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM user_roles r JOIN users u ON u.id::text = r.user_id \
+              WHERE r.tenant_id = $1 AND r.user_id = $2 AND u.deleted_at IS NULL LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Whether erasing `subject` would leave `tenant_id` without a
+    /// TenantAdmin. Advisory: the database refuses it at commit anyway
+    /// (migration 059); this lets the caller refuse before touching other
+    /// stores.
+    ///
+    /// # Errors
+    /// The role table cannot be read.
+    pub async fn is_last_tenant_admin(
+        &self,
+        tenant_id: &str,
+        subject: &str,
+    ) -> Result<bool, GdprError> {
+        let (subject_is_admin, others): (bool, i64) = sqlx::query_as(
+            "SELECT bool_or(user_id = $2), COUNT(DISTINCT user_id) FILTER (WHERE user_id <> $2) \
+               FROM user_roles WHERE tenant_id = $1 AND lower(role) = 'tenantadmin'",
+        )
+        .bind(tenant_id)
+        .bind(subject)
+        .fetch_one(&self.pool)
+        .await
+        .map(|(a, n): (Option<bool>, i64)| (a.unwrap_or(false), n))?;
+        Ok(subject_is_admin && others == 0)
+    }
 }
 
 #[async_trait]
@@ -511,8 +687,9 @@ impl GdprOperations for PostgresGdprStorage {
         // rewritten to a random pseudonym (consistent within this erasure,
         // so the trail still links, but not linkable to the subject), and
         // the erasure itself is logged under the pseudonym.
-        let pseudonym = Uuid::new_v4().to_string();
         let mut tx = self.pool.begin().await?;
+        let key = pseudonym_key(&mut *tx).await?;
+        let pseudonym = pseudonym_of(&key, tenant_id, user_id)?;
 
         let memory_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id::text FROM memory_entries WHERE tenant_id = $1 AND user_id = $2",
@@ -530,12 +707,20 @@ impl GdprOperations for PostgresGdprStorage {
                 .await?
                 .rows_affected();
 
-        let deleted_knowledge_count = sqlx::query(
-            "DELETE FROM knowledge_items WHERE tenant_id = $1 \
-             AND (properties->>'created_by' = $2 OR properties->>'author' = $2)",
+        // Knowledge the user authored is the tenant's: it stays, attributed
+        // to the pseudonym.
+        let reassigned_knowledge_count = sqlx::query(
+            "UPDATE knowledge_items SET properties = properties \
+                 || CASE WHEN properties->>'created_by' = $2 \
+                         THEN jsonb_build_object('created_by', $3::text) ELSE '{}'::jsonb END \
+                 || CASE WHEN properties->>'author' = $2 \
+                         THEN jsonb_build_object('author', $3::text) ELSE '{}'::jsonb END \
+             WHERE tenant_id = $1 \
+               AND (properties->>'created_by' = $2 OR properties->>'author' = $2)",
         )
         .bind(tenant_id)
         .bind(user_id)
+        .bind(&pseudonym)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -592,7 +777,15 @@ impl GdprOperations for PostgresGdprStorage {
         .bind(&pseudonym)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        sqlx::query(
+            "INSERT INTO gdpr_erasures (tenant_id, pseudonym) VALUES ($1, $2) \
+             ON CONFLICT (tenant_id, pseudonym) DO UPDATE SET erased_at = NOW()",
+        )
+        .bind(tenant_id)
+        .bind(&pseudonym)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await.map_err(GdprError::from_commit)?;
 
         let deleted_cache_key_count = match redis {
             Some(redis) => Self::delete_redis_user_keys(redis, tenant_id, user_id).await?,
@@ -605,7 +798,8 @@ impl GdprOperations for PostgresGdprStorage {
             deleted_at: Utc::now(),
             deleted_memory_ids: memory_ids,
             deleted_memory_count,
-            deleted_knowledge_count,
+            reassigned_knowledge_count,
+            pseudonym,
             deleted_trajectory_event_count,
             deleted_cache_key_count,
         })
@@ -884,7 +1078,8 @@ mod tests {
             deleted_at: Utc::now(),
             deleted_memory_ids: vec!["mem-1".to_string(), "mem-2".to_string()],
             deleted_memory_count: 2,
-            deleted_knowledge_count: 1,
+            reassigned_knowledge_count: 1,
+            pseudonym: "p".to_string(),
             deleted_trajectory_event_count: 0,
             deleted_cache_key_count: 5,
         };
@@ -893,7 +1088,7 @@ mod tests {
         assert_eq!(result.tenant_id, "tenant-456");
         assert_eq!(result.deleted_memory_ids.len(), 2);
         assert_eq!(result.deleted_memory_count, 2);
-        assert_eq!(result.deleted_knowledge_count, 1);
+        assert_eq!(result.reassigned_knowledge_count, 1);
         assert_eq!(result.deleted_cache_key_count, 5);
     }
 

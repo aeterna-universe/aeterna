@@ -1,6 +1,9 @@
 //! A user's memories across every layer, for data-subject requests
 //! (GDPR export and erasure).
 //!
+//! Erasure also deletes the copies promoted from the user's memories
+//! (linked by `original_memory_id`), which are derived from the user alone.
+//!
 //! The memories a user wrote carry their id as the stamped `user_id`
 //! ([`crate::scope`]). Both functions list each layer with a context that
 //! reads every owner's memories of the tenant and keep the user's own.
@@ -44,15 +47,11 @@ fn written_by(entry: &MemoryEntry, user_id: &str) -> bool {
         == Some(user_id)
 }
 
-/// Every memory of `tenant` written by `user_id`, in every layer with a
-/// provider, with its owner stamps.
-///
-/// # Errors
-/// A provider failure.
-pub async fn memories_of_user(
+/// Every memory of `tenant`, in every layer with a provider, with its
+/// owner stamps.
+async fn memories_of_tenant(
     manager: &MemoryManager,
     tenant: &TenantId,
-    user_id: &str,
 ) -> Result<Vec<MemoryEntry>, BoxError> {
     let mut reader = system_ctx(tenant)?;
     reader.scope = MemoryScope::all_owners();
@@ -66,7 +65,7 @@ pub async fn memories_of_user(
             let (entries, next) = manager
                 .list_page_from_layer(reader.clone(), layer, PAGE, cursor)
                 .await?;
-            found.extend(entries.into_iter().filter(|e| written_by(e, user_id)));
+            found.extend(entries);
             match next {
                 Some(c) if !c.is_empty() => cursor = Some(c),
                 _ => break,
@@ -79,8 +78,55 @@ pub async fn memories_of_user(
     Ok(found)
 }
 
-/// Delete every memory of `tenant` written by `user_id` (with its graph
-/// node and compaction state). Returns the ids deleted.
+/// Every memory of `tenant` written by `user_id`, in every layer with a
+/// provider, with its owner stamps.
+///
+/// # Errors
+/// A provider failure.
+pub async fn memories_of_user(
+    manager: &MemoryManager,
+    tenant: &TenantId,
+    user_id: &str,
+) -> Result<Vec<MemoryEntry>, BoxError> {
+    Ok(memories_of_tenant(manager, tenant)
+        .await?
+        .into_iter()
+        .filter(|e| written_by(e, user_id))
+        .collect())
+}
+
+/// The memories `user_id` wrote and every copy derived from one of them
+/// alone: a promoted copy names its source in `original_memory_id`, and is
+/// stamped with the promoting context, so it is found through the link,
+/// transitively.
+fn written_by_or_derived(all: Vec<MemoryEntry>, user_id: &str) -> Vec<MemoryEntry> {
+    let mut ids: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|e| written_by(e, user_id))
+        .map(|e| e.id.clone())
+        .collect();
+    loop {
+        let before = ids.len();
+        for entry in &all {
+            let derived = entry
+                .metadata
+                .get("original_memory_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|source| ids.contains(source));
+            if derived {
+                ids.insert(entry.id.clone());
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    all.into_iter().filter(|e| ids.contains(&e.id)).collect()
+}
+
+/// Delete every memory of `tenant` written by `user_id`, and every copy
+/// promoted from one of them (with its graph node and compaction state).
+/// Returns the ids deleted.
 ///
 /// # Errors
 /// A provider, graph or compaction failure; memories deleted before the
@@ -92,7 +138,8 @@ pub async fn erase_memories_of_user(
 ) -> Result<Vec<String>, BoxError> {
     let base = system_ctx(tenant)?;
     let mut erased = Vec::new();
-    for entry in memories_of_user(manager, tenant, user_id).await? {
+    let all = memories_of_tenant(manager, tenant).await?;
+    for entry in written_by_or_derived(all, user_id) {
         let ctx = crate::scope::owner_context(&base, &entry);
         if manager
             .delete_from_layer(ctx, entry.layer, &entry.id)
@@ -203,6 +250,60 @@ mod tests {
         );
         assert!(
             m.get_from_layer(other_tenant, MemoryLayer::User, "a-elsewhere")
+                .await
+                .expect("get")
+                .is_some()
+        );
+    }
+
+    /// A copy promoted from the subject's memory (stamped with the
+    /// promoting context, linked by `original_memory_id`) is derived from the
+    /// subject alone and goes with it, also a copy of the copy; a memory of
+    /// another user stays.
+    #[tokio::test]
+    async fn copies_promoted_from_a_users_memory_are_erased() {
+        let m = manager().await;
+        m.register_provider(MemoryLayer::Team, Arc::new(MockProvider::new()))
+            .await;
+        let alice = ctx("t1", "alice", "px");
+        let mut promoter = ctx("t1", "system:promotion", "px");
+        promoter.scope.team_id = Some("tx".to_string());
+        m.add_to_layer(
+            alice.clone(),
+            MemoryLayer::Project,
+            entry("a-project", MemoryLayer::Project),
+        )
+        .await
+        .expect("add");
+        let mut copy = entry("a-copy", MemoryLayer::Project);
+        copy.metadata
+            .insert("original_memory_id".into(), serde_json::json!("a-project"));
+        m.add_to_layer(promoter.clone(), MemoryLayer::Project, copy)
+            .await
+            .expect("add copy");
+        let mut copy_of_copy = entry("a-copy-2", MemoryLayer::Team);
+        copy_of_copy
+            .metadata
+            .insert("original_memory_id".into(), serde_json::json!("a-copy"));
+        m.add_to_layer(promoter.clone(), MemoryLayer::Team, copy_of_copy)
+            .await
+            .expect("add copy of copy");
+        let mut unrelated = entry("other", MemoryLayer::Team);
+        unrelated
+            .metadata
+            .insert("original_memory_id".into(), serde_json::json!("b-project"));
+        m.add_to_layer(promoter.clone(), MemoryLayer::Team, unrelated)
+            .await
+            .expect("add unrelated");
+
+        let t1 = TenantId::new("t1".to_string()).expect("tenant");
+        let mut erased = erase_memories_of_user(&m, &t1, "alice")
+            .await
+            .expect("erase");
+        erased.sort();
+        assert_eq!(erased, vec!["a-copy", "a-copy-2", "a-project"]);
+        assert!(
+            m.get_from_layer(promoter, MemoryLayer::Team, "other")
                 .await
                 .expect("get")
                 .is_some()

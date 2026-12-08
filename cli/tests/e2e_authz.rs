@@ -2295,6 +2295,88 @@ async fn r3_f2_gdpr_subject_must_be_a_member_and_only_whole_values_change() {
     w.teardown().await;
 }
 
+/// F10: an erasure leaves no copy of the subject's identity behind: the
+/// referential audit log's copies of the `users` row are scrubbed, the
+/// knowledge the subject authored stays the tenant's under the pseudonym,
+/// and a tombstone records the erasure for archive import.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f10_gdpr_erase_leaves_no_personal_residue() {
+    let w = World::build("r3_f10_gdpr").await;
+    let carol = w.api("carol");
+    let (s, b) = carol
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "carol p3 decision", "path": "adr/carol-erased.md",
+                   "layer": "project", "projectId": w.p3}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = w
+        .api("tadmin")
+        .post(
+            "/admin/gdpr/erase",
+            Some("acme"),
+            json!({"userId": w.carol}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let pseudonym = b["result"]["pseudonym"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!pseudonym.is_empty(), "no pseudonym: {b}");
+
+    let identity: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM referential_audit_log t \
+         WHERE strpos(t::text, 'carol@example.com') > 0 OR strpos(t::text, $1) > 0",
+    )
+    .bind(&w.carol)
+    .fetch_one(&w.env.pool)
+    .await
+    .unwrap_or(-1);
+    assert_eq!(
+        identity, 0,
+        "the referential audit log keeps carol's user row"
+    );
+
+    let (s, item) = w
+        .api("tadmin")
+        .send(
+            Method::GET,
+            "/knowledge/adr%2Fcarol-erased.md/metadata",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the item is the tenant's and stays: {item}"
+    );
+    let text = item.to_string();
+    assert!(
+        !text.contains(&w.carol),
+        "the item still names carol: {item}"
+    );
+    assert!(
+        text.contains(&pseudonym),
+        "the item is not attributed to the pseudonym: {item}"
+    );
+
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM gdpr_erasures WHERE tenant_id = $1 AND pseudonym = $2",
+    )
+    .bind(&w.acme)
+    .bind(&pseudonym)
+    .fetch_one(&w.env.pool)
+    .await
+    .unwrap_or(-1);
+    assert_eq!(tombstones, 1, "no tombstone for the erasure");
+    w.teardown().await;
+}
+
 /// F4: a tenant admin cannot point tenant configuration at server-side
 /// secrets (environment, files, other tenants' stored secrets).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

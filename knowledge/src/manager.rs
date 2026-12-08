@@ -583,10 +583,62 @@ impl KnowledgeManager {
                 entry
                     .metadata
                     .insert("rejection_reason".to_string(), serde_json::json!(reason));
-                format!("Proposal rejected by {}", ctx.user_id.as_str())
+                "Proposal rejected".to_string()
             }
         };
         Ok(self.repository.store(ctx, entry, &message).await?)
+    }
+
+    /// After a data-subject erasure: every item of `tenant` that `subject`
+    /// authored (`author`, or a metadata value equal to the subject's id) is
+    /// attributed to `pseudonym` instead. The item stays: it is the
+    /// tenant's knowledge. Returns the paths changed.
+    ///
+    /// # Errors
+    /// A repository failure; items changed before it stay changed, and a
+    /// retry changes the rest.
+    pub async fn reassign_author(
+        &self,
+        tenant: &mk_core::types::TenantId,
+        subject: &str,
+        pseudonym: &str,
+    ) -> Result<Vec<String>, KnowledgeManagerError> {
+        let system = mk_core::types::UserId::new("system:data-subject-request".to_string())
+            .ok_or_else(|| KnowledgeManagerError::Config("invalid system user id".into()))?;
+        let ctx = TenantContext::new(tenant.clone(), system);
+        let mut changed = Vec::new();
+        for layer in [
+            KnowledgeLayer::Tenant,
+            KnowledgeLayer::Org,
+            KnowledgeLayer::Team,
+            KnowledgeLayer::Project,
+        ] {
+            for mut entry in self.repository.list(ctx.clone(), layer, "").await? {
+                let mut touched = false;
+                if entry.author.as_deref() == Some(subject) {
+                    entry.author = Some(pseudonym.to_string());
+                    touched = true;
+                }
+                for value in entry.metadata.values_mut() {
+                    if value.as_str() == Some(subject) {
+                        *value = serde_json::json!(pseudonym);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let path = entry.path.clone();
+                    self.repository
+                        .store(
+                            ctx.clone(),
+                            entry,
+                            "Reassign authorship after a data-subject erasure",
+                        )
+                        .await?;
+                    changed.push(path);
+                }
+            }
+        }
+        Ok(changed)
     }
 
     pub async fn get_promotion_request(
