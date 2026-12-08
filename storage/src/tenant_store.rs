@@ -858,7 +858,8 @@ impl TenantRepositoryBindingStore {
                 github_repo,
                 source_owner,
                 created_at,
-                updated_at
+                updated_at,
+                git_provider_connection_id
             FROM tenant_repository_bindings
             WHERE tenant_id = $1::uuid
             LIMIT 1
@@ -892,11 +893,13 @@ impl TenantRepositoryBindingStore {
             INSERT INTO tenant_repository_bindings
                 (tenant_id, kind, local_path, remote_url, branch,
                  branch_policy, credential_kind, credential_ref,
-                 github_owner, github_repo, source_owner)
+                 github_owner, github_repo, source_owner,
+                 git_provider_connection_id)
             VALUES
                 ($1::uuid, $2, $3, $4, $5,
                  $6, $7, $8,
-                 $9, $10, $11)
+                 $9, $10, $11,
+                 $12)
             ON CONFLICT (tenant_id) DO UPDATE SET
                 kind            = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.kind
@@ -928,6 +931,9 @@ impl TenantRepositoryBindingStore {
                 source_owner    = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.source_owner
                                        ELSE EXCLUDED.source_owner    END,
+                git_provider_connection_id = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
+                                       THEN tenant_repository_bindings.git_provider_connection_id
+                                       ELSE EXCLUDED.git_provider_connection_id END,
                 updated_at      = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.updated_at
                                        ELSE NOW()                    END
@@ -945,7 +951,8 @@ impl TenantRepositoryBindingStore {
                 github_repo,
                 source_owner,
                 created_at,
-                updated_at
+                updated_at,
+                git_provider_connection_id
             "#,
         )
         .bind(req.tenant_id.as_str())
@@ -959,6 +966,7 @@ impl TenantRepositoryBindingStore {
         .bind(&req.github_owner)
         .bind(&req.github_repo)
         .bind(record_source_column(&req.source_owner))
+        .bind(&req.git_provider_connection_id)
         .fetch_one(&self.pool)
         .await?;
 

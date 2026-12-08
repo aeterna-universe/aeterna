@@ -279,3 +279,35 @@ async fn test_missing_binding_returns_none_not_another_tenants_binding() {
         "A tenant with no binding must return None, never another tenant's binding"
     );
 }
+
+/// A binding that names a platform Git provider connection keeps it: the
+/// upsert returns it and a later read sees it.
+#[tokio::test]
+async fn test_binding_persists_git_provider_connection_id() {
+    let Some(pool) = setup_pool().await else {
+        eprintln!("Skipping: Docker not available");
+        return;
+    };
+    let tenant_store = TenantStore::new(pool.clone());
+    let binding_store = TenantRepositoryBindingStore::new(pool);
+    let slug = unique_id("coex-conn");
+    let tenant = tenant_store.create_tenant(&slug, &slug).await.unwrap();
+
+    let mut req = local_binding(&tenant.id, RecordSource::Admin, "main");
+    req.git_provider_connection_id = Some("shared-github-app".to_string());
+    let stored = binding_store.upsert_binding(req).await.unwrap();
+    assert_eq!(
+        stored.git_provider_connection_id.as_deref(),
+        Some("shared-github-app")
+    );
+
+    let read = binding_store
+        .get_binding(&tenant.id)
+        .await
+        .unwrap()
+        .expect("binding");
+    assert_eq!(
+        read.git_provider_connection_id.as_deref(),
+        Some("shared-github-app")
+    );
+}
