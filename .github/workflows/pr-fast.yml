@@ -167,6 +167,17 @@ jobs:
             --set vectorStore.host=qdrant.ci.local \
             --debug > /tmp/manifest.yaml
           echo "Rendered $(wc -l < /tmp/manifest.yaml) lines across $(grep -c '^kind:' /tmp/manifest.yaml) K8s objects"
+          # The server's Qdrant client speaks gRPC: the chart must pass the
+          # gRPC port, not only the REST port.
+          grep -A1 'name: QD_GRPC_PORT' /tmp/manifest.yaml | grep -q '"6334"'
+          helm template aeterna charts/aeterna \
+            --set postgresql.host=pg.ci.local \
+            --set redis.host=redis.ci.local \
+            --set vectorStore.host=qdrant.ci.local \
+            --set vectorStore.grpcPort=16334 \
+            --set networkPolicy.enabled=true > /tmp/manifest-grpc.yaml
+          grep -A1 'name: QD_GRPC_PORT' /tmp/manifest-grpc.yaml | grep -q '"16334"'
+          grep -q 'port: 16334' /tmp/manifest-grpc.yaml
       - name: Helm template prereqs OpenBao modes
         run: |
           helm template prereqs charts/aeterna-prereqs > /tmp/prereqs-disabled.yaml

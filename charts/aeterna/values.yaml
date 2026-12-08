@@ -47,6 +47,8 @@ vectorStore:
   host: ""
   ## @param vectorStore.port Vector store port (6333 for Qdrant, 8080 for Weaviate)
   port: 6333
+  ## @param vectorStore.grpcPort Qdrant gRPC port. The server's Qdrant client speaks gRPC, so this is the port it connects to (QD_GRPC_PORT); `port` is the REST port used by probes.
+  grpcPort: 6334
   ## @param vectorStore.existingSecret Kubernetes Secret containing API key (if needed)
   existingSecret: ""
   ## @param vectorStore.apiKeyKey Key in the secret containing the API key

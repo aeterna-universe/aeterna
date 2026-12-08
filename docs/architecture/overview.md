@@ -149,6 +149,8 @@ filters on the tenant and on the owner fields of the layer (see
   configured (its dimension sizes the collections). Otherwise the server still
   starts and logs a warning; memory add/search then fail.
 - The Rust client uses gRPC: `QD_GRPC_PORT` (default 6334), not `QD_PORT`.
+  The Helm chart sets it from `vectorStore.grpcPort` (default 6334) and lets
+  the server's NetworkPolicy reach that port.
   `AETERNA_VECTOR_STORE_API_KEY` is used as the API key when set.
 - `session` is intended for Redis; no Redis provider exists yet, so it stays
   unregistered and the server logs a warning at startup.
