@@ -1,43 +1,48 @@
 //! Tenant config document provider with secret storage delegated to a
 //! [`SecretBackend`].
 //!
-//! # History
+//! - `TenantConfigDocument`s are shared state: with a pool
+//!   ([`KubernetesTenantConfigProvider::with_postgres`], the server's
+//!   wiring) they live in `tenant_config_documents` (migration 061) and every
+//!   replica reads them through a short-lived cache ([`CACHE_TTL`]), so a
+//!   change made on one replica applies on all of them within that time and
+//!   survives restarts. Without a pool (embedded use, tests) they live in
+//!   process memory.
+//! - Secret **material** flows through the injected [`SecretBackend`] (in
+//!   production [`crate::secret_backend::PostgresSecretBackend`], envelope
+//!   encrypted), and is read back only for the tenant that stored it.
+//! - A tenant-owned secret reference may only name a secret the tenant
+//!   stored (`postgres` kind, a row of that tenant). References that resolve
+//!   on the server's side (`env`, `file`, `k8s`, `vault`) read the
+//!   platform's secrets and are accepted only when platform-owned, which only
+//!   the platform can write.
 //!
-//! This module used to be named "Kubernetes" and maintained a second
-//! parallel `HashMap<secret_name, HashMap<key, String>>` that *looked* like
-//! a `kubectl get secret` payload but was actually just process-local
-//! memory. That design lost every secret on pod restart and ran in addition
-//! to the git-token-focused `storage::secret_provider`, giving the service
-//! *two* incompatible secret stores at once.
-//!
-//! The public struct is still called [`KubernetesTenantConfigProvider`] for
-//! backwards compatibility with construction sites in the CLI crate; the
-//! rename to `InMemoryTenantConfigProvider` is a follow-up drive-by. The
-//! behaviour change is what matters:
-//!
-//! - `TenantConfigDocument` values still live in a `HashMap` (config-doc
-//!   persistence is out of scope for B1 — tracked separately).
-//! - Secret **material** now flows through a [`SecretBackend`] injected
-//!   into the constructor (in production:
-//!   [`crate::secret_backend::PostgresSecretBackend`] with envelope
-//!   encryption; in tests a `NullSecretBackend`).
-//! - The returned [`TenantSecretReference`] carries a [`SecretReference`]
-//!   enum, not Kubernetes-shaped `secret_name`/`secret_key` strings.
+//! The struct keeps its historical name; it never talked to Kubernetes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use mk_core::SecretBytes;
+use mk_core::SecretReference;
 use mk_core::traits::TenantConfigProvider;
-use mk_core::types::{TenantConfigDocument, TenantId, TenantSecretEntry, TenantSecretReference};
+use mk_core::types::{
+    TenantConfigDocument, TenantConfigOwnership, TenantId, TenantSecretEntry, TenantSecretReference,
+};
+use sqlx::PgPool;
 use thiserror::Error;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::secret_backend::{SecretBackend, SecretBackendError};
 
+#[cfg(test)]
 const DEFAULT_K8S_NAMESPACE: &str = "default";
+
+/// How long a replica serves a tenant's config document from its cache
+/// before reading it again from Postgres.
+pub const CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum TenantConfigProviderError {
@@ -49,39 +54,65 @@ pub enum TenantConfigProviderError {
 
     #[error("secret backend error: {0}")]
     Secret(#[from] SecretBackendError),
+
+    #[error("tenant config store error: {0}")]
+    Store(String),
 }
 
-#[derive(Debug, Default)]
-struct InMemoryState {
-    config_maps: HashMap<String, TenantConfigDocument>,
+impl From<sqlx::Error> for TenantConfigProviderError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Store(err.to_string())
+    }
 }
+
+impl From<serde_json::Error> for TenantConfigProviderError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Store(err.to_string())
+    }
+}
+
+/// Where the documents live.
+#[derive(Clone)]
+enum DocumentStore {
+    Memory(Arc<RwLock<HashMap<String, TenantConfigDocument>>>),
+    Postgres(PgPool),
+}
+
+type Cache = Arc<RwLock<HashMap<String, (Instant, Option<TenantConfigDocument>)>>>;
 
 /// Tenant config document provider.
-///
-/// Config documents are kept in an in-memory `HashMap` (config-doc
-/// persistence is out of scope for B1). Secret material is delegated to
-/// the injected [`SecretBackend`].
 #[derive(Clone)]
 pub struct KubernetesTenantConfigProvider {
     namespace: String,
-    state: Arc<RwLock<InMemoryState>>,
+    store: DocumentStore,
+    cache: Cache,
     secret_backend: Arc<dyn SecretBackend>,
 }
 
 impl KubernetesTenantConfigProvider {
+    /// A provider keeping documents in process memory (embedded use,
+    /// tests). The server uses [`Self::with_postgres`].
     #[must_use]
     pub fn new(namespace: String, secret_backend: Arc<dyn SecretBackend>) -> Self {
         Self {
             namespace,
-            state: Arc::new(RwLock::new(InMemoryState::default())),
+            store: DocumentStore::Memory(Arc::default()),
+            cache: Arc::default(),
             secret_backend,
         }
     }
 
+    /// Keep the documents in Postgres (`tenant_config_documents`), shared by
+    /// every replica.
+    #[must_use]
+    pub fn with_postgres(mut self, pool: PgPool) -> Self {
+        self.store = DocumentStore::Postgres(pool);
+        self
+    }
+
     /// Test-only constructor that wires up an
-    /// [`crate::secret_backend::InMemorySecretBackend`]. Used by the 8
-    /// in-file test fixtures across the CLI crate to keep the call sites
-    /// one-liners; NOT intended for production wiring.
+    /// [`crate::secret_backend::InMemorySecretBackend`]. NOT intended for
+    /// production wiring.
     #[must_use]
     pub fn new_in_memory_for_tests(namespace: String) -> Self {
         Self::new(
@@ -100,16 +131,135 @@ impl KubernetesTenantConfigProvider {
         format!("aeterna-tenant-{}", tenant_id.as_str())
     }
 
-    /// Parse the caller's [`TenantId`] string as a UUID for backend routing.
-    ///
-    /// Historically this provider required tenant IDs to be the UUID form of
-    /// the tenant's primary key (that's what k8s secret naming encoded). The
-    /// new `SecretBackend` API takes `Uuid` directly, so the constraint
-    /// stays — callers that pass slugs need to resolve to UUID first
-    /// (see `TenantStore::get_tenant`).
+    /// The tenant's id as the UUID its secrets are stored under.
     fn tenant_uuid(tenant_id: &TenantId) -> Result<Uuid, TenantConfigProviderError> {
         Uuid::parse_str(tenant_id.as_str())
             .map_err(|_| TenantConfigProviderError::InvalidTenantId(tenant_id.as_str().to_string()))
+    }
+
+    async fn load(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<TenantConfigDocument>, TenantConfigProviderError> {
+        let key = tenant_id.as_str().to_string();
+        if let Some((at, doc)) = self.cache.read().await.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(doc.clone());
+        }
+        let doc = match &self.store {
+            DocumentStore::Memory(map) => map.read().await.get(&key).cloned(),
+            DocumentStore::Postgres(pool) => {
+                let row: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT document FROM tenant_config_documents WHERE tenant_id = $1",
+                )
+                .bind(&key)
+                .fetch_optional(pool)
+                .await?;
+                row.map(serde_json::from_value).transpose()?
+            }
+        };
+        self.cache
+            .write()
+            .await
+            .insert(key, (Instant::now(), doc.clone()));
+        Ok(doc)
+    }
+
+    async fn save(&self, doc: &TenantConfigDocument) -> Result<(), TenantConfigProviderError> {
+        let key = doc.tenant_id.as_str().to_string();
+        match &self.store {
+            DocumentStore::Memory(map) => {
+                map.write().await.insert(key.clone(), doc.clone());
+            }
+            DocumentStore::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO tenant_config_documents (tenant_id, document, updated_at) \
+                     VALUES ($1, $2, NOW()) \
+                     ON CONFLICT (tenant_id) DO UPDATE \
+                     SET document = EXCLUDED.document, updated_at = NOW()",
+                )
+                .bind(&key)
+                .bind(serde_json::to_value(doc)?)
+                .execute(pool)
+                .await?;
+            }
+        }
+        self.cache
+            .write()
+            .await
+            .insert(key, (Instant::now(), Some(doc.clone())));
+        Ok(())
+    }
+
+    /// Change the tenant's document with `change`, reading the stored one
+    /// (not the cache) and writing it back in one transaction, so changes
+    /// made by two replicas at once do not overwrite each other.
+    async fn modify<T>(
+        &self,
+        tenant_id: &TenantId,
+        change: impl FnOnce(&mut TenantConfigDocument) -> T + Send,
+    ) -> Result<T, TenantConfigProviderError> {
+        let key = tenant_id.as_str().to_string();
+        let empty = || TenantConfigDocument {
+            tenant_id: tenant_id.clone(),
+            fields: BTreeMap::new(),
+            secret_references: BTreeMap::new(),
+        };
+        let (out, doc) = match &self.store {
+            DocumentStore::Memory(map) => {
+                let mut map = map.write().await;
+                let doc = map.entry(key.clone()).or_insert_with(empty);
+                let out = change(doc);
+                (out, doc.clone())
+            }
+            DocumentStore::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(format!("aeterna:tenant-config:{key}"))
+                    .execute(&mut *tx)
+                    .await?;
+                let row: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT document FROM tenant_config_documents WHERE tenant_id = $1",
+                )
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let mut doc = match row {
+                    Some(value) => serde_json::from_value(value)?,
+                    None => empty(),
+                };
+                let out = change(&mut doc);
+                sqlx::query(
+                    "INSERT INTO tenant_config_documents (tenant_id, document, updated_at) \
+                     VALUES ($1, $2, NOW()) \
+                     ON CONFLICT (tenant_id) DO UPDATE \
+                     SET document = EXCLUDED.document, updated_at = NOW()",
+                )
+                .bind(&key)
+                .bind(serde_json::to_value(&doc)?)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                (out, doc)
+            }
+        };
+        self.cache
+            .write()
+            .await
+            .insert(key, (Instant::now(), Some(doc)));
+        Ok(out)
+    }
+
+    /// Whether `secret_id` is a secret the tenant stored.
+    async fn tenant_owns_secret(
+        &self,
+        tenant: Uuid,
+        secret_id: &Uuid,
+    ) -> Result<bool, TenantConfigProviderError> {
+        Ok(self.secret_backend.list(tenant).await?.iter().any(
+            |(_, r)| matches!(r, SecretReference::Postgres { secret_id: id } if id == secret_id),
+        ))
     }
 }
 
@@ -122,14 +272,22 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
         tenant_id: &TenantId,
     ) -> Result<Option<TenantConfigDocument>, Self::Error> {
         Self::tenant_uuid(tenant_id)?;
-        let config_map_name = Self::config_map_name_for_tenant(tenant_id);
-        let state = self.state.read().await;
-        Ok(state.config_maps.get(&config_map_name).cloned())
+        self.load(tenant_id).await
     }
 
     async fn list_configs(&self) -> Result<Vec<TenantConfigDocument>, Self::Error> {
-        let state = self.state.read().await;
-        let mut values: Vec<_> = state.config_maps.values().cloned().collect();
+        let mut values: Vec<TenantConfigDocument> = match &self.store {
+            DocumentStore::Memory(map) => map.read().await.values().cloned().collect(),
+            DocumentStore::Postgres(pool) => {
+                let rows: Vec<serde_json::Value> =
+                    sqlx::query_scalar("SELECT document FROM tenant_config_documents")
+                        .fetch_all(pool)
+                        .await?;
+                rows.into_iter()
+                    .map(serde_json::from_value)
+                    .collect::<Result<_, _>>()?
+            }
+        };
         values.sort_by(|left, right| left.tenant_id.as_str().cmp(right.tenant_id.as_str()));
         Ok(values)
     }
@@ -139,9 +297,7 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
         config: TenantConfigDocument,
     ) -> Result<TenantConfigDocument, Self::Error> {
         self.validate(&config).await?;
-        let config_map_name = Self::config_map_name_for_tenant(&config.tenant_id);
-        let mut state = self.state.write().await;
-        state.config_maps.insert(config_map_name, config.clone());
+        self.save(&config).await?;
         Ok(config)
     }
 
@@ -174,23 +330,14 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
             reference,
         };
 
-        // Persist the reference in the tenant's config document so that
+        // Record the reference in the tenant's config document so that
         // subsequent `get_config` calls surface it.
-        let config_map_name = Self::config_map_name_for_tenant(tenant_id);
-        let mut state = self.state.write().await;
-        let entry =
-            state
-                .config_maps
-                .entry(config_map_name)
-                .or_insert_with(|| TenantConfigDocument {
-                    tenant_id: tenant_id.clone(),
-                    fields: BTreeMap::new(),
-                    secret_references: BTreeMap::new(),
-                });
-        entry
-            .secret_references
-            .insert(tsr.logical_name.clone(), tsr.clone());
-
+        let stored = tsr.clone();
+        self.modify(tenant_id, move |doc| {
+            doc.secret_references
+                .insert(stored.logical_name.clone(), stored);
+        })
+        .await?;
         Ok(tsr)
     }
 
@@ -199,23 +346,19 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
         tenant_id: &TenantId,
         logical_name: &str,
     ) -> Result<bool, Self::Error> {
-        Self::tenant_uuid(tenant_id)?;
-        let config_map_name = Self::config_map_name_for_tenant(tenant_id);
-
-        // Pull the reference out of the config doc first so we can delete the
-        // backend-side ciphertext even if the config entry is missing for
-        // whatever reason.
-        let reference_opt = {
-            let mut state = self.state.write().await;
-            state
-                .config_maps
-                .get_mut(&config_map_name)
-                .and_then(|doc| doc.secret_references.remove(logical_name))
-                .map(|tsr| tsr.reference)
-        };
-
-        if let Some(reference) = reference_opt {
-            self.secret_backend.delete(&reference).await?;
+        let tenant_uuid = Self::tenant_uuid(tenant_id)?;
+        let name = logical_name.to_string();
+        let reference = self
+            .modify(tenant_id, move |doc| {
+                doc.secret_references.remove(&name).map(|tsr| tsr.reference)
+            })
+            .await?;
+        if let Some(reference) = reference {
+            // Only a secret the tenant stored is deleted; a platform
+            // reference (env, file, ...) has no row of the tenant.
+            if matches!(reference, SecretReference::Postgres { .. }) {
+                self.secret_backend.delete(tenant_uuid, &reference).await?;
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -227,21 +370,17 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
         tenant_id: &TenantId,
         logical_name: &str,
     ) -> Result<Option<SecretBytes>, Self::Error> {
-        Self::tenant_uuid(tenant_id)?;
-        let config_map_name = Self::config_map_name_for_tenant(tenant_id);
-        let reference = {
-            let state = self.state.read().await;
-            state
-                .config_maps
-                .get(&config_map_name)
-                .and_then(|doc| doc.secret_references.get(logical_name).cloned())
-        };
+        let tenant_uuid = Self::tenant_uuid(tenant_id)?;
+        let reference = self
+            .load(tenant_id)
+            .await?
+            .and_then(|doc| doc.secret_references.get(logical_name).cloned());
 
         let Some(tsr) = reference else {
             return Ok(None);
         };
 
-        match self.secret_backend.get(&tsr.reference).await {
+        match self.secret_backend.get(tenant_uuid, &tsr.reference).await {
             Ok(bytes) => Ok(Some(bytes)),
             Err(SecretBackendError::NotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
@@ -249,7 +388,7 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
     }
 
     async fn validate(&self, config: &TenantConfigDocument) -> Result<(), Self::Error> {
-        Self::tenant_uuid(&config.tenant_id)?;
+        let tenant_uuid = Self::tenant_uuid(&config.tenant_id)?;
 
         if config.contains_raw_secret_material() {
             return Err(TenantConfigProviderError::Validation(
@@ -268,6 +407,24 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
                 return Err(TenantConfigProviderError::Validation(
                     "secret reference logical_name must not be empty".to_string(),
                 ));
+            }
+            if reference.ownership == TenantConfigOwnership::Tenant {
+                match &reference.reference {
+                    SecretReference::Postgres { secret_id } => {
+                        if !self.tenant_owns_secret(tenant_uuid, secret_id).await? {
+                            return Err(TenantConfigProviderError::Validation(format!(
+                                "secret reference '{logical_name}' names no secret of this tenant"
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(TenantConfigProviderError::Validation(format!(
+                            "tenant-owned secret reference '{logical_name}' must name a secret \
+                             the tenant stored (kind postgres), not kind {}",
+                            other.kind()
+                        )));
+                    }
+                }
             }
         }
 
@@ -312,6 +469,7 @@ mod tests {
 
         async fn get(
             &self,
+            _tenant: Uuid,
             reference: &SecretReference,
         ) -> Result<SecretBytes, SecretBackendError> {
             let secret_id = match reference {
@@ -326,7 +484,11 @@ mod tests {
                 .ok_or_else(|| SecretBackendError::NotFound(secret_id.to_string()))
         }
 
-        async fn delete(&self, reference: &SecretReference) -> Result<(), SecretBackendError> {
+        async fn delete(
+            &self,
+            _tenant: Uuid,
+            reference: &SecretReference,
+        ) -> Result<(), SecretBackendError> {
             let secret_id = match reference {
                 SecretReference::Postgres { secret_id } => secret_id,
                 other => return Err(SecretBackendError::UnsupportedReference(other.kind())),
@@ -466,5 +628,118 @@ mod tests {
         let tenant_id = TenantId::new("acme".to_string()).unwrap();
         let err = provider.get_config(&tenant_id).await.unwrap_err();
         assert!(matches!(err, TenantConfigProviderError::InvalidTenantId(_)));
+    }
+
+    fn with_reference(
+        logical: &str,
+        ownership: TenantConfigOwnership,
+        reference: SecretReference,
+    ) -> TenantConfigDocument {
+        let mut secret_references = BTreeMap::new();
+        secret_references.insert(
+            logical.to_string(),
+            TenantSecretReference {
+                logical_name: logical.to_string(),
+                ownership,
+                reference,
+            },
+        );
+        TenantConfigDocument {
+            tenant_id: tenant_id(),
+            fields: BTreeMap::new(),
+            secret_references,
+        }
+    }
+
+    /// F4: a tenant-owned reference may only name a secret the tenant
+    /// stored; server-side references (env, file, k8s, vault) only in
+    /// platform-owned config.
+    #[tokio::test]
+    async fn tenant_owned_references_name_only_the_tenants_own_secrets() {
+        let provider = provider();
+        for reference in [
+            SecretReference::Env {
+                var: "AETERNA_PLUGIN_AUTH_JWT_SECRET".into(),
+            },
+            SecretReference::File {
+                path: "/etc/passwd".into(),
+            },
+            SecretReference::K8s {
+                name: "db".into(),
+                key: "password".into(),
+                namespace: None,
+            },
+            SecretReference::Postgres {
+                secret_id: Uuid::new_v4(),
+            },
+        ] {
+            let kind = reference.kind();
+            let err = provider
+                .upsert_config(with_reference(
+                    "embedding_api_key",
+                    TenantConfigOwnership::Tenant,
+                    reference,
+                ))
+                .await
+                .expect_err(kind);
+            assert!(
+                matches!(err, TenantConfigProviderError::Validation(_)),
+                "{kind}: {err}"
+            );
+        }
+        // Another tenant's stored secret is not this tenant's.
+        let other = TenantId::new("22222222-2222-2222-2222-222222222222".to_string()).unwrap();
+        let foreign = provider
+            .set_secret_entry(
+                &other,
+                TenantSecretEntry {
+                    logical_name: "k".into(),
+                    ownership: TenantConfigOwnership::Tenant,
+                    secret_value: SecretBytes::from(b"other".to_vec()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            provider
+                .upsert_config(with_reference(
+                    "embedding_api_key",
+                    TenantConfigOwnership::Tenant,
+                    foreign.reference,
+                ))
+                .await
+                .is_err()
+        );
+        // The tenant's own stored secret, and a platform-owned env
+        // reference, are accepted.
+        let own = provider
+            .set_secret_entry(
+                &tenant_id(),
+                TenantSecretEntry {
+                    logical_name: "own".into(),
+                    ownership: TenantConfigOwnership::Tenant,
+                    secret_value: SecretBytes::from(b"mine".to_vec()),
+                },
+            )
+            .await
+            .unwrap();
+        provider
+            .upsert_config(with_reference(
+                "embedding_api_key",
+                TenantConfigOwnership::Tenant,
+                own.reference,
+            ))
+            .await
+            .expect("own secret");
+        provider
+            .upsert_config(with_reference(
+                "embedding_api_key",
+                TenantConfigOwnership::Platform,
+                SecretReference::Env {
+                    var: "OPENAI_API_KEY".into(),
+                },
+            ))
+            .await
+            .expect("platform env reference");
     }
 }

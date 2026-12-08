@@ -513,11 +513,76 @@ fn platform_only_field_error(key: &str) -> axum::response::Response {
     )
 }
 
+/// Config keys naming where a platform cloud account runs a model (Google
+/// project and location, Bedrock region). Providers configured with them run
+/// on the platform's ambient cloud credentials, so only the platform sets
+/// them.
+fn is_ambient_credential_key(key: &str) -> bool {
+    ["google_project_id", "google_location", "bedrock_region"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+/// Provider kinds that authenticate with the platform's ambient cloud
+/// credentials instead of a key the tenant supplies.
+const AMBIENT_CREDENTIAL_PROVIDERS: [&str; 3] = ["google", "vertex", "bedrock"];
+
+/// Config keys naming an endpoint the server would call.
+fn is_endpoint_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["url", "endpoint", "base_url", "host"]
+        .iter()
+        .any(|suffix| key.ends_with(&format!("_{suffix}")) || key.ends_with(&format!(".{suffix}")))
+}
+
+/// Operator allowlist of endpoints a tenant may configure
+/// (`AETERNA_TENANT_ENDPOINT_ALLOWLIST`, comma-separated URL prefixes such as
+/// `https://api.openai.com/`). Empty by default: tenants configure no
+/// endpoint.
+fn tenant_endpoint_allowed(value: &serde_json::Value) -> bool {
+    let Some(url) = value.as_str() else {
+        return false;
+    };
+    std::env::var("AETERNA_TENANT_ENDPOINT_ALLOWLIST")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+        .any(|prefix| url.starts_with(prefix))
+}
+
+/// Why a tenant admin may not set field `key` to `field`, if not.
+fn tenant_field_refusal(key: &str, field: &TenantConfigField) -> Option<String> {
+    if is_platform_only_config_key(key) || is_ambient_credential_key(key) {
+        return Some(format!("config field '{key}' is set by the platform only"));
+    }
+    if key.ends_with("provider")
+        && field.value.as_str().is_some_and(|v| {
+            AMBIENT_CREDENTIAL_PROVIDERS.contains(&v.to_ascii_lowercase().as_str())
+        })
+    {
+        return Some(format!(
+            "config field '{key}': providers that run on the platform's cloud credentials \
+             are configured by the platform only"
+        ));
+    }
+    if is_endpoint_key(key) && !tenant_endpoint_allowed(&field.value) {
+        return Some(format!(
+            "config field '{key}': the endpoint is not on the operator's allowlist"
+        ));
+    }
+    None
+}
+
 fn reject_non_tenant_owned_config(
     doc: &TenantConfigDocument,
 ) -> Result<(), axum::response::Response> {
-    if let Some(key) = doc.fields.keys().find(|k| is_platform_only_config_key(k)) {
-        return Err(platform_only_field_error(key));
+    if let Some(message) = doc
+        .fields
+        .iter()
+        .find_map(|(key, field)| tenant_field_refusal(key, field))
+    {
+        return Err(error_response(StatusCode::FORBIDDEN, "forbidden", &message));
     }
     let platform_field = doc
         .fields
@@ -590,6 +655,14 @@ fn map_tenant_config_provider_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("tenant_config_{operation}_failed"),
                 "tenant secret backend is unavailable",
+            )
+        }
+        TenantConfigProviderError::Store(err) => {
+            tracing::error!(operation, error = %err, "tenant config store failure");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("tenant_config_{operation}_failed"),
+                "tenant config store is unavailable",
             )
         }
     }

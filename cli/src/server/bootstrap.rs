@@ -370,10 +370,15 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
             .await
             .map_err(|e| anyhow::anyhow!("failed to build tenant secret backend: {e}"))?;
 
-    let tenant_config_provider = Arc::new(KubernetesTenantConfigProvider::new(
-        tenant_config_provider_namespace_from_config(&config.k8s_auth),
-        secret_backend.clone(),
-    ));
+    // Tenant configuration documents are shared state: Postgres, read
+    // through a short-lived per-replica cache.
+    let tenant_config_provider = Arc::new(
+        KubernetesTenantConfigProvider::new(
+            tenant_config_provider_namespace_from_config(&config.k8s_auth),
+            secret_backend.clone(),
+        )
+        .with_postgres(postgres.pool().clone()),
+    );
 
     let mut registry =
         TenantProviderRegistry::new(platform_llm.clone(), platform_embedding.clone());
