@@ -5,6 +5,7 @@ pub(crate) mod backup_tables;
 pub mod bootstrap;
 pub mod bootstrap_api;
 pub mod bootstrap_tracker;
+pub mod gdpr_api;
 pub mod consolidation_jobs;
 pub mod context;
 pub mod govern_api;

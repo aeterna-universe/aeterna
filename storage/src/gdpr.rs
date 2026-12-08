@@ -68,6 +68,10 @@ pub struct GdprDeleteResult {
     pub deleted_memory_ids: Vec<String>,
     pub deleted_memory_count: u64,
     pub deleted_knowledge_count: u64,
+    /// Rows of `memory_trajectory_events` (the user's retrieval and reward
+    /// history) deleted.
+    #[serde(default)]
+    pub deleted_trajectory_event_count: u64,
     pub deleted_cache_key_count: u64,
 }
 
@@ -105,9 +109,21 @@ pub struct UserDataExport {
     pub user_id: String,
     pub tenant_id: String,
     pub exported_at: DateTime<Utc>,
+    /// The user's rows of `memory_entries` (the sync store), every column.
     pub memories: Vec<serde_json::Value>,
+    /// Knowledge items whose `properties.created_by` (or `author`) is the
+    /// user.
     pub knowledge_items: Vec<serde_json::Value>,
-    pub organizational_units: Vec<serde_json::Value>,
+    /// The user's retrieval and reward history (`memory_trajectory_events`).
+    #[serde(default)]
+    pub trajectory_events: Vec<serde_json::Value>,
+    /// The user's role assignments in the tenant (`user_roles`).
+    #[serde(default)]
+    pub role_assignments: Vec<serde_json::Value>,
+    /// The user's vector-store memories (filled by the server, which owns
+    /// the vector store; empty from this module alone).
+    #[serde(default)]
+    pub vector_memories: Vec<serde_json::Value>,
     pub consents: Vec<GdprConsent>,
     pub audit_logs: Vec<GdprAuditLog>,
 }
@@ -137,13 +153,15 @@ impl Default for AnonymizationStrategy {
 /// GDPR operations trait
 #[async_trait]
 pub trait GdprOperations: Send + Sync {
-    /// Hard-delete all user data (right-to-be-forgotten) from PostgreSQL and Redis.
-    /// Returns the deleted memory IDs so callers can also remove them from Qdrant.
+    /// Hard-delete the user's data (right-to-be-forgotten) from PostgreSQL
+    /// and, when given, Redis. The vector store (Qdrant) is not reachable
+    /// from this crate: the server erases the user's vector memories with
+    /// `memory::owner_data::erase_memories_of_user`.
     async fn delete_user_data(
         &self,
         tenant_id: &str,
         user_id: &str,
-        redis: &redis::aio::ConnectionManager,
+        redis: Option<&redis::aio::ConnectionManager>,
     ) -> Result<GdprDeleteResult, GdprError>;
 
     /// Export all user data in JSON format
@@ -219,55 +237,17 @@ impl PostgresGdprStorage {
 
     /// Initialize GDPR tables
     pub async fn initialize(&self) -> Result<(), GdprError> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS gdpr_consents (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                tenant_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                purpose TEXT NOT NULL,
-                granted BOOLEAN NOT NULL,
-                granted_at TIMESTAMPTZ,
-                revoked_at TIMESTAMPTZ,
-                expires_at TIMESTAMPTZ,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE(tenant_id, user_id, purpose)
-            );
-            
-            CREATE INDEX IF NOT EXISTS idx_gdpr_consents_tenant_user 
-                ON gdpr_consents(tenant_id, user_id);
-            
-            CREATE TABLE IF NOT EXISTS gdpr_audit_logs (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                tenant_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                resource_type TEXT NOT NULL,
-                resource_id TEXT,
-                ip_address TEXT,
-                user_agent TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            );
-            
-            CREATE INDEX IF NOT EXISTS idx_gdpr_audit_tenant_user_time
-                ON gdpr_audit_logs(tenant_id, user_id, created_at DESC);
-            
-            -- Enable RLS for GDPR tables
-            ALTER TABLE gdpr_consents ENABLE ROW LEVEL SECURITY;
-            ALTER TABLE gdpr_audit_logs ENABLE ROW LEVEL SECURITY;
-            
-            DROP POLICY IF EXISTS tenant_isolation_gdpr_consents ON gdpr_consents;
-            CREATE POLICY tenant_isolation_gdpr_consents ON gdpr_consents
-                USING (tenant_id = current_setting('app.tenant_id', true));
-            
-            DROP POLICY IF EXISTS tenant_isolation_gdpr_audit ON gdpr_audit_logs;
-            CREATE POLICY tenant_isolation_gdpr_audit ON gdpr_audit_logs
-                USING (tenant_id = current_setting('app.tenant_id', true));
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
+        // The same script as migration 052, for callers that do not run the
+        // migrations. Serialised by an advisory lock so that replicas
+        // initialising at once do not race on the policies.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('aeterna.gdpr.initialize'))")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/052_gdpr_tables.sql"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -361,16 +341,30 @@ impl PostgresGdprStorage {
             r#"
             UPDATE memory_entries
             SET content = $1,
-                metadata = jsonb_set(
-                    COALESCE(metadata, '{}'::jsonb),
+                properties = jsonb_set(
+                    COALESCE(properties, '{}'::jsonb),
                     '{anonymized}',
                     'true'::jsonb
                 ),
-                updated_at = NOW()
-            WHERE tenant_id = $2 
+                updated_at = GREATEST(
+                    updated_at + 1,
+                    (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint
+                )
+            WHERE tenant_id = $2
                 AND user_id = $3
-                AND NOT (metadata->>'anonymized')::boolean IS TRUE
+                AND NOT (properties->>'anonymized')::boolean IS TRUE
             "#,
+        )
+        .bind(&replacement)
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+
+        // The user's queries recorded in the trajectory history.
+        sqlx::query(
+            "UPDATE memory_trajectory_events SET query_text = $1, reasoning = NULL \
+             WHERE tenant_id = $2 AND user_id = $3 AND query_text IS NOT NULL",
         )
         .bind(&replacement)
         .bind(tenant_id)
@@ -400,15 +394,18 @@ impl PostgresGdprStorage {
             r#"
             UPDATE knowledge_items
             SET content = $1,
-                metadata = jsonb_set(
-                    COALESCE(metadata, '{}'::jsonb),
+                properties = jsonb_set(
+                    COALESCE(properties, '{}'::jsonb),
                     '{anonymized}',
                     'true'::jsonb
                 ),
-                updated_at = NOW()
-            WHERE tenant_id = $2 
-                AND created_by = $3
-                AND NOT (metadata->>'anonymized')::boolean IS TRUE
+                updated_at = GREATEST(
+                    updated_at + 1,
+                    (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint
+                )
+            WHERE tenant_id = $2
+                AND (properties->>'created_by' = $3 OR properties->>'author' = $3)
+                AND NOT (properties->>'anonymized')::boolean IS TRUE
             "#,
         )
         .bind(&replacement)
@@ -427,7 +424,7 @@ impl GdprOperations for PostgresGdprStorage {
         &self,
         tenant_id: &str,
         user_id: &str,
-        redis: &redis::aio::ConnectionManager,
+        redis: Option<&redis::aio::ConnectionManager>,
     ) -> Result<GdprDeleteResult, GdprError> {
         // RLS activation via `with_tenant_context` is deferred to Bundle A.3
         // Wave 5 (issue #58). Every query below filters by `tenant_id`
@@ -453,35 +450,32 @@ impl GdprOperations for PostgresGdprStorage {
         .fetch_all(&self.pool)
         .await?;
 
-        let deleted_memory_count: u64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM memory_entries WHERE tenant_id = $1 AND user_id = $2",
+        let deleted_memory_count =
+            sqlx::query("DELETE FROM memory_entries WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant_id)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+
+        let deleted_knowledge_count = sqlx::query(
+            "DELETE FROM knowledge_items WHERE tenant_id = $1 \
+             AND (properties->>'created_by' = $2 OR properties->>'author' = $2)",
         )
         .bind(tenant_id)
         .bind(user_id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0i64) as u64;
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
 
-        sqlx::query("DELETE FROM memory_entries WHERE tenant_id = $1 AND user_id = $2")
-            .bind(tenant_id)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-
-        let deleted_knowledge_count: u64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM knowledge_items WHERE tenant_id = $1 AND created_by = $2",
+        let deleted_trajectory_event_count = sqlx::query(
+            "DELETE FROM memory_trajectory_events WHERE tenant_id = $1 AND user_id = $2",
         )
         .bind(tenant_id)
         .bind(user_id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0i64) as u64;
-
-        sqlx::query("DELETE FROM knowledge_items WHERE tenant_id = $1 AND created_by = $2")
-            .bind(tenant_id)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
 
         sqlx::query(
             "UPDATE gdpr_consents SET granted = false, revoked_at = NOW() \
@@ -492,8 +486,10 @@ impl GdprOperations for PostgresGdprStorage {
         .execute(&self.pool)
         .await?;
 
-        let deleted_cache_key_count =
-            Self::delete_redis_user_keys(redis, tenant_id, user_id).await?;
+        let deleted_cache_key_count = match redis {
+            Some(redis) => Self::delete_redis_user_keys(redis, tenant_id, user_id).await?,
+            None => 0,
+        };
 
         Ok(GdprDeleteResult {
             user_id: user_id.to_string(),
@@ -502,6 +498,7 @@ impl GdprOperations for PostgresGdprStorage {
             deleted_memory_ids: memory_ids,
             deleted_memory_count,
             deleted_knowledge_count,
+            deleted_trajectory_event_count,
             deleted_cache_key_count,
         })
     }
@@ -515,62 +512,32 @@ impl GdprOperations for PostgresGdprStorage {
         // Wave 5 (issue #58). Every query below filters by `tenant_id`
         // explicitly. See the module-level INVARIANT comment.
 
-        // Export memories
-        let memories: Vec<serde_json::Value> = sqlx::query_scalar(
-            r#"
-            SELECT jsonb_build_object(
-                'id', id,
-                'content', content,
-                'layer', layer,
-                'created_at', created_at,
-                'metadata', metadata
-            )
-            FROM memory_entries
-            WHERE tenant_id = $1 AND user_id = $2
-            "#,
+        let rows = |sql: &'static str| {
+            sqlx::query_scalar::<_, serde_json::Value>(sql)
+                .bind(tenant_id)
+                .bind(user_id)
+                .fetch_all(&self.pool)
+        };
+        let memories = rows(
+            "SELECT row_to_json(t)::jsonb FROM memory_entries t \
+             WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at",
         )
-        .bind(tenant_id)
-        .bind(user_id)
-        .fetch_all(&self.pool)
         .await?;
-
-        // Export knowledge items
-        let knowledge_items: Vec<serde_json::Value> = sqlx::query_scalar(
-            r#"
-            SELECT jsonb_build_object(
-                'id', id,
-                'path', path,
-                'content', content,
-                'created_by', created_by,
-                'created_at', created_at,
-                'metadata', metadata
-            )
-            FROM knowledge_items
-            WHERE tenant_id = $1 AND created_by = $2
-            "#,
+        let knowledge_items = rows(
+            "SELECT row_to_json(t)::jsonb FROM knowledge_items t WHERE tenant_id = $1 \
+             AND (properties->>'created_by' = $2 OR properties->>'author' = $2) \
+             ORDER BY created_at",
         )
-        .bind(tenant_id)
-        .bind(user_id)
-        .fetch_all(&self.pool)
         .await?;
-
-        // Export organizational units
-        let organizational_units: Vec<serde_json::Value> = sqlx::query_scalar(
-            r#"
-            SELECT jsonb_build_object(
-                'id', id,
-                'name', name,
-                'layer', layer,
-                'created_at', created_at,
-                'metadata', metadata
-            )
-            FROM organizational_units
-            WHERE tenant_id = $1 AND created_by = $2
-            "#,
+        let trajectory_events = rows(
+            "SELECT row_to_json(t)::jsonb FROM memory_trajectory_events t \
+             WHERE tenant_id = $1 AND user_id = $2 ORDER BY id",
         )
-        .bind(tenant_id)
-        .bind(user_id)
-        .fetch_all(&self.pool)
+        .await?;
+        let role_assignments = rows(
+            "SELECT row_to_json(t)::jsonb FROM user_roles t \
+             WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at",
+        )
         .await?;
 
         // Export consents
@@ -587,7 +554,9 @@ impl GdprOperations for PostgresGdprStorage {
             exported_at: Utc::now(),
             memories,
             knowledge_items,
-            organizational_units,
+            trajectory_events,
+            role_assignments,
+            vector_memories: Vec::new(),
             consents,
             audit_logs,
         })
@@ -788,7 +757,9 @@ mod tests {
             exported_at: Utc::now(),
             memories: vec![],
             knowledge_items: vec![],
-            organizational_units: vec![],
+            trajectory_events: vec![],
+            role_assignments: vec![],
+            vector_memories: vec![],
             consents: vec![],
             audit_logs: vec![],
         };
@@ -806,6 +777,7 @@ mod tests {
             deleted_memory_ids: vec!["mem-1".to_string(), "mem-2".to_string()],
             deleted_memory_count: 2,
             deleted_knowledge_count: 1,
+            deleted_trajectory_event_count: 0,
             deleted_cache_key_count: 5,
         };
 

@@ -2361,6 +2361,130 @@ async fn s9_backup_round_trip_through_the_cli() {
     env.teardown().await;
 }
 
+/// Data-subject requests: the export carries the user's vector-store
+/// memories and sync entries, the erasure removes them (vector store,
+/// graph node, sync store) and leaves other users' data alone; only a
+/// TenantAdmin may ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_gdpr_export_and_erase_cover_every_store() {
+    let env = Env::new("s9_gdpr").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, py, admin, a, b) = two_project_members(&env, &server).await;
+    let add = |api: &Api, content: &str, project: &str| {
+        let api = api.clone();
+        let body = json!({"content": content, "layer": "project", "projectId": project});
+        async move {
+            let (status, body) = api.post("/memory/add", Some("tenant-a"), body).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["memoryId"].as_str().expect("id").to_string()
+        }
+    };
+    // Two related memories of user-a, so that the graph links them.
+    let a_mem = add(&a, &format!("{ANCHOR} okapi"), &px).await;
+    let a_linked = add(&a, &format!("{LINKED} okapi"), &px).await;
+    let b_mem = add(&b, "gdpr bystander memory okapi", &py).await;
+    wait_jobs_settled(&env.pool, &tenant_id, 3).await;
+    let items = a
+        .search("tenant-a", json!({"query": "okapi", "limit": 10, "projectId": px}))
+        .await;
+    let user_a = find(&items, &a_mem).expect("visible")["metadata"]["user_id"]
+        .as_str()
+        .expect("stamped user")
+        .to_string();
+    let note = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let (status, body) = a
+        .send(
+            reqwest::Method::POST,
+            "/sync/push",
+            Some("tenant-a"),
+            Some(json!({"entries": [sync_entry(&note, "user", "gdpr synced note", now)], "device_id": "d"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _) = a
+        .send(
+            reqwest::Method::POST,
+            "/admin/gdpr/export",
+            Some("tenant-a"),
+            Some(json!({"userId": user_a})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a developer cannot export");
+
+    let (status, export) = admin
+        .send(
+            reqwest::Method::POST,
+            "/admin/gdpr/export",
+            Some("tenant-a"),
+            Some(json!({"userId": user_a})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{export}");
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| a.iter().filter_map(|e| e["id"].as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    let mut exported = ids(&export["vector_memories"]);
+    exported.sort();
+    let mut expected = vec![a_mem.clone(), a_linked.clone()];
+    expected.sort();
+    assert_eq!(exported, expected, "{export}");
+    assert!(export["vector_memories"][0]["embedding"].is_null(), "{export}");
+    assert_eq!(ids(&export["memories"]), vec![note.clone()], "{export}");
+
+    let (status, erased) = admin
+        .send(
+            reqwest::Method::POST,
+            "/admin/gdpr/erase",
+            Some("tenant-a"),
+            Some(json!({"userId": user_a})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{erased}");
+    let mut erased_ids: Vec<String> =
+        serde_json::from_value(erased["erasedVectorMemoryIds"].clone()).expect("erased ids");
+    erased_ids.sort();
+    assert_eq!(erased_ids, expected, "{erased}");
+    assert_eq!(erased["result"]["deleted_memory_ids"], json!([note]), "{erased}");
+
+    let after = a
+        .search("tenant-a", json!({"query": "okapi", "limit": 10, "projectId": px}))
+        .await;
+    assert!(find(&after, &a_mem).is_none(), "{after:?}");
+    assert!(find(&after, &a_linked).is_none(), "{after:?}");
+    let bystander = b
+        .search("tenant-a", json!({"query": "okapi", "limit": 10, "projectId": py}))
+        .await;
+    assert!(find(&bystander, &b_mem).is_some(), "user-b's memory stays");
+    let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_entries WHERE id = $1")
+        .bind(&note)
+        .fetch_one(&env.pool)
+        .await
+        .expect("count");
+    assert_eq!(notes, 0);
+    // The graph cascade of the delete path ran: every node event of the
+    // erased memory ends with its soft delete.
+    let events = graph_events(&env.pool, &tenant_id).await;
+    let of_memory: Vec<&String> = events
+        .iter()
+        .filter(|(_, p)| p.to_string().contains(&a_mem))
+        .map(|(k, _)| k)
+        .collect();
+    assert!(!of_memory.is_empty(), "no graph events of the memory: {events:?}");
+    assert!(
+        of_memory.iter().any(|k| k.as_str() == "soft_delete_node"),
+        "the erased memory's graph node was not deleted: {of_memory:?}"
+    );
+
+    drop(server);
+    env.teardown().await;
+}
+
 /// Review F4 (storage): export jobs and their archives are shared by every
 /// replica. A job started on one replica is polled, listed and downloaded
 /// on another, without Redis; the archive's final home is the backup
