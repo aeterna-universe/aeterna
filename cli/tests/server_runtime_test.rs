@@ -391,24 +391,25 @@ async fn test_app_state() -> Option<(Arc<AppState>, TempDir)> {
     test_app_state_with_plugin_auth(config::PluginAuthConfig::default()).await
 }
 
+/// The id units of `tenant` are stored under: the tenant record's id when
+/// `tenant` names one (requests resolve a slug to it), else `tenant` itself.
+async fn stored_tenant_id(state: &Arc<AppState>, tenant: &TenantId) -> TenantId {
+    match state.tenant_store.get_tenant(tenant.as_str()).await {
+        Ok(Some(record)) => record.id,
+        _ => tenant.clone(),
+    }
+}
+
+/// Seeds a root Organization unit in `tenant_id` and returns its id.
 async fn seed_company_unit(state: &Arc<AppState>, tenant_id: &TenantId) -> String {
-    let unit_id = uuid::Uuid::new_v4().to_string();
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: unit_id.clone(),
-            name: "Acme".to_string(),
-            unit_type: mk_core::types::UnitType::Organization,
-            parent_id: None,
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
-        .await
-        .unwrap();
-    unit_id
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    seed_unit_of_type(
+        state,
+        tenant_id,
+        mk_core::types::UnitType::Organization,
+        &format!("Acme {}", &suffix[..8]),
+    )
+    .await
 }
 
 /// #44.d §4.1 — seed an Organization unit in the given tenant.
@@ -439,23 +440,29 @@ async fn seed_unit_of_type(
         ),
         None => None,
     };
-    let unit_id = uuid::Uuid::new_v4().to_string();
+    let tenant_id = stored_tenant_id(state, tenant_id).await;
+    let ctx = TenantContext::new(
+        tenant_id.clone(),
+        UserId::new("system".to_string()).unwrap(),
+    );
     state
         .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: unit_id.clone(),
-            name: name.to_string(),
-            unit_type,
-            parent_id,
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
+        .create_unit_scoped(
+            &ctx,
+            &mk_core::types::OrganizationalUnit {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.to_string(),
+                unit_type,
+                parent_id,
+                tenant_id,
+                metadata: HashMap::new(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                source_owner: mk_core::types::RecordSource::Admin,
+            },
+        )
         .await
-        .unwrap();
-    unit_id
+        .unwrap()
 }
 
 fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) -> String {
@@ -2380,7 +2387,8 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let tenant_id = seed_company_unit(&state, &tenant_id).await;
 
-    // Create a child org unit via HTTP so it gets seeded in postgres
+    // Create a team under the seeded org via HTTP (only Org -> Team ->
+    // Project nesting is valid)
     let app = router::build_router(state.clone());
     let resp = app
         .clone()
@@ -2394,9 +2402,9 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "name": "Engineering Org",
-                        "unitType": "Organization",
-                        "parentId": tenant_id,
+                        "name": "Engineering Team",
+                        "unit_type": "Team",
+                        "parent_id": tenant_id,
                     }))
                     .unwrap(),
                 ))
@@ -2535,7 +2543,8 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    serde_json::to_vec(&json!({ "userId": "alice", "role": "Developer" })).unwrap(),
+                    serde_json::to_vec(&json!({ "user_id": "alice", "role": "Developer" }))
+                        .unwrap(),
                 ))
                 .unwrap(),
         )
@@ -2633,7 +2642,16 @@ async fn org_crud_and_member_lifecycle() {
             .unwrap(),
     )
     .unwrap();
-    assert!(body.as_array().unwrap().is_empty());
+    // The tenant is shared with other tests: the org this test creates is
+    // not listed yet.
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|org| org["name"] == "Platform Engineering"),
+        "{body}"
+    );
 
     // create_org with invalid tenant_id
     let resp = app
