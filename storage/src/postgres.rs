@@ -2085,7 +2085,7 @@ impl PostgresBackend {
         tx: &mut sqlx::Transaction<'_, Postgres>,
         event: &mk_core::types::GovernanceEvent,
     ) -> Result<(), PostgresError> {
-        let (event_type, tenant_id, _timestamp) = match event {
+        let (event_type, tenant_id, timestamp) = match event {
             mk_core::types::GovernanceEvent::UnitCreated {
                 unit_id: _,
                 unit_type: _,
@@ -2252,12 +2252,15 @@ impl PostgresBackend {
         };
 
         sqlx::query(
-            "INSERT INTO governance_events (event_type, tenant_id, payload)
-             VALUES ($1, $2, $3)",
+            "INSERT INTO governance_events (event_type, tenant_id, payload, created_at)
+             VALUES ($1, $2, $3, to_timestamp($4))",
         )
         .bind(event_type)
         .bind(tenant_id.as_str())
         .bind(serde_json::to_value(event)?)
+        // Replay filters on `created_at`, so it is the event's own time,
+        // not the time of the insert.
+        .bind(timestamp as f64)
         .execute(&mut **tx)
         .await?;
 
