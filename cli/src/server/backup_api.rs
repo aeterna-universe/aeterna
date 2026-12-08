@@ -83,6 +83,12 @@ pub struct ExportJob {
     pub error: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
+    /// Whether the export includes the governance audit log.
+    #[serde(default)]
+    pub include_audit: bool,
+    /// Start of an incremental export (RFC 3339), if any.
+    #[serde(default)]
+    pub since: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +118,10 @@ pub struct ImportJob {
     pub error: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
+    /// The job was started by a PlatformAdmin (see [`ImportRun`]); kept so
+    /// that a replica resuming the job runs it with the same rights.
+    #[serde(default)]
+    pub platform_admin: bool,
 }
 
 /// A conflict detected during import (dry-run or real).
@@ -135,6 +145,24 @@ trait BackupJob: Serialize + serde::de::DeserializeOwned + Send + Sync + Unpin +
     const KIND: &'static str;
     fn job_id(&self) -> &str;
     fn tenant_id(&self) -> &str;
+    fn set_progress(&mut self, pct: u8);
+    /// Mark the job failed with `error`, unless it was cancelled.
+    fn mark_failed(&mut self, error: String);
+}
+
+macro_rules! job_progress_and_failure {
+    () => {
+        fn set_progress(&mut self, pct: u8) {
+            self.progress_pct = pct;
+        }
+        fn mark_failed(&mut self, error: String) {
+            if self.status != JobStatus::Cancelled {
+                self.status = JobStatus::Failed;
+                self.error = Some(error);
+                self.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+        }
+    };
 }
 
 impl BackupJob for ExportJob {
@@ -145,6 +173,7 @@ impl BackupJob for ExportJob {
     fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
+    job_progress_and_failure!();
 }
 
 impl BackupJob for ImportJob {
@@ -155,18 +184,24 @@ impl BackupJob for ImportJob {
     fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
+    job_progress_and_failure!();
 }
 
 /// Export or import jobs in Postgres, so that a job started on one replica
 /// is seen, polled, cancelled and downloaded on every other.
 struct JobStore<'a, T> {
     pool: &'a PgPool,
+    /// When set, the claim (see [`JobLease`]) the caller runs the job
+    /// under: changes are written only while the job still holds it, so a
+    /// replica whose job was taken over cannot overwrite the new run.
+    claim: Option<&'a str>,
     kind: PhantomData<fn() -> T>,
 }
 
 fn exports(pool: &PgPool) -> JobStore<'_, ExportJob> {
     JobStore {
         pool,
+        claim: None,
         kind: PhantomData,
     }
 }
@@ -174,6 +209,7 @@ fn exports(pool: &PgPool) -> JobStore<'_, ExportJob> {
 fn imports(pool: &PgPool) -> JobStore<'_, ImportJob> {
     JobStore {
         pool,
+        claim: None,
         kind: PhantomData,
     }
 }
@@ -181,18 +217,33 @@ fn imports(pool: &PgPool) -> JobStore<'_, ImportJob> {
 /// Jobs returned by one listing, newest first.
 const LIST_LIMIT: i64 = 200;
 
-impl<T: BackupJob> JobStore<'_, T> {
-    async fn insert(&self, job: &T) -> Result<(), sqlx::Error> {
+impl<'a, T: BackupJob> JobStore<'a, T> {
+    /// The same store, writing only while the job holds `claim`.
+    fn claimed(&self, claim: &'a str) -> Self {
+        Self {
+            pool: self.pool,
+            claim: Some(claim),
+            kind: PhantomData,
+        }
+    }
+
+    /// Insert `job`, claimed by this replica under a fresh lease (its first
+    /// attempt); returns the claim.
+    async fn insert_claimed(&self, job: &T) -> Result<String, sqlx::Error> {
+        let claim = new_claim();
         sqlx::query(
-            "INSERT INTO backup_jobs (job_id, kind, tenant_id, job) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO backup_jobs (job_id, kind, tenant_id, job, claimed_by, lease_expires_at, attempts)
+             VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6), 1)",
         )
         .bind(job.job_id())
         .bind(T::KIND)
         .bind(job.tenant_id())
         .bind(sqlx::types::Json(job))
+        .bind(&claim)
+        .bind(job_lease().as_secs_f64())
         .execute(self.pool)
-        .await
-        .map(|_| ())
+        .await?;
+        Ok(claim)
     }
 
     async fn get(&self, job_id: &str) -> Result<Option<T>, sqlx::Error> {
@@ -221,7 +272,8 @@ impl<T: BackupJob> JobStore<'_, T> {
 
     /// Apply `change` to the job under a row lock (a cancel on one replica
     /// and the progress of the running job on another touch the same row).
-    /// Returns whether the job exists.
+    /// Returns whether the job exists (and, for a claimed store, still
+    /// holds the claim).
     async fn update(
         &self,
         job_id: &str,
@@ -229,10 +281,13 @@ impl<T: BackupJob> JobStore<'_, T> {
     ) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let row: Option<(sqlx::types::Json<T>,)> = sqlx::query_as(
-            "SELECT job FROM backup_jobs WHERE job_id = $1 AND kind = $2 FOR UPDATE",
+            "SELECT job FROM backup_jobs WHERE job_id = $1 AND kind = $2
+               AND ($3::text IS NULL OR claimed_by = $3)
+             FOR UPDATE",
         )
         .bind(job_id)
         .bind(T::KIND)
+        .bind(self.claim)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((sqlx::types::Json(mut job),)) = row else {
@@ -249,6 +304,20 @@ impl<T: BackupJob> JobStore<'_, T> {
         .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Record `pct` as the job's progress; an error when the job no longer
+    /// holds the caller's claim (taken over by another replica), so that
+    /// the run stops before writing more.
+    async fn checkpoint(&self, job_id: &str, pct: u8) -> anyhow::Result<()> {
+        let held = self.update(job_id, |j| j.set_progress(pct)).await?;
+        anyhow::ensure!(held, "the job's lease was lost: another replica runs it");
+        Ok(())
+    }
+
+    async fn fail(&self, job_id: &str, error: String) {
+        self.record(job_id, "failure", |j| j.mark_failed(error))
+            .await;
     }
 
     /// Like [`Self::update`] for progress reporting from a running job:
@@ -310,17 +379,6 @@ impl JobStore<'_, ExportJob> {
         .await;
     }
 
-    async fn fail(&self, job_id: &str, error: String) {
-        self.record(job_id, "failure", |j| {
-            if j.status != JobStatus::Cancelled {
-                j.status = JobStatus::Failed;
-                j.error = Some(error);
-                j.completed_at = Some(chrono::Utc::now().to_rfc3339());
-            }
-        })
-        .await;
-    }
-
     async fn is_cancelled(&self, job_id: &str) -> bool {
         matches!(self.get(job_id).await, Ok(Some(j)) if j.status == JobStatus::Cancelled)
     }
@@ -361,16 +419,195 @@ impl JobStore<'_, ImportJob> {
         })
         .await;
     }
+}
 
-    async fn fail(&self, job_id: &str, error: String) {
-        self.record(job_id, "failure", |j| {
-            if j.status != JobStatus::Cancelled {
-                j.status = JobStatus::Failed;
-                j.error = Some(error);
-                j.completed_at = Some(chrono::Utc::now().to_rfc3339());
+// ---------------------------------------------------------------------------
+// Leases: a job outlives the replica that started it
+// ---------------------------------------------------------------------------
+
+/// Default of [`job_lease`].
+const DEFAULT_JOB_LEASE_SECS: u64 = 60;
+
+/// Claims of one job after which a job that keeps losing its replica is
+/// failed instead of being run again.
+const MAX_JOB_ATTEMPTS: i32 = 3;
+
+/// Jobs one recovery pass takes over at most.
+const RECOVERY_BATCH: i64 = 16;
+
+/// How long a replica's claim on a running job lasts without renewal:
+/// `AETERNA_BACKUP_JOB_LEASE_SECS` (default 60, at least 1). The running
+/// replica renews it every third of the lease; once it lapses (the replica
+/// died or lost the database) any replica takes the job over, so a job is
+/// resumed within about 1.5 leases of its replica's death.
+pub fn job_lease() -> std::time::Duration {
+    let secs = std::env::var("AETERNA_BACKUP_JOB_LEASE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(DEFAULT_JOB_LEASE_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// How often every replica looks for jobs whose lease lapsed: half a lease.
+pub fn job_recovery_interval() -> std::time::Duration {
+    (job_lease() / 2).max(std::time::Duration::from_secs(1))
+}
+
+/// A claim id: this replica, and a fresh id per claim, so a replica that
+/// claims the same job twice does not mistake the claims.
+fn new_claim() -> String {
+    format!("{}:{}", super::lifecycle::pod_id(), Uuid::new_v4())
+}
+
+/// Extend the lease of `claim` on `job_id`. `false` when the job no longer
+/// holds `claim` (another replica took it over) or is no longer pending or
+/// running (cancelled, completed or failed).
+async fn renew_lease(
+    pool: &PgPool,
+    job_id: &str,
+    claim: &str,
+    lease: std::time::Duration,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE backup_jobs SET lease_expires_at = now() + make_interval(secs => $3)
+          WHERE job_id = $1 AND claimed_by = $2
+            AND job->>'status' IN ('pending', 'running')",
+    )
+    .bind(job_id)
+    .bind(claim)
+    .bind(lease.as_secs_f64())
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
+/// Renew the lease of `claim` every third of `lease`; returns once the
+/// claim is lost, or once the database could not be reached for a whole
+/// lease (by then another replica may have taken the job over).
+async fn hold_lease(pool: &PgPool, job_id: &str, claim: &str, lease: std::time::Duration) {
+    let mut ticker = tokio::time::interval(lease / 3);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let mut held_until = tokio::time::Instant::now() + lease;
+    loop {
+        ticker.tick().await;
+        let asked = tokio::time::Instant::now();
+        match renew_lease(pool, job_id, claim, lease).await {
+            Ok(true) => held_until = asked + lease,
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(job_id, error = %e, "renewing a backup job's lease failed");
+                if tokio::time::Instant::now() >= held_until {
+                    return;
+                }
             }
-        })
-        .await;
+        }
+    }
+}
+
+/// Run `work`, the body of job `job_id`, in the background while holding
+/// the lease of `claim`. A failure is recorded on the job. When the lease
+/// is lost (the job was cancelled, or taken over after this replica could
+/// not renew it) the work is dropped at its next await point, and its
+/// job writes were fenced on the claim anyway.
+fn spawn_leased<T, F>(pool: PgPool, job_id: String, claim: String, work: F)
+where
+    T: BackupJob,
+    F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let lease = job_lease();
+        tokio::select! {
+            result = work => {
+                if let Err(e) = result {
+                    let error = format!("{e:#}");
+                    tracing::error!(job_id, kind = T::KIND, error = %error, "backup job failed");
+                    JobStore::<T> { pool: &pool, claim: Some(&claim), kind: PhantomData }
+                        .fail(&job_id, error)
+                        .await;
+                }
+            }
+            () = hold_lease(&pool, &job_id, &claim, lease) => {
+                tracing::warn!(
+                    job_id,
+                    kind = T::KIND,
+                    "backup job stopped on this replica: it was cancelled or its lease was lost"
+                );
+            }
+        }
+    });
+}
+
+/// Take over pending and running jobs whose lease lapsed (their replica
+/// died) and run them again on this replica, or fail those already
+/// abandoned on [`MAX_JOB_ATTEMPTS`] claims. Runs on every replica: the
+/// claim is one atomic statement (`FOR UPDATE SKIP LOCKED`), so each job
+/// is taken over by exactly one.
+pub async fn recover_abandoned_jobs(state: &Arc<AppState>) {
+    let pool = state.postgres.pool();
+    let claimed: Vec<(String, String, serde_json::Value, i32, String)> = match sqlx::query_as(
+        "WITH due AS (
+             SELECT job_id FROM backup_jobs
+              WHERE job->>'status' IN ('pending', 'running')
+                AND (lease_expires_at IS NULL OR lease_expires_at < now())
+              ORDER BY created_at
+              LIMIT $3
+                FOR UPDATE SKIP LOCKED)
+         UPDATE backup_jobs b
+            SET claimed_by = $1 || ':' || gen_random_uuid()::text,
+                lease_expires_at = now() + make_interval(secs => $2),
+                attempts = b.attempts + 1,
+                updated_at = now()
+           FROM due
+          WHERE b.job_id = due.job_id
+         RETURNING b.job_id, b.kind, b.job, b.attempts, b.claimed_by",
+    )
+    .bind(super::lifecycle::pod_id())
+    .bind(job_lease().as_secs_f64())
+    .bind(RECOVERY_BATCH)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "looking for abandoned backup jobs failed");
+            return;
+        }
+    };
+    for (job_id, kind, job, attempts, claim) in claimed {
+        tracing::warn!(
+            job_id,
+            kind,
+            attempts,
+            "taking over a backup job whose replica stopped"
+        );
+        if attempts > MAX_JOB_ATTEMPTS {
+            let error = format!(
+                "abandoned: the replica running the job stopped on each of {MAX_JOB_ATTEMPTS} attempts"
+            );
+            if kind == ExportJob::KIND {
+                exports(pool).claimed(&claim).fail(&job_id, error).await;
+            } else {
+                imports(pool).claimed(&claim).fail(&job_id, error).await;
+            }
+            continue;
+        }
+        let resumed = if kind == ExportJob::KIND {
+            serde_json::from_value::<ExportJob>(job)
+                .map(|job| start_export(state.clone(), job, claim.clone()))
+        } else {
+            serde_json::from_value::<ImportJob>(job)
+                .map(|job| start_import(state.clone(), job, claim.clone()))
+        };
+        if let Err(e) = resumed {
+            let error = format!("the job document cannot be resumed: {e}");
+            exports(pool)
+                .claimed(&claim)
+                .fail(&job_id, error.clone())
+                .await;
+            imports(pool).claimed(&claim).fail(&job_id, error).await;
+        }
     }
 }
 
@@ -718,39 +955,14 @@ async fn handle_create_export(
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
+        include_audit: req.include_audit,
+        since: req.since.clone(),
     };
-    if let Err(e) = exports(state.postgres.pool()).insert(&job).await {
-        return store_error(&e);
-    }
-
-    // Spawn background task
-    let bg_state = state.clone();
-    let bg_job_id = job_id.clone();
-    let bg_target = req.target.clone();
-    let bg_scope = req.scope.clone();
-    let bg_include_audit = req.include_audit;
-    let bg_since = req.since.clone();
-    let bg_tenant_id = tenant_id.clone();
-
-    tokio::spawn(async move {
-        let result = run_export(
-            &bg_state,
-            &bg_job_id,
-            &bg_tenant_id,
-            &bg_target,
-            &bg_scope,
-            bg_include_audit,
-            bg_since,
-        )
-        .await;
-
-        if let Err(e) = result {
-            tracing::error!(job_id = %bg_job_id, error = %e, "Export job failed");
-            exports(bg_state.postgres.pool())
-                .fail(&bg_job_id, format!("{e:#}"))
-                .await;
-        }
-    });
+    let claim = match exports(state.postgres.pool()).insert_claimed(&job).await {
+        Ok(claim) => claim,
+        Err(e) => return store_error(&e),
+    };
+    start_export(state.clone(), job, claim);
 
     (
         StatusCode::ACCEPTED,
@@ -1202,9 +1414,9 @@ async fn handle_create_import(
         };
         (req.mode, req.dry_run, req.archive_path)
     };
-    let Ok(restore_mode) = mode.parse::<RestoreMode>() else {
+    if mode.parse::<RestoreMode>().is_err() {
         return invalid_mode();
-    };
+    }
 
     let job = ImportJob {
         job_id: job_id.clone(),
@@ -1219,22 +1431,13 @@ async fn handle_create_import(
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
+        platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
     };
-    if let Err(e) = imports(state.postgres.pool()).insert(&job).await {
-        return store_error(&e);
-    }
-
-    spawn_import(
-        state.clone(),
-        ImportRun {
-            job_id: job_id.clone(),
-            tenant_id,
-            archive_path: archive_path.clone(),
-            mode: restore_mode,
-            dry_run,
-            platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
-        },
-    );
+    let claim = match imports(state.postgres.pool()).insert_claimed(&job).await {
+        Ok(claim) => claim,
+        Err(e) => return store_error(&e),
+    };
+    start_import(state.clone(), job, claim);
 
     (
         StatusCode::ACCEPTED,
@@ -1320,9 +1523,9 @@ async fn handle_confirm_import(
         );
     };
     let mode = req.mode.unwrap_or(original.mode.clone());
-    let Ok(restore_mode) = mode.parse::<RestoreMode>() else {
+    if mode.parse::<RestoreMode>().is_err() {
         return invalid_mode();
-    };
+    }
     let new_job_id = Uuid::new_v4().to_string();
 
     let new_job = ImportJob {
@@ -1338,22 +1541,16 @@ async fn handle_confirm_import(
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
+        platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
     };
-    if let Err(e) = imports(state.postgres.pool()).insert(&new_job).await {
-        return store_error(&e);
-    }
-
-    spawn_import(
-        state.clone(),
-        ImportRun {
-            job_id: new_job_id.clone(),
-            tenant_id: original.tenant_id,
-            archive_path: archive_path.clone(),
-            mode: restore_mode,
-            dry_run: false,
-            platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
-        },
-    );
+    let claim = match imports(state.postgres.pool())
+        .insert_claimed(&new_job)
+        .await
+    {
+        Ok(claim) => claim,
+        Err(e) => return store_error(&e),
+    };
+    start_import(state.clone(), new_job, claim);
 
     (
         StatusCode::ACCEPTED,
@@ -1503,19 +1700,13 @@ async fn resolve_export_destination(
 /// Main export logic — runs inside a spawned Tokio task. The archive is
 /// built in this replica's scratch directory, uploaded to the tenant's
 /// backup bucket and the scratch copy removed, whatever the outcome.
-#[tracing::instrument(skip_all, fields(job_id, tenant_id, target, scope))]
-async fn run_export(
-    state: &AppState,
-    job_id: &str,
-    tenant_id: &str,
-    target: &str,
-    scope: &str,
-    include_audit: bool,
-    since: Option<String>,
-) -> anyhow::Result<()> {
-    let store = exports(state.postgres.pool());
+#[tracing::instrument(skip_all, fields(job_id = %job.job_id, tenant_id = %job.tenant_id))]
+async fn run_export(state: &AppState, job: &ExportJob, claim: &str) -> anyhow::Result<()> {
+    let job_id = job.job_id.as_str();
+    let tenant_id = job.tenant_id.as_str();
+    let store = exports(state.postgres.pool()).claimed(claim);
     store.update_status(job_id, JobStatus::Running).await;
-    store.update_progress(job_id, 5).await;
+    store.checkpoint(job_id, 5).await?;
 
     let Some(destination) = resolve_export_destination(state, tenant_id).await else {
         anyhow::bail!(
@@ -1529,10 +1720,10 @@ async fn run_export(
     let request = ExportRun {
         job_id,
         tenant_id,
-        target,
-        scope,
-        include_audit,
-        since,
+        target: &job.target,
+        scope: &job.scope,
+        include_audit: job.include_audit,
+        since: job.since.clone(),
     };
     let result =
         build_and_upload_export(state, &store, &request, &destination, &local_archive_path).await;
@@ -1650,7 +1841,7 @@ async fn build_and_upload_export(
             .await?;
         *backup_tables::count_of(&mut response_counts, spec) = n;
         progress = progress.saturating_add(10).min(80);
-        store.update_progress(job_id, progress).await;
+        store.checkpoint(job_id, progress).await?;
         if store.is_cancelled(job_id).await {
             return Ok(());
         }
@@ -1818,24 +2009,48 @@ struct ImportRun {
     platform_admin: bool,
 }
 
-/// Start `run` in the background; a failure is recorded on the job.
-fn spawn_import(state: Arc<AppState>, run: ImportRun) {
-    tokio::spawn(async move {
-        if let Err(e) = run_import(&state, &run).await {
-            tracing::error!(job_id = %run.job_id, error = %format!("{e:#}"), "Import job failed");
-            imports(state.postgres.pool())
-                .fail(&run.job_id, format!("{e:#}"))
-                .await;
-        }
+/// Run the export `job` in the background under `claim` (see
+/// [`spawn_leased`]).
+fn start_export(state: Arc<AppState>, job: ExportJob, claim: String) {
+    let pool = state.postgres.pool().clone();
+    let job_id = job.job_id.clone();
+    let lease_claim = claim.clone();
+    spawn_leased::<ExportJob, _>(pool, job_id, lease_claim, async move {
+        run_export(&state, &job, &claim).await
+    });
+}
+
+/// Run the import `job` in the background under `claim` (see
+/// [`spawn_leased`]).
+fn start_import(state: Arc<AppState>, job: ImportJob, claim: String) {
+    let pool = state.postgres.pool().clone();
+    let job_id = job.job_id.clone();
+    let lease_claim = claim.clone();
+    spawn_leased::<ImportJob, _>(pool, job_id, lease_claim, async move {
+        let run = ImportRun {
+            archive_path: job
+                .archive_path
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("the import job names no archive"))?,
+            mode: job
+                .mode
+                .parse::<RestoreMode>()
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            job_id: job.job_id,
+            tenant_id: job.tenant_id,
+            dry_run: job.dry_run,
+            platform_admin: job.platform_admin,
+        };
+        run_import(&state, &run, &claim).await
     });
 }
 
 /// Main import logic — runs inside a spawned Tokio task.
 #[tracing::instrument(skip_all, fields(job_id = %run.job_id, tenant_id = %run.tenant_id, dry_run = run.dry_run))]
-async fn run_import(state: &AppState, run: &ImportRun) -> anyhow::Result<()> {
-    let store = imports(state.postgres.pool());
+async fn run_import(state: &AppState, run: &ImportRun, claim: &str) -> anyhow::Result<()> {
+    let store = imports(state.postgres.pool()).claimed(claim);
     store.update_status(&run.job_id, JobStatus::Running).await;
-    store.update_progress(&run.job_id, 5).await;
+    store.checkpoint(&run.job_id, 5).await?;
 
     // Step 1: Download the archive from the backup bucket into scratch.
     let local_path = fetch_import_archive(
@@ -1904,7 +2119,7 @@ async fn import_archive(
         *backup_tables::count_of(&mut counts, spec) = written;
         all_conflicts.extend(conflicts);
         progress = progress.saturating_add(10).min(80);
-        store.update_progress(job_id, progress).await;
+        store.checkpoint(job_id, progress).await?;
     }
     let (written, conflicts) = backup_tables::import_vector_memories(
         &reader,
@@ -2073,6 +2288,8 @@ mod tests {
             error: None,
             created_at: "2026-04-12T12:00:00Z".into(),
             completed_at: None,
+            include_audit: false,
+            since: None,
         };
         let json = serde_json::to_value(&job).unwrap();
         assert_eq!(json["jobId"], "test-123");
@@ -2163,6 +2380,7 @@ mod tests {
             error: None,
             created_at: "2026-04-12T12:00:00Z".into(),
             completed_at: None,
+            platform_admin: false,
         };
         let json = serde_json::to_value(&job).unwrap();
         assert_eq!(json["jobId"], "imp-123");

@@ -168,7 +168,25 @@ impl LifecycleManager {
             },
         );
 
-        let mut task_count = 6;
+        // Backup job recovery — every half lease, on every replica: takes
+        // over export and import jobs whose replica died (the claim is
+        // atomic, so each job is resumed by exactly one replica).
+        Self::spawn_task(
+            "backup_job_recovery",
+            backup_api::job_recovery_interval(),
+            self.shutdown_rx.clone(),
+            {
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    async move {
+                        backup_api::recover_abandoned_jobs(&state).await;
+                    }
+                }
+            },
+        );
+
+        let mut task_count = 7;
 
         // Backup archive retention — daily, on one replica: deletes export
         // and import archives older than AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS

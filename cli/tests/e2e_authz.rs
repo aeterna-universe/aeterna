@@ -1324,3 +1324,172 @@ async fn s10_gdpr_erase_leaves_no_row_naming_the_subject() {
     );
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// F13: backup jobs survive the replica that ran them
+// ---------------------------------------------------------------------------
+
+/// A running export job document of tenant `tenant_id`, as a replica that
+/// then died would have left it.
+fn orphan_export(job_id: &str, tenant_id: &str) -> Value {
+    json!({
+        "jobId": job_id,
+        "tenantId": tenant_id,
+        "status": "running",
+        "scope": "tenant",
+        "target": "memories",
+        "progressPct": 40,
+        "entityCounts": {"memories": 0, "knowledgeItems": 0, "policies": 0, "orgUnits": 0,
+                         "roleAssignments": 0, "governanceEvents": 0},
+        "archiveBucket": null,
+        "archivePath": null,
+        "error": null,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "completedAt": null
+    })
+}
+
+async fn job_row(pool: &sqlx::PgPool, job_id: &str) -> (String, Option<String>, i32) {
+    sqlx::query_as("SELECT job->>'status', claimed_by, attempts FROM backup_jobs WHERE job_id = $1")
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .expect("job row")
+}
+
+/// F13: a backup job left `running` by a replica that died is taken over by
+/// another replica once its lease expires, and run exactly once; a job
+/// whose lease is still held is left alone; a job abandoned too often is
+/// failed rather than retried forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn s10_backup_jobs_of_a_dead_replica_are_recovered_once() {
+    let store = ObjectStore::start().await;
+    let mut extra_env = store.server_env();
+    extra_env.push(("AETERNA_BACKUP_JOB_LEASE_SECS".into(), "2".into()));
+    let opts = ServerOpts {
+        extra_env,
+        ..ServerOpts::default()
+    };
+    let w = World::build_with("s10_job_lease", &opts).await;
+    let replica2 = w.env.server("replica-2", &opts).await;
+    let eve = w.api("eve");
+    let pool = &w.env.pool;
+    let status_of = |job: String| {
+        let eve = eve.clone();
+        async move {
+            let (_, b) = eve
+                .send(
+                    Method::GET,
+                    &format!("/admin/export/{job}"),
+                    Some("other"),
+                    None,
+                )
+                .await;
+            b
+        }
+    };
+    let settles = |job: String| {
+        let status_of = &status_of;
+        async move {
+            eventually("job to settle", std::time::Duration::from_secs(60), || {
+                let job = job.clone();
+                async move {
+                    let b = status_of(job).await;
+                    matches!(b["status"].as_str(), Some("completed" | "failed")).then_some(b)
+                }
+            })
+            .await
+        }
+    };
+
+    // 1. The replica that started this job died before it finished.
+    let orphan = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO backup_jobs (job_id, kind, tenant_id, job) VALUES ($1, 'export', $2, $3)",
+    )
+    .bind(&orphan)
+    .bind(&w.other)
+    .bind(orphan_export(&orphan, &w.other))
+    .execute(pool)
+    .await
+    .expect("orphan");
+    let recovered = settles(orphan.clone()).await;
+    assert_eq!(recovered["status"], "completed", "{recovered}");
+    let (_, claimed_by, attempts) = job_row(pool, &orphan).await;
+    assert_eq!(attempts, 1, "taken over by exactly one replica");
+    assert!(claimed_by.is_some());
+
+    // 2. A job whose lease a live replica still holds is not taken over.
+    let held = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO backup_jobs (job_id, kind, tenant_id, job, claimed_by, lease_expires_at, attempts)
+         VALUES ($1, 'export', $2, $3, 'live-replica:1', now() + interval '1 hour', 1)",
+    )
+    .bind(&held)
+    .bind(&w.other)
+    .bind(orphan_export(&held, &w.other))
+    .execute(pool)
+    .await
+    .expect("held");
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let (status, claimed_by, attempts) = job_row(pool, &held).await;
+    assert_eq!(
+        (status.as_str(), claimed_by.as_deref(), attempts),
+        ("running", Some("live-replica:1"), 1),
+        "a held lease is respected"
+    );
+    // Its replica stops renewing: the lease runs out and the job is resumed.
+    sqlx::query(
+        "UPDATE backup_jobs SET lease_expires_at = now() - interval '1 second' WHERE job_id = $1",
+    )
+    .bind(&held)
+    .execute(pool)
+    .await
+    .expect("expire");
+    let resumed = settles(held.clone()).await;
+    assert_eq!(resumed["status"], "completed", "{resumed}");
+    assert_eq!(job_row(pool, &held).await.2, 2);
+
+    // 3. A job abandoned on every attempt is failed, not retried forever.
+    let doomed = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO backup_jobs (job_id, kind, tenant_id, job, claimed_by, lease_expires_at, attempts)
+         VALUES ($1, 'export', $2, $3, 'dead-replica:3', now() - interval '1 second', 3)",
+    )
+    .bind(&doomed)
+    .bind(&w.other)
+    .bind(orphan_export(&doomed, &w.other))
+    .execute(pool)
+    .await
+    .expect("doomed");
+    let given_up = settles(doomed.clone()).await;
+    assert_eq!(given_up["status"], "failed", "{given_up}");
+    assert!(
+        given_up["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("abandoned"),
+        "{given_up}"
+    );
+
+    // 4. A job started normally holds its lease while it runs and finishes
+    // once, though its lease is shorter than the run.
+    let (s, b) = eve
+        .send(
+            Method::POST,
+            "/admin/export",
+            Some("other"),
+            Some(json!({"target": "all", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let fresh = b["jobId"].as_str().expect("job").to_string();
+    let done = settles(fresh.clone()).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(job_row(pool, &fresh).await.2, 1, "never run twice");
+
+    drop(replica2);
+    w.teardown().await;
+    store.remove().await;
+}

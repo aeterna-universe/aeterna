@@ -205,6 +205,15 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
   importer: it may write shared-layer memories (Tenant, Org, Team, Project) of units
   of the importing tenant, but private-layer memories (User, Agent, Session) and
   governance events are skipped and reported unless a PlatformAdmin imports it.
+- A job runs on the replica that accepted it under a lease in `backup_jobs`
+  (`claimed_by`, `lease_expires_at`, `attempts`; `AETERNA_BACKUP_JOB_LEASE_SECS`,
+  default 60), renewed every third of the lease. Every replica looks every half lease
+  for pending or running jobs whose lease lapsed and takes each over atomically
+  (exactly one replica wins), so a job whose replica died resumes within about 1.5
+  leases; after 3 claims it is failed as abandoned. A replica that finds its claim gone
+  (taken over or cancelled) stops the job, and job updates are fenced on the claim. A
+  resumed export starts again from scratch; an archive the dead replica may have
+  uploaded is left to the archive retention sweep.
 - An import writes into the caller's tenant only. A row or memory whose id is stored
   for another tenant is never overwritten (reported as a conflict); references
   (units, parents, role scopes) must resolve inside the tenant; PlatformAdmin role
