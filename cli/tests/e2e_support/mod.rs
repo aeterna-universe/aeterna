@@ -643,6 +643,13 @@ impl Server {
                 "AETERNA_ADMIN_BOOTSTRAP_PROVIDER_SUBJECT",
                 ADMIN_LOGIN.to_string(),
             ),
+            // The policy engine: the server's default (the shipped Cedar
+            // policies) unless `AETERNA_E2E_AUTH_BACKEND` names another,
+            // e.g. `allow-all` (development only, hence the dev flag).
+            (
+                "AETERNA_AUTH_BACKEND",
+                std::env::var("AETERNA_E2E_AUTH_BACKEND").unwrap_or_else(|_| "cedar".to_string()),
+            ),
             ("AETERNA_ALLOW_PERMISSIVE_AUTH", "dev".to_string()),
             // Dev/CI KMS: base64 of 32 fixed test bytes.
             (

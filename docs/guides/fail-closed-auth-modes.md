@@ -51,37 +51,66 @@ AETERNA_DEFAULT_TENANT_ID=<tenant-id>
 
 ## Development / Permissive Mode
 
-**Explicit opt-in required.** Active when `plugin_auth.enabled = false` (the default).
+**Explicit opt-in required.** Two independent switches relax production
+behaviour; neither is on by default.
 
-### Enabling
+### Dev-header identity (`plugin_auth.enabled = false`)
 
-```bash
-# In your .env or shell
-AETERNA_PLUGIN_AUTH_ENABLED=false   # default — dev mode
+With no authentication provider configured (neither plugin auth nor
+Kubernetes auth), the server trusts the request headers:
+
+- `X-User-ID`, `X-Tenant-ID` and `X-User-Role` are taken as given (no
+  signature validation); the role in `X-User-Role` is the role the request
+  holds on the tenant.
+- MCP `tenantContext` payloads are accepted verbatim.
+
+### Allow-all policy engine (`AETERNA_AUTH_BACKEND=allow-all`)
+
+The policy engine is Cedar with the policies shipped in the server
+(`policies/cedar/`) unless `AETERNA_AUTH_BACKEND` names another backend.
+`AETERNA_AUTH_BACKEND=allow-all` makes every policy-engine check pass. The
+server **refuses to start** with it unless `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`
+is also set, and then logs an `ERROR` at startup:
+
+```
+ERROR aeterna::server::bootstrap: AETERNA_AUTH_BACKEND=allow-all with
+      AETERNA_ALLOW_PERMISSIVE_AUTH=dev: every policy-engine check passes.
+      Development only; never run this in production.
 ```
 
-To suppress the startup warning about permissive auth set:
-```bash
-AETERNA_ALLOW_PERMISSIVE_AUTH=dev
-```
-
-Without this flag, the server logs a `WARN`-level message at startup:
-```
-WARN aeterna::server::bootstrap: Running with permissive (allow-all) auth.
-     This MUST NOT be used in production. Set AETERNA_ALLOW_PERMISSIVE_AUTH=dev to silence this warning.
-```
-
-### Behaviour in dev mode
-
-- Requests without a bearer token fall back to the `default/system` synthetic context.
-- The `X-User-ID` and `X-Tenant-ID` headers are trusted directly (no signature validation).
-- MCP `tenantContext` payloads are accepted verbatim; no caller verification is performed.
+An unknown backend name also stops the server.
 
 ### What dev mode MUST NOT do
 
 - Dev mode MUST NOT be used with a publicly accessible Aeterna instance.
 - Dev mode MUST NOT be deployed to any environment that holds real tenant data.
 - Dev mode MUST NOT be enabled when `AETERNA_PLUGIN_AUTH_JWT_SECRET` is set to a production secret.
+
+---
+
+## Authorisation
+
+Every privileged operation is decided **in code** on the caller's roles as
+stored in Postgres (`user_roles`), by one helper (`mk_core::authz`) shared by
+the HTTP routes and the MCP tools:
+
+- Unit administration (members, roles, units, governance scopes) needs
+  `Admin` on the unit or one of its ancestors (project → team → org →
+  tenant), or `TenantAdmin`; nobody grants a role above their own.
+- Tenant-wide administration (users, audit log, tenant policies) needs
+  `TenantAdmin`.
+- `PlatformAdmin` is recognised only from instance-scope rows
+  (`tenant_id = unit_id = '__root__'`) and granted only by a PlatformAdmin.
+- Service tokens act on their own tenant only; instance-wide operations need
+  an instance token (`docs/security/tenant-provisioning-security.md`).
+
+The policy engine is an additional layer on the routes and tools that
+consult it; it never replaces a code check. Cedar evaluates the request's
+principal (`Aeterna::User`, or `Aeterna::Agent` for a service token) with the
+roles the server resolved for that request, so every replica decides alike.
+When an OPAL fetcher is configured and unreachable, cached entities are used
+for at most `AETERNA_CEDAR_MAX_STALENESS_SECS` (default 60) and checks then
+fail.
 
 ---
 
@@ -120,3 +149,4 @@ When adding a new tenant-scoped HTTP handler:
 - [ ] Call `tenant_context_from_request` (sync/knowledge) or `authenticated_tenant_context` (org/team/user/tenant APIs) — never construct `TenantContext::default()` directly.
 - [ ] When operating on the `memory_entries` or `sync_state` tables, acquire a connection and call `PostgresBackend::activate_tenant_context` before any query.
 - [ ] Add a negative test: assert the handler returns 401 when `plugin_auth.enabled = true` and no bearer is present.
+- [ ] Authorise privileged work with `server::authz` (HTTP) or `mk_core::authz::Caller` (tools) on the unit acted on, and add a test with a real bearer token showing a non-admin is refused.

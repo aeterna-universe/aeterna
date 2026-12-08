@@ -91,7 +91,7 @@ mod multi_tenant_isolation {
     #[tokio::test]
     async fn test_user_can_access_own_tenant_resources() {
         let policies = r#"
-            permit(principal == User::"tenant1-user1", action == Action::"View", resource == Unit::"tenant1-unit1");
+            permit(principal == Aeterna::User::"tenant1-user1", action == Aeterna::Action::"View", resource == Unit::"tenant1-unit1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -107,7 +107,7 @@ mod multi_tenant_isolation {
     #[tokio::test]
     async fn test_user_cannot_access_other_tenant_resources() {
         let policies = r#"
-            permit(principal == User::"tenant1-user1", action == Action::"View", resource == Unit::"tenant1-unit1");
+            permit(principal == Aeterna::User::"tenant1-user1", action == Aeterna::Action::"View", resource == Unit::"tenant1-unit1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -124,8 +124,8 @@ mod multi_tenant_isolation {
     #[tokio::test]
     async fn test_multiple_tenants_isolated() {
         let policies = r#"
-            permit(principal == User::"alice", action == Action::"View", resource == Unit::"acme-data");
-            permit(principal == User::"bob", action == Action::"View", resource == Unit::"globex-data");
+            permit(principal == Aeterna::User::"alice", action == Aeterna::Action::"View", resource == Unit::"acme-data");
+            permit(principal == Aeterna::User::"bob", action == Aeterna::Action::"View", resource == Unit::"globex-data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -164,8 +164,8 @@ mod multi_tenant_isolation {
     #[tokio::test]
     async fn test_tenant_admin_scoped_to_tenant() {
         let policies = r#"
-            permit(principal == User::"tenant1-admin", action == Action::"Admin", resource == Unit::"tenant1-unit1");
-            permit(principal == User::"tenant1-admin", action == Action::"Admin", resource == Unit::"tenant1-unit2");
+            permit(principal == Aeterna::User::"tenant1-admin", action == Aeterna::Action::"Admin", resource == Unit::"tenant1-unit1");
+            permit(principal == Aeterna::User::"tenant1-admin", action == Aeterna::Action::"Admin", resource == Unit::"tenant1-unit2");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -203,8 +203,8 @@ mod agent_delegation {
     #[tokio::test]
     async fn test_agent_with_valid_delegation_can_act() {
         let policies = r#"
-            permit(principal == User::"agent-123", action == Action::"ActAs", resource == User::"user1");
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data1");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data1");
+            permit(principal == Aeterna::Agent::"agent-123", action == Aeterna::Action::"View", resource == Unit::"data1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -223,7 +223,7 @@ mod agent_delegation {
     #[tokio::test]
     async fn test_agent_without_delegation_denied() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data1");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -239,8 +239,8 @@ mod agent_delegation {
     #[tokio::test]
     async fn test_agent_delegation_to_wrong_user_denied() {
         let policies = r#"
-            permit(principal == User::"agent-123", action == Action::"ActAs", resource == User::"user2");
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data1");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data1");
+
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -260,10 +260,10 @@ mod agent_delegation {
     #[tokio::test]
     async fn test_multiple_agents_different_delegations() {
         let policies = r#"
-            permit(principal == User::"agent-a", action == Action::"ActAs", resource == User::"alice");
-            permit(principal == User::"agent-b", action == Action::"ActAs", resource == User::"bob");
-            permit(principal == User::"alice", action == Action::"View", resource == Unit::"alice-data");
-            permit(principal == User::"bob", action == Action::"View", resource == Unit::"bob-data");
+            permit(principal == Aeterna::User::"alice", action == Aeterna::Action::"View", resource == Unit::"alice-data");
+            permit(principal == Aeterna::User::"bob", action == Aeterna::Action::"View", resource == Unit::"bob-data");
+            permit(principal == Aeterna::Agent::"agent-a", action == Aeterna::Action::"View", resource == Unit::"alice-data");
+            permit(principal == Aeterna::Agent::"agent-b", action == Aeterna::Action::"View", resource == Unit::"bob-data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -295,7 +295,7 @@ mod agent_delegation {
     #[tokio::test]
     async fn test_direct_user_request_without_agent() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data1");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -323,7 +323,7 @@ mod rbac {
     #[tokio::test]
     async fn test_viewer_can_only_view() {
         let policies = r#"
-            permit(principal == User::"viewer", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"viewer", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -351,8 +351,8 @@ mod rbac {
     #[tokio::test]
     async fn test_editor_can_view_and_edit() {
         let policies = r#"
-            permit(principal == User::"editor", action == Action::"View", resource == Unit::"data");
-            permit(principal == User::"editor", action == Action::"Edit", resource == Unit::"data");
+            permit(principal == Aeterna::User::"editor", action == Aeterna::Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"editor", action == Aeterna::Action::"Edit", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -380,10 +380,10 @@ mod rbac {
     #[tokio::test]
     async fn test_admin_can_do_everything() {
         let policies = r#"
-            permit(principal == User::"admin", action == Action::"View", resource == Unit::"data");
-            permit(principal == User::"admin", action == Action::"Edit", resource == Unit::"data");
-            permit(principal == User::"admin", action == Action::"Delete", resource == Unit::"data");
-            permit(principal == User::"admin", action == Action::"Admin", resource == Unit::"data");
+            permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"Edit", resource == Unit::"data");
+            permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"Delete", resource == Unit::"data");
+            permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"Admin", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -401,9 +401,9 @@ mod rbac {
     #[tokio::test]
     async fn test_role_based_memory_access() {
         let policies = r#"
-            permit(principal == User::"memory-reader", action == Action::"View", resource == Memory::"personal");
-            permit(principal == User::"memory-writer", action == Action::"View", resource == Memory::"personal");
-            permit(principal == User::"memory-writer", action == Action::"Edit", resource == Memory::"personal");
+            permit(principal == Aeterna::User::"memory-reader", action == Aeterna::Action::"View", resource == Memory::"personal");
+            permit(principal == Aeterna::User::"memory-writer", action == Aeterna::Action::"View", resource == Memory::"personal");
+            permit(principal == Aeterna::User::"memory-writer", action == Aeterna::Action::"Edit", resource == Memory::"personal");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -440,12 +440,12 @@ mod rbac {
     #[tokio::test]
     async fn test_knowledge_repository_roles() {
         let policies = r#"
-            permit(principal == User::"knowledge-viewer", action == Action::"View", resource == Knowledge::"adr-001");
-            permit(principal == User::"knowledge-editor", action == Action::"View", resource == Knowledge::"adr-001");
-            permit(principal == User::"knowledge-editor", action == Action::"Edit", resource == Knowledge::"adr-001");
-            permit(principal == User::"knowledge-admin", action == Action::"View", resource == Knowledge::"adr-001");
-            permit(principal == User::"knowledge-admin", action == Action::"Edit", resource == Knowledge::"adr-001");
-            permit(principal == User::"knowledge-admin", action == Action::"Delete", resource == Knowledge::"adr-001");
+            permit(principal == Aeterna::User::"knowledge-viewer", action == Aeterna::Action::"View", resource == Knowledge::"adr-001");
+            permit(principal == Aeterna::User::"knowledge-editor", action == Aeterna::Action::"View", resource == Knowledge::"adr-001");
+            permit(principal == Aeterna::User::"knowledge-editor", action == Aeterna::Action::"Edit", resource == Knowledge::"adr-001");
+            permit(principal == Aeterna::User::"knowledge-admin", action == Aeterna::Action::"View", resource == Knowledge::"adr-001");
+            permit(principal == Aeterna::User::"knowledge-admin", action == Aeterna::Action::"Edit", resource == Knowledge::"adr-001");
+            permit(principal == Aeterna::User::"knowledge-admin", action == Aeterna::Action::"Delete", resource == Knowledge::"adr-001");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -527,7 +527,7 @@ mod hierarchical_permissions {
         // In this basic policy model, parent access doesn't automatically grant child
         // access
         let policies = r#"
-            permit(principal == User::"manager", action == Action::"View", resource == Unit::"org");
+            permit(principal == Aeterna::User::"manager", action == Aeterna::Action::"View", resource == Unit::"org");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -553,10 +553,10 @@ mod hierarchical_permissions {
     #[tokio::test]
     async fn test_explicit_hierarchical_policy() {
         let policies = r#"
-            permit(principal == User::"org-admin", action == Action::"View", resource == Unit::"org");
-            permit(principal == User::"org-admin", action == Action::"View", resource == Unit::"org-team1");
-            permit(principal == User::"org-admin", action == Action::"View", resource == Unit::"org-team2");
-            permit(principal == User::"team1-member", action == Action::"View", resource == Unit::"org-team1");
+            permit(principal == Aeterna::User::"org-admin", action == Aeterna::Action::"View", resource == Unit::"org");
+            permit(principal == Aeterna::User::"org-admin", action == Aeterna::Action::"View", resource == Unit::"org-team1");
+            permit(principal == Aeterna::User::"org-admin", action == Aeterna::Action::"View", resource == Unit::"org-team2");
+            permit(principal == Aeterna::User::"team1-member", action == Aeterna::Action::"View", resource == Unit::"org-team1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -609,10 +609,10 @@ mod hierarchical_permissions {
     async fn test_memory_layer_hierarchy() {
         // Memory layers: agent < user < session < project < team < org < tenant
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Memory::"user-layer");
-            permit(principal == User::"user1", action == Action::"View", resource == Memory::"session-layer");
-            permit(principal == User::"team-member", action == Action::"View", resource == Memory::"team-layer");
-            permit(principal == User::"org-member", action == Action::"View", resource == Memory::"org-layer");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Memory::"user-layer");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Memory::"session-layer");
+            permit(principal == Aeterna::User::"team-member", action == Aeterna::Action::"View", resource == Memory::"team-layer");
+            permit(principal == Aeterna::User::"org-member", action == Aeterna::Action::"View", resource == Memory::"org-layer");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -662,8 +662,8 @@ mod edge_cases {
     #[tokio::test]
     async fn test_forbid_overrides_permit() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
-            forbid(principal == User::"user1", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
+            forbid(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -679,8 +679,8 @@ mod edge_cases {
     #[tokio::test]
     async fn test_specific_forbid_with_general_permit() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource);
-            forbid(principal == User::"user1", action == Action::"View", resource == Unit::"secret");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource);
+            forbid(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"secret");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -704,7 +704,7 @@ mod edge_cases {
     #[tokio::test]
     async fn test_action_not_in_policy() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -720,7 +720,7 @@ mod edge_cases {
     #[tokio::test]
     async fn test_special_characters_in_ids() {
         let policies = r#"
-            permit(principal == User::"user@example.com", action == Action::"View", resource == Unit::"data-with-dash");
+            permit(principal == Aeterna::User::"user@example.com", action == Aeterna::Action::"View", resource == Unit::"data-with-dash");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -736,7 +736,7 @@ mod edge_cases {
     #[tokio::test]
     async fn test_uuid_style_ids() {
         let policies = r#"
-            permit(principal == User::"550e8400-e29b-41d4-a716-446655440000", action == Action::"View", resource == Unit::"a3bb189e-8bf9-3888-9912-ace4e6543002");
+            permit(principal == Aeterna::User::"550e8400-e29b-41d4-a716-446655440000", action == Aeterna::Action::"View", resource == Unit::"a3bb189e-8bf9-3888-9912-ace4e6543002");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -756,7 +756,7 @@ mod edge_cases {
     #[tokio::test]
     async fn test_when_clause_always_false() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data")
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data")
             when { false };
         "#;
 
@@ -773,7 +773,7 @@ mod edge_cases {
     #[tokio::test]
     async fn test_unless_clause_always_true() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data")
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data")
             unless { true };
         "#;
 
@@ -822,7 +822,7 @@ mod error_handling {
     #[tokio::test]
     async fn test_malformed_resource_uid() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -833,16 +833,18 @@ mod error_handling {
             .check_permission(&ctx, "View", "not-a-valid-resource-uid")
             .await;
 
+        // A resource that is not an entity uid is evaluated on the
+        // request's tenant, which this policy does not permit.
         assert!(
-            result.is_err(),
-            "Malformed resource UID should return error"
+            !result.expect("evaluated"),
+            "Malformed resource UID must not be allowed"
         );
     }
 
     #[tokio::test]
     async fn test_malformed_action_returns_deny() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -859,7 +861,7 @@ mod error_handling {
     #[test]
     fn test_policy_with_syntax_error_in_condition() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource)
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource)
             when { undefined_variable };
         "#;
 
@@ -876,8 +878,8 @@ mod error_handling {
     fn test_duplicate_policy_ids_handled() {
         // Multiple policies - Cedar handles this by evaluating all
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let result = CedarAuthorizer::new(policies, TEST_SCHEMA);
@@ -895,11 +897,12 @@ mod combined_scenarios {
     #[tokio::test]
     async fn test_agent_delegation_with_rbac() {
         let policies = r#"
-            permit(principal == User::"agent-1", action == Action::"ActAs", resource == User::"viewer");
-            permit(principal == User::"agent-2", action == Action::"ActAs", resource == User::"editor");
-            permit(principal == User::"viewer", action == Action::"View", resource == Knowledge::"doc1");
-            permit(principal == User::"editor", action == Action::"View", resource == Knowledge::"doc1");
-            permit(principal == User::"editor", action == Action::"Edit", resource == Knowledge::"doc1");
+            permit(principal == Aeterna::User::"viewer", action == Aeterna::Action::"View", resource == Knowledge::"doc1");
+            permit(principal == Aeterna::User::"editor", action == Aeterna::Action::"View", resource == Knowledge::"doc1");
+            permit(principal == Aeterna::User::"editor", action == Aeterna::Action::"Edit", resource == Knowledge::"doc1");
+            permit(principal == Aeterna::Agent::"agent-1", action == Aeterna::Action::"View", resource == Knowledge::"doc1");
+            permit(principal == Aeterna::Agent::"agent-2", action == Aeterna::Action::"View", resource == Knowledge::"doc1");
+            permit(principal == Aeterna::Agent::"agent-2", action == Aeterna::Action::"Edit", resource == Knowledge::"doc1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -938,10 +941,10 @@ mod combined_scenarios {
     #[tokio::test]
     async fn test_multi_tenant_with_agent_delegation() {
         let policies = r#"
-            permit(principal == User::"agent-acme", action == Action::"ActAs", resource == User::"acme-user");
-            permit(principal == User::"agent-globex", action == Action::"ActAs", resource == User::"globex-user");
-            permit(principal == User::"acme-user", action == Action::"View", resource == Unit::"acme-data");
-            permit(principal == User::"globex-user", action == Action::"View", resource == Unit::"globex-data");
+            permit(principal == Aeterna::User::"acme-user", action == Aeterna::Action::"View", resource == Unit::"acme-data");
+            permit(principal == Aeterna::User::"globex-user", action == Aeterna::Action::"View", resource == Unit::"globex-data");
+            permit(principal == Aeterna::Agent::"agent-acme", action == Aeterna::Action::"View", resource == Unit::"acme-data");
+            permit(principal == Aeterna::Agent::"agent-globex", action == Aeterna::Action::"View", resource == Unit::"globex-data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -990,19 +993,19 @@ mod combined_scenarios {
     async fn test_complete_governance_scenario() {
         let policies = r#"
             // Tenant-level admin
-            permit(principal == User::"tenant-admin", action == Action::"Admin", resource == Unit::"tenant");
-            permit(principal == User::"tenant-admin", action == Action::"View", resource == Knowledge::"tenant-policy");
-            permit(principal == User::"tenant-admin", action == Action::"Edit", resource == Knowledge::"tenant-policy");
+            permit(principal == Aeterna::User::"tenant-admin", action == Aeterna::Action::"Admin", resource == Unit::"tenant");
+            permit(principal == Aeterna::User::"tenant-admin", action == Aeterna::Action::"View", resource == Knowledge::"tenant-policy");
+            permit(principal == Aeterna::User::"tenant-admin", action == Aeterna::Action::"Edit", resource == Knowledge::"tenant-policy");
             
             // Org-level editor
-            permit(principal == User::"org-editor", action == Action::"View", resource == Knowledge::"org-pattern");
-            permit(principal == User::"org-editor", action == Action::"Edit", resource == Knowledge::"org-pattern");
+            permit(principal == Aeterna::User::"org-editor", action == Aeterna::Action::"View", resource == Knowledge::"org-pattern");
+            permit(principal == Aeterna::User::"org-editor", action == Aeterna::Action::"Edit", resource == Knowledge::"org-pattern");
             
             // Project-level viewer
-            permit(principal == User::"project-viewer", action == Action::"View", resource == Knowledge::"project-spec");
+            permit(principal == Aeterna::User::"project-viewer", action == Aeterna::Action::"View", resource == Knowledge::"project-spec");
             
             // Agent delegation
-            permit(principal == User::"automation-agent", action == Action::"ActAs", resource == User::"project-viewer");
+            permit(principal == Aeterna::Agent::"automation-agent", action == Aeterna::Action::"View", resource == Knowledge::"project-spec");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -1082,7 +1085,7 @@ mod performance {
         let mut policies = String::new();
         for i in 0..100 {
             policies.push_str(&format!(
-                "permit(principal == User::\"user{}\", action == Action::\"View\", resource == \
+                "permit(principal == Aeterna::User::\"user{}\", action == Aeterna::Action::\"View\", resource == \
                  Unit::\"data{}\");\n",
                 i, i
             ));
@@ -1104,7 +1107,7 @@ mod performance {
     #[tokio::test]
     async fn test_many_sequential_checks() {
         let policies = r#"
-            permit(principal == User::"user1", action == Action::"View", resource == Unit::"data");
+            permit(principal == Aeterna::User::"user1", action == Aeterna::Action::"View", resource == Unit::"data");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, TEST_SCHEMA).unwrap();
@@ -1153,15 +1156,13 @@ mod role_membership {
     #[tokio::test]
     async fn test_known_role_grants_membership_access_expected() {
         let policies = r#"
-            permit(principal in Aeterna::Role::"Admin", action == Action::"View", resource == Unit::"secure-data");
+            permit(principal in Aeterna::Role::"Admin", action == Aeterna::Action::"View", resource == Unit::"secure-data");
         "#;
         let authorizer = CedarAuthorizer::new(policies, MEMBERSHIP_SCHEMA).unwrap();
         let ctx = create_tenant_context("tenant1", "known-admin");
 
-        authorizer
-            .assign_role(&ctx, &ctx.user_id, RoleIdentifier::Known(Role::Admin))
-            .await
-            .unwrap();
+        let mut ctx = ctx;
+        ctx.roles = vec![RoleIdentifier::Known(Role::Admin)];
 
         let allowed = authorizer
             .check_permission(&ctx, "View", "Unit::\"secure-data\"")
@@ -1173,19 +1174,13 @@ mod role_membership {
     #[tokio::test]
     async fn test_custom_role_grants_membership_access_expected() {
         let policies = r#"
-            permit(principal in Aeterna::Role::"billingOwner", action == Action::"View", resource == Unit::"finance-data");
+            permit(principal in Aeterna::Role::"billingOwner", action == Aeterna::Action::"View", resource == Unit::"finance-data");
         "#;
         let authorizer = CedarAuthorizer::new(policies, MEMBERSHIP_SCHEMA).unwrap();
         let ctx = create_tenant_context("tenant1", "billing-user");
 
-        authorizer
-            .assign_role(
-                &ctx,
-                &ctx.user_id,
-                RoleIdentifier::Custom("billingOwner".to_string()),
-            )
-            .await
-            .unwrap();
+        let mut ctx = ctx;
+        ctx.roles = vec![RoleIdentifier::Custom("billingOwner".to_string())];
 
         let allowed = authorizer
             .check_permission(&ctx, "View", "Unit::\"finance-data\"")
@@ -1197,7 +1192,7 @@ mod role_membership {
     #[tokio::test]
     async fn test_no_role_denies_membership_expected() {
         let policies = r#"
-            permit(principal in Aeterna::Role::"Admin", action == Action::"View", resource == Unit::"secure-data");
+            permit(principal in Aeterna::Role::"Admin", action == Aeterna::Action::"View", resource == Unit::"secure-data");
         "#;
         let authorizer = CedarAuthorizer::new(policies, MEMBERSHIP_SCHEMA).unwrap();
         let ctx = create_tenant_context("tenant1", "no-role-user");
@@ -1212,15 +1207,13 @@ mod role_membership {
     #[tokio::test]
     async fn test_wrong_role_denies_membership_expected() {
         let policies = r#"
-            permit(principal in Aeterna::Role::"Admin", action == Action::"View", resource == Unit::"secure-data");
+            permit(principal in Aeterna::Role::"Admin", action == Aeterna::Action::"View", resource == Unit::"secure-data");
         "#;
         let authorizer = CedarAuthorizer::new(policies, MEMBERSHIP_SCHEMA).unwrap();
         let ctx = create_tenant_context("tenant1", "developer-user");
 
-        authorizer
-            .assign_role(&ctx, &ctx.user_id, RoleIdentifier::Known(Role::Developer))
-            .await
-            .unwrap();
+        let mut ctx = ctx;
+        ctx.roles = vec![RoleIdentifier::Known(Role::Developer)];
 
         let denied = authorizer
             .check_permission(&ctx, "View", "Unit::\"secure-data\"")
@@ -1232,25 +1225,21 @@ mod role_membership {
     #[tokio::test]
     async fn test_remove_role_revokes_membership_expected() {
         let policies = r#"
-            permit(principal in Aeterna::Role::"Admin", action == Action::"View", resource == Unit::"secure-data");
+            permit(principal in Aeterna::Role::"Admin", action == Aeterna::Action::"View", resource == Unit::"secure-data");
         "#;
         let authorizer = CedarAuthorizer::new(policies, MEMBERSHIP_SCHEMA).unwrap();
         let ctx = create_tenant_context("tenant1", "revoked-user");
 
-        authorizer
-            .assign_role(&ctx, &ctx.user_id, RoleIdentifier::Known(Role::Admin))
-            .await
-            .unwrap();
+        let mut ctx = ctx;
+        ctx.roles = vec![RoleIdentifier::Known(Role::Admin)];
         let allowed_before = authorizer
             .check_permission(&ctx, "View", "Unit::\"secure-data\"")
             .await
             .unwrap();
         assert!(allowed_before);
 
-        authorizer
-            .remove_role(&ctx, &ctx.user_id, RoleIdentifier::Known(Role::Admin))
-            .await
-            .unwrap();
+        // Revoked in Postgres: the next request's context no longer holds it.
+        ctx.roles.clear();
         let denied_after = authorizer
             .check_permission(&ctx, "View", "Unit::\"secure-data\"")
             .await

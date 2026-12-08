@@ -984,6 +984,7 @@ pub(crate) async fn service_context(
     ctx.agent_id = Some(agent);
     ctx.scope = MemoryScope {
         service_principal: true,
+        agent_capabilities: principal.scopes.clone(),
         ..MemoryScope::default()
     };
     Ok(Some(ctx))

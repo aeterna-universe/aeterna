@@ -1,14 +1,21 @@
 //! Cedar authorization adapter.
 //!
-//! `CedarAuthorizer` is the primary Cedar evaluation path for runtime
-//! authorization decisions in Aeterna. It implements
-//! `mk_core::traits::AuthorizationService` and is wired into application state
-//! bootstrap as the canonical in-process authorizer.
+//! `CedarAuthorizer` evaluates the shipped Cedar policies
+//! (`policies/cedar/*.cedar`, namespace `Aeterna`) for the server's policy
+//! checks. It is an additional layer: every privileged operation is first
+//! decided in code on the caller's roles stored in Postgres
+//! (`mk_core::authz`).
 //!
-//! Other Cedar-related components may exist for specialized concerns (for
-//! example, sidecar-based entity resolution or legacy code-search evaluators),
-//! but permission checks for core API/runtime flows SHOULD go through
-//! `CedarAuthorizer`.
+//! Requests are built in the policies' namespace: the principal is
+//! `Aeterna::User::"<user id>"` (or `Aeterna::Agent::"<agent id>"` for a
+//! service principal), the action `Aeterna::Action::"<action>"`. The
+//! principal's role memberships come from the request's context, which the
+//! server resolved from Postgres for this request, so every replica decides
+//! alike and a grant or revocation applies on the next request; nothing is
+//! kept in process. When an OPAL fetcher is configured its entities are
+//! merged in; if the fetcher is unreachable, cached entities are used for at
+//! most [`CedarAuthorizer::with_max_staleness`] and the check then fails
+//! (closed).
 
 use async_trait::async_trait;
 use cedar_policy::*;
@@ -20,6 +27,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::RwLock;
+
+/// Namespace of the shipped schema and policies.
+pub const NAMESPACE: &str = "Aeterna";
+
+/// The shipped policy files, concatenated (`policies/cedar/*.cedar`).
+pub const SHIPPED_POLICIES: &str = concat!(
+    include_str!("../../../policies/cedar/rbac.cedar"),
+    "\n",
+    include_str!("../../../policies/cedar/agent-delegation.cedar"),
+    "\n",
+    include_str!("../../../policies/cedar/forbid.cedar"),
+);
+
+/// The shipped schema (`policies/cedar/aeterna.cedarschema`).
+pub const SHIPPED_SCHEMA: &str = include_str!("../../../policies/cedar/aeterna.cedarschema");
 
 #[derive(Error, Debug)]
 pub enum CedarError {
@@ -38,44 +60,86 @@ struct CachedEntities {
     fetched_at: Instant,
 }
 
-// Role assignments overlay: merged into OPAL entities at eval time for
-// immediate consistency (canonical data lives in Postgres via StorageBackend).
-type RoleAssignments = Arc<RwLock<HashMap<UserId, HashSet<RoleIdentifier>>>>;
-
 pub struct CedarAuthorizer {
     policies: PolicySet,
     entity_cache: Arc<RwLock<Option<CachedEntities>>>,
     opal_fetcher_url: Option<String>,
     cache_ttl: Duration,
+    max_staleness: Duration,
     http_client: reqwest::Client,
-    role_assignments: RoleAssignments,
+}
+
+/// Map an action name used by callers to the schema's action id.
+fn action_id(action: &str) -> &str {
+    match action {
+        "memory:add" => "CreateMemory",
+        "memory:search" => "SearchMemory",
+        other => other,
+    }
+}
+
+fn uid(text: &str) -> Result<EntityUid, CedarError> {
+    EntityUid::from_str(text).map_err(|e| CedarError::Evaluation(format!("{text}: {e}")))
+}
+
+fn string_expr(value: &str) -> RestrictedExpression {
+    RestrictedExpression::new_string(value.to_string())
 }
 
 impl CedarAuthorizer {
+    /// Build an authorizer from policy text. `_schema_text` is accepted for
+    /// configuration symmetry; the shipped policies are validated against
+    /// the shipped schema in this module's tests.
+    ///
+    /// # Errors
+    /// [`CedarError::Parse`] when the policy text does not parse.
     pub fn new(policy_text: &str, _schema_text: &str) -> Result<Self, CedarError> {
         let policies =
             PolicySet::from_str(policy_text).map_err(|e| CedarError::Parse(e.to_string()))?;
-
+        let cache_ttl = Duration::from_secs(30);
         Ok(Self {
             policies,
             entity_cache: Arc::new(RwLock::new(None)),
             opal_fetcher_url: None,
-            cache_ttl: Duration::from_secs(30),
+            cache_ttl,
+            max_staleness: cache_ttl * 2,
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap_or_default(),
-            role_assignments: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
+    /// The shipped policies.
+    ///
+    /// # Errors
+    /// [`CedarError::Parse`] if the shipped policies do not parse.
+    pub fn shipped() -> Result<Self, CedarError> {
+        Self::new(SHIPPED_POLICIES, SHIPPED_SCHEMA)
+    }
+
+    #[must_use]
     pub fn with_opal_fetcher(mut self, url: String) -> Self {
         self.opal_fetcher_url = Some(url);
         self
     }
 
+    /// How long fetched OPAL entities are reused before a refresh.
+    #[must_use]
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
         self.cache_ttl = ttl;
+        if self.max_staleness < ttl {
+            self.max_staleness = ttl;
+        }
+        self
+    }
+
+    /// The oldest cached OPAL entities used while the fetcher is
+    /// unreachable; past it every check fails (closed). Never below the
+    /// cache TTL.
+    #[must_use]
+    pub fn with_max_staleness(mut self, max_staleness: Duration) -> Self {
+        self.max_staleness = max_staleness.max(self.cache_ttl);
         self
     }
 
@@ -105,10 +169,19 @@ impl CedarAuthorizer {
                 Ok(entities)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "OPAL fetcher unreachable, using cached entities");
                 let cache = self.entity_cache.read().await;
                 match cache.as_ref() {
-                    Some(cached) => Ok(cached.entities.clone()),
+                    Some(cached) if cached.fetched_at.elapsed() < self.max_staleness => {
+                        tracing::warn!(error = %e, "OPAL fetcher unreachable, using cached entities");
+                        Ok(cached.entities.clone())
+                    }
+                    Some(_) => {
+                        tracing::error!(error = %e, "OPAL fetcher unreachable and cached entities are too old; denying");
+                        Err(CedarError::EntityFetch(format!(
+                            "OPAL fetcher unreachable and cached entities older than {:?}: {e}",
+                            self.max_staleness
+                        )))
+                    }
                     None => Err(CedarError::EntityFetch(format!(
                         "OPAL fetcher unreachable and no cached entities: {e}"
                     ))),
@@ -216,86 +289,97 @@ impl CedarAuthorizer {
             .map_err(|e| CedarError::EntityFetch(format!("Entity collection failed: {e}")))
     }
 
-    async fn get_entities_with_role_overlay(
-        &self,
-        ctx: &TenantContext,
-    ) -> Result<Entities, CedarError> {
-        let base_entities = self.get_entities().await?;
-        let assignments = self.role_assignments.read().await;
-
-        let user_roles = assignments.get(&ctx.user_id);
-        if user_roles.is_none_or(|r| r.is_empty()) {
-            return Ok(base_entities);
+    /// The request's principal: `Aeterna::Agent` for a service principal,
+    /// `Aeterna::User` otherwise.
+    fn principal_uid(ctx: &TenantContext) -> Result<EntityUid, CedarError> {
+        match &ctx.agent_id {
+            Some(agent) => uid(&format!("{NAMESPACE}::Agent::{agent:?}")),
+            None => uid(&format!("{NAMESPACE}::User::{:?}", ctx.user_id.as_str())),
         }
+    }
 
-        let roles = user_roles.unwrap();
-        let mut entity_vec: Vec<Entity> = base_entities.iter().cloned().collect();
-
-        let user_uid_str = format!("User::\"{}\"", ctx.user_id.as_str());
-        let user_uid = EntityUid::from_str(&user_uid_str)
-            .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-
-        let mut role_parent_uids = std::collections::HashSet::new();
-
-        for role in roles {
-            let role_entity_id = role.as_cedar_entity_id();
-            let role_uid_str = format!("Aeterna::Role::\"{role_entity_id}\"");
-            let role_uid = EntityUid::from_str(&role_uid_str)
-                .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-
-            let already_exists = entity_vec.iter().any(|e| e.uid() == role_uid);
-            if !already_exists {
-                let mut attrs = std::collections::HashMap::new();
-                attrs.insert(
-                    "name".to_string(),
-                    RestrictedExpression::from_str(&format!("\"{role_entity_id}\"")).unwrap(),
+    /// The fetched entities plus the request's principal and its roles,
+    /// built from the context the server resolved for this request. An
+    /// entity the fetcher holds for the principal is kept only when it is
+    /// not active (a suspension there still denies).
+    async fn entities_for(&self, ctx: &TenantContext) -> Result<Entities, CedarError> {
+        let base = self.get_entities().await?;
+        let principal = Self::principal_uid(ctx)?;
+        let mut out: Vec<Entity> = Vec::new();
+        let mut have: HashSet<EntityUid> = HashSet::new();
+        let mut held_inactive = false;
+        for entity in base.iter() {
+            if entity.uid() == principal {
+                held_inactive = !matches!(
+                    entity.attr("status"),
+                    Some(Ok(EvalResult::String(ref s))) if s == "active"
                 );
-                let role_entity =
-                    Entity::new(role_uid.clone(), attrs, std::collections::HashSet::new())
-                        .map_err(|e| {
-                            CedarError::Evaluation(format!("Role entity construction failed: {e}"))
-                        })?;
-                entity_vec.push(role_entity);
+                continue;
             }
-
-            role_parent_uids.insert(role_uid);
+            have.insert(entity.uid());
+            out.push(entity.clone());
+        }
+        if held_inactive {
+            return Ok(base);
         }
 
-        let user_exists = entity_vec.iter().any(|e| e.uid() == user_uid);
-        if !user_exists {
-            let mut attrs = std::collections::HashMap::new();
+        let mut parents = HashSet::new();
+        for role in &ctx.roles {
+            let role_uid = uid(&format!(
+                "{NAMESPACE}::Role::{:?}",
+                role.as_cedar_entity_id()
+            ))?;
+            if have.insert(role_uid.clone()) {
+                let attrs =
+                    HashMap::from([("name".to_string(), string_expr(&role.as_cedar_entity_id()))]);
+                out.push(
+                    Entity::new(role_uid.clone(), attrs, HashSet::new())
+                        .map_err(|e| CedarError::Evaluation(e.to_string()))?,
+                );
+            }
+            parents.insert(role_uid);
+        }
+
+        let mut attrs = HashMap::from([
+            ("status".to_string(), string_expr("active")),
+            ("tenant_id".to_string(), string_expr(ctx.tenant_id.as_str())),
+        ]);
+        if ctx.agent_id.is_some() {
+            attrs.insert("name".to_string(), string_expr(ctx.user_id.as_str()));
+            attrs.insert("agent_type".to_string(), string_expr("service"));
             attrs.insert(
-                "email".to_string(),
-                RestrictedExpression::from_str(&format!("\"{}@local\"", ctx.user_id.as_str()))
-                    .unwrap(),
+                "delegation_depth".to_string(),
+                RestrictedExpression::new_long(0),
             );
             attrs.insert(
-                "status".to_string(),
-                RestrictedExpression::from_str("\"active\"").unwrap(),
+                "max_delegation_depth".to_string(),
+                RestrictedExpression::new_long(0),
+            );
+            attrs.insert(
+                "capabilities".to_string(),
+                RestrictedExpression::new_set(
+                    ctx.scope.agent_capabilities.iter().map(|c| string_expr(c)),
+                ),
+            );
+        } else {
+            attrs.insert(
+                "email".to_string(),
+                string_expr(&format!("{}@local", ctx.user_id.as_str())),
             );
             attrs.insert(
                 "role".to_string(),
-                RestrictedExpression::from_str(&format!(
-                    "\"{}\"",
-                    roles
-                        .iter()
-                        .next()
+                string_expr(
+                    &ctx.highest_precedence_role()
                         .map(|r| r.to_string().to_lowercase())
-                        .unwrap_or_default()
-                ))
-                .unwrap(),
+                        .unwrap_or_default(),
+                ),
             );
-            attrs.insert(
-                "tenant_id".to_string(),
-                RestrictedExpression::from_str(&format!("\"{}\"", ctx.tenant_id.as_str())).unwrap(),
-            );
-            let user_entity = Entity::new(user_uid, attrs, role_parent_uids).map_err(|e| {
-                CedarError::Evaluation(format!("User entity construction failed: {e}"))
-            })?;
-            entity_vec.push(user_entity);
         }
-
-        Entities::from_entities(entity_vec, None)
+        out.push(
+            Entity::new(principal, attrs, parents)
+                .map_err(|e| CedarError::Evaluation(format!("principal entity: {e}")))?,
+        );
+        Entities::from_entities(out, None)
             .map_err(|e| CedarError::EntityFetch(format!("Entity merge failed: {e}")))
     }
 }
@@ -304,6 +388,9 @@ impl CedarAuthorizer {
 impl AuthorizationService for CedarAuthorizer {
     type Error = CedarError;
 
+    /// Evaluate `Aeterna::Action::"<action>"` for the request's principal
+    /// on `resource` (an entity uid; anything else is evaluated on the
+    /// request's tenant).
     #[tracing::instrument(skip_all, fields(action, resource))]
     async fn check_permission(
         &self,
@@ -311,87 +398,47 @@ impl AuthorizationService for CedarAuthorizer {
         action: &str,
         resource: &str,
     ) -> Result<bool, Self::Error> {
-        let entities = self.get_entities_with_role_overlay(ctx).await?;
-
-        if let Some(agent_id) = &ctx.agent_id {
-            let agent_principal = EntityUid::from_str(&format!("User::\"{}\"", agent_id))
-                .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-            let delegate_action = EntityUid::from_str("Action::\"ActAs\"")
-                .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-            let user_resource = EntityUid::from_str(&format!("User::\"{}\"", ctx.user_id.as_str()))
-                .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-
-            let delegation_request = Request::new(
-                agent_principal,
-                delegate_action,
-                user_resource,
-                Context::empty(),
-                None,
-            )
-            .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-
-            let authorizer = Authorizer::new();
-            let delegation_answer =
-                authorizer.is_authorized(&delegation_request, &self.policies, &entities);
-
-            if delegation_answer.decision() != Decision::Allow {
-                return Ok(false);
-            }
-        }
-
-        let principal_str = format!("User::\"{}\"", ctx.user_id.as_str());
-
-        let principal = EntityUid::from_str(&principal_str)
-            .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-        let action_uid = EntityUid::from_str(&format!("Action::\"{}\"", action))
-            .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-        let resource_uid =
-            EntityUid::from_str(resource).map_err(|e| CedarError::Evaluation(e.to_string()))?;
-
+        let entities = self.entities_for(ctx).await?;
+        let principal = Self::principal_uid(ctx)?;
+        let action_uid = uid(&format!("{NAMESPACE}::Action::{:?}", action_id(action)))?;
+        let resource_uid = match EntityUid::from_str(resource) {
+            Ok(r) => r,
+            Err(_) => uid(&format!(
+                "{NAMESPACE}::Tenant::{:?}",
+                ctx.tenant_id.as_str()
+            ))?,
+        };
         let request = Request::new(principal, action_uid, resource_uid, Context::empty(), None)
             .map_err(|e| CedarError::Evaluation(e.to_string()))?;
-
-        let authorizer = Authorizer::new();
-        let answer = authorizer.is_authorized(&request, &self.policies, &entities);
-
+        let answer = Authorizer::new().is_authorized(&request, &self.policies, &entities);
         Ok(answer.decision() == Decision::Allow)
     }
 
+    /// The roles the server resolved for this request.
     async fn get_user_roles(
         &self,
         ctx: &TenantContext,
     ) -> Result<Vec<RoleIdentifier>, Self::Error> {
-        let assignments = self.role_assignments.read().await;
-        Ok(assignments
-            .get(&ctx.user_id)
-            .map(|roles| roles.iter().cloned().collect())
-            .unwrap_or_default())
+        Ok(ctx.roles.clone())
     }
 
+    /// Roles live in Postgres (`user_roles`); nothing to record here.
     async fn assign_role(
         &self,
         _ctx: &TenantContext,
-        user_id: &UserId,
-        role: RoleIdentifier,
+        _user_id: &UserId,
+        _role: RoleIdentifier,
     ) -> Result<(), Self::Error> {
-        let mut assignments = self.role_assignments.write().await;
-        assignments.entry(user_id.clone()).or_default().insert(role);
         Ok(())
     }
 
+    /// Roles live in Postgres (`user_roles`); nothing to record here.
     async fn remove_role(
         &self,
         _ctx: &TenantContext,
-        user_id: &UserId,
-        role: RoleIdentifier,
+        _user_id: &UserId,
+        _role: RoleIdentifier,
     ) -> Result<(), Self::Error> {
-        let mut assignments = self.role_assignments.write().await;
-        if let Some(roles) = assignments.get_mut(user_id) {
-            roles.remove(&role);
-            if roles.is_empty() {
-                assignments.remove(user_id);
-            }
-        }
         Ok(())
     }
 }
@@ -421,7 +468,7 @@ mod tests {
         }"#;
 
         let policies = r#"
-            permit(principal == User::"u1", action == Action::"View", resource == Unit::"unit1");
+            permit(principal == Aeterna::User::"u1", action == Aeterna::Action::"View", resource == Unit::"unit1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, schema).map_err(|e| anyhow::anyhow!(e))?;
@@ -447,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn test_cedar_without_opal_uses_empty_entities() {
         let policies = r#"
-            permit(principal == User::"u1", action == Action::"View", resource == Unit::"unit1");
+            permit(principal == Aeterna::User::"u1", action == Aeterna::Action::"View", resource == Unit::"unit1");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, "{}").unwrap();

@@ -1175,7 +1175,15 @@ async fn tenant_admin_route_group_is_mounted_for_org_team_user_and_govern() {
 
 #[tokio::test]
 async fn user_role_revoke_fails_closed_when_assignment_scope_is_ambiguous() {
-    let Some((state, _tmp)) = test_app_state().await else {
+    // Real authentication: plugin-auth bearer tokens, roles from Postgres.
+    let secret = "super-secret-test-key-at-least-32-chars";
+    let Some((state, _tmp)) = test_app_state_with_plugin_auth(config::PluginAuthConfig {
+        enabled: true,
+        jwt_secret: Some(secret.to_string()),
+        ..Default::default()
+    })
+    .await
+    else {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
@@ -1228,21 +1236,56 @@ async fn user_role_revoke_fails_closed_when_assignment_scope_is_ambiguous() {
             .await
             .unwrap();
     }
-    let app = router::build_router(state);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/user/{}/roles/developer", user_id.as_str()))
-                .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
-                .header("x-tenant-id", "default")
-                .body(Body::empty())
-                .unwrap(),
+    // A tenant admin and a developer of the tenant, each with a token.
+    let mut ids = Vec::new();
+    for login in ["revoke-admin", "revoke-dev"] {
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO users (email, name, idp_provider, idp_subject, status, created_at, updated_at)
+             VALUES ($1, $2, 'github', $2, 'active', NOW(), NOW())
+             ON CONFLICT (email) DO UPDATE SET email = users.email
+             RETURNING id::text",
         )
+        .bind(format!("{login}@example.com"))
+        .bind(login)
+        .fetch_one(state.postgres.pool())
         .await
-        .unwrap();
+        .expect("seed user");
+        ids.push(id);
+    }
+    for (id, role) in [(&ids[0], Role::TenantAdmin), (&ids[1], Role::Developer)] {
+        state
+            .postgres
+            .assign_role(
+                &UserId::new(id.clone()).unwrap(),
+                &tenant_id,
+                tenant_id.as_str(),
+                role.into(),
+            )
+            .await
+            .unwrap();
+    }
+    let app = router::build_router(state);
+    let revoke = |login: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/user/{}/roles/developer", user_id.as_str()))
+            .header(
+                AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    mint_test_plugin_bearer(secret, tenant_id.as_str(), login)
+                ),
+            )
+            .header("x-tenant-id", "default")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // A developer may not revoke roles at all.
+    let response = app.clone().oneshot(revoke("revoke-dev")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app.oneshot(revoke("revoke-admin")).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

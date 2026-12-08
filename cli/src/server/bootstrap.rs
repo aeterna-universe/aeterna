@@ -320,8 +320,8 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     bootstrap_tracker.complete("knowledge_git");
 
     bootstrap_tracker.begin("memory_and_providers");
-    let auth_for_memory = build_boxed_auth_service()?;
     let auth_service = build_anyhow_auth_service()?;
+    let auth_for_memory = build_boxed_auth_service(auth_service.clone());
 
     let features = RuntimeFeatures::from_env();
 
@@ -1235,21 +1235,66 @@ fn build_governance_engine(
     engine
 }
 
+/// Env var that, set to `dev`, permits the allow-all authoriser.
+const ENV_ALLOW_PERMISSIVE_AUTH: &str = "AETERNA_ALLOW_PERMISSIVE_AUTH";
+/// Seconds cached OPAL entities are used while the fetcher is unreachable
+/// before Cedar checks fail closed (default 60).
+const ENV_CEDAR_MAX_STALENESS_SECS: &str = "AETERNA_CEDAR_MAX_STALENESS_SECS";
+const AUTH_BACKEND_CEDAR: &str = "cedar";
+
+/// The policy engine the server consults in addition to its code checks.
+///
+/// `AETERNA_AUTH_BACKEND`:
+/// - unset or `cedar`: Cedar with `AETERNA_CEDAR_POLICY_TEXT` /
+///   `AETERNA_CEDAR_SCHEMA_TEXT`, or the policies shipped in the binary when
+///   those are unset; `AETERNA_OPAL_FETCHER_URL` optionally adds entities.
+/// - `permit`: Permit.io (`AETERNA_PERMIT_API_KEY`, `AETERNA_PERMIT_PDP_URL`).
+/// - `allow-all`: every check passes. Refused unless
+///   `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`, and logged as an error at startup.
+///
+/// # Errors
+/// An unknown backend, allow-all without the dev flag, or missing inputs.
 fn build_anyhow_auth_service()
 -> anyhow::Result<Arc<dyn AuthorizationService<Error = anyhow::Error> + Send + Sync>> {
-    let backend =
-        std::env::var(ENV_AUTH_BACKEND).unwrap_or_else(|_| AUTH_BACKEND_ALLOW_ALL.to_string());
+    let backend = std::env::var(ENV_AUTH_BACKEND)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| AUTH_BACKEND_CEDAR.to_string());
 
     match backend.as_str() {
-        "cedar" => {
+        AUTH_BACKEND_CEDAR => {
             let policy = std::env::var("AETERNA_CEDAR_POLICY_TEXT")
-                .context("AETERNA_CEDAR_POLICY_TEXT is required for cedar auth")?;
+                .ok()
+                .filter(|v| !v.trim().is_empty());
             let schema = std::env::var("AETERNA_CEDAR_SCHEMA_TEXT")
-                .context("AETERNA_CEDAR_SCHEMA_TEXT is required for cedar auth")?;
-            let mut service = CedarAuthorizer::new(&policy, &schema)?;
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+            let mut service = match (policy, schema) {
+                (Some(policy), Some(schema)) => CedarAuthorizer::new(&policy, &schema)?,
+                (None, None) => {
+                    tracing::info!("Cedar auth: using the policies shipped with the server");
+                    CedarAuthorizer::shipped()?
+                }
+                (Some(_), None) => {
+                    anyhow::bail!(
+                        "AETERNA_CEDAR_SCHEMA_TEXT is required with AETERNA_CEDAR_POLICY_TEXT"
+                    )
+                }
+                (None, Some(_)) => {
+                    anyhow::bail!(
+                        "AETERNA_CEDAR_POLICY_TEXT is required with AETERNA_CEDAR_SCHEMA_TEXT"
+                    )
+                }
+            };
             if let Ok(url) = std::env::var("AETERNA_OPAL_FETCHER_URL") {
                 tracing::info!(url = %url, "Cedar auth: OPAL fetcher configured");
                 service = service.with_opal_fetcher(url);
+            }
+            if let Some(secs) = std::env::var(ENV_CEDAR_MAX_STALENESS_SECS)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                service = service.with_max_staleness(std::time::Duration::from_secs(secs));
             }
             Ok(Arc::new(AnyhowAuthWrapper { inner: service }))
         }
@@ -1262,36 +1307,32 @@ fn build_anyhow_auth_service()
                 inner: PermitAuthorizationService::new(&api_key, &pdp_url),
             }))
         }
-        _ => {
-            // Allow-all is only safe in local development or test environments.
-            // Emit a warning so operators know this is active.  To suppress this
-            // warning in a legitimate dev environment, set
-            // AETERNA_ALLOW_PERMISSIVE_AUTH=dev.
-            let permissive_mode =
-                std::env::var("AETERNA_ALLOW_PERMISSIVE_AUTH").unwrap_or_default();
-            if permissive_mode == "dev" {
-                tracing::debug!(
-                    "{} auth active (AETERNA_ALLOW_PERMISSIVE_AUTH=dev)",
-                    AUTH_BACKEND_ALLOW_ALL
-                );
-            } else {
-                tracing::warn!(
-                    backend = %backend,
-                    "Using {} authorization service. This grants every caller full access and MUST NOT be used in production. Set {}=cedar or {}=permit, or set AETERNA_ALLOW_PERMISSIVE_AUTH=dev to silence this warning.",
-                    AUTH_BACKEND_ALLOW_ALL,
-                    ENV_AUTH_BACKEND,
-                    ENV_AUTH_BACKEND,
+        AUTH_BACKEND_ALLOW_ALL => {
+            if std::env::var(ENV_ALLOW_PERMISSIVE_AUTH).as_deref() != Ok("dev") {
+                anyhow::bail!(
+                    "refusing to start: {ENV_AUTH_BACKEND}={AUTH_BACKEND_ALLOW_ALL} lets every \
+                     policy check pass; set {ENV_ALLOW_PERMISSIVE_AUTH}=dev to run it in \
+                     development, or use {ENV_AUTH_BACKEND}={AUTH_BACKEND_CEDAR}"
                 );
             }
+            tracing::error!(
+                "{ENV_AUTH_BACKEND}={AUTH_BACKEND_ALLOW_ALL} with {ENV_ALLOW_PERMISSIVE_AUTH}=dev: \
+                 every policy-engine check passes. Development only; never run this in production."
+            );
             Ok(Arc::new(AllowAllAuthService))
         }
+        other => anyhow::bail!(
+            "unknown {ENV_AUTH_BACKEND} '{other}': use {AUTH_BACKEND_CEDAR}, permit or \
+             {AUTH_BACKEND_ALLOW_ALL} (development only)"
+        ),
     }
 }
 
-fn build_boxed_auth_service() -> anyhow::Result<
-    Arc<dyn AuthorizationService<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync>,
-> {
-    Ok(Arc::new(AllowAllBoxedAuthService))
+/// The memory manager's policy checks, on the configured backend.
+fn build_boxed_auth_service(
+    inner: Arc<dyn AuthorizationService<Error = anyhow::Error> + Send + Sync>,
+) -> Arc<dyn AuthorizationService<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync> {
+    Arc::new(RequestPolicyAuthService { inner })
 }
 
 fn build_optional_idp_services(
@@ -1479,44 +1520,65 @@ impl AuthorizationService for AllowAllAuthService {
     }
 }
 
-struct AllowAllBoxedAuthService;
+/// The memory manager's view of the policy engine.
+///
+/// A request's context carries the write grant the server resolved for it
+/// (`scope.write_grant`); its memory operations are checked by the
+/// configured backend. A context without one is a system job acting for a
+/// memory's owner (linking, consolidation, replay), which the visibility
+/// rules alone govern: it is not a caller the policy describes.
+struct RequestPolicyAuthService {
+    inner: Arc<dyn AuthorizationService<Error = anyhow::Error> + Send + Sync>,
+}
 
 #[async_trait]
-impl AuthorizationService for AllowAllBoxedAuthService {
+impl AuthorizationService for RequestPolicyAuthService {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     async fn check_permission(
         &self,
-        _ctx: &TenantContext,
-        _action: &str,
-        _resource: &str,
+        ctx: &TenantContext,
+        action: &str,
+        resource: &str,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        if ctx.scope.write_grant.is_none() {
+            return Ok(true);
+        }
+        self.inner
+            .check_permission(ctx, action, resource)
+            .await
+            .map_err(Into::into)
     }
 
     async fn get_user_roles(
         &self,
-        _ctx: &TenantContext,
+        ctx: &TenantContext,
     ) -> Result<Vec<RoleIdentifier>, Self::Error> {
-        Ok(vec![Role::Developer.into()])
+        self.inner.get_user_roles(ctx).await.map_err(Into::into)
     }
 
     async fn assign_role(
         &self,
-        _ctx: &TenantContext,
-        _user_id: &UserId,
-        _role: RoleIdentifier,
+        ctx: &TenantContext,
+        user_id: &UserId,
+        role: RoleIdentifier,
     ) -> Result<(), Self::Error> {
-        Ok(())
+        self.inner
+            .assign_role(ctx, user_id, role)
+            .await
+            .map_err(Into::into)
     }
 
     async fn remove_role(
         &self,
-        _ctx: &TenantContext,
-        _user_id: &UserId,
-        _role: RoleIdentifier,
+        ctx: &TenantContext,
+        user_id: &UserId,
+        role: RoleIdentifier,
     ) -> Result<(), Self::Error> {
-        Ok(())
+        self.inner
+            .remove_role(ctx, user_id, role)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -2187,52 +2249,135 @@ mod tests {
             .expect("join");
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn build_anyhow_auth_service_defaults_to_allow_all() {
-        remove_env("AETERNA_AUTH_BACKEND");
-
-        let auth = build_anyhow_auth_service().unwrap();
-        let allowed = auth
-            .check_permission(&TenantContext::default(), "read", "resource")
-            .await
-            .unwrap();
-        assert!(allowed);
+    fn ctx_with(role: Role) -> TenantContext {
+        let mut ctx = TenantContext::default();
+        ctx.roles = vec![role.into()];
+        ctx
     }
 
+    fn clear_auth_env() {
+        for var in [
+            "AETERNA_AUTH_BACKEND",
+            "AETERNA_ALLOW_PERMISSIVE_AUTH",
+            "AETERNA_CEDAR_POLICY_TEXT",
+            "AETERNA_CEDAR_SCHEMA_TEXT",
+        ] {
+            remove_env(var);
+        }
+    }
+
+    /// With no backend configured the server evaluates the shipped Cedar
+    /// policies: a developer is denied role assignment, a tenant admin is not.
     #[tokio::test]
     #[serial]
-    async fn build_anyhow_auth_service_ignores_plugin_auth_env() {
-        remove_env("AETERNA_AUTH_BACKEND");
-        set_env("AETERNA_PLUGIN_AUTH_ENABLED", "true");
-        set_env("AETERNA_PLUGIN_AUTH_JWT_SECRET", "plugin-secret");
-
+    async fn build_anyhow_auth_service_defaults_to_the_shipped_cedar_policies() {
+        clear_auth_env();
         let auth = build_anyhow_auth_service().unwrap();
-        let allowed = auth
-            .check_permission(&TenantContext::default(), "read", "resource")
-            .await
-            .unwrap();
-        assert!(allowed);
-
-        remove_env("AETERNA_PLUGIN_AUTH_ENABLED");
-        remove_env("AETERNA_PLUGIN_AUTH_JWT_SECRET");
+        let tenant = "Aeterna::Tenant::\"t1\"";
+        assert!(
+            !auth
+                .check_permission(&ctx_with(Role::Developer), "AssignRoles", tenant)
+                .await
+                .unwrap()
+        );
+        assert!(
+            auth.check_permission(&ctx_with(Role::TenantAdmin), "AssignRoles", tenant)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !auth
+                .check_permission(&TenantContext::default(), "read", "resource")
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
     #[serial]
-    fn build_anyhow_auth_service_errors_for_missing_cedar_inputs() {
-        set_env("AETERNA_AUTH_BACKEND", "cedar");
-        remove_env("AETERNA_CEDAR_POLICY_TEXT");
-        remove_env("AETERNA_CEDAR_SCHEMA_TEXT");
+    fn allow_all_is_refused_without_the_dev_flag() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "allow-all");
+        let error = build_anyhow_auth_service().err().expect("refused");
+        assert!(error.to_string().contains("refusing to start"), "{error}");
+        set_env("AETERNA_ALLOW_PERMISSIVE_AUTH", "yes");
+        assert!(build_anyhow_auth_service().is_err());
+        clear_auth_env();
+    }
 
-        let error = build_anyhow_auth_service().err().unwrap();
+    #[tokio::test]
+    #[serial]
+    async fn allow_all_runs_with_the_dev_flag() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "allow-all");
+        set_env("AETERNA_ALLOW_PERMISSIVE_AUTH", "dev");
+        let auth = build_anyhow_auth_service().unwrap();
+        assert!(
+            auth.check_permission(&TenantContext::default(), "read", "resource")
+                .await
+                .unwrap()
+        );
+        clear_auth_env();
+    }
+
+    #[test]
+    #[serial]
+    fn an_unknown_backend_is_refused() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "allow-everything");
+        assert!(build_anyhow_auth_service().is_err());
+        clear_auth_env();
+    }
+
+    #[test]
+    #[serial]
+    fn cedar_policy_text_needs_its_schema() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "cedar");
+        set_env(
+            "AETERNA_CEDAR_POLICY_TEXT",
+            "permit(principal, action, resource);",
+        );
+        let error = build_anyhow_auth_service().err().expect("refused");
         assert!(
             error
                 .to_string()
-                .contains("AETERNA_CEDAR_POLICY_TEXT is required for cedar auth")
+                .contains("AETERNA_CEDAR_SCHEMA_TEXT is required"),
+            "{error}"
         );
+        clear_auth_env();
+    }
 
-        remove_env("AETERNA_AUTH_BACKEND");
+    /// The memory manager checks requests on the configured backend and
+    /// leaves system jobs (no write grant) to the visibility rules.
+    #[tokio::test]
+    #[serial]
+    async fn memory_policy_checks_use_the_configured_backend() {
+        clear_auth_env();
+        let memory_auth = build_boxed_auth_service(build_anyhow_auth_service().unwrap());
+        let mut viewer = ctx_with(Role::Viewer);
+        viewer.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+        assert!(
+            !memory_auth
+                .check_permission(&viewer, "memory:add", "project")
+                .await
+                .unwrap()
+        );
+        let mut developer = ctx_with(Role::Developer);
+        developer.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+        assert!(
+            memory_auth
+                .check_permission(&developer, "memory:add", "project")
+                .await
+                .unwrap()
+        );
+        let system_job = TenantContext::default();
+        assert!(
+            memory_auth
+                .check_permission(&system_job, "memory:add", "project")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
