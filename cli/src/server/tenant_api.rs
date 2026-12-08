@@ -6660,7 +6660,19 @@ mod tests {
         let tenant_config_provider = Arc::new(
             KubernetesTenantConfigProvider::new_in_memory_for_tests("default".to_string()),
         );
-        let tenant = tenant_store.create_tenant("acme", "Acme Corp").await.ok()?;
+        // The tests send `X-Tenant-ID: default`, which names a tenant that
+        // must exist like any other. (The database is shared between tests:
+        // a concurrent create may win the race, hence one retry.)
+        if tenant_store.ensure_tenant("default").await.is_err() {
+            tenant_store.ensure_tenant("default").await.ok()?;
+        }
+        // A fresh tenant per harness: the slug is unique, so a second
+        // harness in the same database does not fail (and skip its test).
+        let slug = format!("acme-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let tenant = tenant_store
+            .create_tenant(&slug, "Acme Corp")
+            .await
+            .expect("create harness tenant");
 
         let state = Arc::new(AppState {
             config: Arc::new(config::Config::default()),
@@ -6805,10 +6817,11 @@ mod tests {
             inspect_json["config"]["fields"]["runtime.logLevel"]["value"],
             "info"
         );
-        assert_eq!(
-            inspect_json["config"]["secretReferences"]["repo.token"]["secretKey"],
-            "repo.token"
-        );
+        let secret_ref = &inspect_json["config"]["secretReferences"]["repo.token"];
+        assert_eq!(secret_ref["logicalName"], "repo.token");
+        // Stored secrets are referenced by their encrypted row, never inline.
+        assert_eq!(secret_ref["kind"], "postgres");
+        assert!(secret_ref["secretId"].is_string());
 
         let delete_response = app
             .oneshot(request_with_headers(
@@ -7202,13 +7215,13 @@ mod tests {
             "should list at least 2 connections, got {}",
             connections.len()
         );
-        // PEM refs must be redacted (REDACTED token) in list output
+        // PEM refs must be redacted ("[redacted]" marker) in list output
         for conn in connections {
             assert!(
                 conn["pemSecretRef"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("REDACTED"),
+                    .contains("[redacted]"),
                 "pemSecretRef must be redacted in list response"
             );
         }
@@ -7258,7 +7271,7 @@ mod tests {
             ))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -7292,7 +7305,7 @@ mod tests {
             ))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -7322,7 +7335,7 @@ mod tests {
             json["connection"]["pemSecretRef"]
                 .as_str()
                 .unwrap_or("")
-                .contains("REDACTED"),
+                .contains("[redacted]"),
             "show response must redact pemSecretRef"
         );
         // Raw PEM material must never appear
@@ -7506,7 +7519,7 @@ mod tests {
 
         // Tenant binding with ungranted connection id must be rejected
         let bind_req = Request::builder()
-            .method("POST")
+            .method("PUT")
             .uri(format!("/admin/tenants/{tid}/repository-binding"))
             .header("content-type", "application/json")
             .header("x-user-id", "platform-admin-user")
@@ -7514,8 +7527,12 @@ mod tests {
             .header("x-tenant-id", "default")
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
-                    "repoUrl": "https://github.com/acme/repo.git",
-                    "credentialRef": null,
+                    "kind": "GitHub",
+                    "branch": "main",
+                    "branchPolicy": "DirectCommit",
+                    "credentialKind": "GitHubApp",
+                    "githubOwner": "acme",
+                    "githubRepo": "repo",
                     "gitProviderConnectionId": conn_id
                 }))
                 .unwrap(),
@@ -7524,18 +7541,15 @@ mod tests {
         let resp = app.oneshot(bind_req).await.unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
-            "binding with ungranted connection must be rejected with 400"
+            StatusCode::FORBIDDEN,
+            "binding with ungranted connection must be rejected with 403"
         );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            json["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("git_provider_connection"),
+        assert_eq!(
+            json["error"], "connection_not_allowed",
             "error should indicate connection visibility problem, got: {json}"
         );
     }
@@ -7565,7 +7579,7 @@ mod tests {
 
         // Now the binding should succeed
         let bind_req = Request::builder()
-            .method("POST")
+            .method("PUT")
             .uri(format!("/admin/tenants/{tid}/repository-binding"))
             .header("content-type", "application/json")
             .header("x-user-id", "platform-admin-user")
@@ -7573,8 +7587,12 @@ mod tests {
             .header("x-tenant-id", "default")
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
-                    "repoUrl": "https://github.com/acme/repo.git",
-                    "credentialRef": null,
+                    "kind": "GitHub",
+                    "branch": "main",
+                    "branchPolicy": "DirectCommit",
+                    "credentialKind": "GitHubApp",
+                    "githubOwner": "acme",
+                    "githubRepo": "repo",
                     "gitProviderConnectionId": conn_id
                 }))
                 .unwrap(),
