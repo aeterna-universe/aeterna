@@ -628,8 +628,13 @@ pub async fn initialize_github_sync_schema(pool: &PgPool) -> IdpSyncResult<()> {
 /// empty-result placeholders until the Code Search schema lands in its
 /// own migration.
 async fn initialize_opal_views(pool: &PgPool) -> IdpSyncResult<()> {
-    sqlx::query(
-        r"
+    // Migration 014 (`storage`) owns these views. The stubs are created
+    // only where that migration has not run, so they never replace (or
+    // fail against) the real definitions.
+    let stubs: [(&str, &str); 3] = [
+        (
+            "v_code_search_repositories",
+            r"
         CREATE OR REPLACE VIEW v_code_search_repositories AS
         SELECT
             '00000000-0000-0000-0000-000000000000'::UUID AS id,
@@ -640,13 +645,10 @@ async fn initialize_opal_views(pool: &PgPool) -> IdpSyncResult<()> {
             '' AS current_branch
         WHERE FALSE
         ",
-    )
-    .execute(pool)
-    .await
-    .map_err(IdpSyncError::DatabaseError)?;
-
-    sqlx::query(
-        r"
+        ),
+        (
+            "v_code_search_requests",
+            r"
         CREATE OR REPLACE VIEW v_code_search_requests AS
         SELECT
             '00000000-0000-0000-0000-000000000000'::UUID AS id,
@@ -656,13 +658,10 @@ async fn initialize_opal_views(pool: &PgPool) -> IdpSyncResult<()> {
             '' AS tenant_id
         WHERE FALSE
         ",
-    )
-    .execute(pool)
-    .await
-    .map_err(IdpSyncError::DatabaseError)?;
-
-    sqlx::query(
-        r"
+        ),
+        (
+            "v_code_search_identities",
+            r"
         CREATE OR REPLACE VIEW v_code_search_identities AS
         SELECT
             '00000000-0000-0000-0000-000000000000'::UUID AS id,
@@ -671,10 +670,22 @@ async fn initialize_opal_views(pool: &PgPool) -> IdpSyncResult<()> {
             '' AS provider
         WHERE FALSE
         ",
-    )
-    .execute(pool)
-    .await
-    .map_err(IdpSyncError::DatabaseError)?;
+        ),
+    ];
+    for (view, sql) in stubs {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(format!("public.{view}"))
+            .fetch_one(pool)
+            .await
+            .map_err(IdpSyncError::DatabaseError)?;
+        if exists {
+            continue;
+        }
+        sqlx::query(sql)
+            .execute(pool)
+            .await
+            .map_err(IdpSyncError::DatabaseError)?;
+    }
 
     info!("OPAL authorization views initialized");
     Ok(())
