@@ -16,7 +16,7 @@ use serde_json::json;
 use storage::dead_letter::DeadLetterQueue;
 use storage::remediation_store::{RemediationStore, RemediationStoreError};
 
-use super::{AppState, authenticated_platform_context};
+use super::AppState;
 
 const RETENTION_PURGE_INTERVAL_SECS: u64 = 86400;
 const JOB_CLEANUP_INTERVAL_SECS: u64 = 3600;
@@ -53,17 +53,7 @@ async fn require_platform_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(), axum::response::Response> {
-    let (_user_id, roles) = authenticated_platform_context(state, headers).await?;
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        ));
-    }
+    crate::server::authz::require_platform_admin(state, headers).await?;
     Ok(())
 }
 
@@ -134,20 +124,10 @@ async fn approve_remediation(
     Path(id): Path<String>,
     body: Option<Json<ApproveBody>>,
 ) -> impl IntoResponse {
-    let (user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let user_id = match crate::server::authz::require_platform_admin(&state, &headers).await {
+        Ok(user_id) => user_id,
         Err(resp) => return resp,
     };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        );
-    }
 
     let reviewer = user_id.as_str().to_string();
     let notes = body.and_then(|b| b.notes.clone());
@@ -177,20 +157,10 @@ async fn reject_remediation(
     Path(id): Path<String>,
     Json(body): Json<RejectBody>,
 ) -> impl IntoResponse {
-    let (user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let user_id = match crate::server::authz::require_platform_admin(&state, &headers).await {
+        Ok(user_id) => user_id,
         Err(resp) => return resp,
     };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        );
-    }
 
     let reviewer = user_id.as_str().to_string();
 

@@ -17,8 +17,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use mk_core::types::{
-    DEFAULT_TENANT_SLUG, PROVIDER_GITHUB, RoleIdentifier, SYSTEM_USER_ID, TenantContext, TenantId,
-    UserId,
+    DEFAULT_TENANT_SLUG, PROVIDER_GITHUB, SYSTEM_USER_ID, TenantContext, TenantId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -939,12 +938,26 @@ async fn admin_session_handler(
         }
     };
 
-    let is_platform_admin = roles
-        .iter()
-        .any(|r| r == &RoleIdentifier::Known(mk_core::types::Role::PlatformAdmin));
-    let is_tenant_admin = roles
-        .iter()
-        .any(|r| r == &RoleIdentifier::Known(mk_core::types::Role::TenantAdmin));
+    // Decided on the stored roles per unit (TenantAdmin counts on the
+    // tenant itself only), as every route decides.
+    let caller =
+        match mk_core::authz::Caller::load(state.postgres.as_ref(), &user_id, &identity.tenant_id)
+            .await
+        {
+            Ok(caller) => caller,
+            Err(e) => {
+                tracing::error!("Failed to load the caller's roles: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "Failed to fetch user roles"
+                    })),
+                );
+            }
+        };
+    let is_platform_admin = caller.is_platform_admin();
+    let is_tenant_admin = caller.is_tenant_admin();
 
     let default_tenant_id = state
         .postgres

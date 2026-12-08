@@ -43,12 +43,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use mk_core::types::{Role, RoleIdentifier};
 use serde::Serialize;
 use serde_json::json;
 
+use super::AppState;
 use super::tenant_runtime_state::TenantRuntimeState;
-use super::{AppState, authenticated_platform_context};
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -85,23 +84,8 @@ struct WiringListResponse {
 /// `RequestContext` — there’s no tenant to resolve), which matches the
 /// admin_sync.rs pattern for platform-scoped admin routes.
 async fn require_platform_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let (_uid, roles) = authenticated_platform_context(state, headers).await?;
-    if !is_platform_admin(&roles) {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        ));
-    }
+    crate::server::authz::require_platform_admin(state, headers).await?;
     Ok(())
-}
-
-/// Whether the role set grants platform-admin privileges.
-/// Split out so unit tests can exercise the predicate directly without
-/// spinning an `AppState`.
-fn is_platform_admin(roles: &[RoleIdentifier]) -> bool {
-    let pa: RoleIdentifier = Role::PlatformAdmin.into();
-    roles.contains(&pa)
 }
 
 #[tracing::instrument(skip_all, fields(slug = %slug))]
@@ -217,27 +201,6 @@ mod tests {
         let v = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["total"], 2);
         assert_eq!(v["tenants"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn is_platform_admin_accepts_pa_role() {
-        let pa: RoleIdentifier = Role::PlatformAdmin.into();
-        assert!(is_platform_admin(&[pa]));
-    }
-
-    #[test]
-    fn is_platform_admin_rejects_other_roles() {
-        // Viewer is the lowest-privilege non-PA role; if this test
-        // passes for Viewer it passes a fortiori for every other
-        // non-PA role (Developer, TechLead, Architect, Admin,
-        // TenantAdmin, Agent).
-        let viewer: RoleIdentifier = Role::Viewer.into();
-        assert!(!is_platform_admin(&[viewer]));
-    }
-
-    #[test]
-    fn is_platform_admin_rejects_empty_roles() {
-        assert!(!is_platform_admin(&[]));
     }
 
     #[test]

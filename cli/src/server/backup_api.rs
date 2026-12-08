@@ -19,8 +19,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use mk_core::authz::Caller;
 use mk_core::traits::TenantConfigProvider;
-use mk_core::types::{RestoreMode, Role, TenantContext};
+use mk_core::types::{RestoreMode, TenantContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
@@ -860,20 +861,31 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// Whether `ctx` may see and act on a backup job started in `job_tenant`:
 /// a PlatformAdmin, or a TenantAdmin acting in that tenant. Everyone else
 /// is told the job does not exist.
-fn may_manage_job(ctx: &TenantContext, job_tenant: &str) -> bool {
-    ctx.has_known_role(&Role::PlatformAdmin)
-        || (ctx.has_known_role(&Role::TenantAdmin) && ctx.tenant_id.as_str() == job_tenant)
+fn may_manage_job(caller: &Caller, job_tenant: &str) -> bool {
+    caller.is_platform_admin() || (caller.is_tenant_admin() && caller.tenant_id() == job_tenant)
+}
+
+/// The request's tenant context and the caller's roles as stored for that
+/// tenant ([`crate::server::authz::caller_of`]): every backup decision is
+/// made on them, never on a flattened role list.
+async fn backup_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(TenantContext, Caller), axum::response::Response> {
+    let ctx = authenticated_tenant_context(state, headers).await?;
+    let caller = crate::server::authz::caller_of(state, &ctx).await?;
+    Ok((ctx, caller))
 }
 
 /// The job `job_id` of `store`, if `ctx` may manage it (`Ok(None)`
 /// otherwise, also when it does not exist).
 async fn visible_job<T: BackupJob>(
     store: &JobStore<'_, T>,
-    ctx: &TenantContext,
+    caller: &Caller,
     job_id: &str,
 ) -> Result<Option<T>, axum::response::Response> {
     match store.get(job_id).await {
-        Ok(job) => Ok(job.filter(|job| may_manage_job(ctx, job.tenant_id()))),
+        Ok(job) => Ok(job.filter(|job| may_manage_job(caller, job.tenant_id()))),
         Err(e) => Err(store_error(&e)),
     }
 }
@@ -882,10 +894,10 @@ async fn visible_job<T: BackupJob>(
 /// or PlatformAdmin.
 async fn listed_jobs<T: BackupJob>(
     store: &JobStore<'_, T>,
-    ctx: &TenantContext,
+    caller: &Caller,
 ) -> Result<Vec<T>, axum::response::Response> {
-    let tenant = ctx.tenant_id.as_str();
-    if !may_manage_job(ctx, tenant) {
+    let tenant = caller.tenant_id();
+    if !may_manage_job(caller, tenant) {
         return Ok(Vec::new());
     }
     store.list_tenant(tenant).await.map_err(|e| store_error(&e))
@@ -907,21 +919,21 @@ async fn handle_create_export(
     headers: HeaderMap,
     Json(req): Json<ExportRequest>,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
     // Authorization: PlatformAdmin for full scope, TenantAdmin for tenant scope
     if req.scope == "full" {
-        if !ctx.has_known_role(&Role::PlatformAdmin) {
+        if !caller.is_platform_admin() {
             return error_response(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "PlatformAdmin role required for full-instance export",
             );
         }
-    } else if !ctx.has_known_role(&Role::TenantAdmin) && !ctx.has_known_role(&Role::PlatformAdmin) {
+    } else if !caller.is_tenant_admin() {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -989,12 +1001,12 @@ async fn handle_get_export(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    match visible_job(&exports(state.postgres.pool()), &ctx, &job_id).await {
+    match visible_job(&exports(state.postgres.pool()), &caller, &job_id).await {
         Ok(Some(job)) => (StatusCode::OK, Json(json!(job))).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found"),
         Err(resp) => resp,
@@ -1009,12 +1021,12 @@ async fn handle_download_export(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    let job = match visible_job(&exports(state.postgres.pool()), &ctx, &job_id).await {
+    let job = match visible_job(&exports(state.postgres.pool()), &caller, &job_id).await {
         Ok(Some(job)) => job,
         Ok(None) => {
             return error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found");
@@ -1099,13 +1111,13 @@ async fn handle_cancel_export(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
     let store = exports(state.postgres.pool());
-    match visible_job(&store, &ctx, &job_id).await {
+    match visible_job(&store, &caller, &job_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             return error_response(StatusCode::NOT_FOUND, "not_found", "Export job not found");
@@ -1143,12 +1155,12 @@ async fn handle_list_exports(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    match listed_jobs(&exports(state.postgres.pool()), &ctx).await {
+    match listed_jobs(&exports(state.postgres.pool()), &caller).await {
         Ok(jobs) => (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response(),
         Err(resp) => resp,
     }
@@ -1371,12 +1383,12 @@ async fn handle_create_import(
     Query(params): Query<ImportUploadParams>,
     body: Body,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    if !ctx.has_known_role(&Role::TenantAdmin) && !ctx.has_known_role(&Role::PlatformAdmin) {
+    if !caller.is_tenant_admin() {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -1398,7 +1410,7 @@ async fn handle_create_import(
         if mode.parse::<RestoreMode>().is_err() {
             return invalid_mode();
         }
-        if params.trust_foreign_archive && !ctx.has_known_role(&Role::PlatformAdmin) {
+        if params.trust_foreign_archive && !caller.is_platform_admin() {
             return foreign_trust_refused();
         }
         match store_upload(&state, &tenant_id, &job_id, body).await {
@@ -1426,7 +1438,7 @@ async fn handle_create_import(
                 );
             }
         };
-        if req.trust_foreign_archive && !ctx.has_known_role(&Role::PlatformAdmin) {
+        if req.trust_foreign_archive && !caller.is_platform_admin() {
             return foreign_trust_refused();
         }
         (
@@ -1453,7 +1465,7 @@ async fn handle_create_import(
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
-        platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
+        platform_admin: caller.is_platform_admin(),
         trust_foreign_archive,
     };
     let claim = match imports(state.postgres.pool()).insert_claimed(&job).await {
@@ -1497,12 +1509,12 @@ async fn handle_get_import(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    match visible_job(&imports(state.postgres.pool()), &ctx, &job_id).await {
+    match visible_job(&imports(state.postgres.pool()), &caller, &job_id).await {
         Ok(Some(job)) => (StatusCode::OK, Json(json!(job))).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found"),
         Err(resp) => resp,
@@ -1517,12 +1529,12 @@ async fn handle_confirm_import(
     Path(job_id): Path<String>,
     Json(req): Json<ImportConfirmRequest>,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    if !ctx.has_known_role(&Role::TenantAdmin) && !ctx.has_known_role(&Role::PlatformAdmin) {
+    if !caller.is_tenant_admin() {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -1530,7 +1542,7 @@ async fn handle_confirm_import(
         );
     }
 
-    let original = match visible_job(&imports(state.postgres.pool()), &ctx, &job_id).await {
+    let original = match visible_job(&imports(state.postgres.pool()), &caller, &job_id).await {
         Ok(Some(job)) => job,
         Ok(None) => {
             return error_response(StatusCode::NOT_FOUND, "not_found", "Import job not found");
@@ -1572,9 +1584,8 @@ async fn handle_confirm_import(
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
-        platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
-        trust_foreign_archive: original.trust_foreign_archive
-            && ctx.has_known_role(&Role::PlatformAdmin),
+        platform_admin: caller.is_platform_admin(),
+        trust_foreign_archive: original.trust_foreign_archive && caller.is_platform_admin(),
     };
     let claim = match imports(state.postgres.pool())
         .insert_claimed(&new_job)
@@ -1603,12 +1614,12 @@ async fn handle_list_imports(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ctx = match authenticated_tenant_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (_, caller) = match backup_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    match listed_jobs(&imports(state.postgres.pool()), &ctx).await {
+    match listed_jobs(&imports(state.postgres.pool()), &caller).await {
         Ok(jobs) => (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response(),
         Err(resp) => resp,
     }
@@ -2220,6 +2231,7 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mk_core::types::Role;
 
     #[test]
     fn archive_retention_defaults_to_30_days_and_0_disables_it() {
@@ -2288,11 +2300,29 @@ mod tests {
 
     #[test]
     fn only_the_jobs_tenant_admins_and_platform_admins_manage_a_job() {
-        assert!(may_manage_job(&ctx("t1", &[Role::TenantAdmin]), "t1"));
-        assert!(!may_manage_job(&ctx("t2", &[Role::TenantAdmin]), "t1"));
-        assert!(!may_manage_job(&ctx("t1", &[Role::Developer]), "t1"));
-        assert!(!may_manage_job(&ctx("t1", &[]), "t1"));
-        assert!(may_manage_job(&ctx("t2", &[Role::PlatformAdmin]), "t1"));
+        let caller = |tenant: &str, unit: &str, role: Role, platform: bool| {
+            Caller::from_parts("u", tenant, platform, vec![(unit.to_string(), role.into())])
+        };
+        assert!(may_manage_job(
+            &caller("t1", "t1", Role::TenantAdmin, false),
+            "t1"
+        ));
+        assert!(!may_manage_job(
+            &caller("t2", "t2", Role::TenantAdmin, false),
+            "t1"
+        ));
+        assert!(
+            !may_manage_job(&caller("t1", "p1", Role::TenantAdmin, false), "t1"),
+            "a TenantAdmin row on a sub-unit is not tenant-wide"
+        );
+        assert!(!may_manage_job(
+            &caller("t1", "t1", Role::Developer, false),
+            "t1"
+        ));
+        assert!(may_manage_job(
+            &caller("t2", "t2", Role::Viewer, true),
+            "t1"
+        ));
     }
 
     #[test]

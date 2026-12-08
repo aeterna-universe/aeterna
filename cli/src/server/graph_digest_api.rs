@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{AppState, authenticated_platform_context};
+use super::AppState;
 
 #[derive(Deserialize)]
 struct DigestQuery {
@@ -27,22 +27,8 @@ async fn handle_digest(
     headers: HeaderMap,
     Query(params): Query<DigestQuery>,
 ) -> impl IntoResponse {
-    let (_user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp,
-    };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "forbidden",
-                "message": "PlatformAdmin role required"
-            })),
-        )
-            .into_response();
+    if let Err(resp) = crate::server::authz::require_platform_admin(&state, &headers).await {
+        return resp;
     }
 
     let graph_store = match state.graph_store.as_ref() {

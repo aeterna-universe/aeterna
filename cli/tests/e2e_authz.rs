@@ -2486,6 +2486,52 @@ async fn r3_f9_signed_archives_are_bound_to_their_tenant_and_erasures() {
     store.remove().await;
 }
 
+/// F13: a TenantAdmin row on a sub-unit (as an archive or a direct write
+/// could leave) is not tenant-wide admin: the tenant-admin routes decide on
+/// the stored role at the tenant itself, not on a flattened role list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f13_tenant_admin_counts_only_at_the_tenant() {
+    let w = World::build("r3_f13").await;
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
+         VALUES ($1, $2, $3, 'tenantadmin', now())",
+    )
+    .bind(&w.alice)
+    .bind(&w.acme)
+    .bind(&w.p1)
+    .execute(&w.env.pool)
+    .await
+    .expect("sub-unit TenantAdmin row");
+    let alice = w.api("alice");
+    for (method, path, body) in [
+        (Method::GET, "/admin/stats", None),
+        (Method::GET, "/admin/exports", None),
+        (Method::GET, "/admin/imports", None),
+        (
+            Method::POST,
+            "/admin/export",
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        ),
+        (
+            Method::POST,
+            "/admin/gdpr/export",
+            Some(json!({"userId": w.bob})),
+        ),
+        (Method::POST, "/admin/sync/github", Some(json!({}))),
+    ] {
+        let (s, b) = alice.send(method.clone(), path, Some("acme"), body).await;
+        let listed_nothing = s == StatusCode::OK
+            && b["jobs"].as_array().is_some_and(Vec::is_empty)
+            && path.ends_with('s');
+        assert!(
+            s == StatusCode::FORBIDDEN || listed_nothing,
+            "{method} {path} accepted a sub-unit TenantAdmin: {s} {b}"
+        );
+    }
+    w.teardown().await;
+}
+
 /// F4: a tenant admin cannot point tenant configuration at server-side
 /// secrets (environment, files, other tenants' stored secrets).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

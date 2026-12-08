@@ -215,9 +215,14 @@ impl Caller {
         platform_admin: bool,
         grants: Vec<(String, RoleIdentifier)>,
     ) -> Self {
+        // PlatformAdmin comes from `platform_admin` only, and TenantAdmin
+        // counts only on the tenant itself (where a grant can place it).
         let grants = grants
             .into_iter()
-            .filter(|(_, r)| !is_role(r, &Role::PlatformAdmin))
+            .filter(|(u, r)| {
+                !is_role(r, &Role::PlatformAdmin)
+                    && (u == tenant_id || !is_role(r, &Role::TenantAdmin))
+            })
             .collect();
         Self {
             user_id: user_id.to_string(),
@@ -243,6 +248,19 @@ impl Caller {
         self.platform_admin
     }
 
+    /// The roles the caller holds in the tenant as they count for
+    /// decisions (a TenantAdmin row on a sub-unit is not among them), plus
+    /// PlatformAdmin when held: for role floors that need a role list.
+    #[must_use]
+    pub fn effective_roles(&self) -> Vec<RoleIdentifier> {
+        let mut roles: Vec<RoleIdentifier> = self.grants.iter().map(|(_, r)| r.clone()).collect();
+        if self.platform_admin {
+            roles.push(Role::PlatformAdmin.into());
+        }
+        roles.dedup();
+        roles
+    }
+
     /// TenantAdmin of this tenant (or PlatformAdmin).
     #[must_use]
     pub fn is_tenant_admin(&self) -> bool {
@@ -250,7 +268,7 @@ impl Caller {
             || self
                 .grants
                 .iter()
-                .any(|(_, r)| is_role(r, &Role::TenantAdmin))
+                .any(|(u, r)| *u == self.tenant_id && is_role(r, &Role::TenantAdmin))
     }
 
     /// Highest rank the caller holds on any unit of `chain` (a unit and its
@@ -622,6 +640,28 @@ mod tests {
             dev.require_knowledge_curation(&s, p, "orgb").await,
             Err(AuthzError::NotFound(_))
         ));
+    }
+
+    /// TenantAdmin counts only where it can be granted: on the tenant
+    /// itself. A TenantAdmin row on a sub-unit (an archive or a direct
+    /// write) is not tenant-wide admin.
+    #[test]
+    fn tenant_admin_counts_only_on_the_tenant_unit() {
+        let on_tenant = Caller::from_parts(
+            "u",
+            "t1",
+            false,
+            vec![("t1".into(), Role::TenantAdmin.into())],
+        );
+        assert!(on_tenant.is_tenant_admin());
+        let on_project = Caller::from_parts(
+            "u",
+            "t1",
+            false,
+            vec![("p1".into(), Role::TenantAdmin.into())],
+        );
+        assert!(!on_project.is_tenant_admin());
+        assert!(!on_project.is_admin_on(&["p1".to_string(), "team1".to_string()]));
     }
 
     /// tenant t1: org1 > team1 > {p1, p2}; org2 > team2 > p3. tenant t2: orgb.

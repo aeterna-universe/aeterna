@@ -154,10 +154,16 @@ async fn mcp_caller(
         Ok(ctx) => super::memory_api::apply_scope(app, ctx, &scope).await,
         Err(response) => Err(response),
     };
-    let context = match resolved {
+    let mut context = match resolved {
         Ok(ctx) => ctx,
         Err(response) => return Err(rpc_error(response).await),
     };
+    // The roles tool floors are checked on: as stored per unit, decided
+    // like every route (`mk_core::authz::Caller`), not a flattened list.
+    match super::authz::caller_of(app, &context).await {
+        Ok(caller) => context.roles = caller.effective_roles(),
+        Err(response) => return Err(rpc_error(response).await),
+    }
     let mut tenant_names = vec![context.tenant_id.as_str().to_string()];
     tenant_names.extend(hint);
     if let Ok(Some(record)) = app

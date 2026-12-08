@@ -87,6 +87,45 @@ pub async fn caller_of(state: &AppState, ctx: &TenantContext) -> Result<Caller, 
     .map_err(|e| authz_response(&e))
 }
 
+/// Require PlatformAdmin for an instance-scoped route (no tenant to
+/// resolve): decided on the caller's instance-scope role as stored
+/// ([`mk_core::authz::GrantStore::is_instance_platform_admin`]). Returns the
+/// caller's user id.
+///
+/// # Errors
+/// The authentication error, `403` when the caller is not a PlatformAdmin,
+/// `500` when the role store cannot be read.
+pub async fn require_platform_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<mk_core::types::UserId, Response> {
+    use mk_core::authz::GrantStore;
+    let (user_id, roles) = super::authenticated_platform_context(state, headers).await?;
+    let platform_admin = if state.plugin_auth_state.config.enabled || state.k8s_auth_config.enabled
+    {
+        state
+            .postgres
+            .is_instance_platform_admin(user_id.as_str())
+            .await
+            .map_err(|e| authz_response(&e))?
+    } else {
+        // Dev-header mode: the request is trusted as a whole (see
+        // `caller_of`).
+        roles
+            .iter()
+            .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
+    };
+    Caller::from_parts(
+        user_id.as_str(),
+        mk_core::types::INSTANCE_SCOPE_TENANT_ID,
+        platform_admin,
+        Vec::new(),
+    )
+    .require_platform_admin()
+    .map_err(|e| authz_response(&e))?;
+    Ok(user_id)
+}
+
 /// Resolve the request's tenant context and the caller's stored roles.
 ///
 /// # Errors
