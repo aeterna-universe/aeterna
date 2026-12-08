@@ -69,6 +69,10 @@ pub struct KnowledgeQueryParams {
 
 #[async_trait]
 impl Tool for KnowledgeGetTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "knowledge_get"
     }
@@ -122,6 +126,10 @@ impl KnowledgeListTool {
 
 #[async_trait]
 impl Tool for KnowledgeListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "knowledge_list"
     }
@@ -180,6 +188,10 @@ impl KnowledgeQueryTool {
 
 #[async_trait]
 impl Tool for KnowledgeQueryTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "knowledge_query"
     }
@@ -722,6 +734,10 @@ where
     S: KnowledgeProposalStorage + 'static,
     I: KnowledgeInterpreter + 'static,
 {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_propose"
     }
@@ -1132,6 +1148,10 @@ where
     S: KnowledgeProposalStorage + 'static,
     G: GovernanceIntegration + 'static,
 {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_submit"
     }
@@ -1230,6 +1250,10 @@ pub struct KnowledgePendingListParams {
 
 #[async_trait]
 impl<S: KnowledgeProposalStorage + 'static> Tool for KnowledgePendingListTool<S> {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_pending"
     }
@@ -1311,6 +1335,10 @@ pub struct KnowledgePromotionPreviewParams {
 
 #[async_trait]
 impl Tool for KnowledgePromotionPreviewTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_promotion_preview"
     }
@@ -1373,6 +1401,10 @@ pub struct KnowledgePromoteParams {
 
 #[async_trait]
 impl Tool for KnowledgePromoteTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_promote"
     }
@@ -1460,6 +1492,10 @@ pub struct KnowledgeReviewPendingParams {
 
 #[async_trait]
 impl Tool for KnowledgeReviewPendingTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_review_pending"
     }
@@ -1509,6 +1545,10 @@ pub struct KnowledgeApproveParams {
 
 #[async_trait]
 impl Tool for KnowledgeApproveTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_approve"
     }
@@ -1563,6 +1603,10 @@ pub struct KnowledgeRejectParams {
 
 #[async_trait]
 impl Tool for KnowledgeRejectTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_reject"
     }
@@ -1619,6 +1663,10 @@ pub struct KnowledgeLinkParams {
 
 #[async_trait]
 impl Tool for KnowledgeLinkTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_link"
     }

@@ -2083,7 +2083,10 @@ async fn r3_f5_viewers_cannot_write_shared_memory() {
         .send(Method::POST, "/sync/push", Some("acme"), Some(body.clone()))
         .await;
     assert!(
-        refused(s) || b["accepted"].as_array().is_some_and(Vec::is_empty),
+        refused(s)
+            || b["rejected"]
+                .as_array()
+                .is_some_and(|r| r.len() == 2 && r.iter().all(|e| e["reason"] == "forbidden_layer")),
         "viewer pushed shared entries: {s} {b}"
     );
     let stored: i64 = sqlx::query_scalar(
@@ -2111,8 +2114,9 @@ async fn r3_f5_viewers_cannot_write_shared_memory() {
             .await;
         assert!(mcp_refused(&resp), "viewer mcp add on {layer}: {resp}");
     }
-    // Private layers stay writable for a viewer, and a developer still
-    // writes the project.
+    // A private-layer add is the policy backend's to refuse (the shipped
+    // Cedar policies do): a refusal is a 403, never a 500. A developer
+    // still writes the project.
     let (s, b) = victor
         .post(
             "/memory/add",
@@ -2120,7 +2124,10 @@ async fn r3_f5_viewers_cannot_write_shared_memory() {
             json!({"content": "victor private", "layer": "user", "projectId": w.p1}),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "viewer private add: {b}");
+    assert!(
+        s == StatusCode::OK || s == StatusCode::FORBIDDEN,
+        "viewer private add: {s} {b}"
+    );
     body["entries"] = json!([sync_entry("a-project", "project", "alice project", now)]);
     let b = push(
         &w.api("alice"),
@@ -2757,7 +2764,8 @@ const MOUNTS: &[Mount] = &[
 
 /// `text` up to its test module (a `#[cfg(test)]` at the start of a line).
 fn production_part(text: &str) -> &str {
-    text.find("\n#[cfg(test)]\nmod ").map_or(text, |at| &text[..at])
+    text.find("\n#[cfg(test)]\nmod ")
+        .map_or(text, |at| &text[..at])
 }
 
 /// The routes the server declares: `(method, path, public)`, read from the

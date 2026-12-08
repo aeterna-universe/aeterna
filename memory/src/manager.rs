@@ -80,6 +80,12 @@ fn check_layer_identifier(
 /// `403 forbidden_layer`, MCP to "unauthorized".
 pub const WRITE_DENIED_ERROR: &str = "write denied";
 
+/// The error of a change the policy engine denies: reported like a code
+/// refusal ([`WRITE_DENIED_ERROR`], so `403`, never `500`).
+fn policy_denied(action: &str, layer: MemoryLayer) -> Box<dyn std::error::Error + Send + Sync> {
+    format!("{WRITE_DENIED_ERROR}: Permission denied by the policy engine for {action} on the {layer} layer").into()
+}
+
 /// `Err` when `ctx` may not make `op` in `layer`.
 fn check_write(
     layer: MemoryLayer,
@@ -93,8 +99,15 @@ fn check_write(
         (_, _) if ctx.scope.service_principal => {
             "a service token writes only its own Agent-layer memories"
         }
-        (MemoryLayer::Team, _) => "the Team layer needs a role on the team itself",
-        (MemoryLayer::Org, _) => "the Org layer needs a role on the org itself",
+        (MemoryLayer::Project, _) => {
+            "the Project layer needs a writing role (Developer and up) on the project, its team \
+             or its org"
+        }
+        (MemoryLayer::Team, _) => "the Team layer needs a writing role on the team itself",
+        (MemoryLayer::Org, _) => "the Org layer needs a writing role on the org itself",
+        (MemoryLayer::Tenant, mk_core::visibility::WriteOp::Add) => {
+            "the Tenant layer needs a writing role (Developer and up) in the tenant"
+        }
         _ => "only the author or a tenant admin may change this memory",
     };
     Err(format!("{WRITE_DENIED_ERROR}: {why}").into())
@@ -599,7 +612,7 @@ impl MemoryManager {
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?
         {
-            return Err("Permission denied".into());
+            return Err(policy_denied("memory:add", layer));
         }
 
         let embedding_service = self
@@ -1789,7 +1802,7 @@ impl MemoryManager {
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?
         {
-            return Err("Permission denied".into());
+            return Err(policy_denied("memory:add", summary_layer));
         }
 
         if let Some(key) = cluster_key_of(summary_id)

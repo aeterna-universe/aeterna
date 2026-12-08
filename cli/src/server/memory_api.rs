@@ -760,9 +760,40 @@ pub(crate) async fn apply_scope(
     // Shared-layer write rights (`mk_core::visibility::may_write`): admin
     // from the server-resolved roles; Team and Org once the project's units
     // are known below.
+    let internal = |e: storage::postgres::PostgresError| {
+        tracing::error!(error = %e, "memory scope lookup failed");
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scope_lookup_failed",
+            "The memory scope could not be resolved",
+        )
+    };
+    let assignments = state
+        .postgres
+        .get_user_roles_scoped(&ctx, &ctx.user_id, &ctx.tenant_id)
+        .await
+        .map_err(internal)?;
+    // A writing role (Developer and up) on one of `units`.
+    let writes_on = |units: &[&str]| {
+        assignments.iter().any(|(unit, role)| {
+            mk_core::authz::rank(role) >= WRITER_RANK && units.contains(&unit.as_str())
+        })
+    };
+    // PlatformAdmin comes only from the instance-scope row
+    // (`get_user_roles_for_auth` drops tenant rows naming it).
+    let platform_admin = ctx.has_known_role(&mk_core::types::Role::PlatformAdmin);
     let mut grant = mk_core::types::WriteGrant {
-        admin: ctx.has_known_role(&mk_core::types::Role::TenantAdmin)
-            || ctx.has_known_role(&mk_core::types::Role::PlatformAdmin),
+        admin: platform_admin
+            || assignments.iter().any(|(unit, role)| {
+                unit == ctx.tenant_id.as_str()
+                    && matches!(
+                        role,
+                        mk_core::types::RoleIdentifier::Known(mk_core::types::Role::TenantAdmin)
+                    )
+            }),
+        tenant: assignments
+            .iter()
+            .any(|(_, role)| mk_core::authz::rank(role) >= WRITER_RANK),
         ..mk_core::types::WriteGrant::default()
     };
     ctx.scope.write_grant = Some(grant);
@@ -776,14 +807,6 @@ pub(crate) async fn apply_scope(
         }
         ctx.scope.session_id = Some(session.clone());
     }
-    let internal = |e: storage::postgres::PostgresError| {
-        tracing::error!(error = %e, "memory scope lookup failed");
-        error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "scope_lookup_failed",
-            &e.to_string(),
-        )
-    };
     let candidates: Vec<String> = match (&params.project_id, &params.project_name) {
         (Some(_), Some(_)) => {
             return Err(error_response(
@@ -800,11 +823,6 @@ pub(crate) async fn apply_scope(
             .map_err(internal)?,
         (None, None) => return Ok(ctx),
     };
-    let assignments = state
-        .postgres
-        .get_user_roles_scoped(&ctx, &ctx.user_id, &ctx.tenant_id)
-        .await
-        .map_err(internal)?;
     // The named projects the caller may act in, with their team and org. A
     // project the caller holds no role on is answered exactly like one
     // that does not exist, by id and by name (and does not make a name
@@ -850,18 +868,23 @@ pub(crate) async fn apply_scope(
     let Some((project_id, team_id, org_id)) = actable.pop() else {
         return Err(project_not_found());
     };
-    let holds_role_on = |unit: &Option<String>| {
-        unit.as_deref()
-            .is_some_and(|u| assignments.iter().any(|(on, _)| on == u))
-    };
-    grant.team = holds_role_on(&team_id);
-    grant.org = holds_role_on(&org_id);
+    let project_units: Vec<&str> = std::iter::once(project_id.as_str())
+        .chain(team_id.as_deref())
+        .chain(org_id.as_deref())
+        .collect();
+    grant.project = writes_on(&project_units);
+    grant.team = team_id.as_deref().is_some_and(|t| writes_on(&[t]));
+    grant.org = org_id.as_deref().is_some_and(|o| writes_on(&[o]));
     ctx.scope.write_grant = Some(grant);
     ctx.scope.project_id = Some(project_id);
     ctx.scope.team_id = team_id;
     ctx.scope.org_id = org_id;
     Ok(ctx)
 }
+
+/// Least [`mk_core::authz::rank`] of a role that writes shared memory
+/// layers (Developer); Viewer and Agent rank below it.
+const WRITER_RANK: u8 = 1;
 
 fn project_not_found() -> axum::response::Response {
     error_response(
@@ -878,12 +901,13 @@ fn may_act_in_project(
     assignments: &[(String, mk_core::types::RoleIdentifier)],
     units: &[&str],
 ) -> bool {
-    use mk_core::types::Role;
+    use mk_core::types::{Role, RoleIdentifier};
     ctx.has_known_role(&Role::PlatformAdmin)
-        || ctx.has_known_role(&Role::TenantAdmin)
-        || assignments
-            .iter()
-            .any(|(unit, _)| units.contains(&unit.as_str()))
+        || assignments.iter().any(|(unit, role)| {
+            units.contains(&unit.as_str())
+                || (unit == ctx.tenant_id.as_str()
+                    && matches!(role, RoleIdentifier::Known(Role::TenantAdmin)))
+        })
 }
 
 /// Status of a failed memory operation, by message (the manager reports

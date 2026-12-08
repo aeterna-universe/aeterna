@@ -119,6 +119,10 @@ pub struct UnitCreateParams {
 
 #[async_trait]
 impl Tool for UnitCreateTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_unit_create"
     }
@@ -227,6 +231,10 @@ pub struct UnitPolicyAddParams {
 
 #[async_trait]
 impl Tool for UnitPolicyAddTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_policy_add"
     }
@@ -305,6 +313,10 @@ pub struct UserRoleAssignParams {
 
 #[async_trait]
 impl Tool for UserRoleAssignTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_role_assign"
     }
@@ -409,6 +421,10 @@ pub struct UserRoleRemoveParams {
 
 #[async_trait]
 impl Tool for UserRoleRemoveTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_role_remove"
     }
@@ -491,6 +507,10 @@ pub struct HierarchyNavigateParams {
 
 #[async_trait]
 impl Tool for HierarchyNavigateTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_hierarchy_navigate"
     }
@@ -597,6 +617,10 @@ pub struct GovernanceConfigureParams {
 
 #[async_trait]
 impl Tool for GovernanceConfigureTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::TenantAdmin
+    }
+
     fn name(&self) -> &str {
         "governance_configure"
     }
@@ -739,6 +763,10 @@ pub struct GovernanceConfigGetParams {
 
 #[async_trait]
 impl Tool for GovernanceConfigGetTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_config_get"
     }
@@ -836,6 +864,10 @@ pub struct GovernanceRequestCreateParams {
 
 #[async_trait]
 impl Tool for GovernanceRequestCreateTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "governance_request_create"
     }
@@ -1020,6 +1052,10 @@ pub struct GovernanceApproveParams {
 
 #[async_trait]
 impl Tool for GovernanceApproveTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_approve"
     }
@@ -1172,6 +1208,10 @@ pub struct GovernanceRejectParams {
 
 #[async_trait]
 impl Tool for GovernanceRejectTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_reject"
     }
@@ -1315,6 +1355,10 @@ pub struct GovernanceRequestListParams {
 
 #[async_trait]
 impl Tool for GovernanceRequestListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_request_list"
     }
@@ -1423,6 +1467,10 @@ pub struct GovernanceRequestGetParams {
 
 #[async_trait]
 impl Tool for GovernanceRequestGetTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_request_get"
     }
@@ -1507,6 +1555,10 @@ pub struct GovernanceAuditListParams {
 
 #[async_trait]
 impl Tool for GovernanceAuditListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::TenantAdmin
+    }
+
     fn name(&self) -> &str {
         "governance_audit_list"
     }
@@ -1608,6 +1660,10 @@ pub struct GovernanceRoleAssignParams {
 
 #[async_trait]
 impl Tool for GovernanceRoleAssignTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_principal_role_assign"
     }
@@ -1725,6 +1781,10 @@ pub struct GovernanceRoleRevokeParams {
 
 #[async_trait]
 impl Tool for GovernanceRoleRevokeTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_role_revoke"
     }
@@ -1808,6 +1868,10 @@ pub struct GovernanceRoleListParams {
 
 #[async_trait]
 impl Tool for GovernanceRoleListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_role_list"
     }
