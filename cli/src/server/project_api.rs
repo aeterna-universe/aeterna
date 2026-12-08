@@ -312,7 +312,7 @@ async fn create_project(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_event(
                 &state,
                 &ctx,

@@ -906,3 +906,48 @@ async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
         .unwrap();
     assert!(roles.is_empty(), "{roles:?}");
 }
+
+/// Re-creating a unit that already exists (same tenant, parent and name)
+/// keeps the stored unit and returns its id, so a manifest re-apply can
+/// attach children to it.
+#[tokio::test]
+async fn create_unit_scoped_returns_the_existing_unit_id_on_reapply() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+
+    let tenant_id = TenantId::new(unique_tenant_id()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), UserId::new("u1".to_string()).unwrap());
+    let unit = |id: String| OrganizationalUnit {
+        id,
+        name: "Engineering".to_string(),
+        unit_type: UnitType::Organization,
+        tenant_id: tenant_id.clone(),
+        parent_id: None,
+        metadata: std::collections::HashMap::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        source_owner: RecordSource::Admin,
+    };
+
+    let first_id = unique_id("org");
+    let stored = backend
+        .create_unit_scoped(&ctx, &unit(first_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(stored, first_id);
+
+    let again = backend
+        .create_unit_scoped(&ctx, &unit(unique_id("org")))
+        .await
+        .unwrap();
+    assert_eq!(again, first_id, "re-apply resolves to the stored unit");
+    assert!(
+        backend
+            .get_unit_scoped(&ctx, &again)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

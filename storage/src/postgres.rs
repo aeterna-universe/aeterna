@@ -987,10 +987,13 @@ impl PostgresBackend {
         Ok(())
     }
 
+    /// Inserts `unit`, or refreshes the unit of the same tenant, parent and
+    /// name, and returns the id of the stored unit (the existing one's id on
+    /// re-apply, never `unit.id` then).
     pub async fn create_unit(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         unit: &OrganizationalUnit,
-    ) -> Result<(), PostgresError> {
+    ) -> Result<String, PostgresError> {
         Self::validate_unit_invariants(tx, unit, None).await?;
 
         // Idempotent on (tenant_id, COALESCE(parent_id,''), name) — re-applying
@@ -1005,7 +1008,8 @@ impl PostgresBackend {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (tenant_id, COALESCE(parent_id, ''), name) DO UPDATE SET
                  metadata   = EXCLUDED.metadata,
-                 updated_at = EXCLUDED.updated_at",
+                 updated_at = EXCLUDED.updated_at
+             RETURNING id",
         )
         .bind(&unit.id)
         .bind(&unit.name)
@@ -1015,10 +1019,10 @@ impl PostgresBackend {
         .bind(serde_json::to_value(&unit.metadata)?)
         .bind(unit.created_at)
         .bind(unit.updated_at)
-        .execute(&mut **tx)
-        .await?;
-
-        Ok(())
+        .fetch_one(&mut **tx)
+        .await
+        .map(|row: sqlx::postgres::PgRow| sqlx::Row::get::<String, _>(&row, "id"))
+        .map_err(PostgresError::from)
     }
 
     fn row_to_persistent_event(
@@ -1539,11 +1543,13 @@ impl PostgresBackend {
     // ---------------------------------------------------------------------
 
     /// Create a unit inside an existing tenant context (RLS-scoped).
+    /// Creates `unit` in the caller's tenant and returns the stored unit's
+    /// id, which is the existing unit's on re-apply ([`Self::create_unit`]).
     pub async fn create_unit_scoped(
         &self,
         ctx: &TenantContext,
         unit: &OrganizationalUnit,
-    ) -> Result<(), PostgresError> {
+    ) -> Result<String, PostgresError> {
         let unit = unit.clone();
         self.with_tenant_context(ctx, move |tx| {
             Box::pin(async move { Self::create_unit(tx, &unit).await })
@@ -1562,7 +1568,7 @@ impl PostgresBackend {
     ) -> Result<(), PostgresError> {
         let unit = unit.clone();
         self.with_admin_context(admin_ctx, action, move |tx| {
-            Box::pin(async move { Self::create_unit(tx, &unit).await })
+            Box::pin(async move { Self::create_unit(tx, &unit).await.map(|_| ()) })
         })
         .await
     }
@@ -2657,7 +2663,7 @@ impl StorageBackend for PostgresBackend {
     async fn create_unit(&self, unit: &OrganizationalUnit) -> Result<(), Self::Error> {
         let unit = unit.clone();
         self.with_bootstrap_context(move |tx| {
-            Box::pin(async move { Self::create_unit(tx, &unit).await })
+            Box::pin(async move { Self::create_unit(tx, &unit).await.map(|_| ()) })
         })
         .await
     }

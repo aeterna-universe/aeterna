@@ -335,7 +335,7 @@ async fn create_org(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_event(
                 &state,
                 &ctx,

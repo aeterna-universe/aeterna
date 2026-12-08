@@ -2073,7 +2073,7 @@ async fn create_hierarchy_unit(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_governance_event(
                 state.as_ref(),
                 &ctx,
@@ -5678,7 +5678,7 @@ async fn provision_tenant(
         let now = chrono::Utc::now().timestamp();
 
         for org in org_roots {
-            let org_unit = OrganizationalUnit {
+            let mut org_unit = OrganizationalUnit {
                 id: Uuid::new_v4().to_string(),
                 name: org.name.clone(),
                 unit_type: UnitType::Organization,
@@ -5689,13 +5689,18 @@ async fn provision_tenant(
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             };
-            if let Err(err) = state
+            // On re-apply the org already exists under another id: the
+            // stored id is the one its teams and members attach to.
+            match state
                 .postgres
                 .create_unit_scoped(&tenant_ctx, &org_unit)
                 .await
             {
-                hierarchy_errors.push(format!("org '{}': {err}", org_unit.name));
-                continue;
+                Ok(stored_id) => org_unit.id = stored_id,
+                Err(err) => {
+                    hierarchy_errors.push(format!("org '{}': {err}", org_unit.name));
+                    continue;
+                }
             }
             persist_governance_event(
                 state.as_ref(),
@@ -5751,7 +5756,7 @@ async fn provision_tenant(
             }
 
             for team in org.teams.iter().flatten() {
-                let team_unit = OrganizationalUnit {
+                let mut team_unit = OrganizationalUnit {
                     id: Uuid::new_v4().to_string(),
                     name: team.name.clone(),
                     unit_type: UnitType::Team,
@@ -5762,13 +5767,16 @@ async fn provision_tenant(
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                 };
-                if let Err(err) = state
+                match state
                     .postgres
                     .create_unit_scoped(&tenant_ctx, &team_unit)
                     .await
                 {
-                    hierarchy_errors.push(format!("team '{}': {err}", team_unit.name));
-                    continue;
+                    Ok(stored_id) => team_unit.id = stored_id,
+                    Err(err) => {
+                        hierarchy_errors.push(format!("team '{}': {err}", team_unit.name));
+                        continue;
+                    }
                 }
                 persist_governance_event(
                     state.as_ref(),
