@@ -30,13 +30,32 @@ async fn test_memory_tools() -> Result<(), Box<dyn std::error::Error + Send + Sy
         "user_id": "test-user"
     });
 
-    // WHEN adding memory
-    let add_resp = add_tool
+    // WHEN adding memory that claims another owner through metadata
+    let spoofed = add_tool
         .call(json!({
             "content": "User prefers Rust",
             "layer": "user",
             "metadata": {
                 "user_id": "test_user_123"
+            },
+            "tenantContext": tenant_context
+        }))
+        .await;
+
+    // THEN it is refused: owner ids come from the caller, never the payload
+    let err = spoofed.expect_err("owner id in metadata must be refused");
+    assert!(
+        err.to_string().contains("reserved metadata key"),
+        "unexpected error: {err}"
+    );
+
+    // WHEN adding memory with ordinary metadata
+    let add_resp = add_tool
+        .call(json!({
+            "content": "User prefers Rust",
+            "layer": "user",
+            "metadata": {
+                "source": "chat"
             },
             "tenantContext": tenant_context
         }))
