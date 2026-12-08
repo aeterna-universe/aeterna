@@ -300,6 +300,20 @@ async fn test_app_state_with_plugin_auth(
     if tenant_store.ensure_tenant("default").await.is_err() {
         tenant_store.ensure_tenant("default").await.ok()?;
     }
+    // The MCP tools read knowledge through the manager's repository, in the
+    // tenant the caller resolves to: seed it there.
+    let default_tenant = tenant_store.get_tenant("default").await.ok()??;
+    git_repo
+        .store(
+            TenantContext::new(
+                default_tenant.id.clone(),
+                mk_core::types::UserId::new("system".to_string()).unwrap(),
+            ),
+            sample_entry("specs/example.md"),
+            "seed",
+        )
+        .await
+        .unwrap();
     let tenant_repository_binding_store =
         Arc::new(TenantRepositoryBindingStore::new(postgres.pool().clone()));
     let git_provider_connection_registry =
@@ -652,7 +666,7 @@ async fn server_mcp_message_route_can_call_registered_tool() {
     assert_eq!(json["id"], 2);
     assert_eq!(json["result"]["success"], true);
     let entries = json["result"]["entries"].as_array().unwrap();
-    assert!(!entries.is_empty());
+    assert!(!entries.is_empty(), "{json}");
     assert_eq!(entries[0]["path"], "specs/example.md");
 }
 
@@ -954,7 +968,8 @@ async fn session_start_rejects_invalid_plugin_bearer_when_plugin_auth_enabled() 
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["error"], "invalid_plugin_token");
+    // The authentication layer rejects the token before any handler runs.
+    assert_eq!(json["error"], "unauthorized");
 }
 
 #[tokio::test]
@@ -970,6 +985,15 @@ async fn session_start_accepts_valid_plugin_bearer_and_returns_github_login() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
+    // A valid token resolves only for a provisioned identity.
+    sqlx::query(
+        "INSERT INTO users (email, name, idp_provider, idp_subject, status, created_at, updated_at)
+         VALUES ('octocat@example.com', 'octocat', 'github', 'octocat', 'active', NOW(), NOW())
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(state.postgres.pool())
+    .await
+    .expect("seed users row");
     let app = router::build_router(state);
     let token = mint_test_plugin_bearer(secret, "tenant-7", "octocat");
 
@@ -1041,7 +1065,8 @@ async fn sync_push_rejects_invalid_plugin_bearer_when_plugin_auth_enabled() {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["error"], "invalid_plugin_token");
+    // The authentication layer rejects the token before any handler runs.
+    assert_eq!(json["error"], "unauthorized");
 }
 
 #[tokio::test]
@@ -1147,89 +1172,65 @@ async fn user_role_revoke_fails_closed_when_assignment_scope_is_ambiguous() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
-    let tenant_id = TenantId::new("default".to_string()).unwrap();
-    let user_id = UserId::new("test-user".to_string()).unwrap();
-
-    let company_unit_id = "11111111-1111-1111-1111-111111111111".to_string();
-    let org_unit_id = "22222222-2222-2222-2222-222222222222".to_string();
-    let team_unit_id = "33333333-3333-3333-3333-333333333333".to_string();
-
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: company_unit_id.clone(),
-            name: "Acme".to_string(),
-            unit_type: mk_core::types::UnitType::Organization,
-            parent_id: None,
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
+    // The user holds the same role on an org and on a team below it in the
+    // tenant the request resolves to.
+    let tenant_id = state
+        .tenant_store
+        .get_tenant("default")
         .await
-        .unwrap();
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: org_unit_id.clone(),
-            name: "Platform".to_string(),
-            unit_type: mk_core::types::UnitType::Organization,
-            parent_id: Some(company_unit_id.clone()),
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
-        .await
-        .unwrap();
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: team_unit_id.clone(),
-            name: "API".to_string(),
-            unit_type: mk_core::types::UnitType::Team,
-            parent_id: Some(org_unit_id.clone()),
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
-        .await
-        .unwrap();
-    state
-        .postgres
-        .assign_role(&user_id, &tenant_id, &org_unit_id, Role::Developer.into())
-        .await
-        .unwrap();
-    state
-        .postgres
-        .assign_role(&user_id, &tenant_id, &team_unit_id, Role::Developer.into())
-        .await
-        .unwrap();
-
-    let secret = "super-secret-test-key-at-least-32-chars";
-    let token = mint_test_plugin_bearer(secret, "default", "admin-user");
-    let mut state = (*state).clone();
-    state.plugin_auth_state = Arc::new(PluginAuthState {
-        config: config::PluginAuthConfig {
-            enabled: true,
-            jwt_secret: Some(secret.to_string()),
-            ..Default::default()
-        },
-        postgres: Some(state.postgres.clone()),
-        refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
-    });
-    let app = router::build_router(Arc::new(state));
+        .unwrap()
+        .expect("default tenant")
+        .id;
+    let user_id = UserId::new(format!("ambiguous-{}", uuid::Uuid::new_v4().simple())).unwrap();
+    let org_unit_id = uuid::Uuid::new_v4().to_string();
+    let team_unit_id = uuid::Uuid::new_v4().to_string();
+    for (id, name, unit_type, parent_id) in [
+        (
+            &org_unit_id,
+            format!("org-{org_unit_id}"),
+            mk_core::types::UnitType::Organization,
+            None,
+        ),
+        (
+            &team_unit_id,
+            "API".to_string(),
+            mk_core::types::UnitType::Team,
+            Some(org_unit_id.clone()),
+        ),
+    ] {
+        state
+            .postgres
+            .create_unit(&mk_core::types::OrganizationalUnit {
+                id: id.clone(),
+                name,
+                unit_type,
+                parent_id,
+                tenant_id: tenant_id.clone(),
+                metadata: HashMap::new(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                source_owner: mk_core::types::RecordSource::Admin,
+            })
+            .await
+            .unwrap();
+    }
+    for unit in [&org_unit_id, &team_unit_id] {
+        state
+            .postgres
+            .assign_role(&user_id, &tenant_id, unit, Role::Developer.into())
+            .await
+            .unwrap();
+    }
+    let app = router::build_router(state);
 
     let response = app
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/v1/user/test-user/roles/developer")
-                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .uri(format!("/api/v1/user/{}/roles/developer", user_id.as_str()))
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "admin")
+                .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
         )
