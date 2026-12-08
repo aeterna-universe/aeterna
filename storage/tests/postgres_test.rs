@@ -951,3 +951,54 @@ async fn create_unit_scoped_returns_the_existing_unit_id_on_reapply() {
             .is_some()
     );
 }
+
+/// A tenant-level policy is stored on the tenant itself (`unit_id` = the
+/// tenant id), as `POST /api/v1/govern/policies` with `layer: tenant` writes
+/// it, and only that tenant reads it back.
+#[tokio::test]
+async fn tenant_level_policy_is_stored_on_the_tenant_and_isolated() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), UserId::default());
+    let policy = mk_core::types::Policy {
+        id: unique_id("tenant-policy"),
+        name: "Tenant Policy".to_string(),
+        description: None,
+        layer: mk_core::types::KnowledgeLayer::Tenant,
+        rules: vec![],
+        metadata: std::collections::HashMap::new(),
+        mode: mk_core::types::PolicyMode::Optional,
+        merge_strategy: mk_core::types::RuleMergeStrategy::Merge,
+    };
+
+    backend
+        .add_unit_policy_scoped(&ctx, tenant_id.as_str(), &policy)
+        .await
+        .expect("tenant-level policy");
+    let policies = backend
+        .get_unit_policies_scoped(&ctx, tenant_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].id, policy.id);
+
+    // Another tenant can neither read nor write on this tenant's id.
+    let other = TenantContext::new(
+        TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        UserId::default(),
+    );
+    let foreign = backend
+        .get_unit_policies_scoped(&other, tenant_id.as_str())
+        .await
+        .unwrap();
+    assert!(foreign.is_empty(), "{foreign:?}");
+    assert!(matches!(
+        backend
+            .add_unit_policy_scoped(&other, tenant_id.as_str(), &policy)
+            .await,
+        Err(PostgresError::NotFound(_))
+    ));
+}

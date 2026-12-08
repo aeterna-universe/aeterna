@@ -364,7 +364,7 @@ impl PostgresBackend {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS unit_policies (
                 id TEXT PRIMARY KEY,
-                unit_id TEXT NOT NULL REFERENCES organizational_units(id),
+                unit_id TEXT NOT NULL,
                 policy JSONB NOT NULL,
                 created_at BIGINT NOT NULL,
                 updated_at BIGINT NOT NULL
@@ -1384,12 +1384,17 @@ impl PostgresBackend {
         unit_id: &str,
         policy: &mk_core::types::Policy,
     ) -> Result<(), PostgresError> {
-        let exists: Option<(i32,)> =
+        // A tenant-level policy is stored on the tenant itself (migration
+        // 055); any other unit id must name a unit of this tenant.
+        let exists: Option<(i32,)> = if unit_id == tenant_id.as_str() {
+            Some((1,))
+        } else {
             sqlx::query_as("SELECT 1 FROM organizational_units WHERE id = $1 AND tenant_id = $2")
                 .bind(unit_id)
                 .bind(tenant_id.as_str())
                 .fetch_optional(&mut **tx)
-                .await?;
+                .await?
+        };
 
         if exists.is_none() {
             return Err(PostgresError::NotFound(unit_id.to_string()));
@@ -1416,10 +1421,10 @@ impl PostgresBackend {
         unit_id: &str,
     ) -> Result<Vec<mk_core::types::Policy>, PostgresError> {
         let rows = sqlx::query(
-            "SELECT p.policy 
+            "SELECT p.policy
              FROM unit_policies p
-             JOIN organizational_units u ON p.unit_id = u.id
-             WHERE p.unit_id = $1 AND u.tenant_id = $2",
+             LEFT JOIN organizational_units u ON p.unit_id = u.id
+             WHERE p.unit_id = $1 AND (u.tenant_id = $2 OR p.unit_id = $2)",
         )
         .bind(unit_id)
         .bind(tenant_id.as_str())

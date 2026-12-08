@@ -3806,6 +3806,36 @@ async fn govern_policies_list_and_create() {
     .unwrap();
     assert!(body["id"].is_string(), "id must be a string");
     assert_eq!(body["name"], "test-policy");
+    let created_id = body["id"].as_str().unwrap_or_default().to_string();
+
+    // GET /govern/policies – the tenant-level policy is listed
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/govern/policies")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "admin")
+                .header("x-tenant-id", "default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        body["policies"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|p| p["id"] == created_id.as_str())),
+        "created policy must be listed: {body}"
+    );
 
     // POST /govern/policies – invalid layer returns 422
     let resp = app
