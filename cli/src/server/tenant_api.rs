@@ -2923,6 +2923,46 @@ impl<'a> From<&'a crate::server::service_token_validator::ServicePrincipal> for 
     }
 }
 
+/// Capability a provisioning service token needs, beyond
+/// `tenants:provision`, to make someone TenantAdmin through a manifest:
+/// that is the tenant's highest role, so a token able to apply manifests
+/// does not confer it by default.
+pub const ASSIGN_TENANT_ADMIN_CAPABILITY: &str = "tenants:assign-admin";
+
+/// Why a manifest role assignment may not be applied by `principal`, if
+/// it may not: PlatformAdmin is never provisioned; TenantAdmin only on the
+/// tenant itself, and by a service token only with
+/// [`ASSIGN_TENANT_ADMIN_CAPABILITY`].
+fn provisioned_role_refusal(
+    principal: &AuthPrincipal,
+    role: &RoleIdentifier,
+    unit_id: &str,
+    tenant_id: &str,
+) -> Result<(), String> {
+    match role {
+        RoleIdentifier::Known(Role::PlatformAdmin) => {
+            Err("PlatformAdmin cannot be provisioned".to_string())
+        }
+        RoleIdentifier::Known(Role::TenantAdmin) => {
+            if unit_id != tenant_id {
+                return Err("TenantAdmin can only be assigned on the tenant itself".to_string());
+            }
+            match principal {
+                AuthPrincipal::Service(p)
+                    if !p.scopes.iter().any(|s| s == ASSIGN_TENANT_ADMIN_CAPABILITY) =>
+                {
+                    Err(format!(
+                        "assigning TenantAdmin needs the {ASSIGN_TENANT_ADMIN_CAPABILITY} capability"
+                    ))
+                }
+                _ => Ok(()),
+            }
+        }
+        RoleIdentifier::Known(_) => Ok(()),
+        RoleIdentifier::Custom(name) => Err(format!("unknown role '{name}'")),
+    }
+}
+
 /// Owned counterpart to [`AuditActor`], returned by
 /// [`require_platform_admin_or_scope`] so handlers can thread the
 /// authenticated principal through the full request lifetime and
@@ -6179,6 +6219,12 @@ async fn provision_tenant(
                 // No unit specified — scope to tenant root (use tenant_id as unit)
                 tenant_id.as_str().to_string()
             };
+            if let Err(reason) =
+                provisioned_role_refusal(&principal, &assignment.role, &unit_id, tenant_id.as_str())
+            {
+                role_errors.push(format!("user '{}': {reason}", assignment.user_id));
+                continue;
+            }
 
             match state
                 .postgres

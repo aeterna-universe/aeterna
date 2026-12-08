@@ -698,15 +698,17 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
 
     bootstrap_tracker.begin("assemble_state");
     let (idp_config, idp_client, idp_sync_service) = build_optional_idp_services(postgres.clone())?;
-    let ws_server = Arc::new(WsServer::new(Arc::new(PluginWsTokenValidator {
-        jwt_secret: config.plugin_auth.jwt_secret.clone(),
-    })));
     let webhook_secret = config.knowledge_repo.webhook_secret.clone();
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
 
     // Tenant stores and repository resolver
     let tenant_store = Arc::new(TenantStore::new(postgres.pool().clone()));
+    let ws_server = Arc::new(WsServer::new(Arc::new(PluginWsTokenValidator {
+        jwt_secret: config.plugin_auth.jwt_secret.clone(),
+        postgres: postgres.clone(),
+        tenant_store: tenant_store.clone(),
+    })));
     let tenant_repository_binding_store =
         Arc::new(TenantRepositoryBindingStore::new(postgres.pool().clone()));
     // Build the SecretProvider used by `TenantRepositoryResolver` to fetch
@@ -1655,6 +1657,34 @@ impl ReflectiveReasoner for NoopReflectiveReasoner {
 /// without a configured JWT secret every connection is refused.
 struct PluginWsTokenValidator {
     jwt_secret: Option<String>,
+    postgres: Arc<PostgresBackend>,
+    tenant_store: Arc<TenantStore>,
+}
+
+impl PluginWsTokenValidator {
+    /// The tenant a socket of `user_id` acts in: the token's tenant when
+    /// the user is a member of it, else the user's only tenant. A token's
+    /// tenant claim alone is not a membership.
+    async fn member_tenant(&self, user_id: &str, claimed: &str) -> Option<String> {
+        let memberships = self
+            .postgres
+            .get_user_tenant_ids_bootstrap(user_id)
+            .await
+            .ok()?;
+        let claimed_id = match self.tenant_store.get_tenant(claimed).await {
+            Ok(Some(record)) => Some(record.id.as_str().to_string()),
+            _ => None,
+        };
+        if let Some(id) = claimed_id
+            && memberships.contains(&id)
+        {
+            return Some(id);
+        }
+        match memberships.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[async_trait]
@@ -1667,15 +1697,32 @@ impl TokenValidator for PluginWsTokenValidator {
         if identity.token_type != super::plugin_auth::PluginTokenClaims::TOKEN_TYPE_USER {
             return Err(refused());
         }
-        let expires_at = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+        // The same checks as every request: an active, provisioned user, a
+        // token not revoked, and the tenant from stored membership.
+        if self
+            .postgres
+            .is_access_token_revoked(&identity.jti)
+            .await
+            .unwrap_or(true)
+        {
+            return Err(refused());
+        }
+        let user_id = self
+            .postgres
+            .resolve_user_id_by_idp_bootstrap(&identity.idp_provider, &identity.github_login)
+            .await
             .ok()
-            .and_then(|data| data.claims.get("exp").and_then(serde_json::Value::as_i64))
-            .unwrap_or_else(|| Utc::now().timestamp());
+            .flatten()
+            .ok_or_else(refused)?;
+        let tenant_id = self
+            .member_tenant(&user_id, &identity.tenant_id)
+            .await
+            .ok_or_else(refused)?;
         Ok(AuthToken {
-            user_id: identity.github_login,
-            tenant_id: identity.tenant_id,
+            user_id,
+            tenant_id,
             permissions: vec!["read".to_string()],
-            expires_at,
+            expires_at: identity.expires_at,
         })
     }
 }
@@ -1937,17 +1984,17 @@ mod tests {
     use mk_core::traits::GitProviderConnectionRegistry;
     use serial_test::serial;
 
-    fn ws_token(secret: &str, token_type: &str, exp_offset: i64) -> String {
+    fn ws_token(secret: &str, sub: &str, token_type: &str, exp_offset: i64) -> String {
         let now = Utc::now().timestamp();
         let claims = crate::server::plugin_auth::PluginTokenClaims {
-            sub: "alice".into(),
+            sub: sub.into(),
             idp_provider: "github".into(),
-            tenant_id: "tenant-a".into(),
+            tenant_id: "ws-tenant-a".into(),
             iss: "aeterna".into(),
             aud: vec![crate::server::plugin_auth::PluginTokenClaims::AUDIENCE.into()],
             iat: now,
             exp: now + exp_offset,
-            jti: "j".into(),
+            jti: uuid::Uuid::new_v4().to_string(),
             github_id: 1,
             email: None,
             kind: crate::server::plugin_auth::PluginTokenClaims::KIND.into(),
@@ -1962,37 +2009,91 @@ mod tests {
         .unwrap()
     }
 
-    /// `/ws` accepted any string as a token (identity = the string, tenant
-    /// = default). It now needs a valid plugin user token and takes the
-    /// tenant from it; without a configured secret nothing is accepted.
+    /// `/ws` needs a valid plugin user token of an active, provisioned
+    /// user, and acts in a tenant the user is a member of: the token's
+    /// tenant claim alone is not a membership.
     #[tokio::test]
-    async fn ws_connections_need_a_valid_user_token() {
+    async fn ws_connections_need_a_member_with_a_valid_user_token() {
+        let Some(fx) = testing::postgres().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let tenants = Arc::new(TenantStore::new(pool.clone()));
+        let tenant = tenants
+            .create_tenant("ws-tenant-a", "a")
+            .await
+            .expect("tenant");
+        let alice: String = sqlx::query_scalar(
+            "INSERT INTO users (email, idp_provider, idp_subject) \
+             VALUES ('ws-alice@example.com', 'github', 'alice') RETURNING id::text",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("alice");
+        sqlx::query(
+            "INSERT INTO users (email, idp_provider, idp_subject) \
+             VALUES ('ws-mallory@example.com', 'github', 'mallory')",
+        )
+        .execute(&pool)
+        .await
+        .expect("mallory");
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
+             VALUES ($1, $2, $2, 'developer', now())",
+        )
+        .bind(&alice)
+        .bind(tenant.id.as_str())
+        .execute(&pool)
+        .await
+        .expect("membership");
+
         let secret = "ws-test-secret";
         let v = PluginWsTokenValidator {
             jwt_secret: Some(secret.into()),
+            postgres: Arc::new(PostgresBackend::from_pool(pool.clone())),
+            tenant_store: tenants.clone(),
         };
+        let token = |sub: &str, kind: &str, exp: i64| ws_token(secret, sub, kind, exp);
         assert!(v.validate("alice").await.is_err(), "any string");
         assert!(
-            v.validate(&ws_token("other-secret", "user", 600))
+            v.validate(&ws_token("other-secret", "alice", "user", 600))
                 .await
                 .is_err(),
             "foreign signature"
         );
         assert!(
-            v.validate(&ws_token(secret, "user", -600)).await.is_err(),
+            v.validate(&token("alice", "user", -600)).await.is_err(),
             "expired"
         );
         assert!(
-            v.validate(&ws_token(secret, "service", 600)).await.is_err(),
+            v.validate(&token("alice", "service", 600)).await.is_err(),
             "service token"
         );
-        let ok = v.validate(&ws_token(secret, "user", 600)).await.unwrap();
+        assert!(
+            v.validate(&token("mallory", "user", 600)).await.is_err(),
+            "a non-member joined by the token's tenant claim"
+        );
+        let ok = v.validate(&token("alice", "user", 600)).await.unwrap();
         assert_eq!(
             (ok.user_id.as_str(), ok.tenant_id.as_str()),
-            ("alice", "tenant-a")
+            (alice.as_str(), tenant.id.as_str())
         );
-        let none = PluginWsTokenValidator { jwt_secret: None };
-        assert!(none.validate(&ws_token(secret, "user", 600)).await.is_err());
+        sqlx::query("UPDATE users SET status = 'suspended' WHERE id::text = $1")
+            .bind(&alice)
+            .execute(&pool)
+            .await
+            .expect("suspend");
+        assert!(
+            v.validate(&token("alice", "user", 600)).await.is_err(),
+            "suspended"
+        );
+        let none = PluginWsTokenValidator {
+            jwt_secret: None,
+            postgres: Arc::new(PostgresBackend::from_pool(pool.clone())),
+            tenant_store: tenants,
+        };
+        assert!(none.validate(&token("alice", "user", 600)).await.is_err());
     }
 
     fn set_env<K: AsRef<str>, V: AsRef<str>>(key: K, value: V) {

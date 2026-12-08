@@ -24,8 +24,19 @@ The guiding principle is **fail closed**: when in doubt, reject the request rath
 | MCP `tools/call` | ✅ Payload `tenantContext` validated or injected | ❌ -32003 if payload tenant ≠ caller |
 | Webhook events | ✅ Tenant derived from config | ⚠️ Warning logged, falls back to default |
 | A2A agent | ✅ API key or trusted-identity validated | ❌ 401 if auth enabled and no credential |
-| `/ws` live updates | ✅ Plugin user access token; joins only `tenant:<its tenant>:...` rooms | ❌ Refused (also when no JWT secret is configured) |
+| `/ws` live updates | ✅ Plugin user access token of an active user; acts in the token's tenant only if the user is a member of it (else the user's only tenant) and joins only that tenant's `tenant:<id>:...` rooms | ❌ Refused (also when no JWT secret is configured, the user is suspended or not a member, or the token was revoked) |
 | `/webhooks/okta`, `/webhooks/azure` (IdP) | ✅ Okta signature over a fresh timestamp / Azure `clientState` | ❌ 401, and always 401 without `AETERNA_IDP_WEBHOOK_SECRET` |
+
+Every bearer token must carry this server's issuer
+(`AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna`) and audience; the
+user it names must be provisioned and active (`users.status = 'active'`,
+not deactivated or deleted). Logging out (`/auth/plugin/logout`,
+`/auth/admin-ui/revoke`) with the access token as bearer revokes that token
+on every replica until it expires (`revoked_access_tokens`).
+
+Cross-origin requests are allowed only from the origins listed in
+`AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none
+(any origin only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`).
 
 ### Required configuration
 

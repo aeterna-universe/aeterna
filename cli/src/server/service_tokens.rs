@@ -71,6 +71,8 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     // `router::SERVICE_TOKEN_ADMIN_ROUTES`.
     "tenants:read",
     "tenants:provision",
+    // With `tenants:provision`: a manifest may make someone TenantAdmin.
+    crate::server::tenant_api::ASSIGN_TENANT_ADMIN_CAPABILITY,
     "tenants:diff",
     "tenants:render",
     "tenants:watch",

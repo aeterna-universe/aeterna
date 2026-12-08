@@ -2532,6 +2532,154 @@ async fn r3_f13_tenant_admin_counts_only_at_the_tenant() {
     w.teardown().await;
 }
 
+/// A user token like [`mint_token`] with the issuer `iss`.
+fn token_with_issuer(login: &str, iss: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({
+            "sub": login, "idp_provider": "github", "tenant_id": "default", "iss": iss,
+            "aud": [aeterna::server::plugin_auth::PluginTokenClaims::AUDIENCE],
+            "iat": now, "exp": now + 3600, "jti": uuid::Uuid::new_v4().to_string(),
+            "github_id": 1, "email": null,
+            "kind": aeterna::server::plugin_auth::PluginTokenClaims::KIND,
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(JWT_SECRET.as_bytes()),
+    )
+    .expect("encode jwt")
+}
+
+/// F14: authentication honours the user's status, the token issuer and
+/// logout; a tenant-bound provisioning token does not make TenantAdmins
+/// without its own capability; register and invite give the roles to the
+/// user, not to the email string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f14_identity_and_role_grants_are_the_servers() {
+    let w = World::build("r3_f14").await;
+    let session = |api: Api| async move {
+        api.send(Method::GET, "/auth/session", Some("acme"), None)
+            .await
+            .0
+    };
+
+    // A suspended user is not authenticated.
+    assert_eq!(session(w.api("bob")).await, StatusCode::OK);
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id::text = $1")
+        .bind(&w.bob)
+        .execute(&w.env.pool)
+        .await
+        .expect("suspend bob");
+    assert_eq!(
+        session(w.api("bob")).await,
+        StatusCode::UNAUTHORIZED,
+        "a suspended user was authenticated"
+    );
+
+    // A token of another issuer is refused.
+    let foreign = Api::with_token(&w.server, &token_with_issuer("alice", "elsewhere"));
+    assert_eq!(
+        session(foreign).await,
+        StatusCode::UNAUTHORIZED,
+        "a token of another issuer was accepted"
+    );
+
+    // Logout revokes the access token it is sent with, on every replica.
+    let alice = w.api("alice");
+    assert_eq!(session(alice.clone()).await, StatusCode::OK);
+    let resp = alice
+        .http
+        .post(format!("{}/api/v1/auth/plugin/logout", alice.base))
+        .bearer_auth(&alice.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("logout");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let replica = w.env.server("replica-b", &ServerOpts::default()).await;
+    assert_eq!(
+        session(Api::with_token(&replica, &alice.token)).await,
+        StatusCode::UNAUTHORIZED,
+        "a logged-out access token still works on another replica"
+    );
+    assert_eq!(session(w.api("alice")).await, StatusCode::OK);
+
+    // register / invite: the roles belong to the new user's id.
+    let tadmin = w.api("tadmin");
+    let (s, b) = tadmin
+        .post(
+            "/user",
+            Some("acme"),
+            json!({"email": "newbie@example.com", "org": w.org1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id = b["id"].as_str().unwrap_or_default().to_string();
+    assert!(
+        !w.roles_of(&id).await.is_empty(),
+        "registered user has no role: {b}"
+    );
+    assert!(w.roles_of("newbie@example.com").await.is_empty());
+    let (s, b) = tadmin
+        .post(
+            "/user/invite",
+            Some("acme"),
+            json!({"email": "invitee@example.com", "team": w.team1, "role": "developer"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let invited: Option<String> =
+        sqlx::query_scalar("SELECT id::text FROM users WHERE email = 'invitee@example.com'")
+            .fetch_optional(&w.env.pool)
+            .await
+            .expect("invitee");
+    let invited = invited.expect("invitee row");
+    assert!(
+        !w.roles_of(&invited).await.is_empty(),
+        "invited user has no role: {b}"
+    );
+    assert!(w.roles_of("invitee@example.com").await.is_empty());
+
+    // tenants:provision alone does not make TenantAdmins.
+    let (s, mut manifest) = w
+        .admin
+        .send(
+            Method::GET,
+            "/admin/tenants/acme/manifest",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{manifest}");
+    manifest["metadata"] = json!({});
+    if let Some(roles) = manifest["roles"].as_array_mut() {
+        roles.push(json!({"userId": w.alice, "role": "TenantAdmin"}));
+    } else {
+        manifest["roles"] = json!([{"userId": w.alice, "role": "TenantAdmin"}]);
+    }
+    let token = w
+        .admin
+        .mint_service_token("acme", &["tenants:provision"])
+        .await;
+    let svc = Api::with_token(&w.server, &token);
+    let (_, b) = svc
+        .send(
+            Method::POST,
+            "/admin/tenants/provision",
+            None,
+            Some(manifest.clone()),
+        )
+        .await;
+    assert!(
+        !w.roles_of(&w.alice)
+            .await
+            .iter()
+            .any(|(_, _, r)| r == "tenantadmin"),
+        "a provisioning token made alice TenantAdmin: {b}"
+    );
+    w.teardown().await;
+}
+
 /// F4: a tenant admin cannot point tenant configuration at server-side
 /// secrets (environment, files, other tenants' stored secrets).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

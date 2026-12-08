@@ -1856,7 +1856,8 @@ impl PostgresBackend {
     ) -> Result<Option<String>, PostgresError> {
         use sqlx::Row;
         let row = sqlx::query(
-            "SELECT id::text FROM users WHERE idp_provider = $1 AND idp_subject = $2 LIMIT 1",
+            "SELECT id::text FROM users WHERE idp_provider = $1 AND idp_subject = $2 \
+               AND status = 'active' AND is_active AND deleted_at IS NULL LIMIT 1",
         )
         .bind(idp_provider)
         .bind(idp_subject)
@@ -2034,6 +2035,44 @@ impl PostgresBackend {
             )
         })
         .await
+    }
+
+    /// Revoke the access token `jti` until it expires at `expires_at`
+    /// (unix seconds): every replica refuses it from now on
+    /// ([`Self::is_access_token_revoked`]). Expired revocations are purged.
+    ///
+    /// # Errors
+    /// The revocation cannot be stored.
+    pub async fn revoke_access_token(
+        &self,
+        jti: &str,
+        expires_at: i64,
+    ) -> Result<(), PostgresError> {
+        sqlx::query("DELETE FROM revoked_access_tokens WHERE expires_at < now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO revoked_access_tokens (jti, expires_at) VALUES ($1, to_timestamp($2)) \
+             ON CONFLICT (jti) DO NOTHING",
+        )
+        .bind(jti)
+        .bind(expires_at as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether the access token `jti` was revoked ([`Self::revoke_access_token`]).
+    ///
+    /// # Errors
+    /// The revocations cannot be read (callers fail closed).
+    pub async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, PostgresError> {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM revoked_access_tokens WHERE jti = $1")
+                .bind(jti)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
     }
 
     /// Bootstrap variant of [`Self::get_user_roles_for_auth`].

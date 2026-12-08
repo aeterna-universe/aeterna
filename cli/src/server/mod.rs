@@ -263,6 +263,23 @@ pub(crate) async fn resolve_identity(
                         "This route does not accept service tokens",
                     ));
                 }
+                match state.postgres.is_access_token_revoked(&identity.jti).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(error_json(
+                            StatusCode::UNAUTHORIZED,
+                            "token_revoked",
+                            "The bearer token was revoked",
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(error_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "revocation_lookup_failed",
+                            &err.to_string(),
+                        ));
+                    }
+                }
                 Resolution::Provider {
                     provider: PROVIDER_GITHUB,
                     subject: identity.github_login,

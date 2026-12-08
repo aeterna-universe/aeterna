@@ -770,13 +770,16 @@ async fn register_user(
             Err(response) => return response,
         };
 
-    let membership_user_id = match mk_core::types::UserId::new(req.email.clone()) {
+    // Roles are held by the user's id (what authentication resolves), not
+    // by the email string.
+    let membership_user_id = match mk_core::types::UserId::new(created.get::<String, _>("user_id"))
+    {
         Some(id) => id,
         None => {
             return error_response(
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "invalid_user_id",
-                "Registered email cannot be represented as a user id",
+                "Registered user has no usable id",
             );
         }
     };
@@ -868,13 +871,16 @@ async fn invite_user(
             Err(response) => return response,
         };
 
-    let membership_user_id = match mk_core::types::UserId::new(req.email.clone()) {
+    // Roles are held by the user's id (what authentication resolves), not
+    // by the email string.
+    let membership_user_id = match mk_core::types::UserId::new(created.get::<String, _>("user_id"))
+    {
         Some(id) => id,
         None => {
             return error_response(
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "invalid_user_id",
-                "Invited email cannot be represented as a user id",
+                "Invited user has no usable id",
             );
         }
     };
@@ -1154,8 +1160,14 @@ async fn revoke_user_role(
     {
         return response;
     }
-    match state.postgres.remove_role_scoped(&ctx, &user_id, &matches[0], role.clone()).await {
-        Ok(()) => Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response(),
+    match state
+        .postgres
+        .remove_role_scoped(&ctx, &user_id, &matches[0], role.clone())
+        .await
+    {
+        Ok(()) => {
+            Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response()
+        }
         Err(err) => super::authz::role_removal_failed(&err, "user_role_revoke_failed"),
     }
 }

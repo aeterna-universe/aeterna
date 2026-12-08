@@ -255,6 +255,28 @@ where
                 ));
             }
 
+            // A token revoked by logout is refused on every replica.
+            if let Some(postgres) = auth_state.postgres.as_ref() {
+                match postgres.is_access_token_revoked(&identity.jti).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Ok(error_response(
+                            StatusCode::UNAUTHORIZED,
+                            "token_revoked",
+                            "The bearer token was revoked",
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "reading token revocations failed");
+                        return Ok(error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "revocation_lookup_failed",
+                            "Token revocations could not be read",
+                        ));
+                    }
+                }
+            }
+
             if let Some(state) = membership.as_deref()
                 && let Err(response) = membership_gate(state, req.headers()).await
             {

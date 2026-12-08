@@ -199,7 +199,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn(record_http_metrics))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer())
         .layer(TraceLayer::new_for_http())
         .fallback(not_found)
 }
@@ -207,7 +207,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[tracing::instrument(skip_all, fields(method, path))]
 async fn record_http_metrics(request: Request, next: axum::middleware::Next) -> impl IntoResponse {
     let method = request.method().to_string();
-    let path = request.uri().path().to_string();
+    // The route template (`/api/v1/knowledge/{id}`), never the raw path:
+    // labels stay bounded whatever paths clients send.
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let start = Instant::now();
     let response = next.run(request).await;
     let status = response.status().as_u16().to_string();
@@ -228,6 +233,44 @@ async fn record_http_metrics(request: Request, next: axum::middleware::Next) -> 
     .record(start.elapsed().as_secs_f64() * 1000.0);
 
     response
+}
+
+/// Cross-origin access: only the origins listed in
+/// `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated, e.g.
+/// `https://admin.example.com`). Without a list no cross-origin request is
+/// allowed, except under the development flag
+/// (`AETERNA_ALLOW_PERMISSIVE_AUTH=dev`), where any origin is.
+fn cors_layer() -> CorsLayer {
+    cors_layer_for(
+        std::env::var("AETERNA_CORS_ALLOWED_ORIGINS")
+            .ok()
+            .as_deref(),
+        std::env::var("AETERNA_ALLOW_PERMISSIVE_AUTH")
+            .ok()
+            .as_deref()
+            == Some("dev"),
+    )
+}
+
+fn cors_layer_for(origins: Option<&str>, dev: bool) -> CorsLayer {
+    let listed: Vec<axum::http::HeaderValue> = origins
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
+        .collect();
+    if listed.is_empty() {
+        return if dev {
+            CorsLayer::permissive()
+        } else {
+            CorsLayer::new()
+        };
+    }
+    CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::list(listed))
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
 }
 
 #[tracing::instrument(skip_all)]
@@ -394,6 +437,80 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn preflight_origin(layer: CorsLayer, origin: &str) -> Option<String> {
+        let app = Router::new()
+            .route("/x", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(layer);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/x")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn cross_origin_access_is_limited_to_the_configured_origins() {
+        let ok = "https://admin.example.com";
+        let evil = "https://evil.example.net";
+        assert_eq!(
+            preflight_origin(cors_layer_for(None, false), evil).await,
+            None
+        );
+        assert_eq!(
+            preflight_origin(cors_layer_for(Some(ok), false), ok)
+                .await
+                .as_deref(),
+            Some(ok)
+        );
+        assert_eq!(
+            preflight_origin(cors_layer_for(Some(ok), false), evil).await,
+            None
+        );
+        assert!(
+            preflight_origin(cors_layer_for(None, true), evil)
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_metrics_are_labelled_by_route_template() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let app = Router::new()
+            .route(
+                "/items/{id}",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn(record_http_metrics));
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/items/secret-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let rendered = handle.render();
+        assert!(!rendered.contains("secret-123"), "{rendered}");
+        assert!(rendered.contains("/items/{id}"), "{rendered}");
     }
 
     #[tokio::test]

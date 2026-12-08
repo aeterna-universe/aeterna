@@ -347,6 +347,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "062_webhook_deliveries",
         sql: include_str!("../migrations/062_webhook_deliveries.sql"),
     },
+    EmbeddedMigration {
+        version: 63,
+        name: "063_revoked_access_tokens",
+        sql: include_str!("../migrations/063_revoked_access_tokens.sql"),
+    },
 ];
 
 /// Advisory-lock key serialising [`apply_all`] callers on one database.

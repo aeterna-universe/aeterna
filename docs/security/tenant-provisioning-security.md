@@ -90,6 +90,10 @@ service_token_not_accepted`. All paths are under `/api/v1`.
 | `tenants:watch`        | `GET /admin/tenants/{slug}/events` (SSE) |
 | `connections:manage`   | `POST/DELETE /admin/git-provider-connections/{connection_id}/tenants/{tenant}` |
 | `instance`             | Not a route capability: makes the token instance-scoped (§2.1.1). Required with `tenants:read` for the list routes and for `/admin/accounts*`. |
+| `tenants:assign-admin` | Not a route capability: with `tenants:provision`, lets a manifest assign `TenantAdmin` (on the tenant itself only). Without it such an assignment is refused and reported in the role step. |
+
+A `tenants:provision` token can still assign every role below TenantAdmin
+in its tenant: treat it as an administrator credential of that tenant.
 
 Capabilities are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
 

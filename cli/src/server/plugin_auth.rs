@@ -419,6 +419,22 @@ pub struct PluginIdentity {
     /// Capability scopes carried by the token (§10.5). Empty for
     /// user tokens; populated for service tokens in §10.2.
     pub scopes: Vec<String>,
+
+    /// Expiry of the token (unix seconds): how long a revocation of its
+    /// `jti` must be kept.
+    pub expires_at: i64,
+}
+
+/// The issuer every token of this server carries (`iss`):
+/// `AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna` (the value the
+/// token minting uses). A token of another issuer is refused.
+#[must_use]
+pub fn configured_issuer() -> String {
+    std::env::var("AETERNA_PLUGIN_AUTH_TOKEN_ISSUER")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "aeterna".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -736,9 +752,30 @@ async fn refresh_for_kind(
 
 async fn revoke_for_kind(
     state: Arc<AppState>,
+    headers: &HeaderMap,
     req: PluginAuthLogoutRequest,
     kind: &str,
 ) -> axum::response::Response {
+    // The access token the request presents is revoked on every replica
+    // (Postgres) until it expires.
+    if let Some(secret) = state.plugin_auth_state.config.jwt_secret.as_deref()
+        && let Some(identity) = validate_plugin_bearer(headers, secret)
+        && identity.kind == kind
+        && let Some(postgres) = state.plugin_auth_state.postgres.as_ref()
+        && let Err(e) = postgres
+            .revoke_access_token(&identity.jti, identity.expires_at)
+            .await
+    {
+        tracing::error!(error = %e, "revoking the access token failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "logout_failed",
+                "message": "The access token could not be revoked"
+            })),
+        )
+            .into_response();
+    }
     if let Some(token) = &req.refresh_token {
         state
             .plugin_auth_state
@@ -791,9 +828,10 @@ async fn refresh_handler(
 #[tracing::instrument(skip_all)]
 async fn logout_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, req, PluginTokenClaims::KIND).await
+    revoke_for_kind(state, &headers, req, PluginTokenClaims::KIND).await
 }
 
 #[tracing::instrument(skip_all, fields(provider = %req.provider))]
@@ -833,9 +871,10 @@ async fn admin_ui_refresh_handler(
 #[tracing::instrument(skip_all)]
 async fn admin_ui_revoke_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, req, PluginTokenClaims::ADMIN_UI_KIND).await
+    revoke_for_kind(state, &headers, req, PluginTokenClaims::ADMIN_UI_KIND).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,7 +1085,8 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
         PluginTokenClaims::AUDIENCE,
         PluginTokenClaims::ADMIN_UI_AUDIENCE,
     ]);
-    validation.iss = None;
+    validation.set_issuer(&[configured_issuer()]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
     match decode::<PluginTokenClaims>(token, &key, &validation) {
         Ok(data)
@@ -1063,6 +1103,7 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
                 kind: data.claims.kind,
                 token_type: data.claims.token_type,
                 scopes: data.claims.scopes,
+                expires_at: data.claims.exp,
             })
         }
         Ok(_) => {
@@ -1419,7 +1460,6 @@ async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     let redirect_url = format!(
         "{oauth_base}/login/oauth/authorize?client_id={client_id}&state={csrf_state}&scope=read:user,user:email"
     );
-
     Ok(Redirect::to(&redirect_url))
 }
 
