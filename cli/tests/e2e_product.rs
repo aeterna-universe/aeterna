@@ -2485,6 +2485,72 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
     env.teardown().await;
 }
 
+/// The tenant-lifecycle admin routes documented for service tokens
+/// (`docs/security/tenant-provisioning-security.md` §2) accept a service
+/// token holding the route's capability, refuse one without it
+/// (`missing_capability`), and every other admin route still refuses
+/// service tokens (`service_token_not_accepted`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
+    let env = Env::new("s9_service_token_admin").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let tenant_id = admin.create_tenant("tenant-a").await;
+    let token = |caps: &'static [&'static str]| {
+        let admin = admin.clone();
+        let tenant_id = tenant_id.clone();
+        let server = &server;
+        async move { Api::with_token(server, &admin.mint_service_token(&tenant_id, caps).await) }
+    };
+    let reader = token(&["tenants:read"]).await;
+    let differ = token(&["tenants:diff"]).await;
+    let memory_only = token(&["memory:read"]).await;
+
+    let (list, listed) = reader
+        .send(reqwest::Method::GET, "/admin/tenants", None, None)
+        .await;
+    let (show, shown) = reader
+        .send(reqwest::Method::GET, "/admin/tenants/tenant-a", None, None)
+        .await;
+    let (no_cap, no_cap_body) = memory_only
+        .send(reqwest::Method::GET, "/admin/tenants", None, None)
+        .await;
+    let (render, render_body) = reader
+        .send(reqwest::Method::GET, "/admin/tenants/tenant-a/manifest", None, None)
+        .await;
+    let (diff, diff_body) = differ
+        .send(reqwest::Method::POST, "/admin/tenants/diff", None, Some(json!({})))
+        .await;
+    let (create, create_body) = reader
+        .send(
+            reqwest::Method::POST,
+            "/admin/tenants",
+            None,
+            Some(json!({"slug": "tenant-x", "name": "x"})),
+        )
+        .await;
+    let (grants, grants_body) = reader
+        .send(reqwest::Method::GET, "/admin/exports", None, None)
+        .await;
+    drop(server);
+    env.teardown().await;
+
+    assert_eq!(list, StatusCode::OK, "{listed}");
+    assert!(listed.to_string().contains("tenant-a"), "{listed}");
+    assert_eq!(show, StatusCode::OK, "{shown}");
+    assert_eq!(no_cap, StatusCode::FORBIDDEN, "{no_cap_body}");
+    assert_eq!(no_cap_body["error"], "missing_capability", "{no_cap_body}");
+    assert_eq!(render, StatusCode::FORBIDDEN, "{render_body}");
+    assert_eq!(render_body["error"], "missing_capability", "{render_body}");
+    assert_ne!(diff, StatusCode::FORBIDDEN, "diff passed authorisation: {diff_body}");
+    assert_ne!(diff, StatusCode::UNAUTHORIZED, "{diff_body}");
+    for (status, body) in [(create, &create_body), (grants, &grants_body)] {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "service_token_not_accepted", "{body}");
+    }
+}
+
 /// Review F4 (storage): export jobs and their archives are shared by every
 /// replica. A job started on one replica is polled, listed and downloaded
 /// on another, without Redis; the archive's final home is the backup

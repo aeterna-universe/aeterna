@@ -61,14 +61,40 @@ use super::request_context::RequestContext;
 #[derive(Clone)]
 pub struct AuthenticationLayer {
     auth_state: Arc<PluginAuthState>,
-    accept_service_tokens: bool,
+    accept_service_tokens: ServiceTokenRoutes,
+}
+
+/// Which routes behind an [`AuthenticationLayer`] let service tokens
+/// through to their handlers.
+#[derive(Clone, Copy, Debug)]
+enum ServiceTokenRoutes {
+    None,
+    All,
+    /// `(method, route pattern)` pairs; the pattern is matched against the
+    /// end of the request's [`axum::extract::MatchedPath`] (so it is written
+    /// relative to any `nest` prefix, e.g. `/admin/tenants/{tenant}`).
+    Only(&'static [(&'static str, &'static str)]),
+}
+
+impl ServiceTokenRoutes {
+    fn accepts(self, method: &axum::http::Method, matched: Option<&str>) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Only(routes) => matched.is_some_and(|path| {
+                routes
+                    .iter()
+                    .any(|(m, pattern)| method.as_str() == *m && path.ends_with(pattern))
+            }),
+        }
+    }
 }
 
 impl AuthenticationLayer {
     pub fn new(auth_state: Arc<PluginAuthState>) -> Self {
         Self {
             auth_state,
-            accept_service_tokens: false,
+            accept_service_tokens: ServiceTokenRoutes::None,
         }
     }
 
@@ -77,7 +103,20 @@ impl AuthenticationLayer {
     /// capability). Without this a service token is refused here.
     #[must_use]
     pub fn accepting_service_tokens(mut self) -> Self {
-        self.accept_service_tokens = true;
+        self.accept_service_tokens = ServiceTokenRoutes::All;
+        self
+    }
+
+    /// Like [`Self::accepting_service_tokens`], for the listed
+    /// `(method, route pattern)` pairs only; every other route refuses
+    /// service tokens. The handlers of the listed routes must authorise a
+    /// service principal by capability.
+    #[must_use]
+    pub fn accepting_service_tokens_on(
+        mut self,
+        routes: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.accept_service_tokens = ServiceTokenRoutes::Only(routes);
         self
     }
 }
@@ -106,7 +145,7 @@ impl<S> Layer<S> for AuthenticationLayer {
 pub struct AuthenticationService<S> {
     inner: S,
     auth_state: Arc<PluginAuthState>,
-    accept_service_tokens: bool,
+    accept_service_tokens: ServiceTokenRoutes,
 }
 
 impl<S> Service<Request<Body>> for AuthenticationService<S>
@@ -177,7 +216,11 @@ where
             // (`accepting_service_tokens`) validate them in the handler;
             // elsewhere they are refused.
             if identity.token_type == super::plugin_auth::PluginTokenClaims::TOKEN_TYPE_SERVICE {
-                if accept_service_tokens {
+                let matched = req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map(|m| m.as_str().to_string());
+                if accept_service_tokens.accepts(req.method(), matched.as_deref()) {
                     return inner.call(req).await;
                 }
                 return Ok(error_response(
@@ -683,6 +726,30 @@ mod tests {
         let passed = accepting.oneshot(request()).await.unwrap();
         // No context was resolved for it (echo_context answers 500).
         assert_eq!(passed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Only the listed method and route let it through.
+        static ROUTES: &[(&str, &str)] = &[("GET", "/items/{id}")];
+        let state_for_only = test_auth_state(true, Some(secret.to_string()), None);
+        let only = || {
+            Router::new()
+                .route("/items/{id}", get(echo_context).post(echo_context))
+                .route("/other", get(echo_context))
+                .layer(AuthenticationLayer::new(state_for_only.clone()).accepting_service_tokens_on(ROUTES))
+        };
+        let send = |method: &str, uri: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let listed = only().oneshot(send("GET", "/items/7")).await.unwrap();
+        assert_eq!(listed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let other_method = only().oneshot(send("POST", "/items/7")).await.unwrap();
+        assert_eq!(other_method.status(), StatusCode::FORBIDDEN);
+        let other_route = only().oneshot(send("GET", "/other")).await.unwrap();
+        assert_eq!(other_route.status(), StatusCode::FORBIDDEN);
     }
 
     // ── Auth enabled: missing JWT secret config ───────────────────────

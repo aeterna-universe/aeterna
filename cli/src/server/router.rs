@@ -22,6 +22,38 @@ use super::{
     tenant_events_api, tenant_wiring_api, user_api, webhooks,
 };
 
+/// Admin routes of `protected_api` that also accept service tokens. Their
+/// handlers authorise a service principal by capability
+/// (`tenant_api::require_platform_admin_or_scope`) and a user as
+/// PlatformAdmin; see `docs/security/tenant-provisioning-security.md` §2.
+/// Every other protected route refuses service tokens
+/// (`service_token_not_accepted`).
+pub(crate) const SERVICE_TOKEN_ADMIN_ROUTES: &[(&str, &str)] = &[
+    // tenants:read
+    ("GET", "/admin/accounts"),
+    ("GET", "/admin/accounts/{account}"),
+    ("GET", "/admin/accounts/{account}/tenants"),
+    ("GET", "/admin/tenants"),
+    ("GET", "/admin/tenants/{tenant}"),
+    // tenants:provision
+    ("POST", "/admin/tenants/provision"),
+    // tenants:diff
+    ("POST", "/admin/tenants/diff"),
+    // tenants:render
+    ("GET", "/admin/tenants/{slug}/manifest"),
+    // tenants:watch
+    ("GET", "/admin/tenants/{slug}/events"),
+    // connections:manage
+    (
+        "POST",
+        "/admin/git-provider-connections/{connection_id}/tenants/{tenant}",
+    ),
+    (
+        "DELETE",
+        "/admin/git-provider-connections/{connection_id}/tenants/{tenant}",
+    ),
+];
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     let auth_layer = AuthenticationLayer::new(state.plugin_auth_state.clone());
 
@@ -71,7 +103,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(lifecycle_api::router(state.clone()))
         .merge(graph_digest_api::router(state.clone()))
         .merge(plugin_auth::admin_session_router(state.clone()))
-        .layer(auth_layer.clone());
+        .layer(
+            auth_layer
+                .clone()
+                .accepting_service_tokens_on(SERVICE_TOKEN_ADMIN_ROUTES),
+        );
 
     // Routes that also accept service tokens; their handlers validate them
     // (`service_token_validator`) and resolve users as usual.
