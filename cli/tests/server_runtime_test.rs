@@ -4989,8 +4989,9 @@ async fn cross_tenant_s8_legacy_target_tenant_header_emits_deprecation_log() {
         logs_contain("?tenant="),
         "compat warning must point clients at the replacement grammar"
     );
+    // The middleware logs a bounded 16-character prefix of the raw value.
     assert!(
-        logs_contain("legacy-client-abc123"),
+        logs_contain("raw_value_prefix=legacy-client-ab"),
         "compat warning must echo the raw value prefix so operators can correlate with client traffic"
     );
 }
