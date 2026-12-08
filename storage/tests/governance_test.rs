@@ -743,3 +743,40 @@ async fn test_governance_audit_entry_struct() {
     assert!(audit_entry.new_values.is_some());
     assert!(audit_entry.old_values.is_none());
 }
+
+/// Requests created at the same time — by several replicas, or several
+/// requests on one — each get their own request number: none fails on the
+/// unique `request_number`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_get_distinct_request_numbers() {
+    let Some(storage) = create_test_governance_storage().await else {
+        eprintln!("Skipping governance storage test: Docker not available");
+        return;
+    };
+    let storage = std::sync::Arc::new(storage);
+    let tenant_id = Uuid::new_v4();
+
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                storage
+                    .create_request(&create_test_request(Some(tenant_id), Uuid::new_v4()))
+                    .await
+            })
+        })
+        .collect();
+    let mut numbers = std::collections::HashSet::new();
+    for handle in handles {
+        let created = handle
+            .await
+            .expect("task")
+            .expect("a concurrent request is created");
+        assert!(
+            numbers.insert(created.request_number.clone()),
+            "duplicate request number {}",
+            created.request_number
+        );
+    }
+    assert_eq!(numbers.len(), 16);
+}
