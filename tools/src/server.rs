@@ -12,10 +12,9 @@ use crate::graph::{
     GraphTraverseTool, GraphUnlinkTool, GraphViolationsTool,
 };
 use crate::knowledge::{
-    InMemoryKnowledgeProposalStorage, KnowledgeApproveTool, KnowledgeGetTool, KnowledgeLinkTool,
-    KnowledgeListTool, KnowledgePromoteTool, KnowledgePromotionPreviewTool, KnowledgeProposeTool,
-    KnowledgeQueryTool, KnowledgeRejectTool, KnowledgeReviewPendingTool,
-    SimpleKnowledgeInterpreter,
+    KnowledgeApproveTool, KnowledgeGetTool, KnowledgeLinkTool, KnowledgeListTool,
+    KnowledgePromoteTool, KnowledgePromotionPreviewTool, KnowledgeProposeTool, KnowledgeQueryTool,
+    KnowledgeRejectTool, KnowledgeReviewPendingTool, SimpleKnowledgeInterpreter,
 };
 use crate::memory::{
     DefaultPromotionGovernance, GraphNeighborsTool, GraphPathTool, GraphQueryTool, MemoryAddTool,
@@ -181,8 +180,10 @@ impl McpServer {
             memory_manager.clone(),
             knowledge_repository.clone(),
         )));
+        // Drafts are returned to the caller and kept nowhere: no replica
+        // holds state another cannot see.
         registry.register(Box::new(KnowledgeProposeTool::new(
-            Arc::new(InMemoryKnowledgeProposalStorage::default()),
+            Arc::new(crate::knowledge::ReturnedDraftStorage),
             Arc::new(SimpleKnowledgeInterpreter),
         )));
         registry.register(Box::new(KnowledgePromotionPreviewTool::new(
