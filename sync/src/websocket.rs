@@ -39,6 +39,19 @@ pub enum WsError {
 
 pub type WsResult<T> = Result<T, WsError>;
 
+/// Rooms one client may hold at a time.
+pub const MAX_ROOMS_PER_CLIENT: usize = 64;
+
+/// Whether a client of `tenant_id` may join `room`: only the tenant's own
+/// rooms (`tenant:{tenant_id}:...`, see `live_updates`).
+#[must_use]
+pub fn room_belongs_to_tenant(room: &str, tenant_id: &str) -> bool {
+    room.strip_prefix("tenant:")
+        .and_then(|rest| rest.strip_prefix(tenant_id))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthToken {
@@ -273,6 +286,23 @@ impl WsServer {
     ) -> WsResult<Option<WsServerMessage>> {
         match msg {
             WsClientMessage::Subscribe { room } => {
+                let Some((tenant_id, held)) = self
+                    .clients
+                    .get(&client_id)
+                    .map(|c| (c.tenant_id.clone(), c.rooms.len()))
+                else {
+                    return Err(WsError::ConnectionClosed);
+                };
+                if !room_belongs_to_tenant(&room, &tenant_id) {
+                    return Ok(Some(WsServerMessage::Error {
+                        message: format!("room {room} is not a room of your tenant"),
+                    }));
+                }
+                if held >= MAX_ROOMS_PER_CLIENT {
+                    return Ok(Some(WsServerMessage::Error {
+                        message: format!("at most {MAX_ROOMS_PER_CLIENT} rooms per connection"),
+                    }));
+                }
                 self.subscribe_to_room(client_id, &room).await?;
                 Ok(Some(WsServerMessage::Subscribed { room }))
             }
@@ -312,6 +342,8 @@ impl WsServer {
         if let Some(mut room_state) = self.rooms.get_mut(room) {
             room_state.members.remove(&client_id);
         }
+        self.rooms
+            .remove_if(room, |_, state| state.members.is_empty());
         if let Some(mut client) = self.clients.get_mut(&client_id) {
             client.rooms.remove(room);
         }
@@ -324,6 +356,8 @@ impl WsServer {
                 if let Some(mut room_state) = self.rooms.get_mut(room) {
                     room_state.members.remove(&client_id);
                 }
+                self.rooms
+                    .remove_if(room, |_, state| state.members.is_empty());
             }
         }
         self.client_senders.remove(&client_id);
@@ -704,7 +738,7 @@ mod tests {
             .handle_client_message(
                 client_id,
                 WsClientMessage::Subscribe {
-                    room: "room-x".into(),
+                    room: "tenant:tenant-1:room-x".into(),
                 },
             )
             .await
@@ -713,7 +747,7 @@ mod tests {
         assert_eq!(
             response,
             Some(WsServerMessage::Subscribed {
-                room: "room-x".into()
+                room: "tenant:tenant-1:room-x".into()
             })
         );
     }
@@ -784,5 +818,62 @@ mod tests {
             Err(WsError::AuthFailed(msg)) => assert_eq!(msg, "Invalid token"),
             other => panic!("Expected AuthFailed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn clients_subscribe_only_to_their_tenants_rooms() {
+        let server = WsServer::new(Arc::new(MockValidator::new(false)));
+        let client_id = Uuid::new_v4();
+        server.clients.insert(
+            client_id,
+            ClientInfo {
+                client_id,
+                user_id: "user-1".into(),
+                tenant_id: "tenant-1".into(),
+                rooms: HashSet::new(),
+                connected_at: chrono::Utc::now().timestamp(),
+            },
+        );
+        let subscribe = |room: &str| WsClientMessage::Subscribe { room: room.into() };
+        for foreign in [
+            "tenant:tenant-2:policy",
+            "layer:project:1",
+            "tenant:tenant-1",
+        ] {
+            let reply = server
+                .handle_client_message(client_id, subscribe(foreign))
+                .await
+                .expect("reply");
+            assert!(
+                matches!(reply, Some(WsServerMessage::Error { .. })),
+                "subscribed to {foreign}: {reply:?}"
+            );
+            assert!(server.room_members(foreign).is_empty(), "{foreign}");
+        }
+        let own = "tenant:tenant-1:policy";
+        let reply = server
+            .handle_client_message(client_id, subscribe(own))
+            .await
+            .expect("reply");
+        assert!(matches!(reply, Some(WsServerMessage::Subscribed { .. })));
+        assert!(server.room_members(own).contains(&client_id));
+
+        // A client holds a bounded number of rooms.
+        for i in 0..MAX_ROOMS_PER_CLIENT {
+            let _ = server
+                .handle_client_message(client_id, subscribe(&format!("tenant:tenant-1:r{i}")))
+                .await;
+        }
+        let reply = server
+            .handle_client_message(client_id, subscribe("tenant:tenant-1:one-too-many"))
+            .await
+            .expect("reply");
+        assert!(matches!(reply, Some(WsServerMessage::Error { .. })));
+        // Leaving a room drops it once empty.
+        server
+            .handle_client_message(client_id, WsClientMessage::Unsubscribe { room: own.into() })
+            .await
+            .expect("reply");
+        assert!(!server.rooms.contains_key(own));
     }
 }

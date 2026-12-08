@@ -688,8 +688,8 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
 
     bootstrap_tracker.begin("assemble_state");
     let (idp_config, idp_client, idp_sync_service) = build_optional_idp_services(postgres.clone())?;
-    let ws_server = Arc::new(WsServer::new(Arc::new(AllowAllTokenValidator {
-        access_token_ttl_seconds: config.plugin_auth.access_token_ttl_seconds.unwrap_or(3600),
+    let ws_server = Arc::new(WsServer::new(Arc::new(PluginWsTokenValidator {
+        jwt_secret: config.plugin_auth.jwt_secret.clone(),
     })));
     let webhook_secret = config.knowledge_repo.webhook_secret.clone();
 
@@ -1601,18 +1601,34 @@ impl ReflectiveReasoner for NoopReflectiveReasoner {
     }
 }
 
-struct AllowAllTokenValidator {
-    access_token_ttl_seconds: u64,
+/// Authenticates `/ws` connections with a plugin user access token: the
+/// connection acts as the token's user in the token's tenant and may join
+/// only that tenant's rooms. Service tokens are refused (their revocation
+/// is checked per request, which a long-lived socket would bypass), and
+/// without a configured JWT secret every connection is refused.
+struct PluginWsTokenValidator {
+    jwt_secret: Option<String>,
 }
 
 #[async_trait]
-impl TokenValidator for AllowAllTokenValidator {
+impl TokenValidator for PluginWsTokenValidator {
     async fn validate(&self, token: &str) -> WsResult<AuthToken> {
+        let refused = || sync::websocket::WsError::AuthFailed("invalid token".into());
+        let secret = self.jwt_secret.as_deref().ok_or_else(refused)?;
+        let identity =
+            super::plugin_auth::validate_plugin_token(token, secret).ok_or_else(refused)?;
+        if identity.token_type != super::plugin_auth::PluginTokenClaims::TOKEN_TYPE_USER {
+            return Err(refused());
+        }
+        let expires_at = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
+            .ok()
+            .and_then(|data| data.claims.get("exp").and_then(serde_json::Value::as_i64))
+            .unwrap_or_else(|| Utc::now().timestamp());
         Ok(AuthToken {
-            user_id: token.to_string(),
-            tenant_id: mk_core::types::DEFAULT_TENANT_SLUG.to_string(),
-            permissions: vec!["read".to_string(), "write".to_string()],
-            expires_at: Utc::now().timestamp() + self.access_token_ttl_seconds as i64,
+            user_id: identity.github_login,
+            tenant_id: identity.tenant_id,
+            permissions: vec!["read".to_string()],
+            expires_at,
         })
     }
 }
@@ -1873,6 +1889,64 @@ mod tests {
     use super::*;
     use mk_core::traits::GitProviderConnectionRegistry;
     use serial_test::serial;
+
+    fn ws_token(secret: &str, token_type: &str, exp_offset: i64) -> String {
+        let now = Utc::now().timestamp();
+        let claims = crate::server::plugin_auth::PluginTokenClaims {
+            sub: "alice".into(),
+            idp_provider: "github".into(),
+            tenant_id: "tenant-a".into(),
+            iss: "aeterna".into(),
+            aud: vec![crate::server::plugin_auth::PluginTokenClaims::AUDIENCE.into()],
+            iat: now,
+            exp: now + exp_offset,
+            jti: "j".into(),
+            github_id: 1,
+            email: None,
+            kind: crate::server::plugin_auth::PluginTokenClaims::KIND.into(),
+            token_type: token_type.into(),
+            scopes: Vec::new(),
+        };
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    /// `/ws` accepted any string as a token (identity = the string, tenant
+    /// = default). It now needs a valid plugin user token and takes the
+    /// tenant from it; without a configured secret nothing is accepted.
+    #[tokio::test]
+    async fn ws_connections_need_a_valid_user_token() {
+        let secret = "ws-test-secret";
+        let v = PluginWsTokenValidator {
+            jwt_secret: Some(secret.into()),
+        };
+        assert!(v.validate("alice").await.is_err(), "any string");
+        assert!(
+            v.validate(&ws_token("other-secret", "user", 600))
+                .await
+                .is_err(),
+            "foreign signature"
+        );
+        assert!(
+            v.validate(&ws_token(secret, "user", -600)).await.is_err(),
+            "expired"
+        );
+        assert!(
+            v.validate(&ws_token(secret, "service", 600)).await.is_err(),
+            "service token"
+        );
+        let ok = v.validate(&ws_token(secret, "user", 600)).await.unwrap();
+        assert_eq!(
+            (ok.user_id.as_str(), ok.tenant_id.as_str()),
+            ("alice", "tenant-a")
+        );
+        let none = PluginWsTokenValidator { jwt_secret: None };
+        assert!(none.validate(&ws_token(secret, "user", 600)).await.is_err());
+    }
 
     fn set_env<K: AsRef<str>, V: AsRef<str>>(key: K, value: V) {
         unsafe { std::env::set_var(key.as_ref(), value.as_ref()) }
