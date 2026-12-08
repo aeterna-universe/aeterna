@@ -2907,7 +2907,8 @@ async fn team_crud_and_member_lifecycle() {
     .unwrap();
     let org_id = org_body["id"].as_str().unwrap().to_string();
 
-    // list_teams – initially empty
+    // list_teams – the new org has no team yet (the tenant is shared with
+    // other tests and earlier runs)
     let resp = app
         .clone()
         .oneshot(
@@ -2929,7 +2930,14 @@ async fn team_crud_and_member_lifecycle() {
             .unwrap(),
     )
     .unwrap();
-    assert!(body.as_array().unwrap().is_empty());
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|team| team["parentId"] == org_id.as_str()),
+        "{body}"
+    );
 
     // create_team – invalid org
     let resp = app
