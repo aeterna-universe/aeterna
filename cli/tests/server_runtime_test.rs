@@ -5307,3 +5307,137 @@ async fn wiring_list_empty_when_no_tenants_have_been_touched() {
     assert_eq!(body["total"], 0);
     assert_eq!(body["tenants"].as_array().unwrap().len(), 0);
 }
+
+// ─── Test: the opencode plugin calls only routes and tools that exist ──────
+
+/// Every server path the opencode plugin client requests
+/// (`packages/opencode-plugin/src/client.ts`) and every MCP tool it calls
+/// (`callTool("…")`).
+fn plugin_client_calls() -> (Vec<(String, String)>, Vec<String>) {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packages/opencode-plugin/src/client.ts"),
+    )
+    .expect("read the plugin client");
+    let path = r#"["`](/[^"`]*)["`]"#;
+    let request = regex::Regex::new(&format!(
+        r#"request<?[^(]*>?\(\s*"(GET|POST|PUT|PATCH|DELETE)",\s*{path}"#
+    ))
+    .expect("regex");
+    let fetch = regex::Regex::new(
+        r#"fetch\(\s*`\$\{this\.serverUrl\}(/[^`]*)`,\s*\{\s*method:\s*"(GET|POST|PUT|PATCH|DELETE)""#,
+    )
+    .expect("regex");
+    // `memoryPost(path, …)` posts to `path`.
+    let memory_post =
+        regex::Regex::new(&format!(r#"memoryPost<?[^(]*>?\(\s*{path}"#)).expect("regex");
+    let tool = regex::Regex::new(r#"callTool(?:<[^>]*>)?\(\s*"([a-z_]+)""#).expect("regex");
+    let concrete = |p: &str| {
+        let p = p.split('?').next().unwrap_or(p);
+        regex::Regex::new(r"\$\{[^}]*\}")
+            .expect("regex")
+            .replace_all(p, "x")
+            .into_owned()
+    };
+    let mut routes: Vec<(String, String)> = request
+        .captures_iter(&source)
+        .map(|c| (c[1].to_string(), concrete(&c[2])))
+        .chain(
+            fetch
+                .captures_iter(&source)
+                .map(|c| (c[2].to_string(), concrete(&c[1]))),
+        )
+        .chain(
+            memory_post
+                .captures_iter(&source)
+                .map(|c| ("POST".to_string(), concrete(&c[1]))),
+        )
+        .collect();
+    routes.sort();
+    routes.dedup();
+    let mut tools: Vec<String> = tool.captures_iter(&source).map(|c| c[1].to_string()).collect();
+    tools.sort();
+    tools.dedup();
+    (routes, tools)
+}
+
+#[tokio::test]
+async fn plugin_client_routes_and_tools_exist_on_the_server() {
+    let (routes, tool_calls) = plugin_client_calls();
+    assert!(
+        routes.iter().any(|(_, p)| p == "/api/v1/memory/add"),
+        "the client was not parsed: {routes:?}"
+    );
+    assert!(
+        routes.iter().any(|(_, p)| p == "/mcp/message") && tool_calls.contains(&"graph_query".to_string()),
+        "the client's MCP calls were not parsed: {routes:?} {tool_calls:?}"
+    );
+    let Some((state, _tmp)) = test_app_state().await else {
+        eprintln!("Skipping server runtime test: Docker not available");
+        return;
+    };
+    // Tools registered by the server; the graph tools only with a graph
+    // store, which production servers have.
+    let graph = Arc::new(
+        storage::graph_duckdb::DuckDbGraphStore::new(
+            storage::graph_duckdb::DuckDbGraphConfig::default(),
+        )
+        .expect("in-memory graph store"),
+    );
+    let mut registered: std::collections::HashSet<String> = state
+        .mcp_server
+        .list_tools()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    {
+        use tools::tools::Tool as _;
+        registered.insert(tools::memory::GraphQueryTool::new(graph.clone()).name().to_string());
+        registered.insert(
+            tools::memory::GraphNeighborsTool::new(graph.clone())
+                .name()
+                .to_string(),
+        );
+        registered.insert(tools::memory::GraphPathTool::new(graph).name().to_string());
+    }
+    let missing_tools: Vec<&String> = tool_calls
+        .iter()
+        .filter(|t| !registered.contains(*t))
+        .collect();
+
+    let app = router::build_router(state);
+    let mut missing_routes = Vec::new();
+    for (method, path) in &routes {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.as_str())
+                    .uri(path.as_str())
+                    .header("x-user-id", "admin-user")
+                    .header("x-tenant-id", "default")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        // A handler's 404 says what was not found; the router's fallback
+        // says "Route not found". 405: the path exists for other methods.
+        let fallback = serde_json::from_slice::<serde_json::Value>(&body)
+            .is_ok_and(|b| b["message"] == "Route not found");
+        if status == StatusCode::METHOD_NOT_ALLOWED
+            || (status == StatusCode::NOT_FOUND && (body.is_empty() || fallback))
+        {
+            missing_routes.push(format!("{method} {path} -> {status}"));
+        }
+    }
+    assert!(
+        missing_routes.is_empty() && missing_tools.is_empty(),
+        "the plugin client calls what the server does not serve:\nroutes: {missing_routes:#?}\ntools: {missing_tools:?}"
+    );
+}

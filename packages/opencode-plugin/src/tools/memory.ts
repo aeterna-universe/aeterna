@@ -77,25 +77,11 @@ export const createMemoryTools = (client: AeternaClient): Record<string, ToolDef
     },
   }),
 
-  aeterna_memory_get: tool({
-    description: "Retrieve a specific memory by ID",
-    args: {
-      memoryId: z.string().describe("Memory ID to retrieve"),
-    },
-    async execute(args, _context) {
-      const memory = await client.memoryGet(args.memoryId);
-      if (!memory) {
-        return `Memory not found: ${args.memoryId}`;
-      }
-      return `[${memory.id}] ${memory.layer}: ${memory.content}`;
-    },
-  }),
-
   aeterna_memory_promote: tool({
     description: "Promote a memory to a higher layer (e.g., session -> project -> team)",
     args: {
       memoryId: z.string().describe("Memory ID to promote"),
-      targetLayer: z.enum(["session", "project", "team", "org", "tenant"] as const)
+      targetLayer: z.enum(["user", "project", "team", "org", "tenant"] as const)
         .describe("Target layer (must be higher than current)"),
       reason: z.string().optional()
         .describe("Reason for promotion"),
@@ -106,7 +92,7 @@ export const createMemoryTools = (client: AeternaClient): Record<string, ToolDef
         targetLayer: args.targetLayer,
         reason: args.reason,
       });
-      return `Memory promoted from ${result.layer} to ${args.targetLayer}`;
+      return `Memory promotion to ${args.targetLayer}:\n${JSON.stringify(result, null, 2)}`;
     },
   }),
 });

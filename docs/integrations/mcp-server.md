@@ -377,7 +377,6 @@ change is `-32003`. A `memory_delete` of a memory the caller cannot see is
 |------|-------------|---------------|---------------|
 | `aeterna_memory_add` | Store memory | `content` | `layer`, `tags`, `importance` |
 | `aeterna_memory_search` | Search memories | `query` | `layers`, `limit`, `threshold` |
-| `aeterna_memory_get` | Get by ID | `memoryId` | - |
 | `aeterna_memory_promote` | Promote layer | `memoryId`, `targetLayer` | `reason` |
 | `aeterna_knowledge_query` | Search knowledge | `query` | `scope`, `types`, `limit` |
 | `aeterna_knowledge_propose` | Propose item | `type`, `title`, `summary`, `content` | `tags` |

@@ -11,9 +11,7 @@ import type {
   KnowledgeQueryParams,
   KnowledgeSearchResult,
   KnowledgeProposeParams,
-  SyncStatus,
   GovernanceStatus,
-  GovernanceEvent,
   SessionContext,
   ToolExecutionRecord,
   ProjectContext,
@@ -21,19 +19,11 @@ import type {
   Result,
   AeternaError,
   ContextAssembleParams,
-  AssembledContext,
   NoteCaptureParams,
-  GeneratedNote,
   HindsightQueryParams,
-  HindsightMatch,
-  MetaLoopStatus,
   GraphQueryParams,
-  GraphQueryResult,
   GraphNeighborsParams,
   GraphPathParams,
-  GraphPath,
-  MemoryOptimizeParams,
-  MemoryOptimizeResult,
   MemoryLayer,
   SyncPullParams,
   SyncPullResponse,
@@ -91,6 +81,47 @@ function isProjectNotFound(error: AeternaError): boolean {
   return body.error === "project_not_found" || body.code === "project_not_found";
 }
 
+/** A knowledge item as `POST /api/v1/knowledge/query` returns it. */
+interface ServerKnowledgeItem {
+  id: string;
+  content: string;
+  path: string;
+  layer: string;
+  tags?: string[];
+  metadata?: Record<string, unknown> | null;
+}
+
+const KNOWLEDGE_TYPES = ["adr", "pattern", "policy", "reference"] as const;
+
+function toKnowledgeSearchResult(item: ServerKnowledgeItem): KnowledgeSearchResult {
+  const metadata = item.metadata ?? {};
+  const declared = typeof metadata.type === "string" ? metadata.type.toLowerCase() : "";
+  const type = (KNOWLEDGE_TYPES as readonly string[]).includes(declared)
+    ? (declared as KnowledgeEntry["type"])
+    : "reference";
+  const title = typeof metadata.title === "string" ? metadata.title : item.path;
+  return {
+    knowledge: {
+      id: item.id,
+      type,
+      title,
+      content: item.content,
+      scope: item.layer as KnowledgeEntry["scope"],
+      tags: item.tags ?? [],
+      createdAt: "",
+      updatedAt: "",
+      status: "approved",
+      metadata,
+    },
+    score: typeof metadata.score === "number" ? metadata.score : 1,
+  };
+}
+
+/** `args` without the keys whose value is `undefined`. */
+function withoutUndefined(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined));
+}
+
 interface KnowledgeCache {
   results: KnowledgeSearchResult[];
   timestamp: number;
@@ -105,7 +136,6 @@ export class AeternaClient {
   private sessionContext: SessionContext | null = null;
   private pluginConfig: PluginConfig = DEFAULT_CONFIG;
   private knowledgeCache: Map<string, KnowledgeCache> = new Map();
-  private governanceSubscription: AbortController | null = null;
   private pendingCaptures: Map<string, ToolExecutionRecord> = new Map();
   private captureDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private router: MemoryRouter | null = null;
@@ -179,7 +209,6 @@ export class AeternaClient {
     if (result.ok) {
       this.sessionContext = result.value;
       await this.prefetchKnowledge();
-      this.subscribeToGovernance();
       return result.value;
     }
 
@@ -197,15 +226,15 @@ export class AeternaClient {
   async sessionEnd(): Promise<void> {
     if (!this.sessionContext) return;
 
-    await this.flushPendingCaptures();
-
-    if (this.governanceSubscription) {
-      this.governanceSubscription.abort();
-      this.governanceSubscription = null;
+    if (this.captureDebounceTimer) {
+      clearTimeout(this.captureDebounceTimer);
+      this.captureDebounceTimer = null;
     }
+    const summary = await this.generateSessionSummary();
+    this.pendingCaptures.clear();
 
     await this.request("POST", `/api/v1/sessions/${this.sessionContext.sessionId}/end`, {
-      summary: await this.generateSessionSummary(),
+      summary,
     });
 
     this.sessionContext = null;
@@ -377,26 +406,36 @@ export class AeternaClient {
     return result.value;
   }
 
-  async memoryGet(memoryId: string): Promise<MemoryEntry | null> {
-    const result = await this.request<MemoryEntry>("GET", `/api/v1/memories/${memoryId}`);
-    if (!result.ok) return null;
-    return result.value;
+  /**
+   * Call a tool of the server's MCP endpoint (`POST /mcp/message`,
+   * JSON-RPC `tools/call`) and return its result. The server resolves the
+   * tenant and user from the credential, as for the HTTP API.
+   */
+  async callTool<T = unknown>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+    const result = await this.request<{
+      result?: T;
+      error?: { code?: number; message?: string };
+    }>("POST", "/mcp/message", {
+      jsonrpc: "2.0",
+      id: crypto.randomUUID(),
+      method: "tools/call",
+      params: { name, arguments: withoutUndefined(args) },
+    });
+    if (!result.ok) {
+      throw new Error(`${name} failed: ${result.error.message}`);
+    }
+    if (result.value.error) {
+      throw new Error(`${name} failed: ${result.value.error.message ?? "unknown error"}`);
+    }
+    return result.value.result as T;
   }
 
-  async memoryPromote(params: MemoryPromoteParams): Promise<MemoryEntry> {
-    const result = await this.request<MemoryEntry>(
-      "POST",
-      `/api/v1/memories/${params.memoryId}/promote`,
-      {
-        targetLayer: params.targetLayer,
-        reason: params.reason,
-      }
-    );
-
-    if (!result.ok) {
-      throw new Error(`Failed to promote memory: ${result.error.message}`);
-    }
-    return result.value;
+  async memoryPromote(params: MemoryPromoteParams): Promise<unknown> {
+    return this.callTool("aeterna_memory_promote", {
+      memoryId: params.memoryId,
+      toLayer: params.targetLayer,
+      reason: params.reason,
+    });
   }
 
   async knowledgeQuery(params: KnowledgeQueryParams): Promise<KnowledgeSearchResult[]> {
@@ -413,25 +452,26 @@ export class AeternaClient {
     const timeoutId = setTimeout(() => controller.abort(), timeout);
 
     try {
-      const response = await fetch(`${this.serverUrl}/api/v1/knowledge/search`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.accessToken}`,
-          "X-Aeterna-Project": this.config.project,
+      const result = await this.request<{ items?: ServerKnowledgeItem[] }>(
+        "POST",
+        "/api/v1/knowledge/query",
+        {
+          query: params.query,
+          limit: params.limit ?? 10,
+          layer: params.scope,
         },
-        body: JSON.stringify(params),
-        signal: controller.signal,
-      });
-
+        { signal: controller.signal }
+      );
       clearTimeout(timeoutId);
 
-      if (!response.ok) {
-        if (cached) return cached.results;
-        return [];
+      if (!result.ok) {
+        return cached ? cached.results : [];
       }
 
-      const results = (await response.json()) as KnowledgeSearchResult[];
+      const types = params.types;
+      const results = (result.value.items ?? [])
+        .map(toKnowledgeSearchResult)
+        .filter((r) => !types || types.includes(r.knowledge.type));
 
       this.knowledgeCache.set(cacheKey, {
         results,
@@ -441,65 +481,67 @@ export class AeternaClient {
 
       return results;
     } catch {
-      if (cached) return cached.results;
-      return [];
+      clearTimeout(timeoutId);
+      return cached ? cached.results : [];
     }
   }
 
-  async knowledgePropose(params: KnowledgeProposeParams): Promise<KnowledgeEntry> {
-    const result = await this.request<KnowledgeEntry>(
-      "POST",
-      "/api/v1/knowledge/proposals",
-      {
-        ...params,
-        proposer: this.config.userId,
-      }
-    );
-
-    if (!result.ok) {
-      throw new Error(`Failed to propose knowledge: ${result.error.message}`);
-    }
-    return result.value;
+  async knowledgePropose(params: KnowledgeProposeParams): Promise<unknown> {
+    return this.callTool("aeterna_knowledge_propose", {
+      title: params.title,
+      description: params.content,
+      knowledgeType: params.type,
+      layer: params.scope,
+      proposedBy: this.config.userId ?? "opencode-plugin",
+    });
   }
 
-  async getSyncStatus(): Promise<SyncStatus> {
-    const result = await this.request<SyncStatus>("GET", "/api/v1/sync/status");
-    if (!result.ok) {
-      return {
-        lastSync: new Date().toISOString(),
-        pendingPromotions: 0,
-        pendingProposals: 0,
-        syncHealth: "error",
-        errors: [result.error.message],
-      };
-    }
-    return result.value;
+  /** The server's sync state (`sync_status` tool). */
+  async getSyncStatus(): Promise<unknown> {
+    return this.callTool("sync_status");
   }
 
+  /**
+   * Governance status of the caller's scope (`GET /api/v1/govern/status`;
+   * the server requires an admin role).
+   */
   async getGovernanceStatus(): Promise<GovernanceStatus> {
-    const result = await this.request<GovernanceStatus>("GET", "/api/v1/governance/status");
+    const result = await this.request<{
+      config?: Record<string, unknown>;
+      metrics?: { pendingRequests?: number; yourPendingApprovals?: number; scope?: string };
+    }>("GET", "/api/v1/govern/status");
     if (!result.ok) {
       return {
-        activePolicies: 0,
-        pendingProposals: 0,
-        recentViolations: 0,
-        driftDetected: false,
-        notifications: [],
+        available: false,
+        pendingRequests: 0,
+        yourPendingApprovals: 0,
+        error: result.error.message,
       };
     }
-    return result.value;
+    return {
+      available: true,
+      pendingRequests: result.value.metrics?.pendingRequests ?? 0,
+      yourPendingApprovals: result.value.metrics?.yourPendingApprovals ?? 0,
+      scope: result.value.metrics?.scope,
+      config: result.value.config,
+    };
   }
 
-  async getProjectContext(): Promise<ProjectContext> {
-    const result = await this.request<ProjectContext>("GET", "/api/v1/context/project");
-    if (!result.ok) {
-      return {
-        project: { name: this.config.project, path: this.config.directory },
-        policies: [],
-        recentMemories: [],
-      };
-    }
-    return result.value;
+  /**
+   * The project the plugin works in, from its configuration and session
+   * (no server call: the server has no project-context route).
+   */
+  getProjectContext(): ProjectContext {
+    const session = this.sessionContext;
+    const team = session?.team ?? this.config.team;
+    const org = session?.org ?? this.config.org;
+    return {
+      project: { name: session?.project ?? this.config.project, path: this.config.directory },
+      ...(team ? { team: { name: team } } : {}),
+      ...(org ? { org: { name: org } } : {}),
+      policies: [],
+      recentMemories: [],
+    };
   }
 
   async queryRelevantKnowledge(
@@ -529,19 +571,13 @@ export class AeternaClient {
     });
   }
 
+  /**
+   * Record a tool execution for the session summary sent when the session
+   * ends (kept in the plugin; the server has no capture route).
+   */
   async captureToolExecution(record: ToolExecutionRecord): Promise<void> {
     if (!this.pluginConfig.capture.enabled) return;
-
     this.pendingCaptures.set(record.callId, record);
-
-    if (this.captureDebounceTimer) {
-      clearTimeout(this.captureDebounceTimer);
-    }
-
-    const debounceMs = this.pluginConfig.capture.debounceMs ?? 500;
-    this.captureDebounceTimer = setTimeout(() => {
-      this.flushPendingCaptures();
-    }, debounceMs);
   }
 
   async enrichToolArgs(
@@ -552,21 +588,6 @@ export class AeternaClient {
       args.sessionId = this.sessionContext.sessionId;
     }
     return args;
-  }
-
-  async checkProposalPermission(): Promise<boolean> {
-    const result = await this.request<{ allowed: boolean }>(
-      "GET",
-      "/api/v1/governance/permissions/propose"
-    );
-    return result.ok && result.value.allowed;
-  }
-
-  async flagForPromotion(sessionId: string, callId: string): Promise<void> {
-    await this.request("POST", "/api/v1/memories/flag-promotion", {
-      sessionId,
-      callId,
-    });
   }
 
   async detectSignificance(
@@ -646,50 +667,6 @@ export class AeternaClient {
     }
   }
 
-  private subscribeToGovernance(): void {
-    if (!this.pluginConfig.governance.notifications) return;
-
-    this.governanceSubscription = new AbortController();
-
-    this.pollGovernanceEvents(this.governanceSubscription.signal);
-  }
-
-  private async pollGovernanceEvents(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
-      try {
-        const result = await this.request<GovernanceEvent[]>(
-          "GET",
-          "/api/v1/governance/events"
-        );
-
-        if (result.ok && result.value.length > 0) {
-          for (const event of result.value) {
-            this.handleGovernanceEvent(event);
-          }
-        }
-
-        await new Promise((resolve) => setTimeout(resolve, 30000));
-      } catch {
-        if (!signal.aborted) {
-          await new Promise((resolve) => setTimeout(resolve, 60000));
-        }
-      }
-    }
-  }
-
-  private handleGovernanceEvent(_event: GovernanceEvent): void {
-    // Events are surfaced through the governance status endpoint
-  }
-
-  private async flushPendingCaptures(): Promise<void> {
-    if (this.pendingCaptures.size === 0) return;
-
-    const captures = Array.from(this.pendingCaptures.values());
-    this.pendingCaptures.clear();
-
-    await this.request("POST", "/api/v1/captures/batch", { captures });
-  }
-
   private async generateSessionSummary(): Promise<string> {
     const captures = Array.from(this.pendingCaptures.values());
     const successCount = captures.filter((c) => c.success).length;
@@ -698,135 +675,56 @@ export class AeternaClient {
     return `Session completed with ${captures.length} tool executions (${successCount} successful). Tools used: ${toolsUsed.join(", ") || "none"}`;
   }
 
-  async contextAssemble(params: ContextAssembleParams): Promise<AssembledContext> {
-    const result = await this.request<AssembledContext>("POST", "/api/v1/cca/context-assemble", {
+  async contextAssemble(params: ContextAssembleParams): Promise<unknown> {
+    return this.callTool("context_assemble", {
       query: params.query,
       tokenBudget: params.tokenBudget ?? 8000,
-      layers: params.layers ?? ["project", "team" as never],
-      viewMode: params.viewMode ?? "AX",
-      includeKnowledge: params.includeKnowledge ?? true,
+      layers: params.layers ?? ["project", "team"],
     });
-
-    if (!result.ok) {
-      return {
-        context: "",
-        tokensUsed: 0,
-        tokenBudget: params.tokenBudget ?? 8000,
-        layerBreakdown: { agent: 0, user: 0, session: 0, project: 0, team: 0, org: 0, tenant: 0 } as Record<MemoryLayer, number>,
-        truncated: false,
-        sources: [],
-      };
-    }
-    return result.value;
   }
 
-  async noteCapture(params: NoteCaptureParams): Promise<GeneratedNote> {
-    const result = await this.request<GeneratedNote>("POST", "/api/v1/cca/note-capture", {
+  async noteCapture(params: NoteCaptureParams): Promise<unknown> {
+    return this.callTool("note_capture", {
       description: params.description,
       toolName: params.toolName,
       success: params.success,
       tags: params.tags,
     });
-
-    if (!result.ok) {
-      throw new Error(`Failed to capture note: ${result.error.message}`);
-    }
-    return result.value;
   }
 
-  async hindsightQuery(params: HindsightQueryParams): Promise<HindsightMatch[]> {
-    const result = await this.request<HindsightMatch[]>(
-      "POST",
-      "/api/v1/cca/hindsight-query",
-      {
-        errorType: params.errorType,
-        messagePattern: params.messagePattern,
-        contextPatterns: params.contextPatterns,
-        limit: params.limit ?? 10,
-      }
-    );
-
-    if (!result.ok) {
-      throw new Error(`Failed to query hindsight: ${result.error.message}`);
-    }
-    return result.value;
-  }
-
-  async metaLoopStatus(loopId?: string): Promise<MetaLoopStatus> {
-    const path = loopId ? `/api/v1/cca/meta-loop-status?loopId=${loopId}` : "/api/v1/cca/meta-loop-status";
-    const result = await this.request<MetaLoopStatus>("GET", path);
-
-    if (!result.ok) {
-      return {
-        loopId: loopId ?? "",
-        phase: "idle",
-        iteration: 0,
-        maxIterations: 0,
-        startedAt: new Date().toISOString(),
-        qualityScore: 0,
-        improvements: [],
-        errors: [],
-      };
-    }
-    return result.value;
-  }
-
-  async graphQuery(params: GraphQueryParams): Promise<GraphQueryResult> {
-    const result = await this.request<GraphQueryResult>("POST", "/api/v1/graph/query", {
-      startNodeId: params.startNodeId,
-      relations: params.relations,
-      depth: params.depth ?? 2,
-      limit: params.limit ?? 50,
-      direction: params.direction ?? "outgoing",
+  async hindsightQuery(params: HindsightQueryParams): Promise<unknown> {
+    return this.callTool("hindsight_query", {
+      errorType: params.errorType,
+      messagePattern: params.messagePattern,
+      contextPatterns: params.contextPatterns,
     });
-
-    if (!result.ok) {
-      throw new Error(`Failed to query graph: ${result.error.message}`);
-    }
-    return result.value;
   }
 
-  async graphNeighbors(params: GraphNeighborsParams): Promise<GraphQueryResult> {
-    const result = await this.request<GraphQueryResult>("POST", "/api/v1/graph/neighbors", {
+  async metaLoopStatus(loopId?: string): Promise<unknown> {
+    return this.callTool("meta_loop_status", { loopId, includeDetails: true });
+  }
+
+  async graphQuery(params: GraphQueryParams): Promise<unknown> {
+    return this.callTool("graph_query", { query: params.query, limit: params.limit ?? 10 });
+  }
+
+  async graphNeighbors(params: GraphNeighborsParams): Promise<unknown> {
+    return this.callTool("graph_neighbors", {
       nodeId: params.nodeId,
-      relations: params.relations,
-      depth: params.depth ?? 2,
-      limit: params.limit ?? 20,
+      depth: params.depth ?? 1,
+      asOf: params.asOf,
     });
-
-    if (!result.ok) {
-      throw new Error(`Failed to query graph neighbors: ${result.error.message}`);
-    }
-    return result.value;
   }
 
-  async graphPath(params: GraphPathParams): Promise<GraphPath> {
-    const result = await this.request<GraphPath>("POST", "/api/v1/graph/path", {
+  async graphPath(params: GraphPathParams): Promise<unknown> {
+    return this.callTool("graph_path", {
       sourceId: params.sourceId,
       targetId: params.targetId,
-      maxDepth: params.maxDepth ?? 5,
-      relations: params.relations,
+      maxHops: params.maxHops ?? 5,
+      asOf: params.asOf,
     });
-
-    if (!result.ok) {
-      throw new Error(`Failed to find graph path: ${result.error.message}`);
-    }
-    return result.value;
   }
 
-  async memoryOptimize(params?: MemoryOptimizeParams): Promise<MemoryOptimizeResult> {
-    const result = await this.request<MemoryOptimizeResult>("POST", "/api/v1/memory/optimize", {
-      targetLayer: params?.targetLayer,
-      maxPromotions: params?.maxPromotions,
-      minImportance: params?.minImportance,
-      dryRun: params?.dryRun ?? false,
-    });
-
-    if (!result.ok) {
-      throw new Error(`Failed to optimize memory: ${result.error.message}`);
-    }
-    return result.value;
-  }
   // ---------------------------------------------------------------------------
   // Plugin auth lifecycle (task 3.2)
   // ---------------------------------------------------------------------------

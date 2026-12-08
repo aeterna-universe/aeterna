@@ -149,7 +149,6 @@ session_storage_ttl_hours = 24
 
 - `aeterna_memory_add` - Capture learnings, solutions, or important context
 - `aeterna_memory_search` - Find semantically similar memories
-- `aeterna_memory_get` - Retrieve a specific memory by ID
 - `aeterna_memory_promote` - Promote memory to higher layers
 
 ### Knowledge Tools
@@ -264,15 +263,21 @@ npm run typecheck
 
 ## Integration with Rust Backend
 
-The plugin communicates with Aeterna's Rust backend via HTTP API:
+The plugin communicates with Aeterna's Rust backend over HTTP:
 
-- **Memory**: `/api/v1/memories/*` operations
-- **Knowledge**: `/api/v1/knowledge/*` operations
-- **Graph**: `/api/v1/graph/*` operations
-- **CCA**: `/api/v1/cca/*` operations
-- **Governance**: `/api/v1/governance/*` operations
-- **Session**: `/api/v1/sessions/*` operations
+- **Memory**: `POST /api/v1/memory/add`, `POST /api/v1/memory/search`
+- **Knowledge**: `POST /api/v1/knowledge/query`
+- **Governance**: `GET /api/v1/govern/status` (admin roles)
+- **Session**: `POST /api/v1/sessions`, `POST /api/v1/sessions/{id}/end`
 - **Sync**: `/api/v1/sync/push` and `/api/v1/sync/pull` for local-first memory synchronization
+- **Tools over MCP** (`POST /mcp/message`, JSON-RPC `tools/call`): memory promotion
+  (`aeterna_memory_promote`), knowledge proposals (`aeterna_knowledge_propose`),
+  graph (`graph_query`, `graph_neighbors`, `graph_path`), CCA (`context_assemble`,
+  `note_capture`, `hindsight_query`, `meta_loop_status`) and `sync_status`. These
+  plugin tools show the server tool's JSON result.
+
+`cli/tests/server_runtime_test.rs` (`plugin_client_routes_and_tools_exist_on_the_server`)
+fails when the client calls a route or tool the server does not serve.
 
 All requests include proper authentication and tenant context headers.
 
