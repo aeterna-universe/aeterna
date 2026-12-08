@@ -2,14 +2,21 @@
 
 use memory::providers::qdrant::QdrantProvider;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer, TenantContext};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryScope, TenantContext};
 use qdrant_client::{Qdrant, config::QdrantConfig};
 use std::collections::HashMap;
 use testing::{qdrant, unique_id};
 use uuid::Uuid;
 
+/// A user in session `s1`: the Session-layer entries below are stamped with
+/// and visible to that session only.
 fn test_ctx() -> TenantContext {
-    TenantContext::default()
+    let mut ctx = TenantContext::default();
+    ctx.scope = MemoryScope {
+        session_id: Some("s1".to_string()),
+        ..MemoryScope::default()
+    };
+    ctx
 }
 
 fn test_uuid(seed: u64) -> String {
