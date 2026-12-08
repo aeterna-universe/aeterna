@@ -684,6 +684,14 @@ async fn handle_create_export(
         );
     }
 
+    if signing_key().is_none() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_signing_key",
+            "Exports are signed: set AETERNA_BACKUP_SIGNING_KEY (the same on every replica)",
+        );
+    }
+
     // Validate target
     let valid_targets = ["all", "memories", "knowledge", "governance"];
     if !valid_targets.contains(&req.target.as_str()) {
@@ -773,7 +781,7 @@ async fn handle_get_export(
     }
 }
 
-/// `GET /api/v1/admin/export/{job_id}/download` — Download the completed
+/// `GET /api/v1/admin/export/{job_id}/download` — Stream the completed
 /// archive from the backup bucket.
 #[tracing::instrument(skip_all, fields(job_id))]
 async fn handle_download_export(
@@ -810,8 +818,8 @@ async fn handle_download_export(
         );
     };
 
-    let bytes = match fetch_archive(&state, &job.tenant_id, bucket, key).await {
-        Ok(b) => b,
+    let stream = match fetch_archive(&state, &job.tenant_id, bucket, key).await {
+        Ok(stream) => stream,
         Err(e) => {
             tracing::error!(job_id, error = %format!("{e:#}"), "archive download failed");
             return error_response(
@@ -838,7 +846,7 @@ async fn handle_download_export(
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
 
-    (StatusCode::OK, headers, Body::from(bytes)).into_response()
+    (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 
 /// The archive `key` in `bucket`, read with the backup destination of
@@ -848,7 +856,8 @@ async fn fetch_archive(
     tenant_id: &str,
     bucket: &str,
     key: &str,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + use<>>
+{
     let Some(ExportDestination::S3 {
         region,
         endpoint,
@@ -860,7 +869,7 @@ async fn fetch_archive(
     };
     let client =
         s3::create_s3_client(region.as_deref(), endpoint.as_deref(), force_path_style).await?;
-    s3::read_archive(&client, bucket, key).await
+    s3::stream_archive(&client, bucket, key).await
 }
 
 /// `DELETE /api/v1/admin/export/{job_id}` — Cancel an export job.
@@ -953,6 +962,24 @@ fn max_upload_bytes() -> u64 {
         .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES)
 }
 
+/// The replicas' shared key for signing export manifests
+/// (`AETERNA_BACKUP_SIGNING_KEY`); `None` when unset or empty. Exports
+/// fail without it, and every imported archive then counts as unsigned.
+pub(crate) fn signing_key() -> Option<Vec<u8>> {
+    std::env::var("AETERNA_BACKUP_SIGNING_KEY")
+        .ok()
+        .map(|k| k.trim().as_bytes().to_vec())
+        .filter(|k| !k.is_empty())
+}
+
+/// Open and verify the archive at `path` off the async runtime (see
+/// [`ArchiveReader`]).
+async fn open_archive(path: PathBuf) -> anyhow::Result<ArchiveReader> {
+    tokio::task::spawn_blocking(move || ArchiveReader::open(&path))
+        .await
+        .map_err(|e| anyhow::anyhow!("archive check task failed: {e}"))?
+}
+
 /// Largest JSON import request.
 const MAX_JSON_REQUEST_BYTES: usize = 64 * 1024;
 
@@ -979,6 +1006,7 @@ fn is_archive_upload(headers: &HeaderMap) -> Option<bool> {
 /// Why an upload was not stored.
 enum UploadError {
     TooLarge(u64),
+    Invalid(String),
     Failed(anyhow::Error),
 }
 
@@ -1045,6 +1073,19 @@ async fn store_upload(
     }
     let local = scratch.join(format!("upload-{job_id}.tar.gz"));
     let received = receive_upload(body, &local, max_upload_bytes()).await;
+    // Only a well-formed archive is stored: the members and checksums are
+    // checked before anything reaches the bucket.
+    let received = match received {
+        Ok(n) => match open_archive(local.clone()).await {
+            Ok(reader) if reader.manifest().is_schema_compatible() => Ok(n),
+            Ok(reader) => Err(UploadError::Invalid(format!(
+                "archive schema {} is not compatible with this server",
+                reader.manifest().schema_version
+            ))),
+            Err(e) => Err(UploadError::Invalid(format!("{e:#}"))),
+        },
+        Err(e) => Err(e),
+    };
     let stored = match received {
         Ok(_) => {
             let key = if prefix.is_empty() {
@@ -1077,6 +1118,11 @@ async fn store_upload(
             StatusCode::PAYLOAD_TOO_LARGE,
             "archive_too_large",
             &format!("The archive exceeds {limit} bytes (AETERNA_BACKUP_MAX_UPLOAD_BYTES)"),
+        )),
+        Err(UploadError::Invalid(reason)) => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_archive",
+            &format!("Not a valid backup archive: {reason}"),
         )),
         Err(UploadError::Failed(e)) => {
             tracing::error!(job_id, error = %format!("{e:#}"), "storing the uploaded archive failed");
@@ -1637,9 +1683,14 @@ async fn build_and_upload_export(
     counts.vector_memories = response_counts.vector_memories;
     manifest.entity_counts = counts.clone();
 
-    // Write manifest and finalize
+    // Write the manifest, then sign and package off the async runtime.
+    let Some(key) = signing_key() else {
+        anyhow::bail!("AETERNA_BACKUP_SIGNING_KEY is not set: exports are signed");
+    };
     writer.add_manifest(&manifest)?;
-    let final_path = writer.finalize()?;
+    let final_path = tokio::task::spawn_blocking(move || writer.finalize_signed(&key))
+        .await
+        .map_err(|e| anyhow::anyhow!("archive task failed: {e}"))??;
 
     store.update_progress(job_id, 90).await;
     store.update_counts(job_id, response_counts).await;
@@ -1748,7 +1799,7 @@ async fn fetch_import_archive(
     let scratch = scratch_dir();
     tokio::fs::create_dir_all(&scratch).await?;
     let local_path = scratch.join(format!("import-{job_id}.tar.gz"));
-    s3::download_archive(&client, &bucket, &key, &local_path).await?;
+    s3::download_archive(&client, &bucket, &key, &local_path, max_upload_bytes()).await?;
     Ok(local_path)
 }
 
@@ -1813,26 +1864,17 @@ async fn import_archive(
     let job_id = run.job_id.as_str();
     store.update_progress(job_id, 10).await;
 
-    // Step 2: Open archive and validate checksums
-    let reader = ArchiveReader::open(local_path)?;
-    let mismatches = reader.validate_checksums()?;
-    if !mismatches.is_empty() {
-        let details: Vec<String> = mismatches
-            .iter()
-            .map(|m| {
-                format!(
-                    "{}: expected={} actual={}",
-                    m.filename, m.expected, m.actual
-                )
-            })
-            .collect();
-        anyhow::bail!(
-            "Checksum validation failed for {} file(s): {}",
-            mismatches.len(),
-            details.join(", ")
+    // Step 2: Unpack the expected members and verify every checksum
+    // before anything is written.
+    let reader = Arc::new(open_archive(local_path.to_path_buf()).await?);
+    let manifest = reader.manifest();
+    let signed = signing_key().is_some_and(|key| manifest.signature_is_valid(&key));
+    if !signed {
+        tracing::warn!(
+            job_id,
+            "importing an archive this server did not sign: private-layer and audit records are skipped"
         );
     }
-    let manifest = reader.manifest();
     anyhow::ensure!(
         manifest.is_schema_compatible(),
         "archive schema {} is not compatible with this server",
@@ -1841,10 +1883,16 @@ async fn import_archive(
 
     store.update_progress(job_id, 15).await;
 
+    let archived_tenant = match &manifest.scope {
+        ExportScope::Tenant { tenant_id } => Some(tenant_id.clone()),
+        _ => None,
+    };
     let target = ImportTarget {
         tenant: &run.tenant_id,
         keep_archived_tenants: run.platform_admin && manifest.scope == ExportScope::FullInstance,
         platform_admin: run.platform_admin,
+        signed,
+        archived_tenant: archived_tenant.as_deref(),
     };
     let pool = state.postgres.pool();
     let mut all_conflicts: Vec<ImportConflict> = Vec::new();
@@ -1860,6 +1908,7 @@ async fn import_archive(
     }
     let (written, conflicts) = backup_tables::import_vector_memories(
         &reader,
+        pool,
         &state.memory_manager,
         target,
         run.mode,

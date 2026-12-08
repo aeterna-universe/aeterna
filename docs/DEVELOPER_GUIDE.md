@@ -186,6 +186,25 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
   query `mode` = `merge` | `replace` | `skip_existing`, `dryRun`); the server stores it
   at `<prefix>/<tenant>/imports/<job>.tar.gz` (limit `AETERNA_BACKUP_MAX_UPLOAD_BYTES`,
   default 512 MiB) and imports it. Confirming a dry run runs the import it reported.
+- An uploaded archive is checked before it is stored (`400 invalid_archive`
+  otherwise), and every import checks it again before writing anything: only regular
+  files named `manifest.json`, `SHA256SUMS` or one of the known data files
+  (`memories.ndjson`, `knowledge.ndjson`, `org_units.ndjson`, `policies.ndjson`,
+  `role_assignments.ndjson`, `governance_events.ndjson`, `vector_memories.ndjson`),
+  each once, are accepted (no links, devices, directories, absolute paths or `..`);
+  every data file must be listed in the manifest with a matching SHA-256. Caps on
+  unpacking: `AETERNA_BACKUP_MAX_ARCHIVE_MEMBERS` (default 16),
+  `AETERNA_BACKUP_MAX_MEMBER_BYTES` (default 2 GiB) and
+  `AETERNA_BACKUP_MAX_UNCOMPRESSED_BYTES` (default 4 GiB). Unpacking and reading run
+  on blocking threads, records are streamed, and downloads are streamed from the
+  bucket.
+- Exports are signed: the manifest carries an HMAC-SHA256 over its scope and the
+  checksum of every data file, keyed by `AETERNA_BACKUP_SIGNING_KEY` (a secret, the
+  same on every replica). Without the key an export is refused (`503
+  no_signing_key`). An archive without a valid signature is treated as made by the
+  importer: it may write shared-layer memories (Tenant, Org, Team, Project) of units
+  of the importing tenant, but private-layer memories (User, Agent, Session) and
+  governance events are skipped and reported unless a PlatformAdmin imports it.
 - An import writes into the caller's tenant only. A row or memory whose id is stored
   for another tenant is never overwritten (reported as a conflict); references
   (units, parents, role scopes) must resolve inside the tenant; PlatformAdmin role
@@ -193,8 +212,9 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
   (`user_id`, `project_id`, ... of memories) are kept as archived. Only a
   PlatformAdmin restoring a full-instance archive keeps the archived tenants.
 - An archive contains the Postgres tables (memories, knowledge items, units, unit
-  policies, role assignments, governance events) and the vector-store memories of
-  every layer (`vector_memories.ndjson`, with their owner stamps).
+  policies including tenant-level ones, role assignments, governance events) and the
+  vector-store memories of every layer (`vector_memories.ndjson`, with their owner
+  stamps). A tenant-level policy moves to the importing tenant.
 - Archive retention: a lifecycle task (one replica at a time, under a Postgres
   advisory lock) deletes export and import archives older than
   `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30, fractions allowed; `0`

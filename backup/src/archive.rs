@@ -58,6 +58,19 @@ impl ArchiveWriter {
     /// Compute checksums for every data file, update the manifest, and
     /// produce the final `.tar.gz` archive. Returns the path to the archive.
     pub fn finalize(self) -> anyhow::Result<PathBuf> {
+        self.finalize_inner(None)
+    }
+
+    /// [`ArchiveWriter::finalize`], signing the manifest with `key` (see
+    /// [`BackupManifest::sign`]) once the checksums are in it.
+    ///
+    /// # Errors
+    /// An empty key, or an I/O failure.
+    pub fn finalize_signed(self, key: &[u8]) -> anyhow::Result<PathBuf> {
+        self.finalize_inner(Some(key))
+    }
+
+    fn finalize_inner(self, key: Option<&[u8]>) -> anyhow::Result<PathBuf> {
         // 1. Compute checksums for all data files.
         let mut checksums = std::collections::HashMap::new();
         for filename in &self.data_files {
@@ -74,10 +87,17 @@ impl ArchiveWriter {
 
         // 3. Re-read the existing manifest, patch in checksums, and re-write.
         let manifest_path = self.temp_dir.path().join("manifest.json");
+        anyhow::ensure!(
+            key.is_none() || manifest_path.exists(),
+            "a signed archive needs a manifest"
+        );
         if manifest_path.exists() {
             let raw = std::fs::read_to_string(&manifest_path)?;
             let mut manifest: BackupManifest = serde_json::from_str(&raw)?;
             manifest.file_checksums = checksums;
+            if let Some(key) = key {
+                manifest.sign(key)?;
+            }
             let file = File::create(&manifest_path)?;
             serde_json::to_writer_pretty(BufWriter::new(file), &manifest)?;
         }
@@ -100,7 +120,80 @@ impl ArchiveWriter {
     }
 }
 
+/// The manifest member of every archive.
+pub const MANIFEST_FILE: &str = "manifest.json";
+/// The checksum list member of every archive.
+pub const CHECKSUMS_FILE: &str = "SHA256SUMS";
+/// The data files an archive may carry; any other member is refused.
+pub const DATA_FILES: [&str; 7] = [
+    "memories.ndjson",
+    "knowledge.ndjson",
+    "org_units.ndjson",
+    "policies.ndjson",
+    "role_assignments.ndjson",
+    "governance_events.ndjson",
+    "vector_memories.ndjson",
+];
+
+/// Default of [`ArchiveLimits::max_members`].
+pub const DEFAULT_MAX_MEMBERS: usize = 16;
+/// Default of [`ArchiveLimits::max_member_bytes`]: 2 GiB.
+pub const DEFAULT_MAX_MEMBER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default of [`ArchiveLimits::max_total_bytes`]: 4 GiB.
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Caps on what reading an archive may unpack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveLimits {
+    /// Most members (`AETERNA_BACKUP_MAX_ARCHIVE_MEMBERS`).
+    pub max_members: usize,
+    /// Largest uncompressed member (`AETERNA_BACKUP_MAX_MEMBER_BYTES`).
+    pub max_member_bytes: u64,
+    /// Largest uncompressed total (`AETERNA_BACKUP_MAX_UNCOMPRESSED_BYTES`).
+    pub max_total_bytes: u64,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_members: DEFAULT_MAX_MEMBERS,
+            max_member_bytes: DEFAULT_MAX_MEMBER_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+        }
+    }
+}
+
+impl ArchiveLimits {
+    /// The limits from the environment, each falling back to its default
+    /// when unset, empty, zero or not a number.
+    #[must_use]
+    pub fn from_env() -> Self {
+        fn var(name: &str) -> Option<u64> {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| *v > 0)
+        }
+        let d = Self::default();
+        Self {
+            max_members: var("AETERNA_BACKUP_MAX_ARCHIVE_MEMBERS")
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(d.max_members),
+            max_member_bytes: var("AETERNA_BACKUP_MAX_MEMBER_BYTES").unwrap_or(d.max_member_bytes),
+            max_total_bytes: var("AETERNA_BACKUP_MAX_UNCOMPRESSED_BYTES")
+                .unwrap_or(d.max_total_bytes),
+        }
+    }
+}
+
 /// Reads and validates a `.tar.gz` backup archive.
+///
+/// Opening it unpacks only regular-file members named [`MANIFEST_FILE`],
+/// [`CHECKSUMS_FILE`] or one of [`DATA_FILES`], each at most once and
+/// within [`ArchiveLimits`]; anything else (links, devices, directories,
+/// paths with a directory, `..` or a leading `/`) fails the whole archive.
+/// Every data file must then be listed in the manifest with a matching
+/// SHA-256, so nothing is read from an archive before all of it checked.
 #[derive(Debug)]
 pub struct ArchiveReader {
     /// Temporary directory holding the extracted archive contents.
@@ -112,24 +205,59 @@ pub struct ArchiveReader {
 }
 
 impl ArchiveReader {
-    /// Open and extract a `.tar.gz` backup archive, then parse its manifest.
+    /// [`ArchiveReader::open_with`] with the limits of the environment.
+    ///
+    /// # Errors
+    /// See [`ArchiveReader::open_with`].
     pub fn open(archive_path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(archive_path, ArchiveLimits::from_env())
+    }
+
+    /// Unpack and verify the archive at `archive_path` (blocking I/O: call
+    /// it off the async runtime).
+    ///
+    /// # Errors
+    /// A member that is not an expected regular file, a limit exceeded, a
+    /// missing or unparseable manifest, or a data file whose checksum is
+    /// missing from the manifest or does not match.
+    pub fn open_with(archive_path: &Path, limits: ArchiveLimits) -> anyhow::Result<Self> {
         let temp_dir = tempfile::tempdir()?;
         let extract_dir = temp_dir.path().to_path_buf();
+        let present = unpack_checked(archive_path, &extract_dir, limits)?;
 
-        // Extract tar.gz
-        let file = File::open(archive_path)?;
-        let decoder = GzDecoder::new(BufReader::new(file));
-        let mut archive = tar::Archive::new(decoder);
-        archive.unpack(&extract_dir)?;
-
-        // Parse manifest
-        let manifest_path = extract_dir.join("manifest.json");
-        if !manifest_path.exists() {
-            anyhow::bail!("Archive does not contain manifest.json");
+        let manifest_path = extract_dir.join(MANIFEST_FILE);
+        if !present.contains(MANIFEST_FILE) {
+            anyhow::bail!("Archive does not contain {MANIFEST_FILE}");
         }
         let manifest_raw = std::fs::read_to_string(&manifest_path)?;
         let manifest: BackupManifest = serde_json::from_str(&manifest_raw)?;
+
+        // Every data file is covered by a checksum and every checksum names
+        // a data file that is present and matches.
+        for name in &present {
+            if name != MANIFEST_FILE
+                && name != CHECKSUMS_FILE
+                && !manifest.file_checksums.contains_key(name)
+            {
+                anyhow::bail!("data file {name} has no checksum in the manifest");
+            }
+        }
+        for name in manifest.file_checksums.keys() {
+            anyhow::ensure!(
+                DATA_FILES.contains(&name.as_str()),
+                "the manifest lists an unexpected file {name:?}"
+            );
+        }
+        let mismatches = checksum::verify_checksums(&extract_dir, &manifest.file_checksums)?;
+        if let Some(m) = mismatches.first() {
+            anyhow::bail!(
+                "checksum mismatch for {}: expected={} actual={} ({} file(s) differ)",
+                m.filename,
+                m.expected,
+                m.actual,
+                mismatches.len()
+            );
+        }
 
         Ok(Self {
             _temp_dir: temp_dir,
@@ -144,9 +272,20 @@ impl ArchiveReader {
     }
 
     /// Verify all file checksums declared in the manifest against the
-    /// extracted files on disk.
+    /// extracted files on disk ([`ArchiveReader::open`] already did, and
+    /// failed on any mismatch).
     pub fn validate_checksums(&self) -> anyhow::Result<Vec<checksum::ChecksumMismatch>> {
         checksum::verify_checksums(&self.extract_dir, &self.manifest.file_checksums)
+    }
+
+    /// The extracted path of data file `filename`, if the archive has it.
+    #[must_use]
+    pub fn data_file(&self, filename: &str) -> Option<PathBuf> {
+        if !DATA_FILES.contains(&filename) {
+            return None;
+        }
+        let path = self.extract_dir.join(filename);
+        path.is_file().then_some(path)
     }
 
     /// Open one of the NDJSON data files inside the archive for streaming
@@ -155,13 +294,79 @@ impl ArchiveReader {
         &self,
         filename: &str,
     ) -> anyhow::Result<NdjsonReader<BufReader<File>>> {
-        let path = self.extract_dir.join(filename);
-        if !path.exists() {
+        let Some(path) = self.data_file(filename) else {
             anyhow::bail!("Data file not found in archive: {filename}");
-        }
+        };
         let file = File::open(path)?;
         Ok(NdjsonReader::new(BufReader::new(file)))
     }
+}
+
+/// Unpack the expected members of `archive_path` into `dir` (see
+/// [`ArchiveReader`]); returns their names.
+fn unpack_checked(
+    archive_path: &Path,
+    dir: &Path,
+    limits: ArchiveLimits,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    use std::io::{Read, Write};
+    let file = File::open(archive_path)?;
+    let decoder = GzDecoder::new(BufReader::new(file));
+    let mut archive = tar::Archive::new(decoder);
+    let mut names = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        anyhow::ensure!(
+            names.len() < limits.max_members,
+            "the archive has more than {} members",
+            limits.max_members
+        );
+        let kind = entry.header().entry_type();
+        let raw = entry.path_bytes().into_owned();
+        let name = String::from_utf8(raw)
+            .map_err(|_| anyhow::anyhow!("an archive member name is not UTF-8"))?;
+        anyhow::ensure!(
+            kind == tar::EntryType::Regular || kind == tar::EntryType::Continuous,
+            "archive member {name:?} is not a regular file ({kind:?})"
+        );
+        anyhow::ensure!(
+            name == MANIFEST_FILE || name == CHECKSUMS_FILE || DATA_FILES.contains(&name.as_str()),
+            "unexpected archive member {name:?}"
+        );
+        anyhow::ensure!(
+            names.insert(name.clone()),
+            "archive member {name:?} appears twice"
+        );
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(&name))?;
+        let mut limited = (&mut entry).take(limits.max_member_bytes.saturating_add(1));
+        let mut buf = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = limited.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            total += n as u64;
+            anyhow::ensure!(
+                written <= limits.max_member_bytes,
+                "archive member {name:?} exceeds {} bytes",
+                limits.max_member_bytes
+            );
+            anyhow::ensure!(
+                total <= limits.max_total_bytes,
+                "the archive exceeds {} uncompressed bytes",
+                limits.max_total_bytes
+            );
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()?;
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -276,7 +481,7 @@ mod tests {
 
         let mut writer = ArchiveWriter::new(&archive_path).unwrap();
         {
-            let mut ndjson = writer.create_ndjson_writer("data.ndjson").unwrap();
+            let mut ndjson = writer.create_ndjson_writer("knowledge.ndjson").unwrap();
             ndjson.write_record(&serde_json::json!({"x": 1})).unwrap();
             ndjson.finish().unwrap();
         }
@@ -285,8 +490,11 @@ mod tests {
 
         let reader = ArchiveReader::open(&archive_path).unwrap();
         assert!(
-            reader.manifest().file_checksums.contains_key("data.ndjson"),
-            "checksums should include data.ndjson"
+            reader
+                .manifest()
+                .file_checksums
+                .contains_key("knowledge.ndjson"),
+            "checksums should include knowledge.ndjson"
         );
     }
 
@@ -312,5 +520,184 @@ mod tests {
         assert_eq!(reader.manifest().file_checksums.len(), 3);
         let mismatches = reader.validate_checksums().unwrap();
         assert!(mismatches.is_empty());
+    }
+
+    /// A hand-made `.tar.gz` with the given members.
+    fn hostile(
+        dir: &Path,
+        build: impl FnOnce(&mut tar::Builder<GzEncoder<BufWriter<File>>>),
+    ) -> PathBuf {
+        let path = dir.join("hostile.tar.gz");
+        let file = File::create(&path).unwrap();
+        let mut builder =
+            tar::Builder::new(GzEncoder::new(BufWriter::new(file), Compression::default()));
+        build(&mut builder);
+        builder.into_inner().unwrap().finish().unwrap();
+        path
+    }
+
+    fn regular(builder: &mut tar::Builder<GzEncoder<BufWriter<File>>>, name: &str, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        // `append_data` refuses unsafe names; write the raw name instead.
+        let bytes = name.as_bytes();
+        header.as_old_mut().name[..bytes.len()].copy_from_slice(bytes);
+        header.set_cksum();
+        builder.append(&header, data).unwrap();
+    }
+
+    fn manifest_with(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut m = make_manifest();
+        for (name, data) in files {
+            m.file_checksums.insert(
+                (*name).to_string(),
+                checksum::compute_sha256(std::io::Cursor::new(data)).unwrap(),
+            );
+        }
+        serde_json::to_vec(&m).unwrap()
+    }
+
+    fn open_err(path: &Path, limits: ArchiveLimits) -> String {
+        ArchiveReader::open_with(path, limits)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn links_devices_and_directories_are_refused() {
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Link,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+            tar::EntryType::Fifo,
+            tar::EntryType::Directory,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = hostile(dir.path(), |b| {
+                regular(b, MANIFEST_FILE, &manifest_with(&[]));
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                header.set_mode(0o644);
+                b.append_link(&mut header, "knowledge.ndjson", "/etc/passwd")
+                    .unwrap();
+            });
+            let err = open_err(&path, ArchiveLimits::default());
+            assert!(err.contains("not a regular file"), "{kind:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_the_expected_names_are_accepted() {
+        for name in [
+            "/memories.ndjson",
+            "../memories.ndjson",
+            "sub/memories.ndjson",
+            "./memories.ndjson",
+            "notes.txt",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = hostile(dir.path(), |b| {
+                regular(b, MANIFEST_FILE, &manifest_with(&[]));
+                regular(b, name, b"{}\n");
+            });
+            let err = open_err(&path, ArchiveLimits::default());
+            assert!(err.contains("unexpected archive member"), "{name}: {err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = hostile(dir.path(), |b| {
+            regular(b, MANIFEST_FILE, &manifest_with(&[]));
+            regular(b, MANIFEST_FILE, &manifest_with(&[]));
+        });
+        assert!(open_err(&path, ArchiveLimits::default()).contains("twice"));
+    }
+
+    #[test]
+    fn member_size_total_size_and_count_are_capped() {
+        let data = vec![b'x'; 1000];
+        let dir = tempfile::tempdir().unwrap();
+        let path = hostile(dir.path(), |b| {
+            regular(
+                b,
+                MANIFEST_FILE,
+                &manifest_with(&[("memories.ndjson", &data)]),
+            );
+            regular(b, "memories.ndjson", &data);
+        });
+        let small_member = ArchiveLimits {
+            max_member_bytes: 999,
+            ..ArchiveLimits::default()
+        };
+        assert!(open_err(&path, small_member).contains("exceeds 999 bytes"));
+        let small_total = ArchiveLimits {
+            max_total_bytes: 1000,
+            ..ArchiveLimits::default()
+        };
+        assert!(open_err(&path, small_total).contains("uncompressed bytes"));
+        let few = ArchiveLimits {
+            max_members: 1,
+            ..ArchiveLimits::default()
+        };
+        assert!(open_err(&path, few).contains("more than 1 members"));
+        assert!(ArchiveReader::open_with(&path, ArchiveLimits::default()).is_ok());
+    }
+
+    #[test]
+    fn every_data_file_needs_a_matching_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let unlisted = hostile(dir.path(), |b| {
+            regular(b, MANIFEST_FILE, &manifest_with(&[]));
+            regular(b, "memories.ndjson", b"{}\n");
+        });
+        assert!(open_err(&unlisted, ArchiveLimits::default()).contains("has no checksum"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = hostile(dir.path(), |b| {
+            regular(
+                b,
+                MANIFEST_FILE,
+                &manifest_with(&[("memories.ndjson", b"{}\n")]),
+            );
+            regular(b, "memories.ndjson", b"{\"other\":1}\n");
+        });
+        assert!(open_err(&wrong, ArchiveLimits::default()).contains("checksum mismatch"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = hostile(dir.path(), |b| {
+            regular(
+                b,
+                MANIFEST_FILE,
+                &manifest_with(&[("memories.ndjson", b"{}\n")]),
+            );
+        });
+        assert!(open_err(&missing, ArchiveLimits::default()).contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn garbage_is_not_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garbage.tar.gz");
+        std::fs::write(&path, [7u8; 1000]).unwrap();
+        assert!(ArchiveReader::open_with(&path, ArchiveLimits::default()).is_err());
+    }
+
+    #[test]
+    fn a_signed_archive_verifies_with_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("backup.tar.gz");
+        let mut writer = ArchiveWriter::new(&archive_path).unwrap();
+        {
+            let mut ndjson = writer.create_ndjson_writer("memories.ndjson").unwrap();
+            ndjson.write_record(&serde_json::json!({"x": 1})).unwrap();
+            ndjson.finish().unwrap();
+        }
+        writer.add_manifest(&make_manifest()).unwrap();
+        writer.finalize_signed(b"k").unwrap();
+        let reader = ArchiveReader::open(&archive_path).unwrap();
+        assert!(reader.manifest().signature_is_valid(b"k"));
+        assert!(!reader.manifest().signature_is_valid(b"other"));
     }
 }

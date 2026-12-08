@@ -88,6 +88,9 @@ testcontainers.workspace = true
 testcontainers-modules = { version = "0.15", features = ["postgres", "redis"] }
 wiremock.workspace = true
 serde_json.workspace = true
+# e2e_authz.rs builds hostile backup archives.
+tar = "0.4"
+flate2 = "1.1"
 # #44.d §5.6 — deprecation log capture for ?tenant=all compat-warning test.
 # The server logs under the `aeterna` crate and `compat` target; without
 # no-env-filter, `logs_contain` only sees events from the test crate.

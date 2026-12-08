@@ -88,18 +88,18 @@ pub async fn upload_archive(
     Ok(())
 }
 
-/// Read an archive from S3 into memory.
-///
-/// # Arguments
-///
-/// * `client` - Configured S3 client.
-/// * `bucket` - Source bucket name.
-/// * `key` - Object key to read.
+/// Stream the archive `key` of `bucket` in chunks (never the whole object
+/// in memory).
 ///
 /// # Errors
-///
-/// Returns an error if the object cannot be fetched or its body read.
-pub async fn read_archive(client: &S3Client, bucket: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+/// Returns an error if the object cannot be fetched; a failure while
+/// reading the body ends the stream with an error.
+pub async fn stream_archive(
+    client: &S3Client,
+    bucket: &str,
+    key: &str,
+) -> anyhow::Result<impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + use<>>
+{
     let resp = client
         .get_object()
         .bucket(bucket)
@@ -107,12 +107,16 @@ pub async fn read_archive(client: &S3Client, bucket: &str, key: &str) -> anyhow:
         .send()
         .await
         .context("Failed to download archive from S3")?;
-    let body = resp
-        .body
-        .collect()
-        .await
-        .context("Failed to read S3 response body")?;
-    Ok(body.into_bytes().to_vec())
+    Ok(futures_util::stream::unfold(
+        resp.body,
+        |mut body| async move {
+            match body.try_next().await {
+                Ok(Some(chunk)) => Some((Ok(chunk.to_vec()), body)),
+                Ok(None) => None,
+                Err(e) => Some((Err(std::io::Error::other(e)), body)),
+            }
+        },
+    ))
 }
 
 /// Download an archive from S3 to a local file.
@@ -125,16 +129,20 @@ pub async fn read_archive(client: &S3Client, bucket: &str, key: &str) -> anyhow:
 /// * `bucket` - Source bucket name.
 /// * `key` - Object key to download.
 /// * `local_path` - Local path where the archive will be written.
+/// * `max_bytes` - Largest archive accepted; the body is streamed to disk.
 ///
 /// # Errors
 ///
-/// Returns an error if the download fails or the file cannot be written.
+/// Returns an error if the download fails, the archive exceeds
+/// `max_bytes`, or the file cannot be written.
 pub async fn download_archive(
     client: &S3Client,
     bucket: &str,
     key: &str,
     local_path: &Path,
+    max_bytes: u64,
 ) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let resp = client
         .get_object()
         .bucket(bucket)
@@ -142,16 +150,27 @@ pub async fn download_archive(
         .send()
         .await
         .context("Failed to download archive from S3")?;
-
-    let body = resp
-        .body
-        .collect()
+    if let Some(parent) = local_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut file = tokio::fs::File::create(local_path)
         .await
-        .context("Failed to read S3 response body")?;
-
-    std::fs::create_dir_all(local_path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(local_path, body.into_bytes())
-        .context("Failed to write downloaded archive to disk")?;
+        .context("Failed to create the local archive file")?;
+    let mut body = resp.body;
+    let mut received = 0u64;
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .context("Failed to read S3 response body")?
+    {
+        received = received.saturating_add(chunk.len() as u64);
+        anyhow::ensure!(
+            received <= max_bytes,
+            "the archive exceeds {max_bytes} bytes"
+        );
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
 
     tracing::info!(bucket, key, path = %local_path.display(), "Archive downloaded from S3");
     Ok(())

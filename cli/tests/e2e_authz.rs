@@ -956,3 +956,264 @@ async fn s10_huge_search_limits_are_clamped() {
     assert_eq!(s, StatusCode::OK, "the server still answers: {b}");
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// F8: backup import of hostile archives
+// ---------------------------------------------------------------------------
+
+type Members = Vec<(String, Vec<u8>)>;
+
+/// The members of a `.tar.gz`.
+fn unpack(archive: &[u8]) -> Members {
+    let mut out = Vec::new();
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in tar.entries().expect("entries") {
+        let mut entry = entry.expect("entry");
+        let name = entry.path().expect("path").display().to_string();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut data).expect("read member");
+        out.push((name, data));
+    }
+    out
+}
+
+/// A `.tar.gz` of `members`, plus a symlink `link -> target` when given.
+fn pack(members: &Members, link: Option<(&str, &str)>) -> Vec<u8> {
+    let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    for (name, data) in members {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, data.as_slice())
+            .expect("append");
+    }
+    if let Some((name, target)) = link {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder
+            .append_link(&mut header, name, target)
+            .expect("append link");
+    }
+    builder.into_inner().expect("tar").finish().expect("gzip")
+}
+
+/// Replace data file `name` and recompute its checksum in the manifest
+/// (the signature, if any, no longer matches).
+fn rewrite(members: &mut Members, name: &str, data: Vec<u8>) {
+    use sha2::Digest;
+    let hash = hex::encode(sha2::Sha256::digest(&data));
+    for (n, d) in members.iter_mut() {
+        if n == name {
+            *d = data.clone();
+        }
+    }
+    for (n, d) in members.iter_mut() {
+        if n == "manifest.json" {
+            let mut m: Value = serde_json::from_slice(d).expect("manifest");
+            m["file_checksums"][name] = json!(hash);
+            *d = serde_json::to_vec(&m).expect("manifest json");
+        }
+    }
+}
+
+async fn import_upload(api: &Api, tenant: &str, archive: Vec<u8>) -> (StatusCode, Value) {
+    api.send_bytes(
+        Method::POST,
+        "/admin/import?mode=replace",
+        Some(tenant),
+        "application/gzip",
+        archive,
+    )
+    .await
+}
+
+async fn settled_import(api: &Api, tenant: &str, job: &str) -> Value {
+    let path = format!("/admin/import/{job}");
+    eventually(
+        "import to settle",
+        std::time::Duration::from_secs(60),
+        || {
+            let api = api.clone();
+            let path = path.clone();
+            async move {
+                let (_, body) = api.send(Method::GET, &path, Some(tenant), None).await;
+                matches!(body["status"].as_str(), Some("completed" | "failed")).then_some(body)
+            }
+        },
+    )
+    .await
+}
+
+/// F8: an import accepts only the archive's expected regular files, all
+/// covered by checksums, and refuses anything else before storing it. An
+/// archive the server did not sign may write shared-layer records only:
+/// a tenant admin cannot plant memories in a user's private layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn s10_import_refuses_hostile_and_unsigned_private_records() {
+    let store = ObjectStore::start().await;
+    let w = World::build_with(
+        "s10_import",
+        &ServerOpts {
+            extra_env: store.server_env(),
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let eve = w.api("eve");
+    let dave = w.api("dave");
+    let (s, b) = dave
+        .post(
+            "/memory/add",
+            Some("other"),
+            json!({"content": "dave private original note", "layer": "user"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = dave
+        .post(
+            "/memory/add",
+            Some("other"),
+            json!({"content": "pb shared original note", "layer": "project", "projectId": w.pb}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // eve, TenantAdmin of `other`, exports her tenant and downloads it.
+    let (s, b) = eve
+        .send(
+            Method::POST,
+            "/admin/export",
+            Some("other"),
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let job = b["jobId"].as_str().expect("job").to_string();
+    let job_path = format!("/admin/export/{job}");
+    eventually("export", std::time::Duration::from_secs(60), || {
+        let eve = eve.clone();
+        let job_path = job_path.clone();
+        async move {
+            let (_, b) = eve.send(Method::GET, &job_path, Some("other"), None).await;
+            (b["status"] == "completed").then_some(())
+        }
+    })
+    .await;
+    let (s, archive) = eve
+        .get_bytes(&format!("{job_path}/download"), Some("other"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let original = unpack(&archive);
+
+    // Hostile containers are refused before anything is stored.
+    let (_, before) = eve
+        .send(Method::GET, "/admin/imports", Some("other"), None)
+        .await;
+    let jobs_before = before["jobs"].as_array().map_or(0, Vec::len);
+    let symlinked = pack(
+        &original
+            .iter()
+            .filter(|(n, _)| n == "manifest.json")
+            .cloned()
+            .collect(),
+        Some(("knowledge.ndjson", "/etc/passwd")),
+    );
+    let (s, b) = import_upload(&eve, "other", symlinked).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "symlink member: {b}");
+    let (s, b) = import_upload(&eve, "other", vec![7u8; 1000]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "random bytes: {b}");
+    let mut extra = original.clone();
+    extra.push(("notes.txt".into(), b"hello".to_vec()));
+    let (s, b) = import_upload(&eve, "other", pack(&extra, None)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unexpected member: {b}");
+    let mut unlisted = original.clone();
+    unlisted.push(("knowledge.ndjson".into(), b"{}\n".to_vec()));
+    let (s, b) = import_upload(&eve, "other", pack(&unlisted, None)).await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "data file without checksum: {b}"
+    );
+    let (_, after) = eve
+        .send(Method::GET, "/admin/imports", Some("other"), None)
+        .await;
+    assert_eq!(
+        after["jobs"].as_array().map_or(0, Vec::len),
+        jobs_before,
+        "a refused archive started a job: {after}"
+    );
+
+    // A forged archive (valid checksums, no valid signature) plants text
+    // in dave's User layer and in the project.
+    let mut forged = original.clone();
+    let vectors = forged
+        .iter()
+        .find(|(n, _)| n == "vector_memories.ndjson")
+        .map(|(_, d)| String::from_utf8_lossy(d).to_string())
+        .expect("vector memories exported");
+    let planted: String = vectors
+        .lines()
+        .map(|line| {
+            let mut rec: Value = serde_json::from_str(line).expect("record");
+            let text = rec["content"].as_str().unwrap_or_default().to_string();
+            rec["id"] = json!(uuid::Uuid::new_v4().to_string());
+            rec["content"] = json!(text.replace("original", "PLANTED"));
+            format!("{rec}\n")
+        })
+        .collect();
+    rewrite(&mut forged, "vector_memories.ndjson", planted.into_bytes());
+    let (s, b) = import_upload(&eve, "other", pack(&forged, None)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let done = settled_import(&eve, "other", b["jobId"].as_str().expect("job")).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let conflicts = done["conflicts"].as_array().cloned().unwrap_or_default();
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c["reason"].as_str().is_some_and(|r| r.contains("signed"))),
+        "the private record was not refused: {done}"
+    );
+    assert_eq!(done["entityCounts"]["vectorMemories"], 1, "{done}");
+
+    let dave_sees = dave
+        .post(
+            "/memory/search",
+            Some("other"),
+            json!({"query": "dave private PLANTED note", "limit": 20}),
+        )
+        .await;
+    assert!(
+        !dave_sees.1.to_string().contains("dave private PLANTED"),
+        "planted in dave's private layer: {}",
+        dave_sees.1
+    );
+    let (_, pb_sees) = dave
+        .post(
+            "/memory/search",
+            Some("other"),
+            json!({"query": "pb shared PLANTED note", "limit": 20, "projectId": w.pb}),
+        )
+        .await;
+    assert!(
+        pb_sees.to_string().contains("pb shared PLANTED"),
+        "the shared record of an unsigned archive is imported: {pb_sees}"
+    );
+
+    // The archive the server signed restores private records too.
+    let (s, b) = import_upload(&eve, "other", archive).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let done = settled_import(&eve, "other", b["jobId"].as_str().expect("job")).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(
+        !done.to_string().contains("signed"),
+        "a signed archive was treated as unsigned: {done}"
+    );
+
+    w.teardown().await;
+    store.remove().await;
+}

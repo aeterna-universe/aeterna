@@ -15,13 +15,21 @@
 //! - references to units (a unit's parent, a policy's unit, a role's
 //!   scope) must name units of the same tenant;
 //! - role assignments cannot grant `PlatformAdmin` unless a PlatformAdmin
-//!   imports them.
+//!   imports them;
+//! - an archive this server did not sign (see
+//!   [`aeterna_backup::manifest::BackupManifest::signature`]) is treated as
+//!   made by the importer: it may write shared-layer memories (Tenant, Org,
+//!   Team, Project) of units of the importing tenant, but no private-layer
+//!   memory (User, Agent, Session) and no audit event, unless a
+//!   PlatformAdmin imports it. A TenantAdmin could otherwise plant text in
+//!   a user's private memory that the user's agent takes for its own.
 //!
 //! Each row is written in its own transaction: a row the target refuses
 //! (e.g. a role of a user the instance does not know) is reported as a
 //! `failed` conflict and the import goes on.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use aeterna_backup::archive::{ArchiveReader, ArchiveWriter};
 use memory::manager::MemoryManager;
@@ -115,8 +123,8 @@ pub(crate) const UNIT_POLICIES: TableSpec = TableSpec {
     updated_at: Some("updated_at"),
     since: None,
     references: Some(
-        "EXISTS (SELECT 1 FROM organizational_units o \
-         WHERE o.id = r.unit_id AND o.tenant_id::text = $2)",
+        "(r.unit_id = $2 OR EXISTS (SELECT 1 FROM organizational_units o \
+         WHERE o.id = r.unit_id AND o.tenant_id::text = $2))",
     ),
 };
 
@@ -168,6 +176,11 @@ pub(crate) fn count_of<'a>(counts: &'a mut EntityCountsResponse, spec: &TableSpe
     }
 }
 
+/// The tenant of `t.unit_id`: the unit's tenant, or the tenant itself for
+/// a tenant-level row (`unit_id` = the tenant id).
+const UNIT_TENANT_OF_T: &str = "COALESCE((SELECT o.tenant_id::text FROM organizational_units o \
+     WHERE o.id = t.unit_id), (SELECT tn.id::text FROM tenants tn WHERE tn.id::text = t.unit_id))";
+
 fn quoted(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
@@ -182,9 +195,7 @@ async fn table_rows(
 ) -> Result<Vec<Value>, sqlx::Error> {
     let tenant_expr = match spec.tenant {
         TenantOf::Column => "t.tenant_id::text".to_string(),
-        TenantOf::Unit => "(SELECT o.tenant_id::text FROM organizational_units o \
-                           WHERE o.id = t.unit_id)"
-            .to_string(),
+        TenantOf::Unit => UNIT_TENANT_OF_T.to_string(),
     };
     let since_clause = match (spec.since, since) {
         (Some(cond), Some(_)) => format!(" AND {cond}"),
@@ -325,8 +336,50 @@ pub(crate) struct ImportTarget<'a> {
     /// A PlatformAdmin restoring a full-instance archive: rows keep the
     /// tenant they were exported from.
     pub keep_archived_tenants: bool,
-    /// Whether role assignments may grant PlatformAdmin.
+    /// Whether role assignments may grant PlatformAdmin (and, for an
+    /// unsigned archive, whether private records are imported anyway).
     pub platform_admin: bool,
+    /// The archive carries a valid signature of this server's key.
+    pub signed: bool,
+    /// The tenant a tenant-scope archive was exported from: tenant-level
+    /// policies attached to it move to the importing tenant.
+    pub archived_tenant: Option<&'a str>,
+}
+
+impl ImportTarget<'_> {
+    /// Whether records the importer could have made up are limited to the
+    /// shared layers.
+    fn untrusted(&self) -> bool {
+        !self.signed && !self.platform_admin
+    }
+}
+
+/// Why an unsigned archive's private-layer record is skipped.
+const UNSIGNED_PRIVATE: &str =
+    "a private-layer record needs an archive this server signed (or a PlatformAdmin import)";
+
+/// Whether `layer` (a stored or archived layer name) is private to a user,
+/// agent or session.
+fn is_private_layer(layer: &str) -> bool {
+    matches!(
+        layer.to_ascii_lowercase().as_str(),
+        "user" | "agent" | "session"
+    )
+}
+
+/// The first unit stamp (`project_id`, `team_id`, `org_id`) among `stamps`
+/// that is not a unit of `tenant`.
+async fn foreign_unit_stamp(
+    pool: &PgPool,
+    tenant: &str,
+    stamps: [Option<&str>; 3],
+) -> Result<Option<String>, sqlx::Error> {
+    for unit in stamps.into_iter().flatten() {
+        if unit_tenant(pool, unit).await?.as_deref() != Some(tenant) {
+            return Ok(Some(unit.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// What importing one row did.
@@ -408,7 +461,51 @@ async fn import_row(
             Value::String(target.tenant.to_string()),
         );
     }
+    // A tenant-level policy of the archived tenant belongs to the importing
+    // tenant.
+    if spec.table == UNIT_POLICIES.table
+        && !target.keep_archived_tenants
+        && target.archived_tenant.is_some()
+        && obj.get("unit_id").and_then(Value::as_str) == target.archived_tenant
+    {
+        obj.insert(
+            "unit_id".to_string(),
+            Value::String(target.tenant.to_string()),
+        );
+    }
     let id = key_label(spec, &row);
+    if target.untrusted() {
+        if spec.table == GOVERNANCE_EVENTS.table {
+            return conflict(
+                spec,
+                id,
+                "audit events need an archive this server signed (or a PlatformAdmin import)",
+                "skipped",
+            );
+        }
+        if spec.table == MEMORY_ENTRIES.table {
+            if is_private_layer(row["memory_layer"].as_str().unwrap_or("user")) {
+                return conflict(spec, id, UNSIGNED_PRIVATE, "skipped");
+            }
+            let stamps = [
+                row["project_id"].as_str(),
+                row["team_id"].as_str(),
+                row["org_id"].as_str(),
+            ];
+            match foreign_unit_stamp(pool, target.tenant, stamps).await {
+                Ok(None) => {}
+                Ok(Some(unit)) => {
+                    return conflict(
+                        spec,
+                        id,
+                        format!("unit {unit} is not a unit of the importing tenant"),
+                        "skipped",
+                    );
+                }
+                Err(e) => return conflict(spec, id, e.to_string(), "failed"),
+            }
+        }
+    }
     // The tenant the row is written for.
     let row_tenant = match spec.tenant {
         TenantOf::Column => row["tenant_id"].as_str().unwrap_or_default().to_string(),
@@ -441,11 +538,15 @@ async fn import_row(
     }
 }
 
+/// The tenant of `unit` (a unit, or a tenant id for a tenant-level row).
 async fn unit_tenant(pool: &PgPool, unit: &str) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT tenant_id::text FROM organizational_units WHERE id = $1")
-        .bind(unit)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_scalar(
+        "SELECT tenant_id::text FROM organizational_units WHERE id = $1 \
+         UNION ALL SELECT id::text FROM tenants WHERE id::text = $1 LIMIT 1",
+    )
+    .bind(unit)
+    .fetch_optional(pool)
+    .await
 }
 
 /// `Ok(Ok(()))` when the row was (or, dry run, would be) written,
@@ -468,9 +569,7 @@ async fn write_row(
         .join(" AND ");
     let stored_tenant_expr = match spec.tenant {
         TenantOf::Column => "t.tenant_id::text".to_string(),
-        TenantOf::Unit => "(SELECT o.tenant_id::text FROM organizational_units o \
-                           WHERE o.id = t.unit_id)"
-            .to_string(),
+        TenantOf::Unit => UNIT_TENANT_OF_T.to_string(),
     };
     let newer_expr = spec.updated_at.map_or_else(
         || "FALSE".to_string(),
@@ -596,21 +695,51 @@ async fn write_row(
 /// The table's columns cannot be read. Rows the target refuses are
 /// conflicts, not errors.
 pub(crate) async fn import_table(
-    reader: &ArchiveReader,
+    reader: &Arc<ArchiveReader>,
     pool: &PgPool,
     spec: &TableSpec,
     target: ImportTarget<'_>,
     mode: RestoreMode,
     dry_run: bool,
 ) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
-    let Ok(rows) = reader.open_ndjson::<Value>(spec.file) else {
+    let Some(rows) = ndjson_records(reader, spec.file) else {
         return Ok((0, Vec::new()));
     };
-    let rows: Vec<anyhow::Result<Value>> = rows.collect();
-    import_rows(pool, spec, rows, target, mode, dry_run).await
+    import_stream(pool, spec, rows, target, mode, dry_run).await
+}
+
+/// The records of data file `file` of `reader`, read and parsed on a
+/// blocking thread and handed over a bounded channel (the file is never
+/// held in memory whole); `None` when the archive has no such file.
+pub(crate) fn ndjson_records(
+    reader: &Arc<ArchiveReader>,
+    file: &str,
+) -> Option<tokio::sync::mpsc::Receiver<anyhow::Result<Value>>> {
+    let path = reader.data_file(file)?;
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    // The reader owns the extracted files: keep it alive while reading.
+    let keep = Arc::clone(reader);
+    tokio::task::spawn_blocking(move || {
+        let _keep = keep;
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e.into()));
+                return;
+            }
+        };
+        let records = aeterna_backup::ndjson::NdjsonReader::new(std::io::BufReader::new(file));
+        for record in records {
+            if tx.blocking_send(record).is_err() {
+                break;
+            }
+        }
+    });
+    Some(rx)
 }
 
 /// [`import_table`] over rows already read.
+#[cfg(test)]
 pub(crate) async fn import_rows(
     pool: &PgPool,
     spec: &TableSpec,
@@ -619,16 +748,35 @@ pub(crate) async fn import_rows(
     mode: RestoreMode,
     dry_run: bool,
 ) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
+    let (tx, rx) = tokio::sync::mpsc::channel(rows.len().max(1));
+    for row in rows {
+        let _ = tx.send(row).await;
+    }
+    drop(tx);
+    import_stream(pool, spec, rx, target, mode, dry_run).await
+}
+
+/// Import the rows received on `rows`.
+async fn import_stream(
+    pool: &PgPool,
+    spec: &TableSpec,
+    mut rows: tokio::sync::mpsc::Receiver<anyhow::Result<Value>>,
+    target: ImportTarget<'_>,
+    mode: RestoreMode,
+    dry_run: bool,
+) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
     let columns = writable_columns(pool, spec.table).await?;
     let mut written = 0u64;
     let mut conflicts = Vec::new();
-    for (line, row) in rows.into_iter().enumerate() {
+    let mut line = 0usize;
+    while let Some(row) = rows.recv().await {
+        line += 1;
         let row = match row {
             Ok(row) => row,
             Err(e) => {
                 conflicts.push(ImportConflict {
                     entity_type: spec.entity.to_string(),
-                    entity_id: format!("{}:{}", spec.file, line + 1),
+                    entity_id: format!("{}:{line}", spec.file),
                     reason: format!("unreadable record: {e}"),
                     resolution: "failed".to_string(),
                 });
@@ -657,13 +805,14 @@ pub(crate) async fn import_rows(
 /// None for single memories (each failure is a conflict); the signature
 /// leaves room for archive-level failures.
 pub(crate) async fn import_vector_memories(
-    reader: &ArchiveReader,
+    reader: &Arc<ArchiveReader>,
+    pool: &PgPool,
     memory: &MemoryManager,
     target: ImportTarget<'_>,
     mode: RestoreMode,
     dry_run: bool,
 ) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
-    let Ok(entries) = reader.open_ndjson::<MemoryEntry>(VECTOR_MEMORIES_FILE) else {
+    let Some(mut entries) = ndjson_records(reader, VECTOR_MEMORIES_FILE) else {
         return Ok((0, Vec::new()));
     };
     let mut written = 0u64;
@@ -676,18 +825,47 @@ pub(crate) async fn import_vector_memories(
             resolution: resolution.to_string(),
         });
     };
-    for (line, entry) in entries.enumerate() {
+    let mut line = 0usize;
+    while let Some(entry) = entries.recv().await {
+        line += 1;
         let entry = match entry.and_then(|v| Ok(serde_json::from_value::<MemoryEntry>(v)?)) {
             Ok(e) => e,
             Err(e) => {
                 report(
-                    format!("{VECTOR_MEMORIES_FILE}:{}", line + 1),
+                    format!("{VECTOR_MEMORIES_FILE}:{line}"),
                     format!("unreadable record: {e}"),
                     "failed",
                 );
                 continue;
             }
         };
+        if target.untrusted() {
+            if is_private_layer(&entry.layer.to_string()) {
+                report(entry.id.clone(), UNSIGNED_PRIVATE.to_string(), "skipped");
+                continue;
+            }
+            let stamp = |key: &str| entry.metadata.get(key).and_then(Value::as_str);
+            let stamps = [
+                stamp(mk_core::visibility::PROJECT_KEY),
+                stamp(mk_core::visibility::TEAM_KEY),
+                stamp(mk_core::visibility::ORG_KEY),
+            ];
+            match foreign_unit_stamp(pool, target.tenant, stamps).await {
+                Ok(None) => {}
+                Ok(Some(unit)) => {
+                    report(
+                        entry.id.clone(),
+                        format!("unit {unit} is not a unit of the importing tenant"),
+                        "skipped",
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    report(entry.id.clone(), e.to_string(), "failed");
+                    continue;
+                }
+            }
+        }
         let tenant = if target.keep_archived_tenants {
             entry
                 .metadata
@@ -783,6 +961,17 @@ mod tests {
             tenant,
             keep_archived_tenants: false,
             platform_admin: false,
+            signed: true,
+            archived_tenant: None,
+        }
+    }
+
+    /// The importing tenant's admin with an archive the server did not sign.
+    fn unsigned_admin_of<'a>(tenant: &'a str, archived: &'a str) -> ImportTarget<'a> {
+        ImportTarget {
+            signed: false,
+            archived_tenant: Some(archived),
+            ..admin_of(tenant)
         }
     }
 
@@ -982,5 +1171,145 @@ mod tests {
         .await
         .expect("import unit");
         assert_eq!((written, conflicts.len()), (0, 1));
+    }
+
+    /// An unsigned archive writes shared-layer rows of the tenant's units
+    /// only, and no audit event; signed or PlatformAdmin imports restore
+    /// private rows too.
+    #[tokio::test]
+    async fn unsigned_archives_write_only_shared_rows_of_the_tenant() {
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = &pool;
+        sqlx::query(
+            "INSERT INTO organizational_units (id, name, type, tenant_id) VALUES \
+             ('proj-u', 'p', 'project', 't-u'), ('proj-x', 'x', 'project', 't-x')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed units");
+        let row = |id: &str, layer: &str, project: Option<&str>| {
+            Ok(json!({
+                "id": id, "tenant_id": "t-u", "content": format!("{layer} {id}"),
+                "memory_layer": layer, "created_at": 1, "updated_at": 1,
+                "user_id": "victim", "project_id": project,
+            }))
+        };
+        let rows = || {
+            vec![
+                row("u-1", "user", None),
+                row("a-1", "agent", None),
+                row("s-1", "session", None),
+                row("p-1", "project", Some("proj-u")),
+                row("p-x", "project", Some("proj-x")),
+            ]
+        };
+        let (written, conflicts) = import_rows(
+            pool,
+            &MEMORY_ENTRIES,
+            rows(),
+            unsigned_admin_of("t-u", "t-u"),
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("unsigned import");
+        assert_eq!(written, 1, "{conflicts:?}");
+        let reasons: Vec<&str> = conflicts.iter().map(|c| c.reason.as_str()).collect();
+        assert_eq!(
+            reasons.iter().filter(|r| r.contains("signed")).count(),
+            3,
+            "{reasons:?}"
+        );
+        assert!(reasons.iter().any(|r| r.contains("proj-x")), "{reasons:?}");
+        let (written, _) = import_rows(
+            pool,
+            &GOVERNANCE_EVENTS,
+            vec![Ok(json!({"id": "ev-1", "tenant_id": "t-u"}))],
+            unsigned_admin_of("t-u", "t-u"),
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("events");
+        assert_eq!(written, 0, "audit events need a signed archive");
+
+        let (written, conflicts) = import_rows(
+            pool,
+            &MEMORY_ENTRIES,
+            vec![row("u-2", "user", None)],
+            ImportTarget {
+                platform_admin: true,
+                ..unsigned_admin_of("t-u", "t-u")
+            },
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("platform admin import");
+        assert_eq!(written, 1, "{conflicts:?}");
+        let (written, conflicts) = import_rows(
+            pool,
+            &MEMORY_ENTRIES,
+            vec![row("u-3", "user", None)],
+            admin_of("t-u"),
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("signed import");
+        assert_eq!(written, 1, "{conflicts:?}");
+    }
+
+    /// Tenant-level policies (`unit_id` = the tenant id) are exported and
+    /// move to the importing tenant.
+    #[tokio::test]
+    async fn tenant_level_policies_travel_with_the_tenant() {
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = &pool;
+        let (a, b): (String, String) = sqlx::query_as(
+            "WITH ins AS (INSERT INTO tenants (slug, name) VALUES ('pol-a', 'a'), ('pol-b', 'b') \
+             RETURNING id::text, slug) \
+             SELECT (SELECT id FROM ins WHERE slug = 'pol-a'), (SELECT id FROM ins WHERE slug = 'pol-b')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("tenants");
+        sqlx::query(
+            "INSERT INTO unit_policies (id, unit_id, policy, created_at, updated_at) \
+             VALUES ('pol-1', $1, '{\"rules\": []}', 1, 1)",
+        )
+        .bind(&a)
+        .execute(pool)
+        .await
+        .expect("seed policy");
+        let rows = table_rows(pool, &UNIT_POLICIES, Some(&a), None)
+            .await
+            .expect("export");
+        assert_eq!(rows.len(), 1, "the tenant-level policy is exported");
+        let mut moved = rows[0].clone();
+        moved["id"] = json!("pol-2");
+        let (written, conflicts) = import_rows(
+            pool,
+            &UNIT_POLICIES,
+            vec![Ok(moved)],
+            unsigned_admin_of(&b, &a),
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("import");
+        assert_eq!(written, 1, "{conflicts:?}");
+        let unit: String =
+            sqlx::query_scalar("SELECT unit_id FROM unit_policies WHERE id = 'pol-2'")
+                .fetch_one(pool)
+                .await
+                .expect("imported policy");
+        assert_eq!(unit, b);
     }
 }

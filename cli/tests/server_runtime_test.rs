@@ -3731,6 +3731,47 @@ async fn govern_status_config_audit_and_pending() {
     assert_eq!(body["error"], "reason_required");
 }
 
+// ─── Test: POST /api/v1/admin/export without a signing key ───────────────────
+
+/// Exports are signed with the replicas' shared key; without one the
+/// server refuses to start an export rather than write an unsigned archive.
+#[tokio::test]
+async fn export_needs_the_signing_key() {
+    if std::env::var_os("AETERNA_BACKUP_SIGNING_KEY").is_some() {
+        eprintln!("Skipping: AETERNA_BACKUP_SIGNING_KEY is set in this environment");
+        return;
+    }
+    let Some((state, _tmp)) = test_app_state().await else {
+        eprintln!("Skipping server runtime test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new("default".to_string()).unwrap();
+    let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    let app = router::build_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/export")
+                .header("content-type", "application/json")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "tenantadmin")
+                .header("x-tenant-id", "default")
+                .body(Body::from(r#"{"target":"all","scope":"tenant"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"], "no_signing_key");
+}
+
 // ─── Test: GET /api/v1/admin/stats ───────────────────────────────────────────
 
 #[tokio::test]

@@ -2768,10 +2768,16 @@ async fn s9_export_jobs_and_archives_are_shared_by_replicas() {
             "no-bucket",
             &ServerOpts {
                 no_redis: true,
-                extra_env: vec![(
-                    "AETERNA_BACKUP_LOCAL_DIR".to_string(),
-                    scratch("no-bucket").display().to_string(),
-                )],
+                extra_env: vec![
+                    (
+                        "AETERNA_BACKUP_LOCAL_DIR".to_string(),
+                        scratch("no-bucket").display().to_string(),
+                    ),
+                    (
+                        "AETERNA_BACKUP_SIGNING_KEY".to_string(),
+                        "e2e-backup-signing-key".to_string(),
+                    ),
+                ],
             },
         )
         .await;
