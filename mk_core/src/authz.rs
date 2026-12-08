@@ -117,6 +117,11 @@ pub trait GrantStore: Send + Sync {
     async fn tenant_admin_count(&self, tenant_id: &str) -> Result<usize, AuthzError>;
 }
 
+/// Metadata key of a knowledge item naming the unit that owns it (the
+/// tenant id for Tenant-layer items); curation is decided on it
+/// ([`Caller::require_knowledge_curation`]). Set by the server only.
+pub const KNOWLEDGE_OWNER_UNIT_KEY: &str = "owner_unit";
+
 /// Privilege rank used for "nobody grants a role above their own".
 ///
 /// `Viewer`/`Agent` < `Developer` < `TechLead` < `Architect` < `Admin` <
@@ -365,6 +370,43 @@ impl Caller {
         Ok(false)
     }
 
+    /// Require that the caller may curate the knowledge item of `layer`
+    /// owned by `unit_id` (create, change, delete or review it): a role
+    /// that curates the layer ([`curates`]) held on the unit or one of its
+    /// ancestors, or TenantAdmin. The unit must be of the layer's level
+    /// (the tenant itself for the Tenant layer, an organization for Org, a
+    /// team for Team, a project for Project).
+    ///
+    /// # Errors
+    /// [`AuthzError::NotFound`] when the unit is not in the tenant,
+    /// [`AuthzError::Invalid`] when it is not of the layer's level,
+    /// [`AuthzError::Forbidden`] when the caller holds no such role.
+    pub async fn require_knowledge_curation(
+        &self,
+        store: &dyn GrantStore,
+        layer: KnowledgeLayer,
+        unit_id: &str,
+    ) -> Result<(), AuthzError> {
+        let chain = self.chain_of(store, unit_id).await?;
+        if chain.len().saturating_sub(1) != layer_level(layer) {
+            return Err(AuthzError::Invalid(format!(
+                "unit {unit_id} is not a unit of the {layer:?} layer"
+            )));
+        }
+        if self.is_tenant_admin()
+            || self
+                .grants
+                .iter()
+                .any(|(u, r)| curates(r, layer) && chain.iter().any(|c| c == u))
+        {
+            Ok(())
+        } else {
+            Err(AuthzError::Forbidden(format!(
+                "no role on {unit_id} or an ancestor allows curating its {layer:?} knowledge"
+            )))
+        }
+    }
+
     /// Require PlatformAdmin (instance scope).
     ///
     /// # Errors
@@ -545,6 +587,42 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    /// Curating a knowledge item needs the role on the item's own unit or
+    /// an ancestor: a Developer of p1 does not curate p3's items.
+    #[tokio::test]
+    async fn knowledge_curation_is_bound_to_the_owning_unit() {
+        let s = Mem::world();
+        s.grant("dev", "t1", "p1", Role::Developer);
+        s.grant("lead", "t1", "team1", Role::TechLead);
+        let dev = caller(&s, "dev").await;
+        let lead = caller(&s, "lead").await;
+        let p = KnowledgeLayer::Project;
+        assert!(dev.require_knowledge_curation(&s, p, "p1").await.is_ok());
+        assert!(matches!(
+            dev.require_knowledge_curation(&s, p, "p3").await,
+            Err(AuthzError::Forbidden(_))
+        ));
+        assert!(lead.require_knowledge_curation(&s, p, "p2").await.is_ok());
+        assert!(
+            lead.require_knowledge_curation(&s, KnowledgeLayer::Team, "team1")
+                .await
+                .is_ok()
+        );
+        assert!(
+            lead.require_knowledge_curation(&s, KnowledgeLayer::Team, "team2")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            dev.require_knowledge_curation(&s, p, "team1").await,
+            Err(AuthzError::Invalid(_))
+        ));
+        assert!(matches!(
+            dev.require_knowledge_curation(&s, p, "orgb").await,
+            Err(AuthzError::NotFound(_))
+        ));
+    }
 
     /// tenant t1: org1 > team1 > {p1, p2}; org2 > team2 > p3. tenant t2: orgb.
     #[derive(Default)]

@@ -1754,7 +1754,7 @@ async fn s10_knowledge_curation_needs_a_role_at_the_layer() {
         .post(
             "/knowledge/create",
             Some("acme"),
-            json!({"content": "alice project convention", "path": "alice-convention", "layer": "project"}),
+            json!({"content": "alice project convention", "path": "alice-convention", "layer": "project", "projectId": w.p1}),
         )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -2451,33 +2451,37 @@ async fn r3_f9_signed_archives_are_bound_to_their_tenant_and_erasures() {
 
     // dave is erased; replaying the old archive does not restore him.
     let (s, b) = eve
-        .post("/admin/gdpr/erase", Some("other"), json!({"userId": w.dave}))
+        .post(
+            "/admin/gdpr/erase",
+            Some("other"),
+            json!({"userId": w.dave}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (s, b) = import_upload(&eve, "other", archive).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     let done = settled_import(&eve, "other", b["jobId"].as_str().expect("job")).await;
     assert_eq!(done["status"], "completed", "{done}");
-    let back: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM user_roles WHERE user_id = $1",
-    )
-    .bind(&w.dave)
-    .fetch_one(&w.env.pool)
-    .await
-    .unwrap_or(-1);
+    let back: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE user_id = $1")
+        .bind(&w.dave)
+        .fetch_one(&w.env.pool)
+        .await
+        .unwrap_or(-1);
     assert_eq!(back, 0, "the erased subject's roles came back: {done}");
     assert!(
         done.to_string().contains("erased"),
         "no record was dropped for the erasure: {done}"
     );
-    let memories: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM memory_entries t WHERE strpos(t::text, $1) > 0",
-    )
-    .bind(&w.dave)
-    .fetch_one(&w.env.pool)
-    .await
-    .unwrap_or(-1);
-    assert_eq!(memories, 0, "the erased subject's memories came back: {done}");
+    let memories: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_entries t WHERE strpos(t::text, $1) > 0")
+            .bind(&w.dave)
+            .fetch_one(&w.env.pool)
+            .await
+            .unwrap_or(-1);
+    assert_eq!(
+        memories, 0,
+        "the erased subject's memories came back: {done}"
+    );
     w.teardown().await;
     store.remove().await;
 }
