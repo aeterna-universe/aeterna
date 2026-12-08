@@ -1539,6 +1539,19 @@ async fn s10_service_token_revocation_reaches_every_replica_at_once() {
             )
             .await;
         assert_eq!(s, StatusCode::OK, "revoke: {b}");
+        let audited: Option<(String,)> = sqlx::query_as(
+            "SELECT actor_type FROM governance_audit_log \
+             WHERE action = 'service_token_revoked' AND target_id = $1",
+        )
+        .bind(token_id)
+        .fetch_optional(&w.env.pool)
+        .await
+        .expect("audit query");
+        assert_eq!(
+            audited.map(|(t,)| t).as_deref(),
+            Some("user"),
+            "revocation is audited, attributed to the admin"
+        );
         for (name, api) in [("replica-1", &on_r1), ("replica-2", &on_r2)] {
             let (s, b) = api
                 .send(Method::GET, "/admin/tenants/acme", None, None)

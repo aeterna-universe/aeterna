@@ -176,4 +176,4 @@ _§9.1/§9.2 landed as primitives only: 30 unit tests, `cargo clippy --all-targe
 - [x] 15.3 `/ws` needs a user access token; rooms scoped to the token's tenant (unit tests in `cli` bootstrap and `sync::websocket`).
 - [x] 15.4 IdP webhooks fail closed; Okta timestamp freshness, Azure `clientState` (unit tests in `idp-sync::webhook`).
 - [x] 15.5 Backup job leases and takeover (migration 058; e2e `s10_backup_jobs_of_a_dead_replica_are_recovered_once`).
-- [ ] 15.6 Record an audit row on service-token revocation (the handler writes none yet).
+- [x] 15.6 Audit service-token mint and revocation (`service_token_minted` / `service_token_revoked`, attributed to the PlatformAdmin; e2e `s10_service_token_revocation_reaches_every_replica_at_once`).

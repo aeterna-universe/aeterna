@@ -393,6 +393,14 @@ async fn mint_handler(
         }
     };
 
+    audit_token_action(
+        &state,
+        "service_token_minted",
+        agent_id,
+        caller_uid.as_str(),
+        tenant_uuid,
+    )
+    .await;
     tracing::info!(
         agent_id = %agent_id,
         tenant_id = %tenant_uuid,
@@ -418,16 +426,50 @@ async fn mint_handler(
         .into_response()
 }
 
+/// Records a mint or revocation in the governance audit log, attributed to
+/// the PlatformAdmin who did it. A failed write is logged, not returned:
+/// the token change itself has already been committed.
+async fn audit_token_action(
+    state: &AppState,
+    action: &str,
+    token_id: Uuid,
+    caller_uid: &str,
+    tenant_id: Uuid,
+) {
+    let Some(audit_log) = &state.governance_storage else {
+        tracing::warn!(action, token_id = %token_id, "No governance storage; token change not audited");
+        return;
+    };
+    let token = token_id.to_string();
+    if let Err(e) = audit_log
+        .log_audit(
+            action,
+            None,
+            Some("service_token"),
+            Some(&token),
+            storage::PrincipalType::User,
+            Uuid::parse_str(caller_uid).ok(),
+            None,
+            json!({ "tokenId": token, "tenantId": tenant_id.to_string() }),
+            Some(tenant_id),
+        )
+        .await
+    {
+        tracing::error!(action, token_id = %token_id, error = %e, "Failed to audit service token change");
+    }
+}
+
 async fn revoke_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(token_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = require_platform_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller_uid = match require_platform_admin(&state, &headers).await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
 
-    let result = sqlx::query(
+    let result: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as(
         r#"
         UPDATE agents
         SET status = 'revoked',
@@ -435,22 +477,31 @@ async fn revoke_handler(
         WHERE id = $1
           AND agent_type = 'service'
           AND status = 'active'
+        RETURNING tenant_id
         "#,
     )
     .bind(token_id)
-    .execute(state.postgres.pool())
+    .fetch_optional(state.postgres.pool())
     .await;
 
     match result {
-        Ok(r) if r.rows_affected() == 0 => error_response(
+        Ok(None) => error_response(
             StatusCode::NOT_FOUND,
             "token_not_found",
             "service token not found, already revoked, or not a service token",
         ),
-        Ok(_) => {
+        Ok(Some((tenant_id,))) => {
             // Every replica reads the `agents` row on each request
             // (`service_token_validator`), so this takes effect at once.
             tracing::info!(token_id = %token_id, "Revoked service token");
+            audit_token_action(
+                &state,
+                "service_token_revoked",
+                token_id,
+                caller_uid.as_str(),
+                tenant_id,
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(json!({ "revoked": true, "tokenId": token_id })),
