@@ -1080,10 +1080,21 @@ async fn grant_user_role(
         .assign_role_scoped(&ctx, &user_id, &unit_id, role.clone())
         .await
     {
-        Ok(()) => Json(
-            json!({"userId": user_id.as_str(), "role": role, "scope": scope, "unitId": unit_id}),
-        )
-        .into_response(),
+        Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                &unit_id,
+                &role.to_string(),
+            )
+            .await;
+            Json(
+                json!({"userId": user_id.as_str(), "role": role, "scope": scope, "unitId": unit_id}),
+            )
+            .into_response()
+        }
         Err(err) => error_response(
             StatusCode::BAD_REQUEST,
             "user_role_grant_failed",
@@ -1166,6 +1177,15 @@ async fn revoke_user_role(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Revoked,
+                user_id.as_str(),
+                &matches[0],
+                &role.to_string(),
+            )
+            .await;
             Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response()
         }
         Err(err) => super::authz::role_removal_failed(&err, "user_role_revoke_failed"),

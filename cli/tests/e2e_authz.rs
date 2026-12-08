@@ -3488,3 +3488,109 @@ async fn r3_web_login_state_is_bound_to_the_browser() {
     );
     w.teardown().await;
 }
+
+/// Every role grant and revoke is in the audit log, whichever route made
+/// it, with the acting user and the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_role_grants_and_revokes_are_audited() {
+    let w = World::build("r3_role_audit").await;
+    let ta = w.api("tadmin");
+    let audited = |action: &'static str, subject: String| {
+        let pool = w.env.pool.clone();
+        let actor = w.tadmin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM governance_audit_log
+                 WHERE action = $1 AND actor_id::text = $2
+                   AND (target_id = $3 OR details::text LIKE '%' || $3 || '%')",
+            )
+            .bind(action)
+            .bind(actor)
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .expect("count audit rows")
+        }
+    };
+
+    // /admin/roles/*
+    let (s, b) = ta
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.carol, "Architect", "project", &w.p1),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(audited("role_granted", w.carol.clone()).await, 1, "grant");
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.carol, "Architect", "project", &w.p1)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(audited("role_revoked", w.carol.clone()).await, 1, "revoke");
+
+    // /user/{id}/roles
+    let (s, b) = ta
+        .post(
+            &format!("/user/{}/roles", w.carol),
+            Some("acme"),
+            json!({"role": "TechLead", "scope": format!("project:{}", w.p1)}),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_granted", w.carol.clone()).await,
+        2,
+        "user grant"
+    );
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            &format!("/user/{}/roles/TechLead", w.carol),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_revoked", w.carol.clone()).await,
+        2,
+        "user revoke"
+    );
+
+    // /govern/roles
+    let (s, b) = ta
+        .post(
+            "/govern/roles",
+            Some("acme"),
+            json!({"principal": w.carol, "role": "architect"}),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_granted", w.carol.clone()).await,
+        3,
+        "govern grant"
+    );
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            &format!("/govern/roles/{}/architect", w.carol),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_revoked", w.carol.clone()).await,
+        3,
+        "govern revoke"
+    );
+    w.teardown().await;
+}

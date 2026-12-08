@@ -221,14 +221,14 @@ impl McpServer {
             storage_backend.clone(),
             governance_engine.clone(),
         )));
-        registry.register(Box::new(UserRoleAssignTool::new(
-            storage_backend.clone(),
-            governance_engine.clone(),
-        )));
-        registry.register(Box::new(UserRoleRemoveTool::new(
-            storage_backend.clone(),
-            governance_engine.clone(),
-        )));
+        registry.register(Box::new(
+            UserRoleAssignTool::new(storage_backend.clone(), governance_engine.clone())
+                .with_audit(governance_storage.clone()),
+        ));
+        registry.register(Box::new(
+            UserRoleRemoveTool::new(storage_backend.clone(), governance_engine.clone())
+                .with_audit(governance_storage.clone()),
+        ));
         registry.register(Box::new(HierarchyNavigateTool::new(storage_backend)));
 
         // Register UX-first governance workflow tools

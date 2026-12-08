@@ -264,3 +264,69 @@ pub async fn require_revoke(
         .map(|_| ())
         .map_err(|e| authz_response(&e))
 }
+
+/// What a role change did, for [`audit_role_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleChange {
+    Granted,
+    Revoked,
+}
+
+impl RoleChange {
+    /// The audit action recorded for the change.
+    #[must_use]
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Granted => "role_granted",
+            Self::Revoked => "role_revoked",
+        }
+    }
+}
+
+/// Record a role grant or revoke in the governance audit log: the acting
+/// user, the subject, the unit, the role and the tenant. Every route that
+/// changes a role calls this after the change is written; a failure to
+/// record is logged as an error.
+pub async fn audit_role_change(
+    state: &AppState,
+    ctx: &TenantContext,
+    change: RoleChange,
+    subject: &str,
+    unit_id: &str,
+    role: &str,
+) {
+    let Some(storage) = &state.governance_storage else {
+        tracing::error!(
+            action = change.action(),
+            "role change not audited: no governance storage"
+        );
+        return;
+    };
+    let actor_id = uuid::Uuid::parse_str(ctx.user_id.as_str()).ok();
+    let acting_as = uuid::Uuid::parse_str(
+        ctx.target_tenant_id
+            .as_ref()
+            .map_or(ctx.tenant_id.as_str(), mk_core::TenantId::as_str),
+    )
+    .ok();
+    if let Err(err) = storage
+        .log_audit(
+            change.action(),
+            None,
+            Some("user"),
+            Some(subject),
+            storage::PrincipalType::User,
+            actor_id,
+            None,
+            json!({
+                "actorTenantId": ctx.tenant_id.as_str(),
+                "unitId": unit_id,
+                "role": role,
+            }),
+            acting_as,
+        )
+        .await
+    {
+        tracing::error!(error = %err, action = change.action(), "role change not audited");
+    }
+}

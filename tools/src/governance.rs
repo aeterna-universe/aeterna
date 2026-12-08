@@ -288,6 +288,7 @@ impl Tool for UnitPolicyAddTool {
 pub struct UserRoleAssignTool {
     backend: Arc<dyn mk_core::traits::StorageBackend<Error = storage::postgres::PostgresError>>,
     governance_engine: Arc<GovernanceEngine>,
+    audit: Option<Arc<storage::governance::GovernanceStorage>>,
 }
 
 impl UserRoleAssignTool {
@@ -298,7 +299,18 @@ impl UserRoleAssignTool {
         Self {
             backend,
             governance_engine,
+            audit: None,
         }
+    }
+
+    /// Record each role change in this governance audit log.
+    #[must_use]
+    pub fn with_audit(
+        mut self,
+        audit: Option<Arc<storage::governance::GovernanceStorage>>,
+    ) -> Self {
+        self.audit = audit;
+        self
     }
 }
 
@@ -359,6 +371,15 @@ impl Tool for UserRoleAssignTool {
         self.backend
             .assign_role(&user_id, &tenant, &p.unit_id, role.clone().into())
             .await?;
+        audit_role_change(
+            self.audit.as_deref(),
+            &ctx,
+            "role_granted",
+            user_id.as_str(),
+            &p.unit_id,
+            &role.to_string(),
+        )
+        .await;
 
         let _ = self
             .governance_engine
@@ -374,6 +395,43 @@ impl Tool for UserRoleAssignTool {
         Ok(json!({
             "success": true
         }))
+    }
+}
+
+/// Record a role change made through a tool in the governance audit log,
+/// as the HTTP role routes do (`role_granted` / `role_revoked`).
+async fn audit_role_change(
+    audit: Option<&storage::governance::GovernanceStorage>,
+    ctx: &TenantContext,
+    action: &str,
+    subject: &str,
+    unit_id: &str,
+    role: &str,
+) {
+    let Some(audit) = audit else {
+        tracing::error!(action, "role change not audited: no governance storage");
+        return;
+    };
+    let tenant = uuid::Uuid::parse_str(ctx.tenant_id.as_str()).ok();
+    if let Err(err) = audit
+        .log_audit(
+            action,
+            None,
+            Some("user"),
+            Some(subject),
+            storage::governance::PrincipalType::User,
+            uuid::Uuid::parse_str(ctx.user_id.as_str()).ok(),
+            None,
+            json!({
+                "actorTenantId": ctx.tenant_id.as_str(),
+                "unitId": unit_id,
+                "role": role,
+            }),
+            tenant,
+        )
+        .await
+    {
+        tracing::error!(error = %err, action, "role change not audited");
     }
 }
 
@@ -396,6 +454,7 @@ fn role_row_tenant(
 pub struct UserRoleRemoveTool {
     backend: Arc<dyn mk_core::traits::StorageBackend<Error = storage::postgres::PostgresError>>,
     governance_engine: Arc<GovernanceEngine>,
+    audit: Option<Arc<storage::governance::GovernanceStorage>>,
 }
 
 impl UserRoleRemoveTool {
@@ -406,7 +465,18 @@ impl UserRoleRemoveTool {
         Self {
             backend,
             governance_engine,
+            audit: None,
         }
+    }
+
+    /// Record each role change in this governance audit log.
+    #[must_use]
+    pub fn with_audit(
+        mut self,
+        audit: Option<Arc<storage::governance::GovernanceStorage>>,
+    ) -> Self {
+        self.audit = audit;
+        self
     }
 }
 
@@ -467,6 +537,15 @@ impl Tool for UserRoleRemoveTool {
         self.backend
             .remove_role(&user_id, &tenant, &p.unit_id, role.clone().into())
             .await?;
+        audit_role_change(
+            self.audit.as_deref(),
+            &ctx,
+            "role_revoked",
+            user_id.as_str(),
+            &p.unit_id,
+            &role.to_string(),
+        )
+        .await;
 
         let _ = self
             .governance_engine
