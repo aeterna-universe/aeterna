@@ -780,3 +780,58 @@ async fn concurrent_requests_get_distinct_request_numbers() {
     }
     assert_eq!(numbers.len(), 16);
 }
+
+/// A tenant revokes only its own grants, and the role name matches
+/// case-insensitively (REST paths carry lower-case role names).
+#[tokio::test]
+async fn revoke_role_in_tenant_is_tenant_scoped_and_case_insensitive() {
+    let Some(storage) = create_test_governance_storage().await else {
+        eprintln!("Skipping governance storage test: Docker not available");
+        return;
+    };
+
+    let principal_id = Uuid::new_v4();
+    let granted_by = Uuid::new_v4();
+    let (tenant_a, tenant_b) = (Uuid::new_v4(), Uuid::new_v4());
+    for tenant in [tenant_a, tenant_b] {
+        storage
+            .assign_role(&CreateGovernanceRole {
+                principal_type: PrincipalType::User,
+                principal_id,
+                role: "Architect".to_string(),
+                tenant_id: Some(tenant),
+                org_id: None,
+                team_id: None,
+                project_id: None,
+                granted_by,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let revoked = storage
+        .revoke_role_in_tenant(principal_id, "architect", tenant_a, granted_by)
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+
+    assert!(
+        storage
+            .list_roles(Some(tenant_a), None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let kept = storage
+        .list_roles(Some(tenant_b), None, None)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1, "the other tenant's grant stays");
+
+    let none = storage
+        .revoke_role_in_tenant(principal_id, "architect", tenant_a, granted_by)
+        .await
+        .unwrap();
+    assert_eq!(none, 0);
+}

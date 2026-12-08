@@ -1179,6 +1179,36 @@ impl GovernanceStorage {
         Ok(())
     }
 
+    /// Revokes `principal_id`'s active `role` grants held in `tenant_id`
+    /// (at any scope inside it) and returns how many were revoked. The role
+    /// name matches case-insensitively; other tenants' grants are untouched.
+    pub async fn revoke_role_in_tenant(
+        &self,
+        principal_id: Uuid,
+        role: &str,
+        tenant_id: Uuid,
+        revoked_by: Uuid,
+    ) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            UPDATE governance_roles
+            SET revoked_at = NOW(), revoked_by = $4
+            WHERE principal_id = $1
+              AND lower(role) = lower($2)
+              AND tenant_id = $3
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(principal_id)
+        .bind(role)
+        .bind(tenant_id)
+        .bind(revoked_by)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+
     pub async fn list_roles(
         &self,
         tenant_id: Option<Uuid>,

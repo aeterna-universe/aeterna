@@ -832,11 +832,26 @@ async fn revoke_role(
             );
         }
     };
+    let tenant_id = match resolve_tenant_scope_uuid(&ctx) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    // Only the caller's tenant's grants are revoked.
     match storage
-        .revoke_role(principal_id, &role, actor_uuid(ctx.user_id.as_str()))
+        .revoke_role_in_tenant(
+            principal_id,
+            &role,
+            tenant_id,
+            actor_uuid(ctx.user_id.as_str()),
+        )
         .await
     {
-        Ok(()) => {
+        Ok(0) => error_response(
+            StatusCode::NOT_FOUND,
+            "govern_role_not_found",
+            "The principal holds no such role in this tenant",
+        ),
+        Ok(_) => {
             Json(json!({"success": true, "principal": principal, "role": role})).into_response()
         }
         Err(err) => error_response(
