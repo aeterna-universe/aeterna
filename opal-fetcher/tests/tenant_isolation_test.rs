@@ -186,6 +186,43 @@ async fn v_user_permissions_tenant_filter_isolates_cross_tenant_rows() {
     assert!(emails_b.iter().all(|(_, e)| !e.contains("+gamma@")));
 }
 
+/// Seeds a team and a project unit of `tenant` in `organizational_units`
+/// and assigns the project to the team, as `project_team_assignments`
+/// requires (both ids reference units; the type is `owner` or
+/// `contributor`; `created_at` is epoch seconds). Returns the project id.
+async fn seed_assignment(pool: &sqlx::PgPool, tenant: Uuid, team: Uuid, tag: &str) -> String {
+    let team_unit = format!("unit-team-{tag}-{team}");
+    let project_unit = format!("unit-proj-{tag}-{team}");
+    for (id, kind, parent) in [
+        (&team_unit, "team", None),
+        (&project_unit, "project", Some(&team_unit)),
+    ] {
+        sqlx::query(
+            "INSERT INTO organizational_units (id, name, type, parent_id, tenant_id)
+             VALUES ($1, $1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(parent)
+        .bind(tenant.to_string())
+        .execute(pool)
+        .await
+        .expect("insert unit");
+    }
+    sqlx::query(
+        "INSERT INTO project_team_assignments
+             (project_id, team_id, tenant_id, assignment_type, created_at)
+         VALUES ($1, $2, $3, 'owner', EXTRACT(EPOCH FROM NOW())::BIGINT)",
+    )
+    .bind(&project_unit)
+    .bind(&team_unit)
+    .bind(tenant.to_string())
+    .execute(pool)
+    .await
+    .expect("insert assignment");
+    project_unit
+}
+
 #[tokio::test]
 async fn project_team_assignments_tenant_filter_isolates_cross_tenant_rows() {
     let Some(pool) = fresh_pool().await else {
@@ -196,27 +233,9 @@ async fn project_team_assignments_tenant_filter_isolates_cross_tenant_rows() {
     let (tenant_a, team_a) = seed_tenant(&pool, "epsilon").await;
     let (tenant_b, team_b) = seed_tenant(&pool, "zeta").await;
 
-    sqlx::query(
-        "INSERT INTO project_team_assignments (project_id, team_id, tenant_id, assignment_type)
-         VALUES ($1, $2, $3, 'primary')",
-    )
-    .bind("proj-a")
-    .bind(team_a.to_string())
-    .bind(tenant_a.to_string())
-    .execute(&pool)
-    .await
-    .expect("insert assignment A");
+    let proj_a = seed_assignment(&pool, tenant_a, team_a, "a").await;
 
-    sqlx::query(
-        "INSERT INTO project_team_assignments (project_id, team_id, tenant_id, assignment_type)
-         VALUES ($1, $2, $3, 'primary')",
-    )
-    .bind("proj-b")
-    .bind(team_b.to_string())
-    .bind(tenant_b.to_string())
-    .execute(&pool)
-    .await
-    .expect("insert assignment B");
+    let _proj_b = seed_assignment(&pool, tenant_b, team_b, "b").await;
 
     let assignments_a =
         sqlx::query("SELECT project_id FROM project_team_assignments WHERE tenant_id = $1")
@@ -226,7 +245,7 @@ async fn project_team_assignments_tenant_filter_isolates_cross_tenant_rows() {
             .expect("query assignments A");
 
     assert_eq!(assignments_a.len(), 1);
-    assert_eq!(assignments_a[0].get::<String, _>("project_id"), "proj-a");
+    assert_eq!(assignments_a[0].get::<String, _>("project_id"), proj_a);
 }
 
 #[tokio::test]
