@@ -8,7 +8,7 @@ use std::path::Path;
 
 use reqwest::{Certificate, Client};
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use config::KubernetesAuthConfig;
 
@@ -62,6 +62,19 @@ struct TokenReviewUser {
 ///
 /// Returns `None` if the token is invalid, expired, or the API call fails.
 pub async fn validate_k8s_bearer(token: &str, cfg: &KubernetesAuthConfig) -> Option<K8sIdentity> {
+    let dev = std::env::var("AETERNA_ALLOW_PERMISSIVE_AUTH").is_ok_and(|v| v == "dev");
+    validate_with(token, cfg, dev).await
+}
+
+/// [`validate_k8s_bearer`] with the development allowance explicit: only
+/// with `allow_insecure` may the API server be reached without TLS or
+/// without a CA bundle to verify it. Otherwise the reviewer's own token
+/// and the decision would be exposed to whoever answers on that address.
+async fn validate_with(
+    token: &str,
+    cfg: &KubernetesAuthConfig,
+    allow_insecure: bool,
+) -> Option<K8sIdentity> {
     let reviewer_token_path = cfg
         .sa_token_path
         .as_deref()
@@ -76,12 +89,19 @@ pub async fn validate_k8s_bearer(token: &str, cfg: &KubernetesAuthConfig) -> Opt
         return None;
     }
 
-    let client = build_client(cfg).await?;
     let api_server_url = cfg
         .api_server_url
         .as_deref()
         .unwrap_or(DEFAULT_API_SERVER_URL)
         .trim_end_matches('/');
+    if !api_server_url.starts_with("https://") && !allow_insecure {
+        warn!(
+            url = api_server_url,
+            "k8s auth refuses an API server address without TLS"
+        );
+        return None;
+    }
+    let client = build_client(cfg, allow_insecure).await?;
     let url = format!("{api_server_url}/apis/authentication.k8s.io/v1/tokenreviews");
     let request = TokenReviewRequest {
         api_version: "authentication.k8s.io/v1",
@@ -125,7 +145,7 @@ pub async fn validate_k8s_bearer(token: &str, cfg: &KubernetesAuthConfig) -> Opt
     parse_token_review_response(body)
 }
 
-async fn build_client(cfg: &KubernetesAuthConfig) -> Option<Client> {
+async fn build_client(cfg: &KubernetesAuthConfig, allow_insecure: bool) -> Option<Client> {
     let ca_bundle_path = cfg
         .ca_bundle_path
         .as_deref()
@@ -151,9 +171,12 @@ async fn build_client(cfg: &KubernetesAuthConfig) -> Option<Client> {
                 return None;
             }
         }
-    } else {
-        debug!(path = %ca_bundle_path, "k8s CA bundle missing; allowing invalid certs for dev mode");
+    } else if allow_insecure {
+        warn!(path = %ca_bundle_path, "k8s CA bundle missing; accepting any certificate (development mode)");
         builder = builder.danger_accept_invalid_certs(true);
+    } else {
+        warn!(path = %ca_bundle_path, "k8s CA bundle missing; refusing to call the API server");
+        return None;
     }
 
     match builder.build() {
@@ -186,7 +209,50 @@ fn parse_token_review_response(body: TokenReviewResponse) -> Option<K8sIdentity>
 
 #[cfg(test)]
 mod tests {
-    use super::{K8sIdentity, TokenReviewResponse, parse_token_review_response};
+    use super::{K8sIdentity, TokenReviewResponse, parse_token_review_response, validate_with};
+    use config::KubernetesAuthConfig;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An API server that would accept any token, reached over plain HTTP
+    /// with no CA bundle: only development mode may ask it.
+    #[tokio::test]
+    async fn an_unverified_api_server_is_not_asked() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/apis/authentication.k8s.io/v1/tokenreviews"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "status": {"authenticated": true, "user": {"username": "system:serviceaccount:ns:sa"}}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let reviewer = dir.path().join("token");
+        std::fs::write(&reviewer, "reviewer-token").unwrap();
+        let cfg = KubernetesAuthConfig {
+            enabled: true,
+            api_server_url: Some(server.uri()),
+            sa_token_path: Some(reviewer.to_string_lossy().into_owned()),
+            ca_bundle_path: Some(
+                dir.path()
+                    .join("missing-ca.crt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..KubernetesAuthConfig::default()
+        };
+
+        assert!(validate_with("any-token", &cfg, false).await.is_none());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "the reviewer token was sent to an unverified server"
+        );
+        assert!(validate_with("any-token", &cfg, true).await.is_some());
+    }
 
     #[tokio::test]
     async fn parses_authenticated_tokenreview_response() {

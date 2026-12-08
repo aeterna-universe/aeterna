@@ -45,6 +45,13 @@ callback without that browser's cookie is refused with
 `error=invalid_state`, so a callback link made by someone else cannot log a
 victim into the sender's account.
 
+Kubernetes authentication calls the TokenReview API only over `https://`
+and only with a CA bundle to verify the API server
+(`AETERNA_K8S_AUTH_CA_BUNDLE_PATH`, default the in-cluster service account
+CA). Without one the token is refused, so the reviewer's own token is
+never sent to an unverified server; plain HTTP or an unverified
+certificate is accepted only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`.
+
 ### Required configuration
 
 ```toml
