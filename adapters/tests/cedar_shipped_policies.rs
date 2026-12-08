@@ -218,6 +218,55 @@ async fn a_service_principal_needs_the_capability() {
     );
 }
 
+/// An agent holding every capability, acting for a user who is an
+/// administrator, is still refused the user-only actions: no permit names
+/// an agent for them, and the agent does not inherit its user's roles.
+#[tokio::test]
+async fn an_agent_never_gets_the_user_only_actions() {
+    let authz = CedarAuthorizer::shipped().unwrap();
+    let mut svc = ctx(&[Role::TenantAdmin, Role::PlatformAdmin]);
+    svc.agent_id = Some("svc-agent".into());
+    svc.scope.service_principal = true;
+    svc.scope.agent_capabilities = [
+        "memory:read",
+        "memory:write",
+        "memory:delete",
+        "memory:promote",
+        "knowledge:read",
+        "knowledge:propose",
+        "knowledge:edit",
+        "policy:read",
+        "policy:create",
+        "governance:submit",
+        "governance:read",
+        "agent:register",
+        "agent:delegate",
+        "org:read",
+    ]
+    .iter()
+    .map(|c| (*c).to_string())
+    .collect();
+    for action in ADMIN_ACTIONS.iter().chain(&[
+        "ManageMembers",
+        "RevokeAgent",
+        "ConfigureGovernance",
+        "ExportData",
+        "ImportData",
+        "ListTenants",
+        "CreateTenant",
+        "DeprecateKnowledge",
+        "ApprovePolicy",
+    ]) {
+        assert!(
+            !authz
+                .check_permission(&svc, action, "Aeterna::Tenant::\"t1\"")
+                .await
+                .unwrap(),
+            "an agent must not be allowed {action}"
+        );
+    }
+}
+
 /// The shipped policies type-check against the shipped schema, so the
 /// entity and action names the adapter builds exist there.
 #[test]

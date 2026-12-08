@@ -1,15 +1,22 @@
 // Aeterna RBAC Policies
 // Role-based permit policies for organizational access control.
-// 
-// Role Hierarchy (higher precedence = more permissions):
-//   TenantAdmin (6)    - Explicit tenant-scoped administration
-//   PlatformAdmin (5)  - Cross-tenant admin control-plane access
-//   Admin (4)          - Full tenant-scoped system access (legacy alias for TenantAdmin)
-//   Architect (3)      - Design policies, manage knowledge
-//   TechLead (2)       - Manage team resources
-//   Developer (1)      - Standard development access
-//   Viewer (0)         - Read-only access
-//   Agent (0)          - Delegated permissions from user context
+//
+// These policies are a second layer. The server decides every privileged
+// operation in code on the caller's stored roles (mk_core::authz::Caller);
+// an allow here grants nothing the code check refuses. No policy below
+// compares tenants or units: that scoping is the code check's.
+//
+// Roles (rank as used by the code check for grants):
+//   PlatformAdmin      - instance scope only; never held inside a tenant
+//   TenantAdmin        - held on the tenant unit itself; administers the tenant
+//   Admin              - administers the unit it is held on and its descendants
+//   Architect          - design policies, manage knowledge
+//   TechLead           - manage team resources
+//   Developer          - standard development access
+//   Viewer             - read-only access
+// Agents (service principals) are Aeterna::Agent and hold only the
+// capabilities stored on their token (agent-delegation.cedar); they do
+// not inherit the permissions of a user.
 
 // =============================================================================
 // PLATFORM ADMIN ROLE - Cross-Tenant Control Plane Access
@@ -473,7 +480,7 @@ when {
 };
 
 // =============================================================================
-// ADMIN ROLE - Full Tenant Access (legacy alias for TenantAdmin)
+// ADMIN ROLE - Administration of the unit the role is held on
 // =============================================================================
 
 permit (

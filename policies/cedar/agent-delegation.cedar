@@ -1,11 +1,15 @@
 // Aeterna Agent Delegation Policies
-// Defines how AI agents inherit permissions from their delegating principals.
+// Permits for agents (service principals, Aeterna::Agent).
 //
 // Key Concepts:
-// - Agents receive permissions from the user/agent that delegated to them
-// - Delegation depth tracks hops from a human (default max: 3)
-// - Agents can only delegate subset of their own capabilities
-// - Capabilities are explicit strings like "memory:read", "knowledge:propose"
+// - An agent holds only the capabilities stored on its service token
+//   (e.g. "memory:read", "knowledge:propose"); it does not inherit the
+//   permissions of any user
+// - The server builds the agent entity from the token it verified, with
+//   delegation_depth 0 and max_delegation_depth 0 (no agent-to-agent
+//   delegation is issued)
+// - As in rbac.cedar, these policies are a second layer behind the
+//   server's own checks
 
 // =============================================================================
 // AGENT MEMORY ACCESS - Via Delegation
