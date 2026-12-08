@@ -8,7 +8,6 @@ use idp_sync::okta::{GroupType, IdpClient, IdpGroup};
 use serial_test::serial;
 use sqlx::PgPool;
 use testing::postgres;
-use uuid::Uuid;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -249,7 +248,7 @@ async fn test_hierarchy_mapper_flat_teams() {
         return;
     };
 
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
     let mapper = GitHubHierarchyMapper::new(pool.clone(), tenant_id);
     let groups = make_groups(mock_teams_flat());
 
@@ -288,7 +287,7 @@ async fn test_hierarchy_mapper_two_level_nesting() {
         return;
     };
 
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
     let mapper = GitHubHierarchyMapper::new(pool.clone(), tenant_id);
     let groups = make_groups(mock_teams_nested());
 
@@ -322,7 +321,7 @@ async fn test_hierarchy_mapper_three_level_nesting() {
         return;
     };
 
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
     let mapper = GitHubHierarchyMapper::new(pool.clone(), tenant_id);
     let groups = make_groups(mock_teams_three_level());
 
@@ -376,7 +375,7 @@ async fn test_hierarchy_mapper_idempotent_upsert() {
         return;
     };
 
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
     let mapper = GitHubHierarchyMapper::new(pool.clone(), tenant_id);
     let groups = make_groups(mock_teams_flat());
 
@@ -416,7 +415,7 @@ async fn test_store_group_to_team_mappings() {
         return;
     };
 
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
     let mapper = GitHubHierarchyMapper::new(pool.clone(), tenant_id);
     let groups = make_groups(mock_teams_flat());
 
@@ -495,6 +494,7 @@ async fn test_full_sync_flow_creates_users_and_teams() {
         eprintln!("Skipping: Docker not available");
         return;
     };
+    reset_github_users(&pool).await;
 
     let mock_server = MockServer::start().await;
 
@@ -505,13 +505,13 @@ async fn test_full_sync_flow_creates_users_and_teams() {
         .await;
 
     Mock::given(method("GET"))
-        .and(path_regex(r"/orgs/test-org/teams\?"))
+        .and(path_regex(r"^/orgs/test-org/teams$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(mock_teams_nested()))
         .mount(&mock_server)
         .await;
 
     Mock::given(method("GET"))
-        .and(path_regex(r"/orgs/test-org/members\?"))
+        .and(path_regex(r"^/orgs/test-org/members$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(mock_org_members()))
         .mount(&mock_server)
         .await;
@@ -541,7 +541,7 @@ async fn test_full_sync_flow_creates_users_and_teams() {
         .await;
 
     let config = github_config(&mock_server);
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
 
     let report = run_github_sync(&config, &pool, tenant_id)
         .await
@@ -579,6 +579,7 @@ async fn test_full_sync_idempotent_second_run_no_creates() {
         eprintln!("Skipping: Docker not available");
         return;
     };
+    reset_github_users(&pool).await;
 
     let mock_server = MockServer::start().await;
 
@@ -589,13 +590,13 @@ async fn test_full_sync_idempotent_second_run_no_creates() {
         .await;
 
     Mock::given(method("GET"))
-        .and(path_regex(r"/orgs/test-org/teams\?"))
+        .and(path_regex(r"^/orgs/test-org/teams$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(mock_teams_flat()))
         .mount(&mock_server)
         .await;
 
     Mock::given(method("GET"))
-        .and(path_regex(r"/orgs/test-org/members\?"))
+        .and(path_regex(r"^/orgs/test-org/members$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(mock_org_members()))
         .mount(&mock_server)
         .await;
@@ -613,7 +614,7 @@ async fn test_full_sync_idempotent_second_run_no_creates() {
         .await;
 
     let config = github_config(&mock_server);
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
 
     let first = run_github_sync(&config, &pool, tenant_id)
         .await
@@ -695,6 +696,7 @@ async fn test_bridge_sync_to_governance_populates_roles() {
         eprintln!("Skipping: Docker not available");
         return;
     };
+    reset_github_users(&pool).await;
 
     let mock_server = MockServer::start().await;
 
@@ -705,13 +707,13 @@ async fn test_bridge_sync_to_governance_populates_roles() {
         .await;
 
     Mock::given(method("GET"))
-        .and(path_regex(r"/orgs/test-org/teams\?"))
+        .and(path_regex(r"^/orgs/test-org/teams$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(mock_teams_nested()))
         .mount(&mock_server)
         .await;
 
     Mock::given(method("GET"))
-        .and(path_regex(r"/orgs/test-org/members\?"))
+        .and(path_regex(r"^/orgs/test-org/members$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(mock_org_members()))
         .mount(&mock_server)
         .await;
@@ -741,7 +743,7 @@ async fn test_bridge_sync_to_governance_populates_roles() {
         .await;
 
     let config = github_config(&mock_server);
-    let tenant_id = Uuid::new_v4();
+    let tenant_id = seed_tenant(&pool).await;
 
     // Step 1: Run sync to create users, memberships, and modern hierarchy rows
     let report = run_github_sync(&config, &pool, tenant_id)
