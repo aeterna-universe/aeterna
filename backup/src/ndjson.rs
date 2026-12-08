@@ -46,19 +46,65 @@ impl<W: Write> NdjsonWriter<W> {
     }
 }
 
+/// Longest record (line) an NDJSON reader accepts. A longer line is
+/// reported as an error and skipped, so a crafted archive cannot make the
+/// importer hold an arbitrarily large line in memory.
+pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read one line of at most `max` bytes into `buf`. A longer line is
+/// consumed (up to its newline) without being kept, and reported as an
+/// error.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max: usize,
+) -> std::io::Result<usize> {
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    let n = reader.by_ref().take(limit).read_line(buf)?;
+    if n > max && !buf.ends_with('\n') {
+        buf.clear();
+        // Skip the rest of the oversized line.
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = available.len();
+            reader.consume(len);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("NDJSON record longer than {max} bytes"),
+        ));
+    }
+    Ok(n)
+}
+
 /// Lazily reads NDJSON lines from a buffered reader, yielding
-/// `serde_json::Value` items.
+/// `serde_json::Value` items. Lines longer than [`MAX_RECORD_BYTES`] are
+/// reported as errors and skipped.
 pub struct NdjsonReader<R: BufRead> {
     reader: R,
     line_buf: String,
+    max_record: usize,
 }
 
 impl<R: BufRead> NdjsonReader<R> {
     /// Create a new reader over an already-buffered source.
     pub fn new(reader: R) -> Self {
+        Self::with_max_record(reader, MAX_RECORD_BYTES)
+    }
+
+    /// A reader accepting records of at most `max_record` bytes.
+    pub fn with_max_record(reader: R, max_record: usize) -> Self {
         Self {
             reader,
             line_buf: String::new(),
+            max_record,
         }
     }
 }
@@ -68,7 +114,7 @@ impl<R: BufRead> Iterator for NdjsonReader<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.line_buf.clear();
-        match self.reader.read_line(&mut self.line_buf) {
+        match read_bounded_line(&mut self.reader, &mut self.line_buf, self.max_record) {
             Ok(0) => None, // EOF
             Ok(_) => {
                 let trimmed = self.line_buf.trim();
@@ -111,7 +157,7 @@ impl<T: DeserializeOwned, R: BufRead> Iterator for TypedNdjsonReader<T, R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.line_buf.clear();
-        match self.reader.read_line(&mut self.line_buf) {
+        match read_bounded_line(&mut self.reader, &mut self.line_buf, MAX_RECORD_BYTES) {
             Ok(0) => None,
             Ok(_) => {
                 let trimmed = self.line_buf.trim();
@@ -133,6 +179,19 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::io::Cursor;
+
+    /// F14: an oversized record is an error, and the records after it are
+    /// still read.
+    #[test]
+    fn oversized_records_are_refused_and_skipped() {
+        let long = format!("{{\"x\":\"{}\"}}", "a".repeat(64));
+        let input = format!("{{\"a\":1}}\n{long}\n{{\"b\":2}}\n");
+        let items: Vec<_> = NdjsonReader::with_max_record(Cursor::new(input), 32).collect();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].as_ref().expect("first")["a"], 1);
+        assert!(items[1].is_err(), "the long line is refused");
+        assert_eq!(items[2].as_ref().expect("third")["b"], 2);
+    }
 
     #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
     struct TestRecord {
