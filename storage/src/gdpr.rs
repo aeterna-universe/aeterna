@@ -540,6 +540,43 @@ async fn pseudonymise_records(
     Ok(())
 }
 
+/// The erasures recorded in `gdpr_erasures`, for archive import: an archive
+/// made before an erasure still names the subject, and its records must not
+/// bring the subject back.
+/// `Debug` shows the number of tombstones only, never the key.
+pub struct ErasureTombstones {
+    key: Vec<u8>,
+    erased: std::collections::HashSet<(String, String)>,
+}
+
+impl std::fmt::Debug for ErasureTombstones {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErasureTombstones")
+            .field("erased", &self.erased.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ErasureTombstones {
+    /// No subject was ever erased.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.erased.is_empty()
+    }
+
+    /// The pseudonym of `subject` when it was erased from `tenant`.
+    #[must_use]
+    pub fn pseudonym_if_erased(&self, tenant: &str, subject: &str) -> Option<String> {
+        if self.erased.is_empty() || subject.is_empty() {
+            return None;
+        }
+        let pseudonym = pseudonym_of(&self.key, tenant, subject).ok()?;
+        self.erased
+            .contains(&(tenant.to_string(), pseudonym.clone()))
+            .then_some(pseudonym)
+    }
+}
+
 /// The instance's pseudonym key, created by the first caller (migration
 /// 060).
 async fn pseudonym_key(conn: &mut sqlx::PgConnection) -> Result<Vec<u8>, GdprError> {
@@ -602,29 +639,21 @@ impl PostgresGdprStorage {
         Ok(found.is_some())
     }
 
-    /// The tombstone check for archive import: a function telling whether a
-    /// user id of `tenant_id` was erased, with the key and the tenant's
-    /// tombstones read once.
+    /// Every erasure tombstone of the instance, with the key to test
+    /// subjects against them (archive import).
     ///
     /// # Errors
     /// The key or the tombstones cannot be read.
-    pub async fn erased_subjects(
-        &self,
-        tenant_id: &str,
-    ) -> Result<impl Fn(&str) -> bool + Send + Sync + 'static, GdprError> {
+    pub async fn tombstones(&self) -> Result<ErasureTombstones, GdprError> {
         let mut conn = self.pool.acquire().await?;
         let key = pseudonym_key(&mut conn).await?;
-        let tombstones: std::collections::HashSet<String> =
-            sqlx::query_scalar("SELECT pseudonym FROM gdpr_erasures WHERE tenant_id = $1")
-                .bind(tenant_id)
+        let erased: Vec<(String, String)> =
+            sqlx::query_as("SELECT tenant_id, pseudonym FROM gdpr_erasures")
                 .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .collect();
-        let tenant = tenant_id.to_string();
-        Ok(move |subject: &str| {
-            !tombstones.is_empty()
-                && pseudonym_of(&key, &tenant, subject).is_ok_and(|p| tombstones.contains(&p))
+                .await?;
+        Ok(ErasureTombstones {
+            key,
+            erased: erased.into_iter().collect(),
         })
     }
 

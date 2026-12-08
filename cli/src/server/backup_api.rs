@@ -122,6 +122,10 @@ pub struct ImportJob {
     /// that a replica resuming the job runs it with the same rights.
     #[serde(default)]
     pub platform_admin: bool,
+    /// A PlatformAdmin vouched for a signed archive of another tenant (see
+    /// [`archive_is_trusted`]).
+    #[serde(default)]
+    pub trust_foreign_archive: bool,
 }
 
 /// A conflict detected during import (dry-run or real).
@@ -804,6 +808,10 @@ pub struct ImportRequest {
     pub dry_run: bool,
     /// Optional path to a JSON remap file for ID translation.
     pub remap_file: Option<String>,
+    /// Trust a signed archive exported from another tenant (PlatformAdmin
+    /// only): its private-layer and audit records are restored too.
+    #[serde(default)]
+    pub trust_foreign_archive: bool,
 }
 
 fn default_import_mode() -> String {
@@ -1159,6 +1167,9 @@ pub struct ImportUploadParams {
     /// Detect conflicts without writing.
     #[serde(default)]
     pub dry_run: bool,
+    /// See [`ImportRequest::trust_foreign_archive`].
+    #[serde(default)]
+    pub trust_foreign_archive: bool,
 }
 
 /// Default of [`max_upload_bytes`]: 512 MiB.
@@ -1382,13 +1393,16 @@ async fn handle_create_import(
     };
     let job_id = Uuid::new_v4().to_string();
     let tenant_id = ctx.tenant_id.as_str().to_string();
-    let (mode, dry_run, archive_path) = if upload {
+    let (mode, dry_run, archive_path, trust_foreign_archive) = if upload {
         let mode = params.mode.clone().unwrap_or_else(default_import_mode);
         if mode.parse::<RestoreMode>().is_err() {
             return invalid_mode();
         }
+        if params.trust_foreign_archive && !ctx.has_known_role(&Role::PlatformAdmin) {
+            return foreign_trust_refused();
+        }
         match store_upload(&state, &tenant_id, &job_id, body).await {
-            Ok(key) => (mode, params.dry_run, key),
+            Ok(key) => (mode, params.dry_run, key, params.trust_foreign_archive),
             Err(resp) => return resp,
         }
     } else {
@@ -1412,7 +1426,15 @@ async fn handle_create_import(
                 );
             }
         };
-        (req.mode, req.dry_run, req.archive_path)
+        if req.trust_foreign_archive && !ctx.has_known_role(&Role::PlatformAdmin) {
+            return foreign_trust_refused();
+        }
+        (
+            req.mode,
+            req.dry_run,
+            req.archive_path,
+            req.trust_foreign_archive,
+        )
     };
     if mode.parse::<RestoreMode>().is_err() {
         return invalid_mode();
@@ -1432,6 +1454,7 @@ async fn handle_create_import(
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
         platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
+        trust_foreign_archive,
     };
     let claim = match imports(state.postgres.pool()).insert_claimed(&job).await {
         Ok(claim) => claim,
@@ -1449,6 +1472,14 @@ async fn handle_create_import(
         })),
     )
         .into_response()
+}
+
+fn foreign_trust_refused() -> axum::response::Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Only a PlatformAdmin may trust an archive of another tenant",
+    )
 }
 
 fn invalid_mode() -> axum::response::Response {
@@ -1542,6 +1573,8 @@ async fn handle_confirm_import(
         created_at: chrono::Utc::now().to_rfc3339(),
         completed_at: None,
         platform_admin: ctx.has_known_role(&Role::PlatformAdmin),
+        trust_foreign_archive: original.trust_foreign_archive
+            && ctx.has_known_role(&Role::PlatformAdmin),
     };
     let claim = match imports(state.postgres.pool())
         .insert_claimed(&new_job)
@@ -2003,6 +2036,8 @@ struct ImportRun {
     /// keeps the tenants of a full-instance archive, and may import
     /// PlatformAdmin assignments.
     platform_admin: bool,
+    /// See [`ImportJob::trust_foreign_archive`].
+    trust_foreign_archive: bool,
 }
 
 /// Run the export `job` in the background under `claim` (see
@@ -2036,6 +2071,7 @@ fn start_import(state: Arc<AppState>, job: ImportJob, claim: String) {
             tenant_id: job.tenant_id,
             dry_run: job.dry_run,
             platform_admin: job.platform_admin,
+            trust_foreign_archive: job.trust_foreign_archive,
         };
         run_import(&state, &run, &claim).await
     });
@@ -2066,6 +2102,20 @@ async fn run_import(state: &AppState, run: &ImportRun, claim: &str) -> anyhow::R
     result
 }
 
+/// Whether a validly signed archive's private-layer and audit records may
+/// be restored by `run`: an archive of the importing tenant itself; a
+/// full-instance or layer archive imported by a PlatformAdmin; or another
+/// tenant's archive a PlatformAdmin explicitly vouched for. A TenantAdmin
+/// cannot replay another tenant's signed export into their own tenant.
+fn archive_is_trusted(scope: &ExportScope, run: &ImportRun) -> bool {
+    match scope {
+        ExportScope::Tenant { tenant_id } => {
+            *tenant_id == run.tenant_id || (run.platform_admin && run.trust_foreign_archive)
+        }
+        ExportScope::FullInstance | ExportScope::Layer { .. } => run.platform_admin,
+    }
+}
+
 async fn import_archive(
     state: &AppState,
     store: &JobStore<'_, ImportJob>,
@@ -2079,7 +2129,8 @@ async fn import_archive(
     // before anything is written.
     let reader = Arc::new(open_archive(local_path.to_path_buf()).await?);
     let manifest = reader.manifest();
-    let signed = signing_key().is_some_and(|key| manifest.signature_is_valid(&key));
+    let signature_valid = signing_key().is_some_and(|key| manifest.signature_is_valid(&key));
+    let signed = signature_valid && archive_is_trusted(&manifest.scope, run);
     if !signed {
         tracing::warn!(
             job_id,
@@ -2098,14 +2149,19 @@ async fn import_archive(
         ExportScope::Tenant { tenant_id } => Some(tenant_id.clone()),
         _ => None,
     };
+    let pool = state.postgres.pool();
+    let tombstones = storage::gdpr::PostgresGdprStorage::new(pool.clone())
+        .tombstones()
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the erased subjects failed: {e}"))?;
     let target = ImportTarget {
         tenant: &run.tenant_id,
         keep_archived_tenants: run.platform_admin && manifest.scope == ExportScope::FullInstance,
         platform_admin: run.platform_admin,
         signed,
         archived_tenant: archived_tenant.as_deref(),
+        tombstones: Some(&tombstones),
     };
-    let pool = state.postgres.pool();
     let mut all_conflicts: Vec<ImportConflict> = Vec::new();
     let mut counts = EntityCountsResponse::default();
     let mut progress = 15u8;
@@ -2328,6 +2384,53 @@ mod tests {
         assert!(req.remap_file.is_none());
     }
 
+    fn run_of(tenant: &str, platform_admin: bool, trust: bool) -> ImportRun {
+        ImportRun {
+            job_id: "j".into(),
+            tenant_id: tenant.into(),
+            archive_path: "a".into(),
+            mode: RestoreMode::Merge,
+            dry_run: false,
+            platform_admin,
+            trust_foreign_archive: trust,
+        }
+    }
+
+    #[test]
+    fn a_signed_archive_is_trusted_only_in_its_own_tenant() {
+        let of = |t: &str| ExportScope::Tenant {
+            tenant_id: t.into(),
+        };
+        assert!(archive_is_trusted(
+            &of("acme"),
+            &run_of("acme", false, false)
+        ));
+        assert!(!archive_is_trusted(
+            &of("other"),
+            &run_of("acme", false, false)
+        ));
+        assert!(
+            !archive_is_trusted(&of("other"), &run_of("acme", false, true)),
+            "only a PlatformAdmin vouches for a foreign archive"
+        );
+        assert!(!archive_is_trusted(
+            &of("other"),
+            &run_of("acme", true, false)
+        ));
+        assert!(archive_is_trusted(
+            &of("other"),
+            &run_of("acme", true, true)
+        ));
+        assert!(!archive_is_trusted(
+            &ExportScope::FullInstance,
+            &run_of("acme", false, false)
+        ));
+        assert!(archive_is_trusted(
+            &ExportScope::FullInstance,
+            &run_of("acme", true, false)
+        ));
+    }
+
     #[test]
     fn import_request_defaults() {
         let json = r#"{"archivePath":"/tmp/backup.tar.gz"}"#;
@@ -2377,6 +2480,7 @@ mod tests {
             created_at: "2026-04-12T12:00:00Z".into(),
             completed_at: None,
             platform_admin: false,
+            trust_foreign_archive: false,
         };
         let json = serde_json::to_value(&job).unwrap();
         assert_eq!(json["jobId"], "imp-123");

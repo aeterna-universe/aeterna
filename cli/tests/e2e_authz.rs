@@ -2377,6 +2377,111 @@ async fn r3_f10_gdpr_erase_leaves_no_personal_residue() {
     w.teardown().await;
 }
 
+/// F9: a signed archive is trusted only in the tenant it was exported
+/// from, and an old archive does not bring back an erased subject.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn r3_f9_signed_archives_are_bound_to_their_tenant_and_erasures() {
+    let store = ObjectStore::start().await;
+    let w = World::build_with(
+        "r3_f9",
+        &ServerOpts {
+            extra_env: store.server_env(),
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let eve = w.api("eve");
+    let dave = w.api("dave");
+    let (s, b) = dave
+        .post(
+            "/memory/add",
+            Some("other"),
+            json!({"content": "dave private f9 note", "layer": "user"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = eve
+        .send(
+            Method::POST,
+            "/admin/export",
+            Some("other"),
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let job_path = format!("/admin/export/{}", b["jobId"].as_str().expect("job"));
+    eventually("export", std::time::Duration::from_secs(60), || {
+        let eve = eve.clone();
+        let job_path = job_path.clone();
+        async move {
+            let (_, b) = eve.send(Method::GET, &job_path, Some("other"), None).await;
+            (b["status"] == "completed").then_some(())
+        }
+    })
+    .await;
+    let (s, archive) = eve
+        .get_bytes(&format!("{job_path}/download"), Some("other"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // acme's TenantAdmin imports `other`'s signed archive: it counts as
+    // unsigned there, so dave's private record is not planted in acme.
+    let tadmin = w.api("tadmin");
+    let (s, b) = import_upload(&tadmin, "acme", archive.clone()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let done = settled_import(&tadmin, "acme", b["jobId"].as_str().expect("job")).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(
+        done["conflicts"].as_array().is_some_and(|c| c
+            .iter()
+            .any(|c| c["reason"].as_str().is_some_and(|r| r.contains("signed")))),
+        "another tenant's signed archive was trusted: {done}"
+    );
+    let (s, b) = tadmin
+        .send_bytes(
+            Method::POST,
+            "/admin/import?mode=replace&trustForeignArchive=true",
+            Some("acme"),
+            "application/gzip",
+            archive.clone(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    // dave is erased; replaying the old archive does not restore him.
+    let (s, b) = eve
+        .post("/admin/gdpr/erase", Some("other"), json!({"userId": w.dave}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = import_upload(&eve, "other", archive).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let done = settled_import(&eve, "other", b["jobId"].as_str().expect("job")).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let back: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_roles WHERE user_id = $1",
+    )
+    .bind(&w.dave)
+    .fetch_one(&w.env.pool)
+    .await
+    .unwrap_or(-1);
+    assert_eq!(back, 0, "the erased subject's roles came back: {done}");
+    assert!(
+        done.to_string().contains("erased"),
+        "no record was dropped for the erasure: {done}"
+    );
+    let memories: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_entries t WHERE strpos(t::text, $1) > 0",
+    )
+    .bind(&w.dave)
+    .fetch_one(&w.env.pool)
+    .await
+    .unwrap_or(-1);
+    assert_eq!(memories, 0, "the erased subject's memories came back: {done}");
+    w.teardown().await;
+    store.remove().await;
+}
+
 /// F4: a tenant admin cannot point tenant configuration at server-side
 /// secrets (environment, files, other tenants' stored secrets).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
