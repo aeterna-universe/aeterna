@@ -1613,7 +1613,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
                 .uri("/api/v1/admin/tenants")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "slug": "acme-runtime",
@@ -1640,7 +1640,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
             Request::builder()
                 .uri("/api/v1/admin/tenants/acme-runtime")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1656,7 +1656,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
                 .uri("/api/v1/admin/tenants/acme-runtime")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Acme Runtime Updated"
@@ -1683,7 +1683,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
                 .method("POST")
                 .uri("/api/v1/admin/tenants/acme-runtime/deactivate")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1720,7 +1720,7 @@ async fn tenant_repo_binding_set_and_show() {
                 .uri("/api/v1/admin/tenants/binding-tenant/repository-binding")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "local",
@@ -1755,7 +1755,7 @@ async fn tenant_repo_binding_set_and_show() {
             Request::builder()
                 .uri("/api/v1/admin/tenants/binding-tenant/repository-binding")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1792,7 +1792,7 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
             Request::builder()
                 .uri("/api/v1/admin/tenants/validate-tenant/repository-binding")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1815,7 +1815,7 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
                 .uri("/api/v1/admin/tenants/validate-tenant/repository-binding/validate")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "local",
@@ -1866,7 +1866,7 @@ async fn tenant_repo_binding_rejects_invalid_credential_ref() {
                 .uri("/api/v1/admin/tenants/invalid-cred/repository-binding")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "github",
@@ -1956,7 +1956,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 .uri("/api/v1/admin/git-provider-connections")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Shared GitHub App",
@@ -1994,7 +1994,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2020,7 +2020,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 ))
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "github",
@@ -2052,7 +2052,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     connection_id, tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2069,7 +2069,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2096,7 +2096,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 ))
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "kind": "github",
@@ -2138,7 +2138,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     connection_id, tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2155,7 +2155,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2185,7 +2185,7 @@ async fn admin_permissions_matrix_and_effective_endpoints_return_expected_shapes
             Request::builder()
                 .uri("/api/v1/admin/permissions/matrix")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2212,7 +2212,7 @@ async fn admin_permissions_matrix_and_effective_endpoints_return_expected_shapes
             Request::builder()
                 .uri("/api/v1/admin/permissions/effective?user_id=alice&role=developer")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2251,7 +2251,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/tenants")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2570,7 +2570,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("POST")
                 .uri("/api/v1/admin/tenants/default/domain-mappings")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({ "domain": "example.com" })).unwrap(),
@@ -3870,7 +3870,7 @@ async fn list_audit_cross_tenant_scope_gates_and_filter_compose() {
                 .method("GET")
                 .uri("/api/v1/govern/audit?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3927,7 +3927,7 @@ async fn list_audit_cross_tenant_scope_gates_and_filter_compose() {
                     "/api/v1/govern/audit?tenant=*&since=1d&actor={actor_uuid}"
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4011,7 +4011,7 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/org?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4039,7 +4039,7 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/org?tenant=*")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4130,7 +4130,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4155,7 +4155,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=*")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4180,7 +4180,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=all")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4244,7 +4244,7 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/user?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4271,7 +4271,7 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/user?tenant=all")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4346,7 +4346,7 @@ async fn assert_cross_tenant_envelope_contract(
                 .method("GET")
                 .uri(endpoint_path)
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4474,7 +4474,7 @@ async fn cross_tenant_envelope_contract_user_best_effort() {
                 .method("GET")
                 .uri("/api/v1/user?tenant=*")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4554,7 +4554,7 @@ async fn cross_tenant_s5_3_no_tenant_param_preserves_legacy_shape() {
                     .method("GET")
                     .uri(endpoint)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .header("x-tenant-id", "default")
                     .body(Body::empty())
                     .unwrap(),
@@ -4642,7 +4642,7 @@ async fn cross_tenant_s5_4_slug_returns_only_that_tenant() {
                     .method("GET")
                     .uri(&uri)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4716,7 +4716,7 @@ async fn cross_tenant_s5_5_nonexistent_slug_returns_404() {
                     .method("GET")
                     .uri(&uri)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4766,7 +4766,7 @@ async fn cross_tenant_s5_6_all_alias_emits_deprecation_log() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=all")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4843,7 +4843,7 @@ async fn cross_tenant_s8_legacy_target_tenant_header_emits_deprecation_log() {
                 .method("GET")
                 .uri("/api/v1/project")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .header("x-tenant-id", "default")
                 // The legacy header we want to verify. A realistic client
                 // would pass a tenant slug or id here. We use a visually
@@ -4928,7 +4928,7 @@ async fn cross_tenant_s5_7_stable_ordering_across_calls() {
                     .method("GET")
                     .uri("/api/v1/project?tenant=*")
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5019,7 +5019,7 @@ async fn cross_tenant_s5_8_post_with_tenant_star_rejected() {
                     .method("POST")
                     .uri(*uri)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .header("x-tenant-id", "default")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(body_json).unwrap()))
@@ -5072,7 +5072,7 @@ fn pa_wiring_request(uri: &str) -> Request<Body> {
         .method("GET")
         .uri(uri)
         .header("x-user-id", "pa-user")
-        .header("x-user-role", "platform_admin")
+        .header("x-user-role", "PlatformAdmin")
         .body(Body::empty())
         .unwrap()
 }
