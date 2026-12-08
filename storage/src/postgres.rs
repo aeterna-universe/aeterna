@@ -1762,6 +1762,27 @@ impl PostgresBackend {
         .await
     }
 
+    /// Admin variant of [`Self::remove_role_scoped`] (instance-scope rows).
+    pub async fn remove_role_admin(
+        &self,
+        admin_ctx: &TenantContext,
+        action: &str,
+        tenant_id: &mk_core::types::TenantId,
+        user_id: &mk_core::types::UserId,
+        unit_id: &str,
+        role: RoleIdentifier,
+    ) -> Result<(), PostgresError> {
+        let user_id = user_id.clone();
+        let tenant_id = tenant_id.clone();
+        let unit_id = unit_id.to_string();
+        self.with_admin_context(admin_ctx, action, move |tx| {
+            Box::pin(
+                async move { Self::remove_role(tx, &user_id, &tenant_id, &unit_id, role).await },
+            )
+        })
+        .await
+    }
+
     pub async fn remove_role_scoped(
         &self,
         ctx: &TenantContext,
@@ -1819,7 +1840,13 @@ impl PostgresBackend {
     /// Returns the deduplicated list of roles for a user within a specific tenant, **plus**
     /// any instance-scoped roles stored under [`mk_core::types::INSTANCE_SCOPE_TENANT_ID`] (`"__root__"`).
     ///
-    /// This is the authoritative role lookup for authentication context construction.
+    /// PlatformAdmin is recognised only from instance-scope rows: a
+    /// `PlatformAdmin` row stored in a tenant is ignored.
+    ///
+    /// The result is the union over all units; it says nothing about
+    /// *where* a role is held. Privileged operations decide with
+    /// [`mk_core::authz::Caller`], which evaluates roles on the target unit
+    /// and its ancestors.
     pub async fn get_user_roles_for_auth(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: &str,
@@ -1828,7 +1855,9 @@ impl PostgresBackend {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT DISTINCT role FROM user_roles
-             WHERE user_id = $1 AND (tenant_id = $2 OR tenant_id = $3)",
+             WHERE user_id = $1
+               AND (tenant_id = $3
+                    OR (tenant_id = $2 AND lower(role) <> 'platformadmin'))",
         )
         .bind(user_id)
         .bind(tenant_id)

@@ -237,6 +237,12 @@ impl Caller {
         self.rank_on(chain).is_some_and(|r| r >= RANK_ADMIN)
     }
 
+    /// Admin of at least one unit of the tenant, or TenantAdmin.
+    #[must_use]
+    pub fn administers_anything(&self) -> bool {
+        self.is_tenant_admin() || self.grants.iter().any(|(_, r)| rank(r) >= RANK_ADMIN)
+    }
+
     /// Any role on a unit of `chain` (membership), or TenantAdmin.
     #[must_use]
     pub fn is_member_of(&self, chain: &[String]) -> bool {

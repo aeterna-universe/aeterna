@@ -1,0 +1,137 @@
+//! HTTP side of the shared authorisation helper ([`mk_core::authz`]).
+//!
+//! Every privileged route resolves the caller with
+//! [`authenticated_tenant_context`](super::authenticated_tenant_context) and
+//! then calls one of the helpers below, which decide on the roles stored
+//! for the caller in Postgres. The MCP governance tools use the same
+//! [`mk_core::authz::Caller`] decisions. A policy engine check, where a
+//! route has one, runs in addition and never instead.
+
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use mk_core::authz::{AuthzError, Caller};
+use mk_core::types::TenantContext;
+use serde_json::json;
+
+use super::AppState;
+
+/// Map an authorisation decision to an HTTP error response.
+#[must_use]
+pub fn authz_response(err: &AuthzError) -> Response {
+    let status = match err {
+        AuthzError::Forbidden(_) => StatusCode::FORBIDDEN,
+        AuthzError::NotFound(_) => StatusCode::NOT_FOUND,
+        AuthzError::Invalid(_) => StatusCode::BAD_REQUEST,
+        AuthzError::Conflict(_) => StatusCode::CONFLICT,
+        AuthzError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let code = match err {
+        AuthzError::NotFound(_) => "resource_not_found",
+        other => other.code(),
+    };
+    (
+        status,
+        Json(json!({ "error": code, "message": err.to_string() })),
+    )
+        .into_response()
+}
+
+/// The caller's stored roles in the tenant of `ctx`.
+///
+/// # Errors
+/// `500` when the role store cannot be read (fail closed).
+pub async fn caller_of(state: &AppState, ctx: &TenantContext) -> Result<Caller, Response> {
+    if !(state.plugin_auth_state.config.enabled || state.k8s_auth_config.enabled) {
+        // Dev-header mode (no authentication provider configured): the
+        // request is trusted as a whole, so its `X-User-Role` is the role it
+        // holds on the tenant. Production configures a provider, and roles
+        // then come only from Postgres.
+        let platform_admin = ctx.has_known_role(&mk_core::types::Role::PlatformAdmin);
+        let grants = ctx
+            .roles
+            .iter()
+            .map(|r| (ctx.tenant_id.as_str().to_string(), r.clone()))
+            .collect();
+        return Ok(Caller::from_parts(
+            ctx.user_id.as_str(),
+            ctx.tenant_id.as_str(),
+            platform_admin,
+            grants,
+        ));
+    }
+    Caller::load(
+        state.postgres.as_ref(),
+        ctx.user_id.as_str(),
+        ctx.tenant_id.as_str(),
+    )
+    .await
+    .map_err(|e| authz_response(&e))
+}
+
+/// Resolve the request's tenant context and the caller's stored roles.
+///
+/// # Errors
+/// The context resolution error, or a store error.
+pub async fn tenant_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(TenantContext, Caller), Response> {
+    let ctx = super::tenant_scoped_context(state, headers).await?;
+    let caller = caller_of(state, &ctx).await?;
+    Ok((ctx, caller))
+}
+
+/// Require TenantAdmin of the request's tenant (or PlatformAdmin).
+///
+/// # Errors
+/// `403` when the caller is not a TenantAdmin.
+pub async fn require_tenant_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(TenantContext, Caller), Response> {
+    let (ctx, caller) = tenant_caller(state, headers).await?;
+    caller
+        .require_tenant_admin()
+        .map_err(|e| authz_response(&e))?;
+    Ok((ctx, caller))
+}
+
+/// Require Admin on `unit_id` or one of its ancestors (TenantAdmin and
+/// PlatformAdmin accepted) in the request's tenant. `unit_id` may be the
+/// tenant id itself, which requires TenantAdmin.
+///
+/// # Errors
+/// `404` when the unit is not in the tenant, `403` when the caller is not
+/// an admin of it.
+pub async fn require_unit_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    unit_id: &str,
+) -> Result<(TenantContext, Caller), Response> {
+    let (ctx, caller) = tenant_caller(state, headers).await?;
+    caller
+        .require_unit_admin(state.postgres.as_ref(), unit_id)
+        .await
+        .map_err(|e| authz_response(&e))?;
+    Ok((ctx, caller))
+}
+
+/// Require Admin on some unit of the tenant (or TenantAdmin): the bar for
+/// listing routes whose rows are then filtered per unit.
+///
+/// # Errors
+/// `403` when the caller administers nothing in the tenant.
+pub async fn require_any_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(TenantContext, Caller), Response> {
+    let (ctx, caller) = tenant_caller(state, headers).await?;
+    if caller.administers_anything() {
+        Ok((ctx, caller))
+    } else {
+        Err(authz_response(&AuthzError::Forbidden(
+            "Admin role on a unit of this tenant, or TenantAdmin, required".into(),
+        )))
+    }
+}

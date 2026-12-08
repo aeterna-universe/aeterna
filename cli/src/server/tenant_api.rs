@@ -25,9 +25,7 @@ use storage::tenant_config_provider::TenantConfigProviderError;
 use storage::tenant_store::UpsertTenantRepositoryBinding;
 use uuid::Uuid;
 
-use super::{
-    AppState, authenticated_tenant_context, manifest_render, tenant_diff, tenant_scoped_context,
-};
+use super::{AppState, authenticated_tenant_context, manifest_render, tenant_diff};
 
 const OWNERSHIP_PLATFORM: &str = "platform";
 
@@ -2685,32 +2683,26 @@ pub(super) async fn require_platform_admin_or_scope(
     }
 }
 
+/// TenantAdmin of the request's tenant (or PlatformAdmin), decided on the
+/// caller's stored roles by [`crate::server::authz`]. A unit `Admin` is
+/// not a tenant admin.
 async fn require_tenant_admin_context(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) {
-        Ok(ctx)
-    } else if ctx.has_known_role(&Role::Admin) {
-        // TenantAdmin is self-scoped: they MUST NOT target a different tenant.
-        if let Some(ref target) = ctx.target_tenant_id
-            && target != &ctx.tenant_id
-        {
-            return Err(error_response(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "TenantAdmin cannot target a different tenant",
-            ));
-        }
-        Ok(ctx)
-    } else {
-        Err(error_response(
+    let (ctx, caller) = crate::server::authz::require_tenant_admin(state, headers).await?;
+    // A TenantAdmin is self-scoped: it MUST NOT target a different tenant.
+    if !caller.is_platform_admin()
+        && let Some(ref target) = ctx.target_tenant_id
+        && target != &ctx.tenant_id
+    {
+        return Err(error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
+            "TenantAdmin cannot target a different tenant",
+        ));
     }
+    Ok(ctx)
 }
 
 /// B2 §11.4 — unified audit-attribution actor.

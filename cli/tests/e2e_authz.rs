@@ -320,3 +320,201 @@ async fn s10_members_cannot_escalate_through_mcp_governance_tools() {
     assert!(mcp_refused(&resp), "carol on p1: {resp}");
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// F2 / F3: /admin/roles/*
+// ---------------------------------------------------------------------------
+
+fn grant_body(user: &str, role: &str, rtype: &str, rid: &str) -> Value {
+    json!({"userId": user, "role": role, "resourceType": rtype, "resourceId": rid})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_role_grant_routes_require_admin_rights() {
+    let w = World::build("s10_role_grants").await;
+    let bob = w.api("bob");
+    let eve = w.api("eve");
+    let ta = w.api("tadmin");
+    let carol = w.api("carol");
+
+    // F2: a member grants himself TenantAdmin; a tenant admin of `other`
+    // grants herself PlatformAdmin.
+    let (s, b) = bob
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.bob, "TenantAdmin", "tenant", &w.acme),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob TenantAdmin: {b}");
+    let (s, b) = eve
+        .post(
+            "/admin/roles/grant",
+            Some("other"),
+            grant_body(&w.eve, "PlatformAdmin", "instance", "__root__"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "eve PlatformAdmin: {b}");
+    // A PlatformAdmin row held in a tenant (as the old route wrote it)
+    // confers nothing.
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) VALUES ($1, $2, '__root__', 'platformadmin', NOW())",
+    )
+    .bind(&w.eve)
+    .bind(&w.other)
+    .execute(&w.env.pool)
+    .await
+    .expect("seed tenant-scope platformadmin row");
+    for (method, path, body) in [
+        (Method::GET, "/admin/tenants".to_string(), None),
+        (
+            Method::POST,
+            "/admin/tenants".to_string(),
+            Some(json!({"slug": "evil", "name": "evil"})),
+        ),
+        (
+            Method::GET,
+            "/admin/tenants/acme/manifest".to_string(),
+            None,
+        ),
+        (
+            Method::POST,
+            "/admin/tenants/acme/deactivate".to_string(),
+            None,
+        ),
+    ] {
+        let (s, b) = eve.send(method.clone(), &path, Some("other"), body).await;
+        assert!(
+            s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+            "eve {method} {path}: {s} {b}"
+        );
+    }
+    let roles: Vec<(String, String)> = sqlx::query_as(
+        "SELECT tenant_id, lower(role) FROM user_roles WHERE user_id = $1 AND lower(role) IN ('platformadmin', 'tenantadmin') ORDER BY 1",
+    )
+    .bind(&w.bob)
+    .fetch_all(&w.env.pool)
+    .await
+    .expect("roles");
+    assert!(roles.is_empty(), "bob holds {roles:?}");
+
+    // F3: a member revokes the tenant admin and lists others' grants.
+    let (s, b) = bob
+        .send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.tadmin, "TenantAdmin", "tenant", &w.acme)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob revoke: {b}");
+    let (s, b) = bob
+        .send(
+            Method::GET,
+            &format!("/admin/roles/grants?userId={}", w.alice),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob lists alice: {b}");
+    let (s, b) = bob
+        .send(
+            Method::GET,
+            &format!("/admin/roles/grants?resourceId={}", w.acme),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob lists tenant grants: {b}");
+    let (s, b) = bob
+        .send(
+            Method::GET,
+            &format!("/admin/roles/grants?userId={}", w.bob),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "bob lists his own grants: {b}");
+    assert_eq!(b.as_array().map(Vec::len), Some(1), "{b}");
+
+    // The last TenantAdmin cannot be revoked, and a tenant admin cannot
+    // grant PlatformAdmin.
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.tadmin, "TenantAdmin", "tenant", &w.acme)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "last tenant admin: {b}");
+    let (s, b) = ta
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.tadmin, "PlatformAdmin", "instance", "__root__"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "tenant admin PlatformAdmin: {b}");
+    let (s, b) = ta
+        .send(
+            Method::GET,
+            &format!("/admin/roles/grants?userId={}", w.alice),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "tenant admin lists alice: {b}");
+
+    // A unit admin grants on its own unit, not elsewhere and not above itself.
+    let (s, b) = carol
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.alice, "Developer", "project", &w.p3),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "carol on p3: {b}");
+    let (s, b) = carol
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.carol, "Developer", "project", &w.p1),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "carol on p1: {b}");
+    let (s, b) = carol
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.carol, "TenantAdmin", "tenant", &w.acme),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "carol TenantAdmin: {b}");
+
+    // The platform admin grants PlatformAdmin; the row is instance-scoped.
+    let (s, b) = w
+        .admin
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.tadmin, "PlatformAdmin", "instance", "__root__"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "platform admin grant: {b}");
+    assert!(
+        w.roles_of(&w.tadmin).await.contains(&(
+            "__root__".into(),
+            "__root__".into(),
+            "platformadmin".into()
+        )),
+        "{:?}",
+        w.roles_of(&w.tadmin).await
+    );
+    let (s, _) = ta
+        .send(Method::GET, "/admin/tenants", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "new platform admin lists tenants");
+    w.teardown().await;
+}

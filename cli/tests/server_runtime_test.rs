@@ -1269,7 +1269,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                 .uri("/api/v1/admin/hierarchy")
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1303,7 +1303,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1332,7 +1332,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
             Request::builder()
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1365,7 +1365,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                     "/api/v1/admin/hierarchy/{unit_id}/members/tenant-member/roles/developer"
                 ))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1386,7 +1386,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
             Request::builder()
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1425,7 +1425,7 @@ async fn tenant_admin_hierarchy_rejects_platform_admin_role_assignment() {
                 .uri("/api/v1/admin/hierarchy")
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1457,7 +1457,7 @@ async fn tenant_admin_hierarchy_rejects_platform_admin_role_assignment() {
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -2296,7 +2296,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/tenants")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2313,7 +2313,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/hierarchy")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2341,7 +2341,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri(format!("/api/v1/admin/hierarchy/{tenant_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2366,7 +2366,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/hierarchy/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2397,7 +2397,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("POST")
                 .uri("/api/v1/admin/hierarchy")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2429,7 +2429,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("PATCH")
                 .uri(format!("/api/v1/admin/hierarchy/{org_unit_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2457,7 +2457,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("PATCH")
                 .uri("/api/v1/admin/hierarchy/00000000-0000-0000-0000-000000000001")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2477,7 +2477,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("GET")
                 .uri(format!("/api/v1/admin/hierarchy/{org_unit_id}/ancestors"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2508,7 +2508,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("GET")
                 .uri(format!("/api/v1/admin/hierarchy/{tenant_id}/descendants"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2539,7 +2539,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("POST")
                 .uri(format!("/api/v1/admin/hierarchy/{org_unit_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2559,7 +2559,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("GET")
                 .uri("/api/v1/admin/memberships?user_id=alice")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
