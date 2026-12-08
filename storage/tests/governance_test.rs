@@ -835,3 +835,27 @@ async fn revoke_role_in_tenant_is_tenant_scoped_and_case_insensitive() {
         .unwrap();
     assert_eq!(none, 0);
 }
+
+/// A tenant without any governance config gets the database default (whose
+/// escalation timeout is unset).
+#[tokio::test]
+async fn effective_config_without_any_config_is_the_default() {
+    let Some(storage) = create_test_governance_storage().await else {
+        eprintln!("Skipping governance storage test: Docker not available");
+        return;
+    };
+
+    let config = storage
+        .get_effective_config(Some(Uuid::new_v4()), None, None, None)
+        .await
+        .unwrap();
+    // The database default: one approver, 72 hours, no escalation; the
+    // unset escalation timeout reads as the library default.
+    assert_eq!(config.min_approvers, 1);
+    assert_eq!(config.timeout_hours, 72);
+    assert!(!config.escalation_enabled);
+    assert_eq!(
+        config.escalation_timeout_hours,
+        GovernanceConfig::default().escalation_timeout_hours
+    );
+}
