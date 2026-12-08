@@ -197,9 +197,10 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
   every layer (`vector_memories.ndjson`, with their owner stamps).
 - Archive retention: a lifecycle task (one replica at a time, under a Postgres
   advisory lock) deletes export and import archives older than
-  `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30; `0` disables the sweep) once a
-  day, under every tenant's prefix of its backup bucket (platform default or the
-  tenant's own destination).
+  `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30, fractions allowed; `0`
+  disables the sweep) every `AETERNA_BACKUP_ARCHIVE_SWEEP_INTERVAL_SECS` (default
+  86400), under every tenant's prefix of its backup bucket (platform default or the
+  tenant's own destination). A swept export's download answers `410 Gone`.
 
 **Adding a new entity type to backup**:
 1. Add the entity to `EntityCounts` in `backup/src/manifest.rs`.

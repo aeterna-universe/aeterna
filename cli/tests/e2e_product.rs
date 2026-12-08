@@ -2628,6 +2628,91 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
     }
 }
 
+/// Archive retention: the `backup_archive_retention` lifecycle task deletes
+/// export archives older than `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` from
+/// the backup bucket (here a few seconds, swept every two seconds). The
+/// archive downloads while it is young; once swept, the download answers
+/// `410 Gone`. The job record itself stays (job cleanup is separate).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn s9_backup_archive_retention_removes_expired_archives() {
+    let env = Env::new("s9_archive_retention").await;
+    let store = ObjectStore::start().await;
+    let mut extra_env = store.server_env();
+    // 0.0002 days is about 17 seconds.
+    extra_env.push((
+        "AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS".to_string(),
+        "0.0002".to_string(),
+    ));
+    extra_env.push((
+        "AETERNA_BACKUP_ARCHIVE_SWEEP_INTERVAL_SECS".to_string(),
+        "2".to_string(),
+    ));
+    let server = env
+        .server(
+            "server",
+            &ServerOpts {
+                extra_env,
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+    let (_tenant_id, _px, _py, admin, _a, _b) = two_project_members(&env, &server).await;
+
+    let (status, body) = admin
+        .send(
+            reqwest::Method::POST,
+            "/admin/export",
+            Some("tenant-a"),
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = body["jobId"].as_str().expect("job id").to_string();
+    let job_path = format!("/admin/export/{job}");
+    eventually("export to complete", Duration::from_secs(30), || {
+        let admin = admin.clone();
+        let job_path = job_path.clone();
+        async move {
+            let (_, body) = admin
+                .send(reqwest::Method::GET, &job_path, Some("tenant-a"), None)
+                .await;
+            (body["status"] == "completed").then_some(())
+        }
+    })
+    .await;
+    let download = format!("{job_path}/download");
+    let (young, _) = admin
+        .send(reqwest::Method::GET, &download, Some("tenant-a"), None)
+        .await;
+
+    let swept = eventually("the archive to be swept", Duration::from_secs(90), || {
+        let admin = admin.clone();
+        let download = download.clone();
+        async move {
+            let (status, _) = admin
+                .send(reqwest::Method::GET, &download, Some("tenant-a"), None)
+                .await;
+            (status == StatusCode::GONE).then_some(status)
+        }
+    })
+    .await;
+    let (job_status, job_body) = admin
+        .send(reqwest::Method::GET, &job_path, Some("tenant-a"), None)
+        .await;
+    drop(server);
+    store.remove().await;
+    env.teardown().await;
+
+    assert_eq!(young, StatusCode::OK, "a young archive downloads");
+    assert_eq!(swept, StatusCode::GONE);
+    assert_eq!(
+        job_status,
+        StatusCode::OK,
+        "the job record stays: {job_body}"
+    );
+}
+
 /// Review F4 (storage): export jobs and their archives are shared by every
 /// replica. A job started on one replica is polled, listed and downloaded
 /// on another, without Redis; the archive's final home is the backup

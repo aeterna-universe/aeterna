@@ -20,7 +20,6 @@ use super::backup_api;
 
 const RETENTION_PURGE_INTERVAL_SECS: u64 = 86400;
 const JOB_CLEANUP_INTERVAL_SECS: u64 = 3600;
-const BACKUP_ARCHIVE_RETENTION_INTERVAL_SECS: u64 = 86400;
 const REMEDIATION_EXPIRY_INTERVAL_SECS: u64 = 86400;
 const DLQ_CLEANUP_INTERVAL_SECS: u64 = 86400;
 const IMPORTANCE_DECAY_INTERVAL_SECS: u64 = 3600;
@@ -177,7 +176,7 @@ impl LifecycleManager {
         if backup_api::archive_retention().is_some() {
             let scheduled = Self::spawn_task_with_required_lock(
                 "backup_archive_retention",
-                Duration::from_secs(BACKUP_ARCHIVE_RETENTION_INTERVAL_SECS),
+                backup_api::archive_sweep_interval(),
                 self.shutdown_rx.clone(),
                 state.redis_conn.clone(),
                 {

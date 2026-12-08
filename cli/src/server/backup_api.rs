@@ -399,14 +399,35 @@ pub async fn cleanup_expired_jobs(pool: &PgPool) {
 const DEFAULT_ARCHIVE_RETENTION_DAYS: u64 = 30;
 
 /// How long export and import archives stay in the backup bucket:
-/// `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30). `0` keeps them
-/// forever (e.g. when the bucket has its own lifecycle policy).
+/// `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30; a fraction of a
+/// day is allowed). `0` keeps them forever (e.g. when the bucket has its
+/// own lifecycle policy). A value that is not a non-negative number falls
+/// back to the default.
 pub fn archive_retention() -> Option<std::time::Duration> {
+    #[allow(clippy::cast_precision_loss)]
+    let default_days = DEFAULT_ARCHIVE_RETENTION_DAYS as f64;
     let days = std::env::var("AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS")
         .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .unwrap_or(default_days);
+    (days > 0.0)
+        .then(|| std::time::Duration::try_from_secs_f64(days * 86_400.0).ok())
+        .flatten()
+}
+
+/// Default of [`archive_sweep_interval`]: once a day.
+const DEFAULT_ARCHIVE_SWEEP_INTERVAL_SECS: u64 = 86_400;
+
+/// How often the `backup_archive_retention` lifecycle task runs:
+/// `AETERNA_BACKUP_ARCHIVE_SWEEP_INTERVAL_SECS` (default 86400, at least 1).
+pub fn archive_sweep_interval() -> std::time::Duration {
+    let secs = std::env::var("AETERNA_BACKUP_ARCHIVE_SWEEP_INTERVAL_SECS")
+        .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_ARCHIVE_RETENTION_DAYS);
-    (days > 0).then(|| std::time::Duration::from_secs(days * 86_400))
+        .filter(|s| *s > 0)
+        .unwrap_or(DEFAULT_ARCHIVE_SWEEP_INTERVAL_SECS);
+    std::time::Duration::from_secs(secs)
 }
 
 /// Delete export and import archives older than [`archive_retention`]
@@ -1902,7 +1923,17 @@ mod tests {
         );
         unsafe { std::env::set_var(key, "0") };
         assert_eq!(archive_retention(), None);
+        unsafe { std::env::set_var(key, "0.5") };
+        assert_eq!(
+            archive_retention(),
+            Some(std::time::Duration::from_secs(43_200))
+        );
         unsafe { std::env::set_var(key, "soon") };
+        assert_eq!(
+            archive_retention(),
+            Some(std::time::Duration::from_secs(30 * 86_400))
+        );
+        unsafe { std::env::set_var(key, "-1") };
         assert_eq!(
             archive_retention(),
             Some(std::time::Duration::from_secs(30 * 86_400))
