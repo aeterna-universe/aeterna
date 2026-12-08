@@ -518,3 +518,126 @@ async fn s10_role_grant_routes_require_admin_rights() {
     assert_eq!(s, StatusCode::OK, "new platform admin lists tenants");
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// F5: unit Admin rights stay on the unit
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_unit_admin_rights_do_not_cross_units() {
+    let w = World::build("s10_unit_admin").await;
+    let alice = w.api("alice");
+    let carol = w.api("carol");
+    let ta = w.api("tadmin");
+    let secret = alice
+        .post(
+            "/memory/add",
+            Some("acme"),
+            json!({"content": "p1 launch codename bluefin", "layer": "project", "projectId": w.p1}),
+        )
+        .await;
+    assert_eq!(secret.0, StatusCode::OK, "alice add: {}", secret.1);
+
+    // carol is Admin on p3 only.
+    let (s, b) = carol
+        .post(
+            &format!("/project/{}/members", w.p1),
+            Some("acme"),
+            json!({"userId": w.carol, "role": "developer"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "carol joins p1: {b}");
+    let (s, b) = carol
+        .post(
+            "/memory/search",
+            Some("acme"),
+            json!({"query": "launch codename bluefin", "projectId": w.p1, "limit": 10}),
+        )
+        .await;
+    assert!(
+        !b.to_string().contains("bluefin"),
+        "carol read p1 memories ({s}): {b}"
+    );
+    for path in [
+        "/admin/tenant-config".to_string(),
+        "/user".to_string(),
+        format!("/project/{}", w.p1),
+        format!("/project/{}/members", w.p1),
+        format!("/team/{}", w.team1),
+        format!("/org/{}", w.org1),
+        "/govern/audit".to_string(),
+        "/govern/config".to_string(),
+    ] {
+        let (s, b) = carol.send(Method::GET, &path, Some("acme"), None).await;
+        assert!(
+            s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+            "carol GET {path}: {s} {b}"
+        );
+    }
+    let (s, b) = carol
+        .post(
+            "/project",
+            Some("acme"),
+            json!({"name": "rogue", "teamId": w.team1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "carol creates in team1: {b}");
+    let (s, b) = carol
+        .post("/org", Some("acme"), json!({"name": "rogue-org"}))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "carol creates an org: {b}");
+    let (s, b) = carol
+        .post(
+            "/govern/policies",
+            Some("acme"),
+            json!({"name": "rogue", "layer": "tenant", "rules": []}),
+        )
+        .await;
+    assert!(
+        s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+        "carol tenant policy: {s} {b}"
+    );
+
+    // ... but administers p3.
+    let (s, b) = carol
+        .post(
+            &format!("/project/{}/members", w.p3),
+            Some("acme"),
+            json!({"userId": w.alice, "role": "developer"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "carol on p3: {b}");
+    let (s, b) = carol
+        .send(
+            Method::GET,
+            &format!("/project/{}", w.p3),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "carol shows p3: {b}");
+
+    // The tenant admin holds no unit Admin role and is accepted everywhere.
+    let (s, b) = ta
+        .post(
+            &format!("/project/{}/members", w.p2),
+            Some("acme"),
+            json!({"userId": w.alice, "role": "developer"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "tenant admin adds a member: {b}");
+    let (s, b) = ta
+        .post("/org", Some("acme"), json!({"name": "ta-org"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "tenant admin creates an org: {b}");
+    let (s, b) = ta.send(Method::GET, "/user", Some("acme"), None).await;
+    assert_eq!(s, StatusCode::OK, "tenant admin lists users: {b}");
+    let (s, b) = ta
+        .send(Method::GET, "/govern/audit", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "tenant admin audit: {b}");
+    let _ = (&w.org2, &w.dave, &w.eve, &w.other, &w.pb);
+    w.teardown().await;
+}
+

@@ -1506,7 +1506,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
                 .uri("/api/v1/govern/roles")
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1539,7 +1539,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             Request::builder()
                 .uri("/api/v1/govern/roles")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1570,7 +1570,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
                 .method("DELETE")
                 .uri(format!("/api/v1/govern/roles/{principal}/architect"))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1593,7 +1593,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             Request::builder()
                 .uri("/api/v1/govern/roles")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2630,7 +2630,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2663,7 +2663,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2687,7 +2687,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2718,7 +2718,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/org/{org_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2743,7 +2743,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/org/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2760,7 +2760,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/org/{org_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2784,7 +2784,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri(format!("/api/v1/org/{org_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2804,7 +2804,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/org/{org_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2833,7 +2833,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("PUT")
                 .uri(format!("/api/v1/org/{org_id}/members/alice/role"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2853,7 +2853,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("DELETE")
                 .uri(format!("/api/v1/org/{org_id}/members/alice"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2885,7 +2885,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2916,7 +2916,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/team")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2947,7 +2947,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/team")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2971,7 +2971,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/team")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3003,7 +3003,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team/{team_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3028,7 +3028,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/team/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3045,7 +3045,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team/{team_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3069,7 +3069,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri(format!("/api/v1/team/{team_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3089,7 +3089,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team/{team_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3118,7 +3118,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("PUT")
                 .uri(format!("/api/v1/team/{team_id}/members/bob/role"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3138,7 +3138,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team?org={org_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3167,7 +3167,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("DELETE")
                 .uri(format!("/api/v1/team/{team_id}/members/bob"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3207,7 +3207,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("GET")
                 .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3231,7 +3231,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("POST")
                 .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3260,7 +3260,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("GET")
                 .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3286,7 +3286,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("DELETE")
                 .uri(format!("/api/v1/user/{alice}/roles/developer"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3310,7 +3310,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("DELETE")
                 .uri(format!("/api/v1/user/{alice}/roles/developer"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3327,7 +3327,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("GET")
                 .uri("/api/v1/user")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3369,7 +3369,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
                 .method("POST")
                 .uri("/api/v1/user/invite")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3411,7 +3411,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/status")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3446,7 +3446,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3475,7 +3475,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("PUT")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3502,7 +3502,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("PUT")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3543,7 +3543,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("PUT")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3563,7 +3563,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/audit")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3587,7 +3587,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/audit?since=notadate")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3604,7 +3604,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/pending")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3628,7 +3628,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/pending?type=not_a_type")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3645,7 +3645,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("POST")
                 .uri("/api/v1/govern/approve/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3670,7 +3670,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("POST")
                 .uri("/api/v1/govern/reject/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&json!({})).unwrap()))
@@ -3755,7 +3755,7 @@ async fn govern_policies_list_and_create() {
                 .method("GET")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3779,7 +3779,7 @@ async fn govern_policies_list_and_create() {
                 .method("POST")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3824,7 +3824,7 @@ async fn govern_policies_list_and_create() {
                 .method("GET")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3853,7 +3853,7 @@ async fn govern_policies_list_and_create() {
                 .method("POST")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3928,7 +3928,7 @@ async fn govern_approve_reject_path_order() {
                 .method("POST")
                 .uri("/api/v1/govern/approve/00000000-0000-0000-0000-000000000001")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3939,7 +3939,15 @@ async fn govern_approve_reject_path_order() {
         .await
         .unwrap();
     assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_ne!(resp.status(), StatusCode::NOT_FOUND);
+    // The route matched: an unknown request id is the handler's own 404.
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    if status == StatusCode::NOT_FOUND {
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "request_not_found");
+    }
 
     // /govern/reject/{id} must be routable (not 404 / 405)
     let resp = app
@@ -3949,7 +3957,7 @@ async fn govern_approve_reject_path_order() {
                 .method("POST")
                 .uri("/api/v1/govern/reject/00000000-0000-0000-0000-000000000001")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3960,7 +3968,15 @@ async fn govern_approve_reject_path_order() {
         .await
         .unwrap();
     assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_ne!(resp.status(), StatusCode::NOT_FOUND);
+    // The route matched: an unknown request id is the handler's own 404.
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    if status == StatusCode::NOT_FOUND {
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "request_not_found");
+    }
 }
 
 /// #44.d §2.5 — GET /govern/audit with the full `?tenant=` grammar.

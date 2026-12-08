@@ -3813,8 +3813,10 @@ async fn get_effective_permissions(
     headers: HeaderMap,
     Query(query): Query<EffectivePermissionsQuery>,
 ) -> impl IntoResponse {
-    let admin_ctx = match require_platform_or_admin(&state, &headers).await {
-        Ok(ctx) => ctx,
+    // Inspecting another user's effective permissions reads their grants
+    // across the tenant: TenantAdmin.
+    let admin_ctx = match crate::server::authz::require_tenant_admin(&state, &headers).await {
+        Ok((ctx, _)) => ctx,
         Err(response) => return response,
     };
 
@@ -3936,24 +3938,14 @@ async fn get_effective_permissions(
         .into_response()
 }
 
-/// Require PlatformAdmin **or** Admin (tenant-scoped) role.
+/// Require Admin on some unit of the tenant, TenantAdmin, or PlatformAdmin.
 async fn require_platform_or_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
-    let ctx = match super::tenant_scoped_context(state, headers).await {
-        Ok(ctx) => ctx,
-        Err(response) => return Err(response),
-    };
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
-    }
+    crate::server::authz::require_any_admin(state, headers)
+        .await
+        .map(|(ctx, _)| ctx)
 }
 
 // ---------------------------------------------------------------------------

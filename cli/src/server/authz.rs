@@ -135,3 +135,75 @@ pub async fn require_any_admin(
         )))
     }
 }
+
+/// Whether `caller` is an Admin of `unit_id` (or an ancestor), or a
+/// TenantAdmin. A unit outside the caller's tenant is never administered.
+///
+/// # Errors
+/// `500` when the hierarchy cannot be read.
+pub async fn administers(
+    state: &AppState,
+    caller: &Caller,
+    unit_id: &str,
+) -> Result<bool, Response> {
+    if caller.is_tenant_admin() {
+        return Ok(true);
+    }
+    match caller.chain_of(state.postgres.as_ref(), unit_id).await {
+        Ok(chain) => Ok(caller.is_admin_on(&chain)),
+        Err(AuthzError::NotFound(_)) => Ok(false),
+        Err(e) => Err(authz_response(&e)),
+    }
+}
+
+/// Require that `caller` administers `unit_id` (see [`administers`]).
+///
+/// # Errors
+/// `404` when the unit is not in the tenant, `403` when not an admin.
+pub async fn require_admin_on(
+    state: &AppState,
+    caller: &Caller,
+    unit_id: &str,
+) -> Result<(), Response> {
+    caller
+        .require_unit_admin(state.postgres.as_ref(), unit_id)
+        .await
+        .map(|_| ())
+        .map_err(|e| authz_response(&e))
+}
+
+/// Require that `caller` may grant `role` on `unit_id`: Admin there (or
+/// TenantAdmin) and `role` not above the caller's own.
+///
+/// # Errors
+/// `403`/`404`/`400` per [`Caller::authorize_grant`].
+pub async fn require_grant(
+    state: &AppState,
+    caller: &Caller,
+    unit_id: &str,
+    role: &mk_core::types::RoleIdentifier,
+) -> Result<(), Response> {
+    caller
+        .authorize_grant(state.postgres.as_ref(), unit_id, role)
+        .await
+        .map(|_| ())
+        .map_err(|e| authz_response(&e))
+}
+
+/// Require that `caller` may remove `role` from `subject` on `unit_id`.
+///
+/// # Errors
+/// `403`/`404`/`400`/`409` per [`Caller::authorize_revoke`].
+pub async fn require_revoke(
+    state: &AppState,
+    caller: &Caller,
+    subject: &str,
+    unit_id: &str,
+    role: &mk_core::types::RoleIdentifier,
+) -> Result<(), Response> {
+    caller
+        .authorize_revoke(state.postgres.as_ref(), subject, unit_id, role)
+        .await
+        .map(|_| ())
+        .map_err(|e| authz_response(&e))
+}
