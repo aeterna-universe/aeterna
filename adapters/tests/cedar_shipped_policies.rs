@@ -123,7 +123,7 @@ async fn administrators_may_do_every_checked_action() {
     for action in checked_actions() {
         for role in [Role::PlatformAdmin, Role::TenantAdmin, Role::Admin] {
             assert!(
-                allowed(&authz, &[role.clone()], action).await,
+                allowed(&authz, std::slice::from_ref(&role), action).await,
                 "{role} denied {action}"
             );
         }
@@ -136,7 +136,7 @@ async fn members_are_denied_the_administrative_actions() {
     for action in ADMIN_ACTIONS {
         for role in [Role::Developer, Role::Viewer, Role::Agent] {
             assert!(
-                !allowed(&authz, &[role.clone()], action).await,
+                !allowed(&authz, std::slice::from_ref(&role), action).await,
                 "{role} allowed {action}"
             );
         }
@@ -158,7 +158,7 @@ async fn developers_and_leads_may_do_every_member_action() {
         }
         for role in [Role::Developer, Role::TechLead, Role::Architect] {
             assert!(
-                allowed(&authz, &[role.clone()], action).await,
+                allowed(&authz, std::slice::from_ref(&role), action).await,
                 "{role} denied {action}"
             );
         }

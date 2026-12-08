@@ -2319,15 +2319,14 @@ async fn s9_backup_round_trip_through_the_cli() {
             .await
             .expect("tenant-b copy");
     assert_eq!(copied, "sync note original", "the archived version");
-    for id in [memory_id.as_str()] {
-        assert!(
-            conflicts.iter().any(|c| c["entityId"] == id
-                && c["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("another tenant"))),
-            "{id} not reported as another tenant's: {foreign}"
-        );
-    }
+    let id = memory_id.as_str();
+    assert!(
+        conflicts.iter().any(|c| c["entityId"] == id
+            && c["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("another tenant"))),
+        "{id} not reported as another tenant's: {foreign}"
+    );
     assert_eq!(foreign["entityCounts"]["vectorMemories"], 0, "{foreign}");
     let (tenant, content, owner) = note_content().await;
     assert_eq!(

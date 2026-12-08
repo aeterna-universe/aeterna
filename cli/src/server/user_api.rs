@@ -742,10 +742,10 @@ async fn register_user(
         .into_iter()
         .flatten()
         .collect();
-    if targets.is_empty() {
-        if let Err(e) = caller.require_tenant_admin() {
-            return super::authz::authz_response(&e);
-        }
+    if targets.is_empty()
+        && let Err(e) = caller.require_tenant_admin()
+    {
+        return super::authz::authz_response(&e);
     }
     for unit in &targets {
         if let Err(response) =

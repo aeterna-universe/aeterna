@@ -2320,9 +2320,10 @@ mod tests {
     }
 
     fn ctx_with(role: Role) -> TenantContext {
-        let mut ctx = TenantContext::default();
-        ctx.roles = vec![role.into()];
-        ctx
+        TenantContext {
+            roles: vec![role.into()],
+            ..TenantContext::default()
+        }
     }
 
     fn clear_auth_env() {
