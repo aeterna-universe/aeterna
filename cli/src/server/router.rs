@@ -61,17 +61,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // Routes excluded from the global auth layer:
     // - Health probes: /health, /live, /ready
     // - Auth bootstrap: /api/v1/auth/plugin/{bootstrap,refresh,logout}
+    // - The GitHub webhook, authenticated by the HMAC signature of each
+    //   delivery (GitHub cannot present a bearer token)
     let unauthenticated = Router::new()
         .merge(health::router(state.clone()))
         .nest("/api/v1", plugin_auth::router(state.clone()))
-        .nest("/api/v1", plugin_auth::web_oauth_router(state.clone()));
+        .nest("/api/v1", plugin_auth::web_oauth_router(state.clone()))
+        .nest("/api/v1", webhooks::router(state.clone()));
 
     // All other /api/v1/* routes go through the auth layer.
     let protected_api = Router::new()
         .merge(knowledge_api::router(state.clone()))
         .merge(governance_api::router(state.clone()))
         .merge(sessions::router(state.clone()))
-        .merge(webhooks::router(state.clone()))
         .merge(admin_sync::router(state.clone()))
         // B2 task 6.1: PA-only bootstrap introspection. Returns the
         // per-pod phase log captured during startup.

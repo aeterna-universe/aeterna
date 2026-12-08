@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, warn};
@@ -116,16 +116,21 @@ struct OktaTarget {
 async fn handle_okta_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<OktaWebhookPayload>,
+    body: axum::body::Bytes,
 ) -> StatusCode {
+    // The signature covers the raw body: verify it before parsing anything.
     if !okta_request_is_authentic(
         state.webhook_secret.as_deref(),
         &headers,
+        &body,
         Utc::now().timestamp(),
     ) {
         warn!("Refused an Okta webhook without a valid, fresh signature");
         return StatusCode::UNAUTHORIZED;
     }
+    let Ok(payload) = serde_json::from_slice::<OktaWebhookPayload>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
 
     debug!(event_type = %payload.event_type, "Received Okta webhook");
 
@@ -176,9 +181,16 @@ async fn process_okta_event(state: &AppState, event: &OktaEvent) -> IdpSyncResul
 const OKTA_MAX_SKEW_SECS: i64 = 300;
 
 /// An Okta webhook is accepted only when a secret is configured (no secret
-/// means every call is refused), the signature matches the secret and the
-/// timestamp, and the timestamp is within [`OKTA_MAX_SKEW_SECS`] of `now`.
-fn okta_request_is_authentic(secret: Option<&str>, headers: &HeaderMap, now: i64) -> bool {
+/// means every call is refused), the signature is the HMAC-SHA256 of the
+/// timestamp and the raw body under the secret, and the timestamp is within
+/// [`OKTA_MAX_SKEW_SECS`] of `now`. Covering the body means a captured
+/// signature cannot authenticate any other payload.
+fn okta_request_is_authentic(
+    secret: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    now: i64,
+) -> bool {
     let Some(secret) = secret.filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -197,7 +209,7 @@ fn okta_request_is_authentic(secret: Option<&str>, headers: &HeaderMap, now: i64
     }
     constant_time_eq(
         signature.as_bytes(),
-        compute_okta_signature(secret, timestamp).as_bytes(),
+        compute_okta_signature(secret, timestamp, body).as_bytes(),
     )
 }
 
@@ -220,11 +232,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn compute_okta_signature(secret: &str, timestamp: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(secret.as_bytes());
-    hasher.update(timestamp.as_bytes());
-    hex::encode(hasher.finalize())
+/// Hex HMAC-SHA256 of `timestamp`, `.`, `body` under `secret`.
+fn compute_okta_signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
+    use hmac::{KeyInit, Mac};
+    let Ok(mut mac) = hmac::Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return String::new();
+    };
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
 }
 
 #[derive(Debug, Deserialize)]
@@ -316,7 +333,7 @@ mod tests {
     fn test_compute_okta_signature() {
         let secret = "test-secret";
         let timestamp = "1234567890";
-        let sig = compute_okta_signature(secret, timestamp);
+        let sig = compute_okta_signature(secret, timestamp, b"{}");
         assert!(!sig.is_empty());
         assert_eq!(sig.len(), 64);
     }
@@ -332,27 +349,62 @@ mod tests {
     fn okta_webhooks_are_refused_without_a_configured_secret() {
         let now = Utc::now().timestamp();
         let ts = now.to_string();
-        let headers = okta_headers(&compute_okta_signature("anything", &ts), &ts);
-        assert!(!okta_request_is_authentic(None, &headers, now));
+        let headers = okta_headers(&compute_okta_signature("anything", &ts, b"{}"), &ts);
+        assert!(!okta_request_is_authentic(None, &headers, b"{}", now));
     }
 
     #[test]
     fn okta_webhooks_need_a_fresh_signed_timestamp() {
         let now = Utc::now().timestamp();
         let ts = now.to_string();
-        let good = okta_headers(&compute_okta_signature("s3cret", &ts), &ts);
-        assert!(okta_request_is_authentic(Some("s3cret"), &good, now));
+        let good = okta_headers(&compute_okta_signature("s3cret", &ts, b"{}"), &ts);
+        assert!(okta_request_is_authentic(Some("s3cret"), &good, b"{}", now));
 
-        let wrong = okta_headers(&compute_okta_signature("other", &ts), &ts);
-        assert!(!okta_request_is_authentic(Some("s3cret"), &wrong, now));
+        let wrong = okta_headers(&compute_okta_signature("other", &ts, b"{}"), &ts);
+        assert!(!okta_request_is_authentic(
+            Some("s3cret"),
+            &wrong,
+            b"{}",
+            now
+        ));
 
         let old = (now - 3600).to_string();
-        let replayed = okta_headers(&compute_okta_signature("s3cret", &old), &old);
-        assert!(!okta_request_is_authentic(Some("s3cret"), &replayed, now));
+        let replayed = okta_headers(&compute_okta_signature("s3cret", &old, b"{}"), &old);
+        assert!(!okta_request_is_authentic(
+            Some("s3cret"),
+            &replayed,
+            b"{}",
+            now
+        ));
 
         assert!(!okta_request_is_authentic(
             Some("s3cret"),
             &HeaderMap::new(),
+            b"{}",
+            now
+        ));
+    }
+
+    /// F14: the signature covers the body, so a captured header pair does
+    /// not sign another payload.
+    #[test]
+    fn okta_signature_covers_the_body() {
+        let now = Utc::now().timestamp();
+        let ts = now.to_string();
+        let signed = okta_headers(
+            &compute_okta_signature("s3cret", &ts, br#"{"eventType":"a"}"#),
+            &ts,
+        );
+        assert!(okta_request_is_authentic(
+            Some("s3cret"),
+            &signed,
+            br#"{"eventType":"a"}"#,
+            now
+        ));
+        assert!(!okta_request_is_authentic(
+            Some("s3cret"),
+            &signed,
+            br#"{"eventType":"b"}"#,
             now
         ));
     }

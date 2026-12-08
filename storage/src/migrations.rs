@@ -342,6 +342,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "061_tenant_config_documents",
         sql: include_str!("../migrations/061_tenant_config_documents.sql"),
     },
+    EmbeddedMigration {
+        version: 62,
+        name: "062_webhook_deliveries",
+        sql: include_str!("../migrations/062_webhook_deliveries.sql"),
+    },
 ];
 
 /// Advisory-lock key serialising [`apply_all`] callers on one database.
