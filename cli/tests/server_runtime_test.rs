@@ -2619,6 +2619,8 @@ async fn org_crud_and_member_lifecycle() {
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let _tenant_id = seed_company_unit(&state, &tenant_id).await;
     let app = router::build_router(state);
+    // The database outlives one test run: names are unique per run.
+    let org_name = format!("Platform Engineering {}", uuid::Uuid::new_v4().simple());
 
     // list_orgs – initially empty
     let resp = app
@@ -2649,7 +2651,7 @@ async fn org_crud_and_member_lifecycle() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|org| org["name"] == "Platform Engineering"),
+            .any(|org| org["name"] == org_name.as_str()),
         "{body}"
     );
 
@@ -2690,7 +2692,7 @@ async fn org_crud_and_member_lifecycle() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "name": "Platform Engineering",
+                        "name": org_name,
                         "description": "Core infra org",
                     }))
                     .unwrap(),
@@ -2731,7 +2733,7 @@ async fn org_crud_and_member_lifecycle() {
     )
     .unwrap();
     assert_eq!(body["id"], org_id.as_str());
-    assert_eq!(body["name"], "Platform Engineering");
+    assert_eq!(body["name"], org_name.as_str());
 
     // show_org – not found
     let resp = app
@@ -2872,6 +2874,8 @@ async fn team_crud_and_member_lifecycle() {
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let _tenant_id = seed_company_unit(&state, &tenant_id).await;
     let app = router::build_router(state.clone());
+    // The database outlives one test run: names are unique per run.
+    let org_name = format!("Platform Org {}", uuid::Uuid::new_v4().simple());
 
     // Create parent org first
     let resp = app
@@ -2886,7 +2890,7 @@ async fn team_crud_and_member_lifecycle() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "name": "Platform Org",
+                        "name": org_name,
                     }))
                     .unwrap(),
                 ))
@@ -3184,6 +3188,8 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .as_str()
         .to_string();
     let app = router::build_router(state);
+    // The database outlives one test run: the user is unique per run.
+    let alice = format!("alice-{}", uuid::Uuid::new_v4().simple());
 
     // list_user_roles – no roles yet (just ensures handler runs; no users table needed)
     let resp = app
@@ -3191,7 +3197,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/user/alice/roles")
+                .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
                 .header("x-user-role", "admin")
                 .header("x-tenant-id", "default")
@@ -3215,7 +3221,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/user/alice/roles")
+                .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
                 .header("x-user-role", "admin")
                 .header("x-tenant-id", "default")
@@ -3234,7 +3240,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["userId"], "alice");
+    assert_eq!(body["userId"], alice.as_str());
     assert_eq!(body["role"], "Developer");
     assert_eq!(body["unitId"], tenant_id.as_str());
 
@@ -3244,7 +3250,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/user/alice/roles")
+                .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
                 .header("x-user-role", "admin")
                 .header("x-tenant-id", "default")
@@ -3270,7 +3276,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/v1/user/alice/roles/developer")
+                .uri(format!("/api/v1/user/{alice}/roles/developer"))
                 .header("x-user-id", "admin-user")
                 .header("x-user-role", "admin")
                 .header("x-tenant-id", "default")
@@ -3294,7 +3300,7 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/v1/user/alice/roles/developer")
+                .uri(format!("/api/v1/user/{alice}/roles/developer"))
                 .header("x-user-id", "admin-user")
                 .header("x-user-role", "admin")
                 .header("x-tenant-id", "default")
@@ -3335,8 +3341,8 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/user/alice")
-                .header("x-user-id", "alice")
+                .uri(format!("/api/v1/user/{alice}"))
+                .header("x-user-id", alice.as_str())
                 .header("x-user-role", "developer")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
@@ -3404,7 +3410,17 @@ async fn govern_status_config_audit_and_pending() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
+    let resp_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let resp = axum::response::Response::new(Body::from(resp_bytes));
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -3725,7 +3741,17 @@ async fn govern_policies_list_and_create() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    let status = resp.status();
+    let resp_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let resp = axum::response::Response::new(Body::from(resp_bytes));
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -4050,8 +4076,8 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
     .unwrap();
     assert_eq!(body["error"], "forbidden_scope");
 
-    // Case 2: ?tenant=<slug> as PlatformAdmin → 501 NotImplemented,
-    // and the error message mentions /org so clients know which endpoint.
+    // Case 2: ?tenant=<slug> as PlatformAdmin names one tenant (#44.d
+    // §5.4); a slug no tenant has is 404 tenant_not_found.
     let resp = app
         .clone()
         .oneshot(
@@ -4065,19 +4091,14 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "scope_not_implemented");
-    assert!(
-        body["message"].as_str().unwrap_or("").contains("/org"),
-        "501 body should mention the endpoint path, got: {}",
-        body["message"]
-    );
+    assert_eq!(body["error"], "tenant_not_found");
 
     // Case 3: ?tenant=* as PlatformAdmin → 200 with scope=all envelope.
     let resp = app
@@ -4170,7 +4191,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
     .unwrap();
     assert_eq!(body["error"], "forbidden_scope");
 
-    // Case 2: ?tenant=<slug> as PlatformAdmin → 501 NotImplemented.
+    // Case 2: ?tenant=<slug> as PlatformAdmin names one tenant (#44.d §5.4); a slug no tenant has is 404 tenant_not_found.
     let resp = app
         .clone()
         .oneshot(
@@ -4184,14 +4205,14 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "scope_not_implemented");
+    assert_eq!(body["error"], "tenant_not_found");
 
     // Case 3: ?tenant=* as PlatformAdmin → 200 with scope=all envelope.
     // Unlike /user, /project doesn't depend on a schema variant so this
@@ -4282,9 +4303,7 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
     .unwrap();
     assert_eq!(body["error"], "forbidden_scope");
 
-    // Case 2: ?tenant=<slug> as PlatformAdmin → 501 NotImplemented.
-    // This is the "deferred to PR #65" path; we want it to return a
-    // stable, discoverable error so clients know to use ?tenant=* today.
+    // Case 2: ?tenant=<slug> as PlatformAdmin names one tenant (#44.d §5.4); a slug no tenant has is 404 tenant_not_found.
     let resp = app
         .clone()
         .oneshot(
@@ -4298,14 +4317,14 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "scope_not_implemented");
+    assert_eq!(body["error"], "tenant_not_found");
 
     // Case 3: ?tenant=all (deprecated alias) → treated as `*` by
     // PlatformAdmin: reaches the cross-tenant branch. With no users
