@@ -3353,3 +3353,138 @@ fn r3_no_handler_reads_identity_headers() {
         "identity headers read outside the extractor: {offenders:?}"
     );
 }
+
+/// Admin-UI web login: the OAuth `state` is bound to the browser that
+/// started the login (an HttpOnly cookie), so a callback link minted by
+/// someone else cannot log a victim's browser into the sender's account.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn r3_web_login_state_is_bound_to_the_browser() {
+    let w = World::build_with(
+        "r3_web_login",
+        &ServerOpts {
+            extra_env: vec![
+                (
+                    "AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_ID".into(),
+                    "e2e-client".into(),
+                ),
+                (
+                    "AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_SECRET".into(),
+                    "e2e-client-secret".into(),
+                ),
+                // Nothing listens here: the code exchange fails if reached.
+                (
+                    "AETERNA_GITHUB_OAUTH_BASE_URL".into(),
+                    "http://127.0.0.1:9".into(),
+                ),
+                (
+                    "AETERNA_PLUGIN_AUTH_REDIRECT_BASE_URL".into(),
+                    "http://ui.example.test".into(),
+                ),
+            ],
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let location = |resp: &reqwest::Response| {
+        resp.headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // The attacker starts a login and keeps the state.
+    let start = http
+        .get(format!("{}/api/v1/auth/web/authorize", w.server.base))
+        .send()
+        .await
+        .expect("authorize");
+    let to_github = location(&start);
+    let state = to_github
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("state in the redirect")
+        .to_string();
+    let cookie = start
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("aeterna_oauth_state="))
+        .map(|c| c.split(';').next().unwrap_or_default().to_string());
+
+    // The victim's browser opens the attacker's callback link: no cookie.
+    let victim = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?code=attacker-code&state={state}",
+            w.server.base
+        ))
+        .send()
+        .await
+        .expect("callback");
+    assert!(
+        location(&victim).contains("error=invalid_state"),
+        "a callback without the browser's state cookie was accepted: {}",
+        location(&victim)
+    );
+
+    // The browser that started the login gets past the state check.
+    let cookie = cookie.expect("the authorize response sets a state cookie");
+    let start = http
+        .get(format!("{}/api/v1/auth/web/authorize", w.server.base))
+        .send()
+        .await
+        .expect("authorize");
+    let own_state = location(&start)
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("state")
+        .to_string();
+    let own_cookie = start
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("aeterna_oauth_state="))
+        .expect("cookie")
+        .to_string();
+    assert!(own_cookie.contains("HttpOnly"), "{own_cookie}");
+    assert!(own_cookie.contains("SameSite=Lax"), "{own_cookie}");
+    // A cookie of another login does not match this state.
+    let mixed = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?code=c&state={own_state}",
+            w.server.base
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .expect("callback");
+    assert!(
+        location(&mixed).contains("error=invalid_state"),
+        "a state cookie of another login was accepted: {}",
+        location(&mixed)
+    );
+    let own = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?code=own-code&state={own_state}",
+            w.server.base
+        ))
+        .header("cookie", own_cookie.split(';').next().unwrap_or_default())
+        .send()
+        .await
+        .expect("callback");
+    let own_location = location(&own);
+    assert!(
+        own_location.contains("error=") && !own_location.contains("error=invalid_state"),
+        "the starting browser's callback was refused: {own_location}"
+    );
+    w.teardown().await;
+}

@@ -38,6 +38,13 @@ Cross-origin requests are allowed only from the origins listed in
 `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none
 (any origin only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`).
 
+The Admin UI web login (`/auth/web/authorize` → `/auth/web/callback`) binds
+its OAuth `state` to the browser that started it with an HttpOnly,
+`SameSite=Lax` cookie (`Secure` when the redirect base is `https://`); a
+callback without that browser's cookie is refused with
+`error=invalid_state`, so a callback link made by someone else cannot log a
+victim into the sender's account.
+
 ### Required configuration
 
 ```toml
