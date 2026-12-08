@@ -55,6 +55,77 @@ pub fn role_removal_failed(err: &storage::postgres::PostgresError, code: &str) -
         .into_response()
 }
 
+/// Map a failed role grant to a response: `409 not_a_member` when the
+/// subject is not a member of the tenant (a grant never creates
+/// membership), else `400` with `code`.
+#[must_use]
+pub fn role_grant_failed(err: &storage::postgres::PostgresError, code: &str) -> Response {
+    if matches!(err, storage::postgres::PostgresError::NotAMember(_)) {
+        return not_a_member();
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": code, "message": err.to_string() })),
+    )
+        .into_response()
+}
+
+fn not_a_member() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "not_a_member",
+            "message": "the user is not a member of this tenant: users join a tenant by \
+                        registering in it, through an invitation it sent, through its \
+                        identity provider, or by a platform administrator; a role grant \
+                        never creates membership",
+        })),
+    )
+        .into_response()
+}
+
+/// Require that `subject` is a member of the tenant of `ctx` before a role
+/// is granted to them. A PlatformAdmin's grant admits the user (source
+/// `platform`); anyone else gets `409 not_a_member`. The database refuses
+/// the grant anyway ([`storage::postgres::PostgresBackend::assign_role`]);
+/// this answers before anything is written.
+///
+/// # Errors
+/// `409` for a non-member, `500` when membership cannot be read.
+pub async fn admit_grantee(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &TenantContext,
+    subject: &str,
+) -> Result<(), Response> {
+    let tenant = ctx
+        .target_tenant_id
+        .as_ref()
+        .unwrap_or(&ctx.tenant_id)
+        .as_str()
+        .to_string();
+    let store_failed = |e: storage::postgres::PostgresError| {
+        tracing::error!(error = %e, "membership lookup failed");
+        authz_response(&AuthzError::Store("membership lookup failed".into()))
+    };
+    if state
+        .postgres
+        .is_tenant_member_admin(&tenant, subject)
+        .await
+        .map_err(store_failed)?
+    {
+        return Ok(());
+    }
+    if caller.is_platform_admin() {
+        return state
+            .postgres
+            .admit_member_admin(&tenant, subject, "platform")
+            .await
+            .map_err(store_failed);
+    }
+    Err(not_a_member())
+}
+
 /// The caller's stored roles in the tenant of `ctx`.
 ///
 /// # Errors

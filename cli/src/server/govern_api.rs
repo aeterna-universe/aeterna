@@ -875,6 +875,12 @@ async fn assign_role(
     {
         return response;
     }
+    if principal_type == PrincipalType::User
+        && let Err(response) =
+            super::authz::admit_grantee(&state, &caller, &ctx, &req.principal).await
+    {
+        return response;
+    }
     let granted_by = actor_uuid(ctx.user_id.as_str());
     let create = CreateGovernanceRole {
         principal_type,

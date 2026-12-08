@@ -458,6 +458,11 @@ async fn add_member(
     if let Err(response) = super::authz::require_grant(&state, &caller, &org_id, &role).await {
         return response;
     }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
 
     match state
         .postgres
@@ -599,6 +604,11 @@ async fn set_member_role(
         Err(response) => return response,
     };
     if let Err(response) = super::authz::require_grant(&state, &caller, &org_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
         return response;
     }
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &org_id).await {

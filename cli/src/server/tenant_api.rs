@@ -2448,8 +2448,8 @@ async fn assign_unit_role(
     Path(unit): Path<String>,
     Json(req): Json<AssignUnitRoleRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_tenant_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match require_tenant_admin_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -2513,6 +2513,12 @@ async fn assign_unit_role(
             );
         }
     };
+
+    if let Err(response) =
+        crate::server::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
 
     match state
         .postgres
@@ -5931,6 +5937,13 @@ async fn provision_tenant(
     // `agent_id=Some(agent_uuid)` so downstream org-hierarchy ops
     // can attribute writes without a user identity.
     let tenant_ctx = principal.to_downstream_tenant_context(tenant_id.clone());
+    // Members named by the manifest join the tenant only when the platform
+    // applies it (a PlatformAdmin, or an instance-bound token): a tenant's
+    // own token cannot pull another tenant's user in (migration 064).
+    let may_admit_members = match &principal {
+        AuthPrincipal::User(_) => true,
+        AuthPrincipal::Service(p) => p.is_instance(),
+    };
 
     if let Some(org_roots) = &manifest.hierarchy {
         // B2 §7.5 — hierarchy upsert loops through every organization /
@@ -5994,6 +6007,14 @@ async fn provision_tenant(
                     ));
                     continue;
                 };
+                if may_admit_members
+                    && let Err(err) = state
+                        .postgres
+                        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "platform")
+                        .await
+                {
+                    tracing::warn!(error = %err, "manifest member not admitted");
+                }
                 if let Err(err) = state
                     .postgres
                     .assign_role_scoped(&tenant_ctx, &user_id, &org_id, member.role.clone())
@@ -6070,6 +6091,14 @@ async fn provision_tenant(
                             ));
                             continue;
                         };
+                    if may_admit_members
+                        && let Err(err) = state
+                            .postgres
+                            .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "platform")
+                            .await
+                    {
+                        tracing::warn!(error = %err, "manifest member not admitted");
+                    }
                     if let Err(err) = state
                         .postgres
                         .assign_role_scoped(&tenant_ctx, &user_id, &team_id, member.role.clone())
@@ -6226,6 +6255,14 @@ async fn provision_tenant(
                 continue;
             }
 
+            if may_admit_members
+                && let Err(err) = state
+                    .postgres
+                    .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "platform")
+                    .await
+            {
+                tracing::warn!(error = %err, "manifest member not admitted");
+            }
             match state
                 .postgres
                 .assign_role_scoped(&tenant_ctx, &user_id, &unit_id, assignment.role.clone())

@@ -1041,6 +1041,25 @@ pub async fn bridge_sync_to_governance(
     .await
     .map_err(IdpSyncError::DatabaseError)?;
 
+    // The tenant's identity provider lists these users: they are members
+    // of the tenant (migration 064), with or without a role.
+    sqlx::query(
+        r"
+        INSERT INTO tenant_members (tenant_id, user_id, source)
+        SELECT DISTINCT o.tenant_id::TEXT, u.id::TEXT, 'idp_sync'
+        FROM users u
+        JOIN memberships m ON m.user_id = u.id
+        JOIN teams t ON t.id = m.team_id AND t.deleted_at IS NULL
+        JOIN organizations o ON o.id = t.org_id AND o.deleted_at IS NULL
+        WHERE o.tenant_id = $1
+        ON CONFLICT (tenant_id, user_id) DO NOTHING
+        ",
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await
+    .map_err(IdpSyncError::DatabaseError)?;
+
     info!(
         governance_roles = roles_created,
         user_roles = user_roles_created,

@@ -769,6 +769,9 @@ async fn register_user(
             Ok(row) => row,
             Err(response) => return response,
         };
+    if let Err(response) = admit_new_user(&state, &ctx, &created, "registered").await {
+        return response;
+    }
 
     // Roles are held by the user's id (what authentication resolves), not
     // by the email string.
@@ -870,6 +873,9 @@ async fn invite_user(
             Ok(row) => row,
             Err(response) => return response,
         };
+    if let Err(response) = admit_new_user(&state, &ctx, &created, "invited").await {
+        return response;
+    }
 
     // Roles are held by the user's id (what authentication resolves), not
     // by the email string.
@@ -1072,6 +1078,11 @@ async fn grant_user_role(
         Err(response) => return response,
     };
     if let Err(response) = super::authz::require_grant(&state, &caller, &unit_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
         return response;
     }
 
@@ -1282,6 +1293,57 @@ async fn get_user_row(
         })
 }
 
+/// Membership of a user returned by [`insert_or_update_user`] in the tenant
+/// of `ctx`. A user this call created belongs to the tenant (its home
+/// tenant, source `source`). An existing user must already be a member:
+/// registering or inviting an email that belongs to another tenant's user
+/// never pulls that user in (`409 not_a_member`).
+async fn admit_new_user(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    created: &sqlx::postgres::PgRow,
+    source: &str,
+) -> Result<(), axum::response::Response> {
+    let user_id: String = created.get("user_id");
+    let tenant = ctx.tenant_id.as_str();
+    let fail = |err: sqlx::Error| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "membership_failed",
+            &err.to_string(),
+        )
+    };
+    if created.try_get::<bool, _>("created").unwrap_or(false) {
+        let mut conn = state.postgres.admin_pool().acquire().await.map_err(fail)?;
+        sqlx::query(
+            "UPDATE users SET home_tenant_id = $2 WHERE id::text = $1 AND home_tenant_id IS NULL",
+        )
+        .bind(&user_id)
+        .bind(tenant)
+        .execute(&mut *conn)
+        .await
+        .map_err(fail)?;
+        storage::postgres::PostgresBackend::admit_member(&mut conn, tenant, &user_id, source)
+            .await
+            .map_err(fail)?;
+        return Ok(());
+    }
+    let mut conn = state.postgres.admin_pool().acquire().await.map_err(fail)?;
+    if storage::postgres::PostgresBackend::is_tenant_member(&mut conn, tenant, &user_id)
+        .await
+        .map_err(fail)?
+    {
+        Ok(())
+    } else {
+        Err(error_response(
+            StatusCode::CONFLICT,
+            "not_a_member",
+            "A user with this email exists and is not a member of this tenant; \
+             they join through the tenant's identity provider or a platform administrator",
+        ))
+    }
+}
+
 async fn insert_or_update_user(
     state: &AppState,
     variant: UserTableVariant,
@@ -1301,6 +1363,7 @@ async fn insert_or_update_user(
             ON CONFLICT (email) DO UPDATE SET email = users.email
             RETURNING
                 id::text AS user_id,
+                (xmax = 0) AS created,
                 email,
                 COALESCE(name, email) AS display_name,
                 status,
@@ -1334,6 +1397,7 @@ async fn insert_or_update_user(
             ON CONFLICT (email) DO UPDATE SET email = users.email
             RETURNING
                 id::text AS user_id,
+                (xmax = 0) AS created,
                 email,
                 COALESCE(display_name, email) AS display_name,
                 CASE WHEN is_active THEN 'active' ELSE 'inactive' END AS status,

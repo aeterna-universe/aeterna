@@ -5,9 +5,13 @@
 //! - `POST /api/v1/admin/gdpr/erase` `{"userId": …}`
 //!
 //! Both need TenantAdmin of the tenant on stored roles (or PlatformAdmin).
-//! `userId` must be the id of an existing user who is a member of (holds a
-//! role in) that tenant: `400` for anything that is not a user id, `404` for
-//! a user who is not a member. Erasing the tenant's last TenantAdmin is
+//! `userId` must be the id of an existing user who is a member of that
+//! tenant (holds a role there, or a membership record that outlives revoked
+//! roles, migration 064): `400` for anything that is not a user id, `404`
+//! for a user who is not a member. A tenant's administrator cannot make
+//! someone a member by granting a role: membership comes from registration
+//! or an invitation in the tenant, its identity provider, or a
+//! PlatformAdmin. Erasing the tenant's last TenantAdmin is
 //! refused (`409`).
 //!
 //! Erasure, in the tenant:
@@ -18,12 +22,16 @@
 //! - Postgres ([`storage::gdpr`]): deletes the sync store rows
 //!   (`memory_entries`), the trajectory history, the graph link jobs of the
 //!   user's memories, the hindsight notes and error signatures derived from
-//!   the user's episodes, consents and role assignments; the `users`
-//!   identity itself once the user holds no role in any tenant, with the
-//!   copies of that row in `referential_audit_log`;
-//! - audit and governance records (`governance_events`,
-//!   `governance_audit_log`, `approval_requests`, `gdpr_audit_logs`, and the
-//!   instance-wide ones once the identity is erased) keep their trail: every
+//!   the user's episodes, consents, role assignments (each audited as
+//!   `role_revoked` under the pseudonym) and the tenant's membership; the
+//!   `users` identity itself only when no other tenant holds a membership or
+//!   a role of the user and the user's home tenant is this tenant, unknown,
+//!   or gone, with the copies of that row in `referential_audit_log`;
+//! - audit and governance records of this tenant only (`governance_events`,
+//!   `approval_requests`, `gdpr_audit_logs` by `tenant_id`;
+//!   `governance_audit_log` and `referential_audit_log` by
+//!   `acting_as_tenant_id`; another tenant's records are never rewritten,
+//!   and one tenant's erasure never stops another's) keep their trail: every
 //!   value equal to the user's id (whole values only, never substrings) is
 //!   replaced by a pseudonym, a keyed HMAC of (tenant, user id) under the
 //!   instance's key, so it is the same on every erasure and links to nothing
@@ -90,7 +98,7 @@ async fn admin_tenant(
     state: &AppState,
     headers: &HeaderMap,
     req: &DataSubjectRequest,
-) -> Result<mk_core::types::TenantId, axum::response::Response> {
+) -> Result<(mk_core::types::TenantId, String), axum::response::Response> {
     let (ctx, _caller) = super::authz::require_tenant_admin(state, headers).await?;
     let subject = req.user_id.trim();
     if uuid::Uuid::parse_str(subject).is_err() || subject != req.user_id {
@@ -104,7 +112,7 @@ async fn admin_tenant(
         .is_member(ctx.tenant_id.as_str(), subject)
         .await
     {
-        Ok(true) => Ok(ctx.tenant_id),
+        Ok(true) => Ok((ctx.tenant_id, ctx.user_id.as_str().to_string())),
         Ok(false) => Err(error(
             StatusCode::NOT_FOUND,
             "subject_not_found",
@@ -133,7 +141,7 @@ async fn handle_export(
     Json(req): Json<DataSubjectRequest>,
 ) -> impl IntoResponse {
     let tenant = match admin_tenant(&state, &headers, &req).await {
-        Ok(t) => t,
+        Ok((t, _)) => t,
         Err(resp) => return resp,
     };
     let gdpr = gdpr_storage(&state);
@@ -177,8 +185,8 @@ async fn handle_erase(
     headers: HeaderMap,
     Json(req): Json<DataSubjectRequest>,
 ) -> impl IntoResponse {
-    let tenant = match admin_tenant(&state, &headers, &req).await {
-        Ok(t) => t,
+    let (tenant, actor) = match admin_tenant(&state, &headers, &req).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
     let gdpr = gdpr_storage(&state);
@@ -220,7 +228,7 @@ async fn handle_erase(
     };
     let redis = state.redis_conn.as_deref();
     match gdpr
-        .delete_user_data(tenant.as_str(), &req.user_id, redis)
+        .erase_subject(tenant.as_str(), &req.user_id, Some(&actor), redis)
         .await
     {
         Ok(result) => {

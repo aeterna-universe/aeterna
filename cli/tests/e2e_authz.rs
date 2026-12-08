@@ -3706,3 +3706,188 @@ async fn r4_r1_knowledge_create_never_takes_over_an_existing_item() {
     assert_eq!(s, StatusCode::OK, "carol locked out of her item: {b}");
     w.teardown().await;
 }
+
+/// R2: a TenantAdmin cannot pull another tenant's user in by granting a
+/// role, so cannot list, export or erase them; an erasure touches only the
+/// erasing tenant's rows and membership, keeps the identity while another
+/// tenant holds the user, audits the roles it removes, and never stops the
+/// other tenant's own erasure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_r2_a_grant_never_creates_membership_and_erase_stays_in_its_tenant() {
+    let w = World::build("r4_r2_membership").await;
+    let ta = w.api("tadmin");
+    let eve = w.api("eve");
+    let (s, b) = w
+        .api("bob")
+        .post(
+            "/memory/add",
+            Some("acme"),
+            json!({"content": "bob acme secret note", "layer": "user"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // acme revokes bob's only role: he stays a (former) member of acme.
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.bob, "Developer", "project", &w.p2)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // eve (other) cannot make bob a member of other by granting, on any
+    // grant route.
+    let (s, b) = eve
+        .post(
+            "/admin/roles/grant",
+            Some("other"),
+            grant_body(&w.bob, "Viewer", "project", &w.pb),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "grant to a foreign user: {b}");
+    let (s, b) = eve
+        .post(
+            &format!("/project/{}/members", w.pb),
+            Some("other"),
+            json!({"userId": w.bob, "role": "viewer"}),
+        )
+        .await;
+    assert!(
+        s == StatusCode::CONFLICT || s == StatusCode::FORBIDDEN,
+        "project member add of a foreign user: {s} {b}"
+    );
+    let (s, b) = eve
+        .post(
+            &format!("/user/{}/roles", w.bob),
+            Some("other"),
+            json!({"role": "Viewer", "scope": format!("project:{}", w.pb)}),
+        )
+        .await;
+    assert!(
+        s == StatusCode::CONFLICT || s == StatusCode::FORBIDDEN,
+        "user role grant to a foreign user: {s} {b}"
+    );
+    // Registering bob's email in other does not pull bob in either.
+    let (s, b) = eve
+        .post("/user", Some("other"), json!({"email": "bob@example.com"}))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "register of a foreign email: {b}");
+    assert!(
+        w.roles_of(&w.bob)
+            .await
+            .iter()
+            .all(|(t, _, _)| t != &w.other),
+        "bob got a role in other: {:?}",
+        w.roles_of(&w.bob).await
+    );
+    let (s, b) = eve.send(Method::GET, "/user", Some("other"), None).await;
+    assert!(s.is_success(), "{s} {b}");
+    assert!(
+        !b.to_string().contains("bob@example.com"),
+        "bob listed in other: {b}"
+    );
+    let (s, b) = eve
+        .post("/admin/gdpr/erase", Some("other"), json!({"userId": w.bob}))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "other erased acme's user: {b}");
+    let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id::text = $1")
+        .bind(&w.bob)
+        .fetch_one(&w.env.pool)
+        .await
+        .expect("count users");
+    assert_eq!(exists, 1, "bob's identity was deleted");
+    // acme can still erase its former member.
+    let (s, b) = ta
+        .post("/admin/gdpr/erase", Some("acme"), json!({"userId": w.bob}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "acme erase of its former member: {b}");
+
+    // alice belongs to acme and (through a platform admin) to other.
+    let (s, b) = w
+        .admin
+        .post(
+            "/admin/roles/grant",
+            Some("other"),
+            grant_body(&w.alice, "Viewer", "project", &w.pb),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "platform admin admits alice to other: {b}"
+    );
+    let other_rows_naming_alice = || {
+        let pool = w.env.pool.clone();
+        let (alice, other) = (w.alice.clone(), w.other.clone());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM governance_audit_log
+                  WHERE acting_as_tenant_id::text = $2
+                    AND (target_id = $1 OR details::text LIKE '%' || $1 || '%')",
+            )
+            .bind(alice)
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .expect("count other's audit rows")
+        }
+    };
+    let before = other_rows_naming_alice().await;
+    assert!(before >= 1, "no audit row of other names alice");
+    let (s, b) = ta
+        .post(
+            "/admin/gdpr/erase",
+            Some("acme"),
+            json!({"userId": w.alice}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let pseudonym = b["result"]["pseudonym"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        other_rows_naming_alice().await,
+        before,
+        "acme's erase rewrote other's audit rows"
+    );
+    let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id::text = $1")
+        .bind(&w.alice)
+        .fetch_one(&w.env.pool)
+        .await
+        .expect("count users");
+    assert_eq!(exists, 1, "alice's identity deleted while other holds her");
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM governance_audit_log
+          WHERE action = 'role_revoked' AND target_id = $1 AND actor_id::text = $2
+            AND details->>'reason' = 'gdpr_erasure'",
+    )
+    .bind(&pseudonym)
+    .bind(&w.tadmin)
+    .fetch_one(&w.env.pool)
+    .await
+    .expect("count revoke rows");
+    assert!(
+        revoked >= 1,
+        "the erase removed roles without role_revoked rows"
+    );
+    // other's own erasure still works and then removes the identity.
+    let (s, b) = eve
+        .post(
+            "/admin/gdpr/erase",
+            Some("other"),
+            json!({"userId": w.alice}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "other's erase after acme's: {b}");
+    let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id::text = $1")
+        .bind(&w.alice)
+        .fetch_one(&w.env.pool)
+        .await
+        .expect("count users");
+    assert_eq!(exists, 0, "identity kept after the last tenant erased her");
+    w.teardown().await;
+}
