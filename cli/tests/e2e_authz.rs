@@ -3891,3 +3891,71 @@ async fn r4_r2_a_grant_never_creates_membership_and_erase_stays_in_its_tenant() 
     assert_eq!(exists, 0, "identity kept after the last tenant erased her");
     w.teardown().await;
 }
+
+/// R8: the last-TenantAdmin invariant counts only active users holding
+/// TenantAdmin at tenant scope: a sub-unit TenantAdmin row (which grants
+/// nothing) or a suspended admin does not keep the tenant administered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_r8_the_last_tenant_admin_is_an_effective_one() {
+    let w = World::build("r4_r8").await;
+    // A legacy sub-unit TenantAdmin row (bob on p2) and a suspended
+    // tenant-scope admin (victor).
+    for (user, unit) in [(&w.bob, &w.p2), (&w.victor, &w.acme)] {
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
+             VALUES ($1, $2, $3, 'TenantAdmin', now())",
+        )
+        .bind(user)
+        .bind(&w.acme)
+        .bind(unit)
+        .execute(&w.env.pool)
+        .await
+        .expect("seed TenantAdmin row");
+    }
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id::text = $1")
+        .bind(&w.victor)
+        .execute(&w.env.pool)
+        .await
+        .expect("suspend victor");
+    // tadmin is the only effective TenantAdmin of acme.
+    let (s, b) = w
+        .admin
+        .send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.tadmin, "TenantAdmin", "tenant", &w.acme)),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "the last effective admin was removed: {b}"
+    );
+    // At the database too, whatever path removes the row.
+    let removed = sqlx::query(
+        "DELETE FROM user_roles WHERE tenant_id = $1 AND user_id = $2 AND lower(role) = 'tenantadmin'",
+    )
+    .bind(&w.acme)
+    .bind(&w.tadmin)
+    .execute(&w.env.pool)
+    .await;
+    assert!(
+        removed.is_err(),
+        "the database removed the last effective admin"
+    );
+    // The ineffective rows themselves can go.
+    let removed = sqlx::query(
+        "DELETE FROM user_roles WHERE tenant_id = $1 AND user_id = $2 AND lower(role) = 'tenantadmin'",
+    )
+    .bind(&w.acme)
+    .bind(&w.bob)
+    .execute(&w.env.pool)
+    .await;
+    assert!(
+        removed.is_ok(),
+        "a sub-unit TenantAdmin row could not be removed: {removed:?}"
+    );
+    w.teardown().await;
+}

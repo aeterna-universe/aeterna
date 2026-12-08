@@ -357,6 +357,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "064_tenant_members",
         sql: include_str!("../migrations/064_tenant_members.sql"),
     },
+    EmbeddedMigration {
+        version: 65,
+        name: "065_effective_tenant_admins",
+        sql: include_str!("../migrations/065_effective_tenant_admins.sql"),
+    },
 ];
 
 /// Advisory-lock key serialising [`apply_all`] callers on one database.

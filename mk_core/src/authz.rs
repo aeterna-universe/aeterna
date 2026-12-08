@@ -551,15 +551,15 @@ impl Caller {
         role: &RoleIdentifier,
     ) -> Result<GrantScope, AuthzError> {
         let scope = self.authorize_grant(store, unit_id, role).await?;
-        if is_role(role, &Role::TenantAdmin) {
-            let subject_holds_elsewhere = store
+        // Only a TenantAdmin row on the tenant itself grants anything; the
+        // store counts only active users holding one (migration 065).
+        if is_role(role, &Role::TenantAdmin) && unit_id == self.tenant_id {
+            let subject_holds_it = store
                 .grants_in_tenant(subject, &self.tenant_id)
                 .await?
                 .iter()
-                .filter(|(u, r)| is_role(r, &Role::TenantAdmin) && u != unit_id)
-                .count()
-                > 0;
-            if !subject_holds_elsewhere && store.tenant_admin_count(&self.tenant_id).await? <= 1 {
+                .any(|(u, r)| is_role(r, &Role::TenantAdmin) && u == unit_id);
+            if subject_holds_it && store.tenant_admin_count(&self.tenant_id).await? <= 1 {
                 return Err(AuthzError::Conflict(
                     "refusing to revoke the last TenantAdmin of the tenant".into(),
                 ));
