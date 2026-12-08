@@ -491,7 +491,7 @@ async fn list_users_cross_tenant(
                 t.name             AS tenant_name
             FROM users u
             INNER JOIN user_roles ur ON ur.user_id IN (u.id::text, u.email)
-            INNER JOIN tenants   t  ON t.id = ur.tenant_id
+            INNER JOIN tenants   t  ON t.id::text = ur.tenant_id
             WHERE u.deleted_at IS NULL
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur2
@@ -535,7 +535,7 @@ async fn list_users_cross_tenant(
                 t.name             AS tenant_name
             FROM users u
             INNER JOIN user_roles ur ON ur.user_id IN (u.id::text, u.email)
-            INNER JOIN tenants   t  ON t.id = ur.tenant_id
+            INNER JOIN tenants   t  ON t.id::text = ur.tenant_id
             WHERE TRUE
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur2
