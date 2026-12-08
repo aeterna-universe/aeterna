@@ -7,7 +7,7 @@
 //!
 //! Organizational Structure:
 //! ```text
-//! Acme Tenant (root organization)
+//! Acme Tenant (the tenant; its organizations are the hierarchy roots)
 //! ├── Platform Engineering (Org)
 //! │   ├── API Team (Team)
 //! │   │   ├── payments-service (Project)
@@ -93,25 +93,12 @@ impl AcmeCorpHierarchy {
     async fn setup(&self, storage: &PostgresBackend) -> Result<(), anyhow::Error> {
         let now = Utc::now();
 
-        let root_org = OrganizationalUnit {
-            id: self.tenant_id.to_string(),
-            name: "Acme Tenant".to_string(),
-            unit_type: UnitType::Organization,
-            tenant_id: self.tenant_id.clone(),
-            parent_id: None,
-            metadata: HashMap::new(),
-            created_at: now,
-            updated_at: now,
-            source_owner: RecordSource::Admin,
-        };
-        storage.create_unit(&root_org).await?;
-
         let platform_eng = OrganizationalUnit {
             id: self.platform_eng_org_id.to_string(),
             name: "Platform Engineering".to_string(),
             unit_type: UnitType::Organization,
             tenant_id: self.tenant_id.clone(),
-            parent_id: Some(self.tenant_id.to_string()),
+            parent_id: None,
             metadata: HashMap::new(),
             created_at: now,
             updated_at: now,
@@ -124,7 +111,7 @@ impl AcmeCorpHierarchy {
             name: "Product Engineering".to_string(),
             unit_type: UnitType::Organization,
             tenant_id: self.tenant_id.clone(),
-            parent_id: Some(self.tenant_id.to_string()),
+            parent_id: None,
             metadata: HashMap::new(),
             created_at: now,
             updated_at: now,
@@ -137,7 +124,7 @@ impl AcmeCorpHierarchy {
             name: "Security".to_string(),
             unit_type: UnitType::Organization,
             tenant_id: self.tenant_id.clone(),
-            parent_id: Some(self.tenant_id.to_string()),
+            parent_id: None,
             metadata: HashMap::new(),
             created_at: now,
             updated_at: now,
@@ -340,6 +327,91 @@ impl AcmeCorpHierarchy {
         };
         storage.create_unit(&security_scanner).await?;
 
+        self.seed_referential(storage).await
+    }
+
+    /// Governance rows (approval requests, roles) reference the
+    /// referential hierarchy (`tenants`, `organizations`, `teams`,
+    /// `projects`), not `organizational_units`: mirror the scenario there
+    /// with the same ids.
+    async fn seed_referential(&self, storage: &PostgresBackend) -> Result<(), anyhow::Error> {
+        let pool = storage.pool();
+        let slug = format!("acme-{}", self.tenant_uuid.simple());
+        sqlx::query(
+            "INSERT INTO tenants (id, slug, name, status, source_owner)
+             VALUES ($1, $2, $2, 'active', 'admin')",
+        )
+        .bind(self.tenant_uuid)
+        .bind(&slug)
+        .execute(pool)
+        .await?;
+        for (id, name) in [
+            (self.platform_eng_org_id, "platform-engineering"),
+            (self.product_eng_org_id, "product-engineering"),
+            (self.security_org_id, "security"),
+        ] {
+            sqlx::query(
+                "INSERT INTO organizations (id, tenant_id, slug, name) VALUES ($1, $2, $3, $3)",
+            )
+            .bind(id)
+            .bind(self.tenant_uuid)
+            .bind(name)
+            .execute(pool)
+            .await?;
+        }
+        for (id, org, name) in [
+            (self.api_team_id, self.platform_eng_org_id, "api"),
+            (
+                self.data_platform_team_id,
+                self.platform_eng_org_id,
+                "data-platform",
+            ),
+            (self.web_team_id, self.product_eng_org_id, "web"),
+            (self.mobile_team_id, self.product_eng_org_id, "mobile"),
+            (self.secops_team_id, self.security_org_id, "secops"),
+        ] {
+            sqlx::query("INSERT INTO teams (id, org_id, slug, name) VALUES ($1, $2, $3, $3)")
+                .bind(id)
+                .bind(org)
+                .bind(name)
+                .execute(pool)
+                .await?;
+        }
+        for (id, team, name) in [
+            (
+                self.payments_service_id,
+                self.api_team_id,
+                "payments-service",
+            ),
+            (self.auth_service_id, self.api_team_id, "auth-service"),
+            (self.gateway_service_id, self.api_team_id, "gateway-service"),
+            (
+                self.analytics_pipeline_id,
+                self.data_platform_team_id,
+                "analytics-pipeline",
+            ),
+            (
+                self.ml_inference_id,
+                self.data_platform_team_id,
+                "ml-inference",
+            ),
+            (self.dashboard_ui_id, self.web_team_id, "dashboard-ui"),
+            (self.admin_portal_id, self.web_team_id, "admin-portal"),
+            (self.ios_app_id, self.mobile_team_id, "ios-app"),
+            (self.android_app_id, self.mobile_team_id, "android-app"),
+            (
+                self.security_scanner_id,
+                self.secops_team_id,
+                "security-scanner",
+            ),
+        ] {
+            sqlx::query("INSERT INTO projects (id, team_id, slug, name) VALUES ($1, $2, $3, $3)")
+                .bind(id)
+                .bind(team)
+                .bind(name)
+                .execute(pool)
+                .await?;
+        }
         Ok(())
     }
 }
@@ -375,10 +447,24 @@ async fn test_acme_corp_full_hierarchy_setup() {
         scope: Default::default(),
     };
 
-    let descendants = storage
-        .get_descendants(ctx.clone(), &hierarchy.tenant_id.to_string())
-        .await
-        .unwrap();
+    // The tenant's three organizations are hierarchy roots; the tenant's
+    // units are the organizations and their descendants.
+    let mut descendants = Vec::new();
+    for org in [
+        hierarchy.platform_eng_org_id,
+        hierarchy.product_eng_org_id,
+        hierarchy.security_org_id,
+    ] {
+        let org = org.to_string();
+        descendants.push(
+            storage
+                .get_unit_by_id(&org, tenant_id.as_str())
+                .await
+                .unwrap()
+                .expect("organization stored"),
+        );
+        descendants.extend(storage.get_descendants(ctx.clone(), &org).await.unwrap());
+    }
 
     assert_eq!(descendants.len(), 18);
 
@@ -429,12 +515,12 @@ async fn test_acme_corp_hierarchy_ancestors_from_project() {
         .await
         .unwrap();
 
-    assert_eq!(ancestors.len(), 3);
+    // Project -> team -> organization (the root).
+    assert_eq!(ancestors.len(), 2);
 
     let ancestor_ids: Vec<_> = ancestors.iter().map(|u| u.id.clone()).collect();
     assert!(ancestor_ids.contains(&hierarchy.api_team_id.to_string()));
     assert!(ancestor_ids.contains(&hierarchy.platform_eng_org_id.to_string()));
-    assert!(ancestor_ids.contains(&hierarchy.tenant_id.to_string()));
 }
 
 #[tokio::test]
@@ -743,7 +829,8 @@ async fn test_role_assignment_techlead_at_team_level() {
         principal_id: techlead_user_id,
         role: "TechLead".to_string(),
         tenant_id: Some(hierarchy.tenant_uuid),
-        org_id: Some(hierarchy.platform_eng_org_id),
+        // A role names its tenant and one org, team or project.
+        org_id: None,
         team_id: Some(hierarchy.api_team_id),
         project_id: None,
         granted_by: granter_id,
@@ -786,8 +873,9 @@ async fn test_role_assignment_developer_at_project_level() {
         principal_id: developer_user_id,
         role: "Developer".to_string(),
         tenant_id: Some(hierarchy.tenant_uuid),
-        org_id: Some(hierarchy.platform_eng_org_id),
-        team_id: Some(hierarchy.api_team_id),
+        // A role names its tenant and one org, team or project.
+        org_id: None,
+        team_id: None,
         project_id: Some(hierarchy.payments_service_id),
         granted_by: granter_id,
         expires_at: None,
@@ -821,8 +909,9 @@ async fn test_role_assignment_agent_principal_type() {
         principal_id: agent_id,
         role: "Agent".to_string(),
         tenant_id: Some(hierarchy.tenant_uuid),
-        org_id: Some(hierarchy.platform_eng_org_id),
-        team_id: Some(hierarchy.api_team_id),
+        // A role names its tenant and one org, team or project.
+        org_id: None,
+        team_id: None,
         project_id: Some(hierarchy.payments_service_id),
         granted_by: granter_id,
         expires_at: None,
@@ -921,7 +1010,8 @@ async fn test_multiple_roles_same_user_different_scopes() {
         principal_id: user_id,
         role: "TechLead".to_string(),
         tenant_id: Some(hierarchy.tenant_uuid),
-        org_id: Some(hierarchy.platform_eng_org_id),
+        // A role names its tenant and one org, team or project.
+        org_id: None,
         team_id: Some(hierarchy.api_team_id),
         project_id: None,
         granted_by: granter_id,
@@ -1467,7 +1557,29 @@ async fn test_audit_log_governance_action() {
     let governance = GovernanceStorage::new(storage.pool().clone());
 
     let actor_id = Uuid::new_v4();
-    let request_id = Uuid::new_v4();
+    // The audit entry references an existing approval request (foreign key).
+    let request_id = governance
+        .create_request(&CreateApprovalRequest {
+            request_type: RequestType::Policy,
+            target_type: "policy".to_string(),
+            target_id: Some("security-baseline".to_string()),
+            tenant_id: Some(hierarchy.tenant_uuid),
+            org_id: None,
+            team_id: None,
+            project_id: None,
+            title: "Security baseline".to_string(),
+            description: None,
+            payload: serde_json::json!({}),
+            risk_level: RiskLevel::Low,
+            requestor_type: PrincipalType::User,
+            requestor_id: Uuid::new_v4(),
+            requestor_email: None,
+            required_approvals: 1,
+            timeout_hours: None,
+        })
+        .await
+        .unwrap()
+        .id;
 
     let audit_id = governance
         .log_audit(
