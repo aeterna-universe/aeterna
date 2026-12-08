@@ -665,7 +665,6 @@ mod tests {
         let c = ConsolidationConfig::from_lookup(&lookup(&[
             ("AETERNA_CONSOLIDATION_ENABLED", "maybe"),
             ("AETERNA_HINDSIGHT_REPLAY_INTERVAL_SECS", "0"),
-            ("AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER", "nowhere"),
             ("AETERNA_COMPACTION_SIMILARITY", "1.5"),
             ("AETERNA_COMPACTION_MIN_CLUSTER", "1"),
             ("AETERNA_ZOOM_IN_MAX_SOURCES", "-3"),

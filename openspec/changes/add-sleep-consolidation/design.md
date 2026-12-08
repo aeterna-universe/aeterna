@@ -112,7 +112,7 @@ For each tenant, using the round-robin cursor (D7), and stopping at the deadline
    - `tags: ["replay", layer, reward types…]`
 7. Generate the note with `HindsightNoteGenerator<LlmServiceClient>`, where `LlmServiceClient` is the new adapter from `Arc<dyn LlmService>` to `LlmClient` in `knowledge/src/context_architect/llm_adapter.rs` and is resolved per tenant through `TenantProviderRegistry`.
 8. Upsert the `error_signatures` row (`id = "replay:" + hex(sha256(tenant ‖ episode_id))[..24]`), then `create_hindsight_note` (`note.id = "replay-note:" + same hash`).
-9. Write the corrective memory to `MemoryLayer::Project` with `id = "corrective:" + same hash`, `content = note.content`, `importance_score = 0.6` and `metadata = {kind:"corrective", source_episode, hindsight_note_id, failed_memory_ids:[..]}`. Writing with a deterministic id means the provider `add` overwrites, so a retry is idempotent.
+9. Write the corrective memory to the episode principal's own `MemoryLayer::User` (a service principal's `MemoryLayer::Agent`, see the owner-scope rules in `add-hermes-memory-provider` D5) with `id = "corrective:" + same hash`, `content = note.content`, `importance_score = 0.6` and `metadata = {kind:"corrective", source_episode, hindsight_note_id, failed_memory_ids:[..]}`. Writing with a deterministic id means the provider `add` overwrites, so a retry is idempotent.
 10. Set the ledger row to `status = 'done'` with `result_ref = corrective memory id`.
 
 If the tenant has no LLM, the ledger row is set to `status = 'skipped'` with reason `llm_not_configured`. On an LLM error, the row is set to `status = 'failed'` with `attempts + 1`. The episode is retried on later runs until `attempts >= 3`, when it becomes `dead`.
@@ -280,7 +280,6 @@ pub async fn run_job(job: &dyn ConsolidationJob, tenants: Vec<String>, cursor: &
 | `AETERNA_HINDSIGHT_REPLAY_LOOKBACK_SECS` | 604800 |
 | `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE` / `_MAX_REWARD_SUM` | 2 / -0.5 |
 | `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR` | 20 |
-| `AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER` | `project` |
 | `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` | 3600 |
 | `AETERNA_TRAJECTORY_RETENTION_DAYS` | 90 |
 | `AETERNA_COMPACTION_ENABLED` / `_INTERVAL_SECS` | `true` / 86400 |

@@ -44,7 +44,7 @@ Every task is test-first: write the failing test named in the task, then impleme
 
 - [x] 4.1 `storage/src/graph_link_queue.rs`: the `GraphLinkQueue` and `LlmJobBudget` traits, `LinkJob`, `JobStatus`, `QueueError`, and `InMemoryGraphLinkQueue`. Unit tests on the in-memory impl: enqueue is idempotent, a claim respects leases and `max_inflight_per_tenant`, the backoff schedule is followed, and `dead` is reached after `max_attempts`.
 - [x] 4.2 `storage/migrations/041_graph_link_jobs.sql` with the D11 DDL (use the next free migration number if 041 is taken; update `storage/migrations/README.md`).
-- [ ] 4.3 `PgGraphLinkQueue` implementing both traits with the D11 SQL. Testcontainers integration test `storage/tests/graph_link_queue_integration.rs`: 3 concurrent claimers over 100 jobs process each job exactly once; an expired lease is reclaimed by another owner and the stale owner's `complete` is a no-op; the budget allows exactly N consumes per window under 10 concurrent callers.
+- [x] 4.3 `PgGraphLinkQueue` implementing both traits with the D11 SQL. Testcontainers integration test `storage/tests/graph_link_queue_integration.rs`: 3 concurrent claimers over 100 jobs process each job exactly once; an expired lease is reclaimed by another owner and the stale owner's `complete` is a no-op; the budget allows exactly N consumes per window under 10 concurrent callers.
 
 ## 5. Config (config owner, parallel)
 

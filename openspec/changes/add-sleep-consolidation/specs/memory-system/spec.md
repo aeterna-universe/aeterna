@@ -32,19 +32,22 @@ Periodic compaction SHALL summarise clusters of old, low-importance, highly simi
 - **THEN** exactly one summary with id `cmp_<cluster_key>` SHALL exist and all sources SHALL be marked
 
 ### Requirement: Compaction Zoom-In Retrieval
-When a search result is a compaction summary whose score is below the zoom-in threshold, the system SHALL load the summary's sources, score them against the query, and return sources that score at least as well as the summary in its place, tagged `expanded_from`. When the request asks to expand compacted memories (`expandCompacted: true`), the system SHALL replace every summary in the results by all of its sources, tagged `expanded_from`, whatever their score. Zoom-in SHALL be bounded by a source cap, the request limit and a timeout.
+When a search result is a compaction summary whose score is below the zoom-in threshold, the system SHALL load the summary's sources, score them against the query, and return sources that score at least as well as the summary in its place, tagged `expanded_from`. Zoom-in SHALL be bounded by a source cap, the request limit and a timeout.
 
 #### Scenario: Low-confidence summary expanded
 - **WHEN** summary C scores 0.4, below the 0.6 threshold, and its source S2 scores 0.7 against the query
 - **THEN** the results SHALL contain S2 with `metadata.expanded_from = C`
 
-#### Scenario: Explicit expansion of a well-scoring summary
-- **WHEN** summary C scores 0.9 for a broad query and the request sets `expandCompacted: true`
-- **THEN** the results SHALL contain every source of C (up to the source cap and the request limit) with `metadata.expanded_from = C`, and SHALL NOT contain C
-
 #### Scenario: Zoom-in timeout
 - **WHEN** fetching sources exceeds the zoom-in timeout
 - **THEN** the summary SHALL be returned unchanged and `memory_zoom_in_total{outcome="timeout"}` SHALL increase
+
+### Requirement: Explicit Expansion of Compacted Memories
+When the request asks to expand compacted memories (`expandCompacted: true`), the system SHALL replace every summary in the results by all of its sources, tagged `expanded_from`, whatever their score, up to the source cap and the request limit.
+
+#### Scenario: Explicit expansion of a well-scoring summary
+- **WHEN** summary C scores 0.9 for a broad query and the request sets `expandCompacted: true`
+- **THEN** the results SHALL contain every source of C (up to the source cap and the request limit) with `metadata.expanded_from = C`, and SHALL NOT contain C
 
 ### Requirement: Compaction Reversal and Deletion Safety
 The system SHALL provide `uncompact(summary_id)`, which un-hides every source, deletes the summary and its membership rows, and marks the cluster as reverted so it is never compacted again. Deleting any source memory SHALL delete the summary derived from it and un-hide the remaining sources.

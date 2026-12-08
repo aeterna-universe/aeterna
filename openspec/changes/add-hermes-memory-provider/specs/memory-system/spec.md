@@ -1,19 +1,51 @@
 ## ADDED Requirements
 
 ### Requirement: Scoped Memory Identity Within a Tenant
-Memory writes SHALL record the project, team, org and session of the request, alongside tenant, user and agent. When scoped search is enabled, each layer SHALL be searched only for its owner: agent, user, session, project, the project's team, or the project's org. A layer whose identifier is absent from the request SHALL be skipped.
-
-#### Scenario: Another user's User-layer memory
-- **WHEN** users U1 and U2 of the same tenant both have User-layer memories and U2 searches with scoped search enabled
-- **THEN** no memory written by U1 in the User layer SHALL be returned
+Every memory write SHALL stamp the memory with its tenant and with the user, agent, session, project, team and org of the writing request. A memory SHALL be visible only within its tenant. A request that lacks the identifier a layer is scoped by SHALL see nothing of that layer and SHALL be refused a write to it with 400 `missing_identifier`.
 
 #### Scenario: Project not given
 - **WHEN** a search request carries no project id
-- **THEN** the Project, Team and Org layers SHALL NOT be searched for that request
+- **THEN** no Project, Team or Org memory SHALL be returned for that request
 
-#### Scenario: Flag off
-- **WHEN** `AETERNA_SCOPED_SEARCH` is false
-- **THEN** the search filter SHALL be the tenant-only filter used before this change
+#### Scenario: Write without the layer's identifier
+- **WHEN** a request without a project adds a Project-layer memory
+- **THEN** the request SHALL be refused with 400 `missing_identifier` and nothing SHALL be stored
+
+### Requirement: Per-Layer Memory Visibility
+A memory of layer L SHALL be visible only to a request whose identifier for L's scope equals the one stamped on the memory: Agent needs the same user and the same agent (no agent matches only no agent); User the same user; Session the same user and session; Project, Team and Org the same project, team and org; Tenant any request of the tenant. Every provider read path (search, list, get, update, delete, patch) SHALL apply this rule.
+
+#### Scenario: Another user's User-layer memory
+- **WHEN** users U1 and U2 of the same tenant both have User-layer memories and U2 searches
+- **THEN** no memory written by U1 in the User layer SHALL be returned
+
+#### Scenario: Agent memory of another agent
+- **WHEN** user U wrote an Agent-layer memory as agent A1 and U searches as agent A2, or without an agent
+- **THEN** the memory SHALL NOT be returned
+
+#### Scenario: Get of another project's memory
+- **WHEN** a member of project Y gets a Project-layer memory of project X by id
+- **THEN** the response SHALL be the same as for an unknown id
+
+### Requirement: Memories Without Owner Stamps
+A memory stored before owner stamping, which carries no owner identifiers, SHALL be visible only through the Tenant layer rule. There SHALL be no compatibility flag that widens visibility; such memories become visible again only by being written again through an owner's context.
+
+#### Scenario: Legacy project memory
+- **WHEN** a Project-layer memory without a `project_id` stamp exists and a member of any project searches
+- **THEN** the memory SHALL NOT be returned
+
+### Requirement: Shared Store Ids Cannot Be Taken Over
+Vector collections are shared by all tenants. An add whose memory id names a stored memory of another tenant or another owner SHALL be refused and SHALL leave the stored memory unchanged; the owner's own re-add of the same id SHALL replace it.
+
+#### Scenario: Add reuses another tenant's memory id
+- **WHEN** tenant B adds a memory with the id of a memory of tenant A
+- **THEN** the add SHALL fail and tenant A's memory SHALL be unchanged
+
+### Requirement: Sync Push and Pull Respect the Owner
+The device sync store SHALL record the owner identifiers of each entry. Pull SHALL return only entries the caller can see, and push SHALL overwrite only entries the caller can see and may change; any other overwrite SHALL be rejected per entry with `forbidden_layer`.
+
+#### Scenario: Push over another user's entry
+- **WHEN** user U2 pushes an entry whose id is a User-layer entry of user U1
+- **THEN** the entry SHALL be rejected and U1's entry SHALL be unchanged
 
 ### Requirement: Memory Scope on Every Transport
 The HTTP memory API and the MCP memory and graph tools SHALL accept `projectId` or `projectName`, and `sessionId`, and SHALL authorise them with one shared code path. A project SHALL resolve only among the projects the caller may act in (a role on the project, its team or its org, or tenant/platform administration); a project name SHALL resolve only when exactly one of those has it. A project that is unknown and one the caller may not act in SHALL get the same answer.
@@ -158,6 +190,41 @@ Every read of the memory graph on behalf of a caller SHALL return a memory's nod
 #### Scenario: Hidden node is indistinguishable from an unknown one
 - **WHEN** the caller requests the neighbours of, or a path to, a memory it cannot see
 - **THEN** the response SHALL be the same as for a node id that does not exist
+
+### Requirement: Backups Keep Memory Owners
+A backup export SHALL carry every memory of the exported tenant, from the vector store and the sync store, with its owner stamps (user, agent, session, project, team, org), and an import SHALL keep the archived owner stamps and owner columns.
+
+#### Scenario: Restore keeps the owner
+- **WHEN** a TenantAdmin exports tenant T, a project memory of user U is deleted, and the archive is imported into T
+- **THEN** the memory SHALL be visible to U in that project again and SHALL NOT be visible to members of other projects
+
+### Requirement: Backup Imports Stay in the Importer's Tenant
+An import SHALL write only into the importing caller's tenant; only a PlatformAdmin restoring a full-instance archive SHALL keep the archived tenants. An import SHALL NOT overwrite a memory, row or id stored for another tenant; each such entry SHALL be reported as a conflict and left unchanged. Role assignments granting PlatformAdmin SHALL be imported only by a PlatformAdmin.
+
+#### Scenario: Another tenant's admin imports the archive
+- **WHEN** the TenantAdmin of tenant B imports an archive exported from tenant A
+- **THEN** no memory, row or role assignment of tenant A SHALL change, each id stored for tenant A SHALL be reported as a conflict, and no role assignment of tenant A SHALL be copied into tenant B
+
+### Requirement: Backup Import Authorisation
+Only a TenantAdmin of the tenant or a PlatformAdmin SHALL import an archive.
+
+#### Scenario: Developer cannot import
+- **WHEN** a user without TenantAdmin or PlatformAdmin uploads an archive for import
+- **THEN** the request SHALL be refused with 403 and nothing SHALL be written
+
+### Requirement: Backup Import Modes
+Merge mode SHALL keep a stored entry at least as recent as the archived one, replace mode SHALL overwrite the tenant's own entries, and skip-existing mode SHALL keep every stored entry. A dry run SHALL report the same outcome without writing.
+
+#### Scenario: Merge keeps a newer entry
+- **WHEN** an entry was changed after the export and the archive is imported in merge mode
+- **THEN** the changed entry SHALL be kept and reported as kept
+
+### Requirement: Backup Archive Retention
+Export and import archives SHALL be deleted from the backup bucket once older than the configured retention (default 30 days; 0 disables deletion), by a task that runs on one replica at a time.
+
+#### Scenario: Old archives expire
+- **WHEN** export or import archives in the backup bucket are older than the retention
+- **THEN** the retention task SHALL delete them and SHALL keep newer archives
 
 ## MODIFIED Requirements
 

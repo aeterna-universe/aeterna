@@ -44,10 +44,10 @@ Every task is test-first: write the failing test named in the task, then the cod
 ## 2. Memory: server prerequisites (memory owner)
 
 ### 2.1 Scoped memory identity (design D5)
-- [ ] 2.1.1 Add `project_id`, `team_id`, `org_id` and `session_id` to `RESERVED_METADATA_KEYS` (`memory/src/providers/mod.rs`). Test: add with these keys in caller metadata is rejected.
-- [ ] 2.1.2 Add `MemoryScope { project_id, team_id, org_id, session_id }` and a resolver from project id to team and org (Postgres, `DashMap` with TTL). Tests: unknown project → error; cache TTL expiry re-reads.
-- [ ] 2.1.3 Stamp the scope on write in `MemoryManager::add_with_metadata`. Test with the mock provider: the stored metadata carries all scope keys.
-- [ ] 2.1.4 `search_filter` per layer (Agent → `agent_id`, User → `user_id`, Session → `session_id`, Project → `project_id`, Team → `team_id`, Org → `org_id`, Tenant → tenant only). A layer with a missing identifier is skipped. The filter is gated by `AETERNA_SCOPED_SEARCH` (default `false`). Tests assert the built Qdrant filter for each layer, and that it is unchanged with the flag off.
+- [ ] 2.1.1 Add `project_id`, `team_id`, `org_id` and `session_id` to `RESERVED_METADATA_KEYS` (`memory/src/providers/mod.rs`). Test: add with these keys in caller metadata is rejected. *(Status: `project_id`, `team_id`, `org_id` are reserved; `session_id` is not yet.)*
+- [ ] 2.1.2 Add `MemoryScope { project_id, team_id, org_id, session_id }` and a resolver from project id to team and org (Postgres, `DashMap` with TTL). Tests: unknown project → error; cache TTL expiry re-reads. *(Status: `MemoryScope` and the per-request resolver exist; the TTL cache does not.)*
+- [x] 2.1.3 Stamp the scope on write in `MemoryManager::add_with_metadata`. Test with the mock provider: the stored metadata carries all scope keys.
+- [x] 2.1.4 `search_filter` per layer (Agent → `agent_id`, User → `user_id`, Session → `session_id`, Project → `project_id`, Team → `team_id`, Org → `org_id`, Tenant → tenant only). A layer with a missing identifier is skipped. The filter is always on (no rollout flag). Tests assert the built Qdrant filter for each layer.
 - [ ] 2.1.5 Proptest: for random (user, agent, project) triples within one tenant, no Agent/User/Session hit belongs to another owner (mock provider honouring the filter).
 
 ### 2.2 Session layer (design D6)
@@ -106,8 +106,8 @@ Every task is test-first: write the failing test named in the task, then the cod
 - [ ] 3.2 `POST /memory/ingest` → 202 `accepted|duplicate`. Tests: second call with the same key → `duplicate`; missing `sessionId` → 400.
 - [ ] 3.3 `GET /memory/{id}/neighbors?layer&depth&asOf` (scope-checked, depth ≤ 2), listed in discovery. Tests: 404 outside scope; depth 3 → 400.
 - [ ] 3.4 `sessions.rs`: `end` accepts `outcome`, `score` and `reason`, authenticates through `authenticated_tenant_context`, and calls 2.5.1. Tests: outcome parsing; `failure` records an event (in-memory trajectory store).
-- [ ] 3.5 The discovery response lists `ingest`, `neighbors`, the new fields and `scopedSearch: <AETERNA_SCOPED_SEARCH>`. The plug-in's `doctor` reads this flag. Test.
-- [ ] 3.6 Update the `memory_api` docs in `docs/` and the env keys in `AGENTS.md` (`AETERNA_SCOPED_SEARCH`, `AETERNA_SESSION_TTL_SECS`, `AETERNA_SESSION_MAX_ENTRIES`, `AETERNA_INGEST_DEDUP_SIMILARITY`, `AETERNA_SERVICE_TOKEN_MAX_TTL_SECS`).
+- [ ] 3.5 The discovery response lists `ingest`, `neighbors`, the new fields. Test.
+- [ ] 3.6 Update the `memory_api` docs in `docs/` and the env keys in `AGENTS.md` (`AETERNA_SESSION_TTL_SECS`, `AETERNA_SESSION_MAX_ENTRIES`, `AETERNA_INGEST_DEDUP_SIMILARITY`, `AETERNA_SERVICE_TOKEN_MAX_TTL_SECS`).
 
 ## 4. Plug-in package (plug-in owner)
 

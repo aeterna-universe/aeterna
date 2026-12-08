@@ -12,7 +12,7 @@ A periodic job SHALL find closed Session and Agent episodes that failed, defined
 - **THEN** the replay job SHALL NOT process it
 
 ### Requirement: Corrective Memories from Replay
-Each replayed episode SHALL produce exactly one corrective memory in the configured target layer (default Project). The memory SHALL have a deterministic id and metadata linking the source episode, the hindsight note and the failed memory ids. Resolutions SHALL be drawn only from memories that were rewarded positively after the episode's first negative reward.
+Each replayed episode SHALL produce exactly one corrective memory in the episode principal's own User layer (a service principal's Agent layer), written through that principal's context. The memory SHALL have a deterministic id and metadata linking the source episode, the hindsight note and the failed memory ids. Resolutions SHALL be drawn only from memories that were rewarded positively after the episode's first negative reward.
 
 #### Scenario: Corrective memory written once
 - **WHEN** the replay job processes the same failed episode in two runs

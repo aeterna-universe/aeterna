@@ -200,7 +200,7 @@ Rejected alternatives:
   | Tenant | tenant only |
 
   A layer whose identifier is missing is skipped, not searched tenant-wide.
-- **Rollout.** Existing points lack the new keys, so the flag `AETERNA_SCOPED_SEARCH` (default `false` in this change, `true` in the next release) gates the filter. While it is `false`, the plug-in's `doctor` reports "server is not scope-filtering; profiles in this tenant can see each other's memories".
+- **Rollout.** The filter is always on; there is no rollout flag. Points written before the owner keys existed lack them and are visible only in the Tenant layer (see "Implementation status" below).
 
 Rejected alternative: **a filter only in the plug-in.** Clients cannot enforce isolation.
 
@@ -432,7 +432,7 @@ The tool names are declared in `plugin.yaml` (catalogue rule 6).
 | `get_config_schema()` / `save_config()` | local files only | — |
 | `hermes aeterna status` | `GET /memory` + `GET /memory/link-status` | prints the error |
 | `hermes aeterna whoami` | `GET /api/v1/auth/principal`: tenant, user, agent, bound projects, capabilities, expiry | prints the error |
-| `hermes aeterna doctor` | whoami + scope check + a search with `deadlineMs` (latency) + checks of `AETERNA_SCOPED_SEARCH`, `checkpoint_required` and Hermes version | non-zero exit on a failed check |
+| `hermes aeterna doctor` | whoami + scope check + a search with `deadlineMs` (latency) + checks of `checkpoint_required` and Hermes version | non-zero exit on a failed check |
 
 `get_config_schema()` prompts only for `server_url` and `AETERNA_TOKEN` (secret, env var). Everything else lives in `$HERMES_HOME/aeterna.json`: `projects`, `default_project`, `graph_mode`, `recall_max_tokens`, `limit` and `threshold`.
 
@@ -479,7 +479,7 @@ Server side, the extraction prompt instructs the model to drop credentials and c
 ## Risks / Trade-offs
 
 - **The benchmark may say no.** That is a valid outcome; §0 stops the work.
-- **Scoped search is breaking.** Existing memories lack `project_id`/`session_id`, so with `AETERNA_SCOPED_SEARCH=true` they disappear from scoped results. A backfill is out of scope. The flag defaults off for one release.
+- **Scoped search is breaking.** Existing memories lack `project_id`/`session_id`, so they disappear from scoped results and remain visible only in the Tenant layer. A backfill is out of scope; there is no flag to turn the filter off.
 - **Imported dates and age-based jobs.** `timestamp` sets `created_at`, which compaction uses for age. Imported history becomes compaction-eligible at once. Ingested facts carry no importance, and compaction never runs on memories without importance with default settings (`docs/benchmarks/memory-value.md`, "Known product gaps"), so in practice nothing changes until per-scope policy lands.
 - **No contradiction handling.** A changed preference adds a new fact next to the old one. Recall shows both, and the dated lines let the model prefer the newer.
 - **Extraction cost.** One LLM call per turn per tenant, bounded by `llm_job_budget`. Over budget, raw turns are kept for the session TTL only, so un-extracted turns are lost after the TTL. This is accepted and counted.
