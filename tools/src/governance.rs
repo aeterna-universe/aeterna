@@ -915,11 +915,16 @@ impl Tool for GovernanceApproveTool {
             );
         }
 
+        let approver_id: uuid::Uuid = p.approver_id.parse()?;
+        if approver_id == request.requestor_id {
+            return Err("Requestor cannot approve their own governance request".into());
+        }
+
         // Add approval decision
         let decision = CreateDecision {
             request_id: request.id,
             approver_type: PrincipalType::User,
-            approver_id: p.approver_id.parse()?,
+            approver_id,
             approver_email: p.approver_email,
             decision: Decision::Approve,
             comment: p.comment,
@@ -1059,11 +1064,16 @@ impl Tool for GovernanceRejectTool {
             );
         }
 
+        let rejector_id: uuid::Uuid = p.rejector_id.parse()?;
+        if rejector_id == request.requestor_id {
+            return Err("Requestor cannot reject their own governance request".into());
+        }
+
         // Add rejection decision
         let decision = CreateDecision {
             request_id: request.id,
             approver_type: PrincipalType::User,
-            approver_id: p.rejector_id.parse()?,
+            approver_id: rejector_id,
             approver_email: p.rejector_email.clone(),
             decision: Decision::Reject,
             comment: Some(p.reason.clone()),
