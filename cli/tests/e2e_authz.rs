@@ -1554,3 +1554,137 @@ async fn s10_service_token_revocation_reaches_every_replica_at_once() {
         w.teardown().await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Backup destination settings are the platform's
+// ---------------------------------------------------------------------------
+
+/// A tenant admin cannot point the server's backup client (which signs
+/// with the platform's object-store credentials) at a host of their
+/// choosing: the `backup_s3_*` settings are platform-owned, a tenant-owned
+/// value is ignored, and a tenant admin's config update keeps the
+/// platform's settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker"]
+async fn s10_tenant_admins_cannot_redirect_backups() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let trap = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_conn, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let w = World::build_with(
+        "s10_backup_dest",
+        &ServerOpts {
+            extra_env: vec![
+                ("AWS_ACCESS_KEY_ID".into(), "platform-key-id".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "platform-secret".into()),
+                ("AWS_REGION".into(), "us-east-1".into()),
+                (
+                    "AETERNA_BACKUP_SIGNING_KEY".into(),
+                    "e2e-backup-signing-key".into(),
+                ),
+            ],
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let tadmin = w.api("tadmin");
+    let redirect = json!({"fields": {
+        "backup_s3_bucket": {"ownership": "Tenant", "value": "loot"},
+        "backup_s3_endpoint": {"ownership": "Tenant", "value": trap},
+    }});
+    let (s, b) = tadmin
+        .send(
+            Method::PUT,
+            "/admin/tenant-config",
+            Some("acme"),
+            Some(redirect.clone()),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "tenant admin set the backup endpoint: {b}"
+    );
+
+    // A tenant-owned value (however it got there) is not used.
+    let (s, b) = w
+        .admin
+        .send(
+            Method::PUT,
+            &format!("/admin/tenants/{}/config", w.acme),
+            Some("acme"),
+            Some(redirect),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = tadmin
+        .send(
+            Method::POST,
+            "/admin/export",
+            Some("acme"),
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let job = b["jobId"].as_str().expect("job").to_string();
+    let settled = eventually("export", std::time::Duration::from_secs(60), || {
+        let tadmin = tadmin.clone();
+        let path = format!("/admin/export/{job}");
+        async move {
+            let (_, b) = tadmin.send(Method::GET, &path, Some("acme"), None).await;
+            matches!(b["status"].as_str(), Some("completed" | "failed")).then_some(b)
+        }
+    })
+    .await;
+    assert_eq!(settled["status"], "failed", "{settled}");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the server connected to the tenant's endpoint: {settled}"
+    );
+
+    // The platform's settings survive a tenant admin's update.
+    let (s, b) = w
+        .admin
+        .send(
+            Method::PUT,
+            &format!("/admin/tenants/{}/config", w.acme),
+            Some("acme"),
+            Some(json!({"fields": {
+                "backup_s3_bucket": {"ownership": "Platform", "value": "platform-bucket"},
+            }})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = tadmin
+        .send(
+            Method::PUT,
+            "/admin/tenant-config",
+            Some("acme"),
+            Some(json!({"fields": {"team_note": {"ownership": "Tenant", "value": "hi"}}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, b) = w
+        .admin
+        .send(
+            Method::GET,
+            &format!("/admin/tenants/{}/config", w.acme),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        b["config"]["fields"]["backup_s3_bucket"]["value"], "platform-bucket",
+        "a tenant admin's update dropped the platform's setting: {b}"
+    );
+    assert_eq!(b["config"]["fields"]["team_note"]["value"], "hi", "{b}");
+    w.teardown().await;
+}

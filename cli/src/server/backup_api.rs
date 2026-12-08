@@ -1637,36 +1637,32 @@ async fn handle_admin_stats(
 // Export execution
 // ---------------------------------------------------------------------------
 
-/// The tenant's backup bucket: the tenant config's `backup_s3_*` fields,
-/// else the platform's `AETERNA_BACKUP_S3_*` variables. `None` when neither
+/// The tenant's backup bucket: the tenant config's platform-owned `backup_s3_*`
+/// fields, else the platform's `AETERNA_BACKUP_S3_*` variables. `None` when neither
 /// names a bucket: archives are never kept on a replica's local disk.
 async fn resolve_export_destination(
     state: &AppState,
     tenant_id: &str,
 ) -> Option<ExportDestination> {
-    // 1. Try tenant config
+    // 1. The tenant's destination, as set by the platform: a tenant-owned
+    //    value is ignored (the bucket is reached with the platform's
+    //    credentials, so the tenant must not choose the host or bucket).
     if let Ok(Some(config)) = state
         .tenant_config_provider
         .get_config(&mk_core::types::TenantId::new(tenant_id.to_string()).unwrap_or_default())
         .await
     {
-        let bucket = config
-            .fields
-            .get("backup_s3_bucket")
-            .and_then(|f| f.value.as_str().map(String::from));
-        let region = config
-            .fields
-            .get("backup_s3_region")
-            .and_then(|f| f.value.as_str().map(String::from));
-        let prefix = config
-            .fields
-            .get("backup_s3_prefix")
-            .and_then(|f| f.value.as_str().map(String::from))
-            .unwrap_or_default();
-        let endpoint = config
-            .fields
-            .get("backup_s3_endpoint")
-            .and_then(|f| f.value.as_str().map(String::from));
+        let platform_value = |key: &str| {
+            config
+                .fields
+                .get(key)
+                .filter(|f| f.ownership == mk_core::types::TenantConfigOwnership::Platform)
+                .and_then(|f| f.value.as_str().map(String::from))
+        };
+        let bucket = platform_value("backup_s3_bucket");
+        let region = platform_value("backup_s3_region");
+        let prefix = platform_value("backup_s3_prefix").unwrap_or_default();
+        let endpoint = platform_value("backup_s3_endpoint");
 
         if let Some(bucket) = bucket {
             let force_path_style = endpoint.is_some();

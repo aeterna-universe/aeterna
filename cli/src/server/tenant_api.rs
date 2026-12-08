@@ -492,9 +492,33 @@ fn apply_manifest_providers_to_config(
     }
 }
 
+/// Prefix of the config keys only the platform sets, whatever ownership a
+/// request claims: the backup destination (`backup_s3_bucket`,
+/// `_endpoint`, `_region`, `_prefix`). The server reaches it with the
+/// platform's object-store credentials, so a tenant-chosen endpoint or
+/// bucket would send signed requests (and the archives) wherever the
+/// tenant likes.
+pub(crate) const PLATFORM_ONLY_CONFIG_PREFIX: &str = "backup_s3_";
+
+/// Whether only the platform may set config field `key`.
+pub(crate) fn is_platform_only_config_key(key: &str) -> bool {
+    key.starts_with(PLATFORM_ONLY_CONFIG_PREFIX)
+}
+
+fn platform_only_field_error(key: &str) -> axum::response::Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        &format!("config field '{key}' is set by the platform only"),
+    )
+}
+
 fn reject_non_tenant_owned_config(
     doc: &TenantConfigDocument,
 ) -> Result<(), axum::response::Response> {
+    if let Some(key) = doc.fields.keys().find(|k| is_platform_only_config_key(k)) {
+        return Err(platform_only_field_error(key));
+    }
     let platform_field = doc
         .fields
         .iter()
@@ -522,6 +546,23 @@ fn reject_non_tenant_owned_config(
     }
 
     Ok(())
+}
+
+/// Copy the platform-owned fields and secret references of `existing`
+/// into `document` (a tenant admin's replacement document).
+fn keep_platform_owned(existing: &TenantConfigDocument, document: &mut TenantConfigDocument) {
+    for (key, field) in &existing.fields {
+        if field.ownership == TenantConfigOwnership::Platform {
+            document.fields.insert(key.clone(), field.clone());
+        }
+    }
+    for (key, reference) in &existing.secret_references {
+        if reference.ownership == TenantConfigOwnership::Platform {
+            document
+                .secret_references
+                .insert(key.clone(), reference.clone());
+        }
+    }
 }
 
 fn map_tenant_config_provider_error(
@@ -866,9 +907,19 @@ async fn upsert_my_tenant_config(
             Ok(record) => record,
             Err(response) => return response,
         };
-    let document = tenant_config_from_request(tenant_record.id.clone(), req);
+    let mut document = tenant_config_from_request(tenant_record.id.clone(), req);
     if let Err(response) = reject_non_tenant_owned_config(&document) {
         return response;
+    }
+    // The document replaces the stored one: keep what the platform set.
+    match state
+        .tenant_config_provider
+        .get_config(&tenant_record.id)
+        .await
+    {
+        Ok(Some(existing)) => keep_platform_owned(&existing, &mut document),
+        Ok(None) => {}
+        Err(err) => return map_tenant_config_provider_error("upsert", err),
     }
 
     match state.tenant_config_provider.upsert_config(document).await {
@@ -5061,6 +5112,17 @@ async fn provision_tenant(
         .await
     {
         return response;
+    }
+    // Only a PlatformAdmin or an instance token sets the platform-only
+    // config keys (the backup destination); a tenant token does not.
+    if let AuthPrincipal::Service(p) = &principal
+        && !p.is_instance()
+        && let Some(key) = manifest
+            .config
+            .as_ref()
+            .and_then(|c| c.fields.keys().find(|k| is_platform_only_config_key(k)))
+    {
+        return platform_only_field_error(key);
     }
 
     // ── Pre-flight validation ─────────────────────────────────────────────

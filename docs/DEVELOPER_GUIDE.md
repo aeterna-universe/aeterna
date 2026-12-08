@@ -177,6 +177,11 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
 - An export builds its archive in a scratch directory (`AETERNA_BACKUP_LOCAL_DIR`,
   default `/tmp/aeterna-backup-scratch`), uploads it to the tenant's backup bucket
   (platform default or per-tenant S3 destination) and always deletes the scratch copy.
+  The per-tenant destination (`backup_s3_bucket`, `_endpoint`, `_region`, `_prefix` in
+  the tenant config) is platform-only: the server reaches it with the platform's
+  object-store credentials, so only a PlatformAdmin (or an instance service token) may
+  set these keys, only `Platform`-owned values are used, and a TenantAdmin's config
+  update keeps every platform-owned field.
   Without a bucket the export fails; there is no local-disk destination. Download
   reads the object from the bucket.
 - An import reads its archive from the tenant's backup bucket only: server-local
