@@ -139,6 +139,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "hmac 0.13.0",
  "hyper 1.9.0",
  "idp-sync",
  "indicatif",

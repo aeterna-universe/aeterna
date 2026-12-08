@@ -278,6 +278,48 @@ impl Caller {
         self.is_tenant_admin() || self.grants.iter().any(|(_, r)| rank(r) >= RANK_ADMIN)
     }
 
+    /// Any role in the tenant (or PlatformAdmin).
+    #[must_use]
+    pub fn is_tenant_member(&self) -> bool {
+        self.platform_admin || !self.grants.is_empty()
+    }
+
+    /// Require [`Self::is_tenant_member`].
+    ///
+    /// # Errors
+    /// [`AuthzError::Forbidden`] for an identity without a role in the
+    /// tenant.
+    pub fn require_tenant_member(&self) -> Result<(), AuthzError> {
+        if self.is_tenant_member() {
+            Ok(())
+        } else {
+            Err(AuthzError::Forbidden(
+                "a role in this tenant is required".into(),
+            ))
+        }
+    }
+
+    /// Require a role on `unit_id` or one of its ancestors (TenantAdmin
+    /// accepted); returns the unit's chain.
+    ///
+    /// # Errors
+    /// [`AuthzError::NotFound`] when the unit is not in the tenant,
+    /// [`AuthzError::Forbidden`] when the caller holds no role on it.
+    pub async fn require_unit_member(
+        &self,
+        store: &dyn GrantStore,
+        unit_id: &str,
+    ) -> Result<Vec<String>, AuthzError> {
+        let chain = self.chain_of(store, unit_id).await?;
+        if self.is_member_of(&chain) {
+            Ok(chain)
+        } else {
+            Err(AuthzError::Forbidden(format!(
+                "a role on unit {unit_id} or an ancestor is required"
+            )))
+        }
+    }
+
     /// Any role on a unit of `chain` (membership), or TenantAdmin.
     #[must_use]
     pub fn is_member_of(&self, chain: &[String]) -> bool {

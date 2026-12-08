@@ -5,12 +5,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
-use mk_core::types::SYSTEM_USER_ID;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::AppState;
-use super::plugin_auth::validate_plugin_bearer;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,7 +61,7 @@ async fn start_session_handler(
     headers: HeaderMap,
     Json(req): Json<SessionStartRequest>,
 ) -> impl IntoResponse {
-    let user_id = match authenticated_user_id(&state, &headers, req.user_id.as_deref()) {
+    let user_id = match authenticated_user_id(&state, &headers).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
     };
@@ -91,7 +89,7 @@ async fn end_session_handler(
     Path(session_id): Path<String>,
     Json(req): Json<SessionEndRequest>,
 ) -> impl IntoResponse {
-    if let Err(response) = authenticated_user_id(&state, &headers, None) {
+    if let Err(response) = authenticated_user_id(&state, &headers).await {
         return response;
     }
 
@@ -107,41 +105,15 @@ async fn end_session_handler(
         .into_response()
 }
 
-fn authenticated_user_id(
+/// The authenticated user (its Aeterna user id), from the shared identity
+/// resolution; never from the request body.
+async fn authenticated_user_id(
     state: &AppState,
     headers: &HeaderMap,
-    fallback_user_id: Option<&str>,
 ) -> Result<String, axum::response::Response> {
-    if state.plugin_auth_state.config.enabled {
-        let secret = state
-            .plugin_auth_state
-            .config
-            .jwt_secret
-            .as_deref()
-            .ok_or_else(|| {
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "configuration_error",
-                    "Plugin auth JWT secret is not configured",
-                )
-            })?;
-
-        let identity = validate_plugin_bearer(headers, secret).ok_or_else(|| {
-            error_response(
-                StatusCode::UNAUTHORIZED,
-                "invalid_plugin_token",
-                "Valid plugin bearer token required",
-            )
-        })?;
-
-        return Ok(identity.github_login);
-    }
-
-    let user_id = fallback_user_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(SYSTEM_USER_ID);
-    Ok(user_id.chars().take(100).collect())
+    super::authenticated_platform_context(state, headers)
+        .await
+        .map(|(user_id, _)| user_id.as_str().to_string())
 }
 
 fn error_response(status: StatusCode, error: &str, message: &str) -> axum::response::Response {

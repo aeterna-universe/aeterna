@@ -10,7 +10,6 @@ use std::sync::Arc;
 use tools::server::{JsonRpcRequest, McpCaller, McpServer};
 
 use super::AppState;
-use super::plugin_auth::validate_plugin_bearer;
 
 /// Combined state for MCP transport: MCP server + app config for auth enforcement.
 #[derive(Clone)]
@@ -70,7 +69,7 @@ async fn handle_message(
 /// user it names when no `X-Tenant-ID` / `X-User-Id` header does.
 ///
 /// The tenant is `X-Tenant-ID`, otherwise the payload's, otherwise the
-/// token's tenant claim. A service token acts as its agent in its own
+/// user's default or only tenant (never the token's tenant claim). A service token acts as its agent in its own
 /// tenant ([`super::memory_api::service_context`]) and may call only the
 /// tools of [`service_tool_capability`], with that capability.
 ///
@@ -130,27 +129,15 @@ async fn mcp_caller(
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    let token_tenant = if app.plugin_auth_state.config.enabled {
-        app.plugin_auth_state
-            .config
-            .jwt_secret
-            .as_deref()
-            .and_then(|secret| validate_plugin_bearer(headers, secret))
-            .map(|identity| identity.tenant_id)
-    } else {
-        None
-    };
     let any_provider = app.plugin_auth_state.config.enabled || app.k8s_auth_config.enabled;
     let mut effective = headers.clone();
     // The tenant the caller targets, as for HTTP: the `X-Tenant-ID` header,
-    // else the payload's tenant, else the token's tenant claim. Membership
-    // in it is checked by the shared resolution below.
-    let hint = headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
+    // else the payload's tenant; else the shared resolution picks the
+    // user's default or only tenant. Membership in it is checked there. A
+    // token's tenant claim is never used: it is not a membership.
+    let hint = super::context::named_tenant(headers)
         .map(str::to_string)
-        .or_else(|| payload_field("tenant_id", "tenantId"))
-        .or(token_tenant);
+        .or_else(|| payload_field("tenant_id", "tenantId"));
     if let Some(hint) = &hint
         && let Ok(value) = HeaderValue::from_str(hint)
     {

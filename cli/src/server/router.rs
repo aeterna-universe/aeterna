@@ -16,10 +16,10 @@ use tower_http::trace::TraceLayer;
 
 use super::auth_middleware::AuthenticationLayer;
 use super::{
-    AppState, admin_sync, backup_api, bootstrap_api, gdpr_api, govern_api, graph_digest_api,
-    health, knowledge_api, lifecycle_api, manifest_api, mcp_transport, memory_api, org_api,
-    plugin_auth, project_api, role_grants, service_tokens, sessions, sync, team_api, tenant_api,
-    tenant_events_api, tenant_wiring_api, user_api, webhooks,
+    AppState, admin_sync, backup_api, bootstrap_api, gdpr_api, govern_api, governance_api,
+    graph_digest_api, health, knowledge_api, lifecycle_api, manifest_api, mcp_transport,
+    memory_api, org_api, plugin_auth, project_api, role_grants, service_tokens, sessions, sync,
+    team_api, tenant_api, tenant_events_api, tenant_wiring_api, user_api, webhooks,
 };
 
 /// Admin routes of `protected_api` that also accept service tokens. Their
@@ -55,7 +55,8 @@ pub(crate) const SERVICE_TOKEN_ADMIN_ROUTES: &[(&str, &str)] = &[
 ];
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let auth_layer = AuthenticationLayer::new(state.plugin_auth_state.clone());
+    let auth_layer = AuthenticationLayer::new(state.plugin_auth_state.clone())
+        .with_membership_gate(state.clone());
 
     // Routes excluded from the global auth layer:
     // - Health probes: /health, /live, /ready
@@ -68,7 +69,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // All other /api/v1/* routes go through the auth layer.
     let protected_api = Router::new()
         .merge(knowledge_api::router(state.clone()))
-        .merge(knowledge::api::router(state.governance_dashboard.clone()))
+        .merge(governance_api::router(state.clone()))
         .merge(sessions::router(state.clone()))
         .merge(webhooks::router(state.clone()))
         .merge(admin_sync::router(state.clone()))

@@ -1,6 +1,5 @@
 use knowledge::api::{
-    GovernanceDashboardApi, approve_proposal, get_drift_status, get_job_status, get_org_report,
-    reject_proposal, replay_events,
+    GovernanceDashboardApi, get_drift_status, get_job_status, get_org_report, replay_events,
 };
 use knowledge::governance::GovernanceEngine;
 use mk_core::traits::{EventPublisher, KnowledgeRepository, StorageBackend};
@@ -235,7 +234,22 @@ async fn test_governance_dashboard_api_proposals() {
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].path, prop1_path);
 
-    approve_proposal(api.clone(), &ctx, &prop1_path)
+    // Reviews go through the knowledge manager, which checks curation
+    // rights: a viewer may not, a project developer may.
+    let manager = knowledge::manager::KnowledgeManager::new(repo.clone(), engine.clone());
+    let mut viewer = ctx.clone();
+    viewer.roles = vec![mk_core::types::Role::Viewer.into()];
+    assert!(
+        manager
+            .review_item(viewer, KnowledgeLayer::Project, &prop1_path, None)
+            .await
+            .is_err(),
+        "a viewer approved a proposal"
+    );
+    let mut reviewer = ctx.clone();
+    reviewer.roles = vec![mk_core::types::Role::Developer.into()];
+    manager
+        .review_item(reviewer.clone(), KnowledgeLayer::Project, &prop1_path, None)
         .await
         .unwrap();
     let approved = repo
@@ -262,7 +276,13 @@ async fn test_governance_dashboard_api_proposals() {
         .await
         .unwrap();
 
-    reject_proposal(api.clone(), &ctx, &prop2_path, "Too complex")
+    manager
+        .review_item(
+            reviewer,
+            KnowledgeLayer::Project,
+            &prop2_path,
+            Some("Too complex"),
+        )
         .await
         .unwrap();
     let rejected = repo

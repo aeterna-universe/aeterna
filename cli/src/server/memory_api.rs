@@ -948,10 +948,7 @@ pub(crate) async fn service_context(
     };
     require_capability(Some(&principal), capability)?;
     let tenant = principal.tenant_id.to_string();
-    if let Some(named) = headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
+    if let Some(named) = super::context::named_tenant(headers)
         && named != tenant
     {
         let slug = state

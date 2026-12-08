@@ -10,6 +10,7 @@ pub mod consolidation_jobs;
 pub mod context;
 pub mod gdpr_api;
 pub mod govern_api;
+pub mod governance_api;
 pub mod graph_digest_api;
 pub mod graph_linker_worker;
 pub mod health;

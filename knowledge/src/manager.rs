@@ -551,6 +551,44 @@ impl KnowledgeManager {
         Ok(None)
     }
 
+    /// Record a review decision on the knowledge item at `path` in
+    /// `layer`: `Accepted`, or back to `Draft` with the rejection reason.
+    /// Requires curation rights at the layer ([`Self::authorize_curation`]).
+    ///
+    /// # Errors
+    /// [`KnowledgeManagerError::Authorization`] when the caller may not
+    /// curate the layer, [`KnowledgeManagerError::SourceNotFound`] when no
+    /// such item exists, or a repository error.
+    pub async fn review_item(
+        &self,
+        ctx: TenantContext,
+        layer: KnowledgeLayer,
+        path: &str,
+        rejection_reason: Option<&str>,
+    ) -> Result<String, KnowledgeManagerError> {
+        Self::enforce_cross_tenant_context(&ctx)?;
+        self.authorize_curation(&ctx, layer).await?;
+        let mut entry = self
+            .repository
+            .get(ctx.clone(), layer, path)
+            .await?
+            .ok_or_else(|| KnowledgeManagerError::SourceNotFound(path.to_string()))?;
+        let message = match rejection_reason {
+            None => {
+                entry.status = mk_core::types::KnowledgeStatus::Accepted;
+                "Proposal approved".to_string()
+            }
+            Some(reason) => {
+                entry.status = mk_core::types::KnowledgeStatus::Draft;
+                entry
+                    .metadata
+                    .insert("rejection_reason".to_string(), serde_json::json!(reason));
+                format!("Proposal rejected by {}", ctx.user_id.as_str())
+            }
+        };
+        Ok(self.repository.store(ctx, entry, &message).await?)
+    }
+
     pub async fn get_promotion_request(
         &self,
         ctx: TenantContext,

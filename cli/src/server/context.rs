@@ -594,11 +594,7 @@ pub async fn request_context(
     }
 
     // --- Step 1: X-Tenant-ID header ---
-    let explicit = headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let explicit = named_tenant(headers);
 
     if let Some(hint) = explicit {
         // Accept by id or slug via TenantStore::get_tenant.
@@ -702,6 +698,22 @@ pub async fn request_context(
     }
 
     Err(select_tenant_response(&available, headers))
+}
+
+/// The tenant the request names with `X-Tenant-ID` (id or slug), trimmed;
+/// `None` when it names none.
+///
+/// This is the one place the header is read. It is a request for a
+/// tenant, not an identity: [`request_context`] checks the caller's
+/// stored membership in it, and service-token callers compare it with the
+/// token's own tenant.
+#[must_use]
+pub fn named_tenant(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 // ---------------------------------------------------------------------------

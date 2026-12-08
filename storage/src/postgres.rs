@@ -3475,6 +3475,27 @@ impl StorageBackend for PostgresBackend {
 }
 
 impl PostgresBackend {
+    /// The project a drift suppression of `tenant_id` belongs to, or
+    /// `None` when the tenant has no suppression `suppression_id`.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn suppression_project(
+        &self,
+        tenant_id: &str,
+        suppression_id: &str,
+    ) -> Result<Option<String>, PostgresError> {
+        Ok(sqlx::query_scalar(
+            "SELECT project_id FROM drift_suppressions WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(suppression_id)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+}
+
+impl PostgresBackend {
     // ──────────────────────────────────────────────────────────────────────
     // Error signatures & resolutions (A.3 Wave 1 — Cluster 4)
     //
