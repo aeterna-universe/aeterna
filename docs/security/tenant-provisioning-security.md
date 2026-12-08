@@ -59,6 +59,21 @@ To rotate a `secretReferences` target (e.g. the k8s Secret behind a ref), rotate
 
 Either gate is sufficient. A user principal bypasses the capability check (the role is authoritative for users); a service principal bypasses the role check (it has no user identity).
 
+### 2.1.1 Tenant binding
+
+Every service token is minted for one tenant (`tenantId`) and acts on that
+tenant only: a path tenant (`/admin/tenants/{tenant}`, `.../{slug}/manifest`,
+`.../{slug}/events`, `.../git-provider-connections/{id}/tenants/{tenant}`)
+or a manifest tenant (`/admin/tenants/provision`, `/admin/tenants/diff`)
+that is not the token's own tenant is refused with `403 forbidden_tenant`.
+Provisioning a tenant that does not exist yet is an instance-wide operation.
+
+Instance-wide operations (listing every tenant or account, reading another
+tenant, creating a tenant) need an **instance token**: a service token
+whose capabilities also include `instance`. Like every service token it is
+minted only by a PlatformAdmin, and it still needs the route's own
+capability (`instance` alone reaches nothing).
+
 ### 2.2 Scope vocabulary
 
 The complete capability list for tenant lifecycle operations. These are the
@@ -74,6 +89,7 @@ service_token_not_accepted`. All paths are under `/api/v1`.
 | `tenants:render`       | `GET /admin/tenants/{slug}/manifest` |
 | `tenants:watch`        | `GET /admin/tenants/{slug}/events` (SSE) |
 | `connections:manage`   | `POST/DELETE /admin/git-provider-connections/{connection_id}/tenants/{tenant}` |
+| `instance`             | Not a route capability: makes the token instance-scoped (§2.1.1). Required with `tenants:read` for the list routes and for `/admin/accounts*`. |
 
 Capabilities are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
 
@@ -100,7 +116,7 @@ curl -XPOST $SERVER/api/v1/auth/tokens \
 Each protected handler calls, in order:
 
 1. `service_token_validator::validate_service_token_from_headers(headers)` → `Option<ServicePrincipal>`
-2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 missing_capability` on miss
+2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 missing_capability` on miss — then the tenant binding of §2.1.1 (`403 forbidden_tenant`)
 3. If `None` (user call): the PlatformAdmin role check
 
 Validator state (principal + scopes + revocation flag) is cached in Redis with a short TTL; mint and revoke operations warm/evict the cache eagerly (see `mint_handler`, `revoke_handler` in `server::auth::service_tokens`).

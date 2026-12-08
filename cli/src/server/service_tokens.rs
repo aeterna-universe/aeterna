@@ -5,8 +5,10 @@
 //! (migrations 009 + 029 already provide the full schema — no new
 //! migration is introduced by this module).
 //!
-//! Mint is **PlatformAdmin-only**. The raw JWT is returned exactly once
-//! at mint time and is not re-derivable. List / revoke are also
+//! Mint is **PlatformAdmin-only**. A token acts on its own tenant only;
+//! the `instance` capability makes it instance-scoped (see
+//! `docs/security/tenant-provisioning-security.md` §2.1.1). The raw JWT is
+//! returned exactly once at mint time and is not re-derivable. List / revoke are also
 //! PlatformAdmin-only for v1; a TenantAdmin self-service surface is a
 //! deliberate follow-up.
 //!
@@ -74,7 +76,17 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "tenants:render",
     "tenants:watch",
     "connections:manage",
+    // Instance scope: without it a token acts on its own tenant only
+    // (path or manifest tenant == token tenant). With it, the tenant
+    // lifecycle capabilities above also reach instance-wide operations
+    // (listing every tenant or account, creating a tenant) and other
+    // tenants. Minted by a PlatformAdmin like every service token.
+    INSTANCE_CAPABILITY,
 ];
+
+/// Capability that makes a service token instance-scoped; see
+/// [`KNOWN_CAPABILITIES`] and `docs/security/tenant-provisioning-security.md`.
+pub const INSTANCE_CAPABILITY: &str = "instance";
 
 // ─── Request / response types ───────────────────────────────────────────────
 

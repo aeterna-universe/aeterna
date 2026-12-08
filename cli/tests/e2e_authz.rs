@@ -641,3 +641,107 @@ async fn s10_unit_admin_rights_do_not_cross_units() {
     w.teardown().await;
 }
 
+/// F6: a service token acts on its own tenant only; instance-wide reads and
+/// writes need an instance token (capability `instance`).
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn s10_service_tokens_are_bound_to_their_tenant() {
+    let w = World::build("s10-svc").await;
+    let caps = [
+        "tenants:read",
+        "tenants:render",
+        "tenants:diff",
+        "tenants:provision",
+        "tenants:watch",
+    ];
+    let token = w.admin.mint_service_token("acme", &caps).await;
+    let svc = Api::with_token(&w.server, &token);
+
+    let (s, b) = svc.send(Method::GET, "/admin/tenants", None, None).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "acme token lists all tenants: {b}"
+    );
+    let (s, b) = svc.send(Method::GET, "/admin/accounts", None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "acme token lists accounts: {b}");
+    let (s, b) = svc
+        .send(Method::GET, "/admin/tenants/other", None, None)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "acme token reads other: {b}");
+    let (s, b) = svc
+        .send(Method::GET, "/admin/tenants/acme", None, None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "acme token reads acme: {b}");
+    let (s, b) = svc
+        .send(Method::GET, "/admin/tenants/other/manifest", None, None)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "acme token renders other: {b}");
+    let (s, b) = svc
+        .send(Method::GET, "/admin/tenants/acme/manifest", None, None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "acme token renders acme: {b}");
+
+    // A manifest of `other` that makes bob its TenantAdmin.
+    let (s, mut manifest) = w
+        .admin
+        .send(
+            Method::GET,
+            "/admin/tenants/other/manifest",
+            Some("other"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "admin renders other: {manifest}");
+    manifest["metadata"] = json!({});
+    if let Some(roles) = manifest["roles"].as_array_mut() {
+        roles.push(json!({"userId": w.bob, "role": "TenantAdmin"}));
+    }
+    let (s, b) = svc
+        .send(
+            Method::POST,
+            "/admin/tenants/diff",
+            None,
+            Some(manifest.clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "acme token diffs other: {b}");
+    let (s, b) = svc
+        .send(
+            Method::POST,
+            "/admin/tenants/provision",
+            None,
+            Some(manifest.clone()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "acme token provisions other: {b}");
+    assert!(
+        !w.roles_of(&w.bob)
+            .await
+            .iter()
+            .any(|(_, _, r)| r == "tenantadmin"),
+        "bob became a TenantAdmin"
+    );
+    // A new tenant is an instance-wide operation.
+    let mut fresh = manifest.clone();
+    fresh["tenant"] = json!({"slug": "fresh", "name": "fresh"});
+    fresh["roles"] = json!([]);
+    let (s, b) = svc
+        .send(Method::POST, "/admin/tenants/provision", None, Some(fresh))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "acme token creates a tenant: {b}");
+
+    // An instance token reaches the instance-wide reads.
+    let instance = w
+        .admin
+        .mint_service_token("acme", &["instance", "tenants:read"])
+        .await;
+    let inst = Api::with_token(&w.server, &instance);
+    let (s, b) = inst.send(Method::GET, "/admin/tenants", None, None).await;
+    assert_eq!(s, StatusCode::OK, "instance token lists tenants: {b}");
+    let (s, b) = inst
+        .send(Method::GET, "/admin/tenants/other", None, None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "instance token reads other: {b}");
+    w.teardown().await;
+}

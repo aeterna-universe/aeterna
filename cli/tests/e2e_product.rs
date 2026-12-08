@@ -2567,10 +2567,15 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
         async move { Api::with_token(server, &admin.mint_service_token(&tenant_id, caps).await) }
     };
     let reader = token(&["tenants:read"]).await;
+    let instance_reader = token(&["instance", "tenants:read"]).await;
     let differ = token(&["tenants:diff"]).await;
     let memory_only = token(&["memory:read"]).await;
 
-    let (list, listed) = reader
+    // Listing every tenant is instance-wide: a tenant token is refused.
+    let (own_list, own_listed) = reader
+        .send(reqwest::Method::GET, "/admin/tenants", None, None)
+        .await;
+    let (list, listed) = instance_reader
         .send(reqwest::Method::GET, "/admin/tenants", None, None)
         .await;
     let (show, shown) = reader
@@ -2609,6 +2614,8 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
     drop(server);
     env.teardown().await;
 
+    assert_eq!(own_list, StatusCode::FORBIDDEN, "{own_listed}");
+    assert_eq!(own_listed["error"], "forbidden_tenant", "{own_listed}");
     assert_eq!(list, StatusCode::OK, "{listed}");
     assert!(listed.to_string().contains("tenant-a"), "{listed}");
     assert_eq!(show, StatusCode::OK, "{shown}");

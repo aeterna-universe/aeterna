@@ -1122,7 +1122,10 @@ async fn list_accounts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1146,7 +1149,10 @@ async fn show_account(
     headers: HeaderMap,
     Path(account): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1268,7 +1274,10 @@ async fn list_account_tenants(
     headers: HeaderMap,
     Path(account): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1444,7 +1453,10 @@ async fn list_tenants(
     // B2 §10.5 — accept either a PlatformAdmin user OR a service token
     // carrying the `tenants:read` scope. Read-only endpoint, no audit
     // rows, so the principal is discarded after the gate.
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1479,7 +1491,14 @@ async fn show_tenant(
     Path(tenant): Path<String>,
 ) -> impl IntoResponse {
     // B2 §10.5 — PA user OR service token with `tenants:read`.
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) = require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:read",
+        ServiceTarget::Tenant(&tenant),
+    )
+    .await
+    {
         return response;
     }
 
@@ -2652,6 +2671,7 @@ pub(super) async fn require_platform_admin_or_scope(
     state: &AppState,
     headers: &HeaderMap,
     required_scope: &str,
+    target: ServiceTarget<'_>,
 ) -> Result<AuthPrincipal, axum::response::Response> {
     // 1. Service-token path — short-circuits the role check entirely.
     match crate::server::service_token_validator::validate_service_token_from_headers(
@@ -2667,6 +2687,19 @@ pub(super) async fn require_platform_admin_or_scope(
                 Some(&principal),
                 required_scope,
             )?;
+            match target {
+                ServiceTarget::Instance if !principal.is_instance() => {
+                    return Err(error_response(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_tenant",
+                        "instance-wide operation: requires an instance-scoped service token",
+                    ));
+                }
+                ServiceTarget::Tenant(tenant) => {
+                    require_service_tenant(state, &principal, tenant).await?;
+                }
+                ServiceTarget::Instance | ServiceTarget::CheckedByHandler => {}
+            }
             Ok(AuthPrincipal::Service(principal))
         }
         Ok(None) => {
@@ -2680,6 +2713,52 @@ pub(super) async fn require_platform_admin_or_scope(
             //    the caller's stated identity did not authenticate.
             Err(response)
         }
+    }
+}
+
+/// What a service-token request acts on, for
+/// [`require_platform_admin_or_scope`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ServiceTarget<'a> {
+    /// Instance-wide (every tenant or account): instance tokens only.
+    Instance,
+    /// One tenant, by slug or id: that tenant's token or an instance token.
+    Tenant(&'a str),
+    /// The tenant is in the request body; the handler calls
+    /// [`require_service_tenant`] (or [`AuthPrincipal::require_tenant`])
+    /// once it has parsed it.
+    CheckedByHandler,
+}
+
+/// Require that a service token may act on `tenant` (slug or id): the
+/// token's own tenant, or any tenant for an instance token. A tenant that
+/// does not exist (a create) is instance-wide.
+///
+/// # Errors
+/// `403 forbidden_tenant` otherwise; `500` when the tenant store fails.
+pub(crate) async fn require_service_tenant(
+    state: &AppState,
+    principal: &crate::server::service_token_validator::ServicePrincipal,
+    tenant: &str,
+) -> Result<(), axum::response::Response> {
+    if principal.is_instance() {
+        return Ok(());
+    }
+    let forbidden = || {
+        error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_tenant",
+            "service token is not valid for this tenant",
+        )
+    };
+    match state.tenant_store.get_tenant(tenant).await {
+        Ok(Some(record)) if record.id.as_str() == principal.tenant_id.to_string() => Ok(()),
+        Ok(_) => Err(forbidden()),
+        Err(err) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tenant_lookup_failed",
+            &err.to_string(),
+        )),
     }
 }
 
@@ -2750,6 +2829,23 @@ pub(super) enum AuthPrincipal {
 }
 
 impl AuthPrincipal {
+    /// For a service token, require that it may act on `tenant` (see
+    /// [`require_service_tenant`]); a user principal was authorised as
+    /// PlatformAdmin already.
+    ///
+    /// # Errors
+    /// `403 forbidden_tenant` for a token of another tenant.
+    pub(crate) async fn require_tenant(
+        &self,
+        state: &AppState,
+        tenant: &str,
+    ) -> Result<(), axum::response::Response> {
+        match self {
+            AuthPrincipal::User(_) => Ok(()),
+            AuthPrincipal::Service(p) => require_service_tenant(state, p, tenant).await,
+        }
+    }
+
     /// Borrow this principal as an [`AuditActor`] for passing to the
     /// `audit_tenant_action*` helpers.
     pub(crate) fn as_audit_actor(&self) -> AuditActor<'_> {
@@ -4091,11 +4187,17 @@ async fn grant_git_provider_connection_to_tenant(
     // (user vs agent) and so the admin-pool write path
     // (`persist_governance_event`) gets a synthesized ctx for service
     // callers — same pattern as `provision_tenant`.
-    let principal =
-        match require_platform_admin_or_scope(&state, &headers, "connections:manage").await {
-            Ok(p) => p,
-            Err(response) => return response,
-        };
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "connections:manage",
+        ServiceTarget::Tenant(&tenant),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
     let ctx = principal.to_admin_pool_context();
 
     let tenant_record =
@@ -4148,11 +4250,17 @@ async fn revoke_git_provider_connection_from_tenant(
     Path((connection_id, tenant)): Path<(String, String)>,
 ) -> impl IntoResponse {
     // B2 §10.5 — see `grant_git_provider_connection_to_tenant`.
-    let principal =
-        match require_platform_admin_or_scope(&state, &headers, "connections:manage").await {
-            Ok(p) => p,
-            Err(response) => return response,
-        };
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "connections:manage",
+        ServiceTarget::Tenant(&tenant),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
     let ctx = principal.to_admin_pool_context();
 
     let tenant_record =
@@ -4899,11 +5007,17 @@ async fn provision_tenant(
     // provisioning audit rows therefore link cause (which principal)
     // to effect (target tenant + manifest hash + generation) whether
     // the apply came from a CI pipeline or a PA operator.
-    let principal =
-        match require_platform_admin_or_scope(&state, &headers, "tenants:provision").await {
-            Ok(p) => p,
-            Err(response) => return response,
-        };
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:provision",
+        ServiceTarget::CheckedByHandler,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
 
     // B2 §11.4 — synthesize a `TenantContext` from the authenticated
     // principal so helpers that still require a ctx (notably
@@ -4939,6 +5053,15 @@ async fn provision_tenant(
                 .into_response();
         }
     };
+
+    // A tenant token provisions only its own, existing tenant; creating a
+    // tenant or applying another's manifest needs an instance token (F6).
+    if let Err(response) = principal
+        .require_tenant(&state, &manifest.tenant.slug)
+        .await
+    {
+        return response;
+    }
 
     // ── Pre-flight validation ─────────────────────────────────────────────
     let validation_errors = validate_manifest(&manifest);
@@ -6116,8 +6239,15 @@ async fn diff_tenant(
     // `_ctx` is `None` on the service-token path because the diff
     // handler emits no audit rows and therefore needs no user
     // attribution. See `docs/security/tenant-provisioning-security.md` §2.
-    let _ctx = match require_platform_admin_or_scope(&state, &headers, "tenants:diff").await {
-        Ok(ctx) => ctx,
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:diff",
+        ServiceTarget::CheckedByHandler,
+    )
+    .await
+    {
+        Ok(principal) => principal,
         Err(response) => return response,
     };
 
@@ -6135,6 +6265,14 @@ async fn diff_tenant(
                 .into_response();
         }
     };
+
+    // A tenant token previews only its own tenant (F6).
+    if let Err(response) = principal
+        .require_tenant(&state, &manifest.tenant.slug)
+        .await
+    {
+        return response;
+    }
 
     let validation_errors = validate_manifest(&manifest);
     if !validation_errors.is_empty() {

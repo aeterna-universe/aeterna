@@ -290,6 +290,17 @@ pub struct ServicePrincipal {
     pub scopes: Vec<String>,
 }
 
+impl ServicePrincipal {
+    /// Whether the token was minted instance-scoped
+    /// ([`crate::server::service_tokens::INSTANCE_CAPABILITY`]).
+    #[must_use]
+    pub fn is_instance(&self) -> bool {
+        self.scopes
+            .iter()
+            .any(|s| s == crate::server::service_tokens::INSTANCE_CAPABILITY)
+    }
+}
+
 /// Validate a pre-decoded service-token identity.
 ///
 /// Returns `Ok(Some(principal))` for a live service token, `Ok(None)`

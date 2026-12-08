@@ -66,7 +66,14 @@ async fn get_tenant_manifest(
     // not relax the gate: redaction is for sharing sanitized manifests,
     // not for demoting the endpoint to a lower-trust tier (per
     // module-level doc).
-    if let Err(resp) = require_platform_admin_or_scope(&state, &headers, "tenants:render").await {
+    if let Err(resp) = require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:render",
+        super::tenant_api::ServiceTarget::Tenant(&slug),
+    )
+    .await
+    {
         return resp;
     }
     match render_current_manifest(&state, &slug, q.redact).await {
