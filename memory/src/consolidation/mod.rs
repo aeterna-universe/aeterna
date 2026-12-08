@@ -806,7 +806,7 @@ mod tests {
                             .labels()
                             .any(|l| l.key() == "complete" && l.value() == complete)
                 })
-                .map(|(_, _, _, v)| v.clone())
+                .map(|(_, _, _, v)| v)
         };
         assert!(matches!(count("true"), Some(DebugValue::Counter(2))));
         assert!(matches!(count("false"), Some(DebugValue::Counter(1))));
