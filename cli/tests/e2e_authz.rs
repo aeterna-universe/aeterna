@@ -772,3 +772,187 @@ async fn s10_admin_stats_need_a_tenant_admin() {
     assert!(b["tenantCount"].as_i64().unwrap_or(0) >= 2, "{b}");
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// F9 / F10 / sync timestamps
+// ---------------------------------------------------------------------------
+
+fn sync_entry(id: &str, layer: &str, content: &str, updated_ms: i64) -> Value {
+    json!({
+        "id": id, "content": content, "layer": layer,
+        "created_at": updated_ms.to_string(), "updated_at": updated_ms.to_string(),
+    })
+}
+
+async fn push(api: &Api, tenant: &str, project: Option<&str>, entries: Vec<Value>) -> Value {
+    let mut body = json!({"entries": entries, "device_id": "dev-1"});
+    if let Some(project) = project {
+        body["projectId"] = json!(project);
+    }
+    let (s, b) = api
+        .send(Method::POST, "/sync/push", Some(tenant), Some(body))
+        .await;
+    assert_eq!(s, StatusCode::OK, "push: {b}");
+    b
+}
+
+/// F9: sync entry ids are per tenant. An id used in one tenant neither
+/// tells another tenant it exists nor stops it from using the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_sync_ids_are_per_tenant() {
+    let w = World::build("s10_sync_ids").await;
+    let now = chrono::Utc::now().timestamp_millis();
+    let b = push(
+        &w.api("alice"),
+        "acme",
+        None,
+        vec![sync_entry("note-1", "user", "alice acme note", now)],
+    )
+    .await;
+    assert_eq!(b["rejected"], json!([]), "{b}");
+    let b = push(
+        &w.api("dave"),
+        "other",
+        None,
+        vec![sync_entry("note-1", "user", "dave other note", now)],
+    )
+    .await;
+    assert_eq!(
+        b["rejected"],
+        json!([]),
+        "the id is free in another tenant: {b}"
+    );
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT tenant_id, content FROM memory_entries WHERE id = 'note-1' ORDER BY content",
+    )
+    .fetch_all(&w.env.pool)
+    .await
+    .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            (w.acme.clone(), "alice acme note".to_string()),
+            (w.other.clone(), "dave other note".to_string()),
+        ]
+    );
+    w.teardown().await;
+}
+
+/// F10: a huge `limit` is clamped, not an overflow; sync push stamps the
+/// server's time, so a client's future `updated_at` cannot move every
+/// puller's cursor past later writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_sync_pull_limit_and_timestamps_are_the_servers() {
+    let w = World::build("s10_sync_limit").await;
+    let alice = w.api("alice");
+    let (s, b) = alice
+        .send(
+            Method::GET,
+            "/sync/pull?limit=9223372036854775807",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "huge limit: {b}");
+
+    let far_future = chrono::Utc::now().timestamp_millis() + 10 * 365 * 24 * 3_600_000;
+    let b = push(
+        &alice,
+        "acme",
+        Some(&w.p1),
+        vec![sync_entry(
+            "future-1",
+            "project",
+            "from the future",
+            far_future,
+        )],
+    )
+    .await;
+    assert_eq!(b["rejected"], json!([]), "{b}");
+    let (s, first) = alice
+        .send(
+            Method::GET,
+            &format!(
+                "/sync/pull?since_cursor=0&layers=project&projectId={}",
+                w.p1
+            ),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let cursor = first["cursor"].as_str().unwrap_or_default().to_string();
+    let cursor_ms: i64 = cursor.parse().unwrap_or(i64::MAX);
+    assert!(
+        cursor_ms <= chrono::Utc::now().timestamp_millis() + 60_000,
+        "a client set the cursor into the future: {first}"
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    push(
+        &alice,
+        "acme",
+        Some(&w.p1),
+        vec![sync_entry("later-1", "project", "written later", now)],
+    )
+    .await;
+    let (_, next) = alice
+        .send(
+            Method::GET,
+            &format!(
+                "/sync/pull?since_cursor={cursor}&layers=project&projectId={}",
+                w.p1
+            ),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert!(
+        next.to_string().contains("written later"),
+        "a later write was skipped: {next}"
+    );
+    w.teardown().await;
+}
+
+/// F10: request sizes are clamped everywhere, not only on sync pull: a
+/// huge memory search `limit` (HTTP and MCP) is answered, not a panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_huge_search_limits_are_clamped() {
+    let w = World::build("s10_search_limit").await;
+    let alice = w.api("alice");
+    let huge = json!(u64::MAX);
+    let (s, b) = alice
+        .post(
+            "/memory/search",
+            Some("acme"),
+            json!({"query": "anything at all here", "limit": huge}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "HTTP search: {b}");
+    let (s, b) = alice
+        .post("/memory/list", Some("acme"), json!({"limit": huge}))
+        .await;
+    assert!(s.is_success() || s.is_client_error(), "list: {s} {b}");
+    let r = alice
+        .mcp_call(
+            "memory_search",
+            ctx(&w.acme),
+            json!({"query": "anything at all here", "limit": huge}),
+        )
+        .await;
+    assert!(
+        r.get("result").is_some() || r.get("error").is_some(),
+        "MCP: {r}"
+    );
+    let (s, b) = alice
+        .post(
+            "/memory/search",
+            Some("acme"),
+            json!({"query": "anything at all here", "limit": 1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "the server still answers: {b}");
+    w.teardown().await;
+}

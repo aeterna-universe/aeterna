@@ -512,6 +512,8 @@ impl PostgresBackend {
 
         // NOTE: No `embedding VECTOR(N)` column here — semantic vectors live in
         // Qdrant (see `memory::backends::qdrant`). Postgres stores only metadata.
+        // Migration 056 re-keys the table on `(tenant_id, id)`; the legacy key
+        // here keeps migration 007's foreign key valid when this runs first.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS memory_entries ( id TEXT PRIMARY KEY, tenant_id TEXT NOT \
              NULL, content TEXT NOT NULL, memory_layer TEXT NOT NULL, \
@@ -2320,7 +2322,7 @@ impl PostgresBackend {
         )
         .bind(ctx.tenant_id.as_str())
         .bind(since_timestamp)
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
@@ -2521,7 +2523,7 @@ impl crate::graph::GraphStore for PostgresBackend {
         )
         .bind(ctx.tenant_id.as_str())
         .bind(format!("%{}%", query))
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -3259,7 +3261,7 @@ impl StorageBackend for PostgresBackend {
              LIMIT $2",
         )
         .bind(ctx.tenant_id.as_str())
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
@@ -3347,7 +3349,7 @@ impl StorageBackend for PostgresBackend {
              LIMIT $2",
         )
         .bind(ctx.tenant_id.as_str())
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 

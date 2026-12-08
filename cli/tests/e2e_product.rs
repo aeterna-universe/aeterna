@@ -2152,11 +2152,14 @@ async fn s9_backup_round_trip_through_the_cli() {
     let note_content = || {
         let pool = env.pool.clone();
         let note = note.clone();
+        let tenant_a = tenant_a.clone();
         async move {
             sqlx::query_as::<_, (String, String, Option<String>)>(
-                "SELECT tenant_id, content, user_id FROM memory_entries WHERE id = $1",
+                "SELECT tenant_id, content, user_id FROM memory_entries \
+                 WHERE id = $1 AND tenant_id = $2",
             )
             .bind(note)
+            .bind(tenant_a)
             .fetch_one(&pool)
             .await
             .expect("sync entry")
@@ -2277,7 +2280,8 @@ async fn s9_backup_round_trip_through_the_cli() {
     assert_eq!(note_content().await.1, "sync note newest");
 
     // Another tenant's admin imports tenant-a's archive into tenant-b:
-    // nothing of tenant-a changes, and every taken id is a conflict.
+    // nothing of tenant-a changes. Sync entry ids are per tenant, so the
+    // note becomes tenant-b's own copy; every other taken id is a conflict.
     let tenant_b = admin.create_tenant("tenant-b").await;
     let uid_c = provision_user(&env.pool, "user-c").await;
     let (status, body) = admin
@@ -2301,7 +2305,21 @@ async fn s9_backup_round_trip_through_the_cli() {
     assert!(foreign.success, "foreign import: {foreign:?}");
     let foreign = foreign.json();
     let conflicts = foreign["conflicts"].as_array().cloned().unwrap_or_default();
-    for id in [note.as_str(), memory_id.as_str()] {
+    assert!(
+        !conflicts.iter().any(|c| c["entityId"]
+            .as_str()
+            .is_some_and(|e| e.ends_with(note.as_str()))),
+        "sync ids are per tenant: {foreign}"
+    );
+    let copied: String =
+        sqlx::query_scalar("SELECT content FROM memory_entries WHERE id = $1 AND tenant_id = $2")
+            .bind(&note)
+            .bind(&tenant_b)
+            .fetch_one(&env.pool)
+            .await
+            .expect("tenant-b copy");
+    assert_eq!(copied, "sync note original", "the archived version");
+    for id in [memory_id.as_str()] {
         assert!(
             conflicts.iter().any(|c| c["entityId"] == id
                 && c["reason"]

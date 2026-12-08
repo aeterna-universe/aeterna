@@ -74,7 +74,7 @@ pub(crate) const MEMORY_ENTRIES: TableSpec = TableSpec {
     file: "memories.ndjson",
     table: "memory_entries",
     entity: "memory",
-    keys: &["id"],
+    keys: &["tenant_id", "id"],
     tenant: TenantOf::Column,
     updated_at: Some("updated_at"),
     since: Some("t.updated_at >= $2"),
@@ -767,7 +767,10 @@ mod tests {
     fn key_labels_join_composite_keys() {
         let row = json!({"user_id": "u", "tenant_id": "t", "unit_id": "x", "role": "developer"});
         assert_eq!(key_label(&USER_ROLES, &row), "u/t/x/developer");
-        assert_eq!(key_label(&MEMORY_ENTRIES, &json!({"id": 7})), "7");
+        assert_eq!(
+            key_label(&MEMORY_ENTRIES, &json!({"tenant_id": "t", "id": 7})),
+            "t/7"
+        );
     }
 
     async fn pool() -> Option<PgPool> {
@@ -798,11 +801,14 @@ mod tests {
     }
 
     async fn content_of(pool: &PgPool, id: &str) -> (String, String, Option<String>) {
-        sqlx::query_as("SELECT tenant_id, content, user_id FROM memory_entries WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .expect("memory row")
+        sqlx::query_as(
+            "SELECT tenant_id, content, user_id FROM memory_entries \
+             WHERE id = $1 AND tenant_id = 't-a'",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("memory row")
     }
 
     /// Rows exported for tenant `t-a` and imported by another tenant's
@@ -836,13 +842,16 @@ mod tests {
         )
         .await
         .expect("import");
-        assert_eq!(written, 0);
-        assert_eq!(conflicts[0].resolution, "skipped");
-        assert!(
-            conflicts[0].reason.contains("another tenant"),
-            "{conflicts:?}"
-        );
+        // Ids are per tenant: the row lands in t-b, t-a's is untouched.
+        assert_eq!((written, conflicts.len()), (1, 0), "{conflicts:?}");
         assert_eq!(content_of(pool, "m-shared").await.1, "original");
+        let in_b: String = sqlx::query_scalar(
+            "SELECT content FROM memory_entries WHERE id = 'm-shared' AND tenant_id = 't-b'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("t-b row");
+        assert_eq!(in_b, "hijacked");
 
         // Same tenant: skip keeps, merge takes the newer row (dry run first).
         let (written, conflicts) = import_rows(
@@ -890,7 +899,7 @@ mod tests {
 
         // A deleted row comes back with its owner, under the importing
         // tenant whatever the archive says.
-        sqlx::query("DELETE FROM memory_entries WHERE id = 'm-shared'")
+        sqlx::query("DELETE FROM memory_entries WHERE id = 'm-shared' AND tenant_id = 't-a'")
             .execute(pool)
             .await
             .expect("delete");

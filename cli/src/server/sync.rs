@@ -83,6 +83,9 @@ fn default_pull_limit() -> i64 {
     100
 }
 
+/// Most entries one pull returns; a larger `limit` is clamped to it.
+pub const MAX_PULL_LIMIT: i64 = 1000;
+
 #[derive(Debug, Serialize)]
 pub struct SyncPullResponse {
     pub entries: Vec<SyncPullEntry>,
@@ -182,9 +185,15 @@ async fn push_handler(
             rejected.push(reject("missing_identifier"));
             continue;
         }
-        let created_at = parse_timestamp(&entry.created_at).unwrap_or(0);
+        // The client's `updated_at` is when it edited its copy: it only
+        // decides whether a newer stored version conflicts. What is stored
+        // is the server's time, so pull cursors (which every device of the
+        // tenant follows) never move past writes that come later, and no
+        // client can date an entry into the future.
+        let now = chrono::Utc::now().timestamp_millis();
+        let created_at = parse_timestamp(&entry.created_at).unwrap_or(now).min(now);
         let updated_at = parse_timestamp(&entry.updated_at).unwrap_or(0);
-        let deleted_at = entry.deleted_at.as_ref().and_then(|s| parse_timestamp(s));
+        let deleted_at = entry.deleted_at.as_ref().map(|_| now);
 
         // The stored entry, if the caller may change it: it sees it and
         // wrote it. Anything else (another owner's, another tenant's, or
@@ -236,7 +245,7 @@ async fn push_handler(
                  WHERE id = $4 AND tenant_id = $5 AND user_id = $6",
             )
             .bind(deleted_at_value)
-            .bind(updated_at)
+            .bind(now)
             .bind(&req.device_id)
             .bind(&entry.id)
             .bind(ctx.tenant_id.as_str())
@@ -244,23 +253,22 @@ async fn push_handler(
             .execute(&mut *tx)
             .await
         } else {
-            // The conflict update applies only to the caller's own entry in
-            // this tenant, so an id that exists elsewhere is never taken over
-            // (also not by a concurrent push).
+            // Ids are per tenant (`(tenant_id, id)` is the key). The conflict
+            // update applies only to the caller's own entry, so an id another
+            // user holds is never taken over (also not by a concurrent push).
             sqlx::query(
                 "INSERT INTO memory_entries (id, tenant_id, content, memory_layer, properties, \
                  importance_score, device_id, created_at, updated_at, deleted_at, user_id, agent_id, \
                  session_id, project_id, team_id, org_id) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, $14, $15) \
-                 ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, \
+                 ON CONFLICT (tenant_id, id) DO UPDATE SET content = EXCLUDED.content, \
                  memory_layer = EXCLUDED.memory_layer, properties = EXCLUDED.properties, \
                  importance_score = EXCLUDED.importance_score, device_id = EXCLUDED.device_id, \
                  updated_at = EXCLUDED.updated_at, deleted_at = NULL, \
                  agent_id = EXCLUDED.agent_id, session_id = EXCLUDED.session_id, \
                  project_id = EXCLUDED.project_id, team_id = EXCLUDED.team_id, \
                  org_id = EXCLUDED.org_id \
-                 WHERE memory_entries.tenant_id = EXCLUDED.tenant_id \
-                 AND memory_entries.user_id = EXCLUDED.user_id",
+                 WHERE memory_entries.user_id = EXCLUDED.user_id",
             )
             .bind(&entry.id)
             .bind(ctx.tenant_id.as_str())
@@ -270,7 +278,7 @@ async fn push_handler(
             .bind(entry.importance as f32)
             .bind(&req.device_id)
             .bind(created_at)
-            .bind(updated_at)
+            .bind(now)
             .bind(owner.user)
             .bind(owner.agent)
             .bind(owner.session)
@@ -388,7 +396,7 @@ async fn pull_handler(
             ]
         });
 
-    let limit = query.limit.max(1);
+    let limit = query.limit.clamp(1, MAX_PULL_LIMIT);
     let fetch_limit = limit + 1;
 
     let mut select = sqlx::QueryBuilder::<sqlx::Postgres>::new(

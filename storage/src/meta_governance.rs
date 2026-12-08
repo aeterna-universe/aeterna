@@ -1240,7 +1240,7 @@ impl MetaGovernanceStorage {
             "#,
         )
         .bind(serde_json::json!([approver_id]))
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
