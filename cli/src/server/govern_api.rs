@@ -988,17 +988,27 @@ async fn parse_request_id(
         })
 }
 
+/// Longest accepted look-back window for the audit `since` filter.
+const MAX_SINCE_DAYS: i64 = 3650;
+
+/// Parses an audit `since` filter of the form `<n>h` or `<n>d`
+/// (for example `1h`, `24h`, `1d`, `7d`, `90d`).
 fn parse_since(value: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
-    let now = chrono::Utc::now();
-    let duration = match value {
-        "1h" => chrono::Duration::hours(1),
-        "24h" => chrono::Duration::hours(24),
-        "7d" => chrono::Duration::days(7),
-        "30d" => chrono::Duration::days(30),
-        "90d" => chrono::Duration::days(90),
-        other => return Err(format!("Unsupported since filter: {other}")),
+    let unsupported = || format!("Unsupported since filter: {value}");
+    let (count, unit) = value.split_at(value.len().saturating_sub(1));
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(unsupported());
+    }
+    let count: i64 = count.parse().map_err(|_| unsupported())?;
+    let hours = match unit {
+        "h" => count,
+        "d" => count.checked_mul(24).ok_or_else(unsupported)?,
+        _ => return Err(unsupported()),
     };
-    Ok(now - duration)
+    if hours == 0 || hours > MAX_SINCE_DAYS * 24 {
+        return Err(unsupported());
+    }
+    Ok(chrono::Utc::now() - chrono::Duration::hours(hours))
 }
 
 fn resolve_tenant_scope_uuid(ctx: &TenantContext) -> Result<Uuid, axum::response::Response> {
@@ -1176,4 +1186,31 @@ async fn create_policy(
 
 fn error_response(status: StatusCode, error: &str, message: &str) -> axum::response::Response {
     (status, Json(json!({"error": error, "message": message}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_since;
+
+    fn hours_ago(value: &str) -> i64 {
+        let since = parse_since(value).expect("accepted since filter");
+        (chrono::Utc::now() - since).num_hours()
+    }
+
+    #[test]
+    fn parse_since_accepts_any_hour_or_day_count() {
+        assert_eq!(hours_ago("1h"), 1);
+        assert_eq!(hours_ago("24h"), 24);
+        assert_eq!(hours_ago("1d"), 24);
+        assert_eq!(hours_ago("7d"), 168);
+        assert_eq!(hours_ago("90d"), 2160);
+        assert_eq!(hours_ago("365d"), 8760);
+    }
+
+    #[test]
+    fn parse_since_rejects_malformed_values() {
+        for value in ["", "d", "0d", "-1d", "notadate", "7w", "1.5h", "99999999999d"] {
+            assert!(parse_since(value).is_err(), "{value} must be rejected");
+        }
+    }
 }
