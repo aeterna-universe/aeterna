@@ -2720,7 +2720,7 @@ async fn r3_f4_tenant_config_cannot_reference_server_secrets() {
             Some("other"),
             Some(json!({"fields": {
                 "embedding_provider": {"ownership": "Tenant", "value": "openai"},
-                "embedding_base_url": {"ownership": "Tenant", "value": "http://169.254.169.254/"}}})),
+                "embedding_base_url": {"ownership": "Tenant", "value": "http://192.0.2.1/"}}})),
         )
         .await;
     assert!(
