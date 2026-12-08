@@ -2524,7 +2524,18 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
         "{erased}"
     );
 
-    let after = a
+    // user-a held roles in tenant-a only, so the identity is erased too:
+    // its token no longer authenticates.
+    let (status, body) = a
+        .send(
+            reqwest::Method::POST,
+            "/memory/search",
+            Some("tenant-a"),
+            Some(json!({"query": "okapi", "projectId": px})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let after = admin
         .search(
             "tenant-a",
             json!({"query": "okapi", "limit": 10, "projectId": px}),

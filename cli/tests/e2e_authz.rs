@@ -1217,3 +1217,110 @@ async fn s10_import_refuses_hostile_and_unsigned_private_records() {
     w.teardown().await;
     store.remove().await;
 }
+
+// ---------------------------------------------------------------------------
+// F12: GDPR erasure
+// ---------------------------------------------------------------------------
+
+/// Every table of the schema with a row whose text names `needle`
+/// (`<row>::text`, so JSON payloads and every column count), with counts.
+async fn tables_naming(pool: &sqlx::PgPool, needle: &str) -> Vec<(String, i64)> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("tables");
+    let mut found = Vec::new();
+    for table in tables {
+        let sql = format!(
+            "SELECT COUNT(*) FROM \"{}\" t WHERE strpos(t::text, $1) > 0",
+            table.replace('"', "\"\"")
+        );
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(needle)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+        if n > 0 {
+            found.push((table, n));
+        }
+    }
+    found
+}
+
+/// F12: after a tenant admin erases a user, no table of the schema names
+/// the user: their rows are deleted, and audit and governance records
+/// carry an irreversible pseudonym instead of the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s10_gdpr_erase_leaves_no_row_naming_the_subject() {
+    let w = World::build("s10_gdpr").await;
+    let carol = w.api("carol");
+    // carol (Admin of p3) writes private and project memories, a synced
+    // note, and administers p3; tadmin grants her a role.
+    for (layer, content) in [
+        ("user", "carol private gdpr note"),
+        ("project", "carol project gdpr note"),
+    ] {
+        let (s, b) = carol
+            .post(
+                "/memory/add",
+                Some("acme"),
+                json!({"content": content, "layer": layer, "projectId": w.p3}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    push(
+        &carol,
+        "acme",
+        None,
+        vec![sync_entry("carol-note", "user", "carol synced note", now)],
+    )
+    .await;
+    let (s, b) = carol
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            json!({"userId": w.bob, "role": "Developer", "resourceType": "project", "resourceId": w.p3}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = w
+        .api("tadmin")
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            json!({"userId": w.carol, "role": "Developer", "resourceType": "project", "resourceId": w.p1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(
+        !tables_naming(&w.env.pool, &w.carol).await.is_empty(),
+        "the fixture names carol"
+    );
+
+    let (s, b) = w
+        .api("tadmin")
+        .post(
+            "/admin/gdpr/erase",
+            Some("acme"),
+            json!({"userId": w.carol}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let left = tables_naming(&w.env.pool, &w.carol).await;
+    assert!(left.is_empty(), "rows still naming the subject: {left:?}");
+    // The bystander keeps the role carol granted.
+    assert!(
+        w.roles_of(&w.bob)
+            .await
+            .iter()
+            .any(|(_, unit, role)| unit == &w.p3 && role == "developer"),
+        "bob's role is not carol's data"
+    );
+    w.teardown().await;
+}

@@ -658,6 +658,14 @@ impl PostgresBackend {
         .execute(&self.pool)
         .await?;
 
+        // Owner of the derived text (migration 057), for data-subject erasure.
+        for sql in [
+            "ALTER TABLE error_signatures ADD COLUMN IF NOT EXISTS user_id TEXT",
+            "ALTER TABLE hindsight_notes ADD COLUMN IF NOT EXISTS user_id TEXT",
+        ] {
+            sqlx::query(sql).execute(&self.pool).await?;
+        }
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_hindsight_notes_tenant ON hindsight_notes(tenant_id)",
         )

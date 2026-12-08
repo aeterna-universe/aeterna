@@ -53,7 +53,9 @@ pub const CORRECTIVE_IMPORTANCE: f32 = 0.6;
 pub const LLM_NOT_CONFIGURED: &str = "llm_not_configured";
 
 /// Destination of replay notes. Both writes must be idempotent for the same
-/// id: a retry after a crash calls them again.
+/// id: a retry after a crash calls them again. `ctx` is the episode's
+/// owner: the derived text is stamped with its user, so a data-subject
+/// erasure finds it.
 #[async_trait]
 pub trait HindsightNoteSink: Send + Sync {
     /// Insert or update the error signature `signature_id`.
@@ -96,16 +98,16 @@ impl PgHindsightNoteSink {
 
 const UPSERT_SIGNATURE_SQL: &str = "INSERT INTO error_signatures (id, tenant_id, error_type, \
      message_pattern, stack_patterns, context_patterns, embedding, occurrence_count, \
-     first_seen_at, last_seen_at, created_at, updated_at) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $8, $8, $8) \
+     first_seen_at, last_seen_at, created_at, updated_at, user_id) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $8, $8, $8, $9) \
      ON CONFLICT (id) DO UPDATE SET message_pattern = EXCLUDED.message_pattern, \
      stack_patterns = EXCLUDED.stack_patterns, context_patterns = EXCLUDED.context_patterns, \
      last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at \
      WHERE error_signatures.tenant_id = EXCLUDED.tenant_id";
 
 const UPSERT_NOTE_SQL: &str = "INSERT INTO hindsight_notes (id, tenant_id, error_signature_id, \
-     content, tags, resolution_ids, created_at, updated_at) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+     content, tags, resolution_ids, created_at, updated_at, user_id) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8) \
      ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, tags = EXCLUDED.tags, \
      resolution_ids = EXCLUDED.resolution_ids, updated_at = EXCLUDED.updated_at \
      WHERE hindsight_notes.tenant_id = EXCLUDED.tenant_id";
@@ -119,6 +121,7 @@ impl HindsightNoteSink for PgHindsightNoteSink {
         signature: &ErrorSignature,
     ) -> Result<(), ConsolidationError> {
         let tenant = ctx.tenant_id.to_string();
+        let owner = ctx.user_id.to_string();
         let id = signature_id.to_string();
         let sig = signature.clone();
         let now = chrono::Utc::now().timestamp();
@@ -134,6 +137,7 @@ impl HindsightNoteSink for PgHindsightNoteSink {
                         .bind(serde_json::to_value(&sig.context_patterns)?)
                         .bind(serde_json::to_value(&sig.embedding)?)
                         .bind(now)
+                        .bind(&owner)
                         .execute(&mut **tx)
                         .await?;
                     Ok(())
@@ -150,6 +154,7 @@ impl HindsightNoteSink for PgHindsightNoteSink {
         note: &HindsightNote,
     ) -> Result<(), ConsolidationError> {
         let tenant = ctx.tenant_id.to_string();
+        let owner = ctx.user_id.to_string();
         let sig_id = signature_id.to_string();
         let note = note.clone();
         self.backend
@@ -165,6 +170,7 @@ impl HindsightNoteSink for PgHindsightNoteSink {
                         .bind(serde_json::to_value(&note.tags)?)
                         .bind(serde_json::to_value(&resolution_ids)?)
                         .bind(note.updated_at)
+                        .bind(&owner)
                         .execute(&mut **tx)
                         .await?;
                     Ok(())
@@ -452,9 +458,9 @@ impl HindsightReplayJob {
 
         let signature_id = replay_signature_id(tenant, episode);
         self.sink
-            .upsert_signature(ctx, &signature_id, &request.error_signature)
+            .upsert_signature(owner, &signature_id, &request.error_signature)
             .await?;
-        self.sink.upsert_note(ctx, &signature_id, &note).await?;
+        self.sink.upsert_note(owner, &signature_id, &note).await?;
 
         let failed: BTreeSet<&str> = records
             .iter()
@@ -687,6 +693,8 @@ mod tests {
     struct RecordingSink {
         signatures: Mutex<HashMap<String, ErrorSignature>>,
         notes: Mutex<HashMap<String, (String, HindsightNote)>>,
+        /// The user each write was stamped with.
+        owners: Mutex<Vec<String>>,
         calls: AtomicU32,
     }
 
@@ -694,11 +702,12 @@ mod tests {
     impl HindsightNoteSink for RecordingSink {
         async fn upsert_signature(
             &self,
-            _: &TenantContext,
+            owner: &TenantContext,
             id: &str,
             sig: &ErrorSignature,
         ) -> Result<(), ConsolidationError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.owners.lock().unwrap().push(owner.user_id.to_string());
             self.signatures
                 .lock()
                 .unwrap()
@@ -707,11 +716,12 @@ mod tests {
         }
         async fn upsert_note(
             &self,
-            _: &TenantContext,
+            owner: &TenantContext,
             sig: &str,
             note: &HindsightNote,
         ) -> Result<(), ConsolidationError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.owners.lock().unwrap().push(owner.user_id.to_string());
             self.notes
                 .lock()
                 .unwrap()
@@ -970,6 +980,12 @@ mod tests {
         assert_eq!(notes[&note_id].0, sig_id);
         assert!(f.sink.signatures.lock().unwrap().contains_key(&sig_id));
         assert_eq!(notes[&note_id].1.resolutions.len(), 1);
+        // The derived text is stamped with the episode's user, so erasing
+        // that user finds it.
+        assert_eq!(
+            *f.sink.owners.lock().unwrap(),
+            vec!["u1".to_string(), "u1".to_string()]
+        );
 
         let stored = f
             .memory
