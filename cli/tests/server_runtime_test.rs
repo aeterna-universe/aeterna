@@ -3452,7 +3452,9 @@ async fn govern_status_config_audit_and_pending() {
             .unwrap(),
     )
     .unwrap();
-    assert!(config_before["approvalMode"].is_string());
+    // The effective config is the storage row shape (snake_case), which
+    // is what `aeterna govern status/configure` reads.
+    assert!(config_before["approval_mode"].is_string(), "{config_before}");
 
     // govern/config PUT – update min_approvers
     let resp = app
@@ -3479,7 +3481,48 @@ async fn govern_status_config_audit_and_pending() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["config"]["minApprovers"], 2);
+    assert_eq!(body["config"]["min_approvers"], 2, "{body}");
+
+    // govern/config PUT – the CLI sends snake_case keys; they must apply
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/govern/config")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "admin")
+                .header("x-tenant-id", "default")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "approval_mode": "unanimous",
+                        "min_approvers": 3,
+                        "timeout_hours": 12,
+                        "auto_approve_enabled": true,
+                        "escalation_contact": "oncall@example.com",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["config"]["approval_mode"], "unanimous", "{body}");
+    assert_eq!(body["config"]["min_approvers"], 3, "{body}");
+    assert_eq!(body["config"]["timeout_hours"], 12, "{body}");
+    assert_eq!(body["config"]["auto_approve_low_risk"], true, "{body}");
+    assert_eq!(
+        body["config"]["escalation_contact"], "oncall@example.com",
+        "{body}"
+    );
 
     // govern/config PUT – invalid approval_mode
     let resp = app

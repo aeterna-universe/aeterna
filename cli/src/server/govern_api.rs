@@ -41,13 +41,25 @@ struct ApproveRejectBody {
     reason: Option<String>,
 }
 
+/// Accepts camelCase and the snake_case keys `aeterna govern configure`
+/// sends, so a CLI update is applied instead of silently ignored.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateGovernConfigRequest {
+    #[serde(alias = "approval_mode")]
     approval_mode: Option<String>,
+    #[serde(alias = "min_approvers")]
     min_approvers: Option<i32>,
+    #[serde(alias = "timeout_hours")]
     timeout_hours: Option<i32>,
+    #[serde(
+        alias = "auto_approve",
+        alias = "auto_approve_enabled",
+        alias = "autoApproveLowRisk",
+        alias = "auto_approve_low_risk"
+    )]
     auto_approve: Option<bool>,
+    #[serde(alias = "escalation_contact")]
     escalation_contact: Option<String>,
 }
 
