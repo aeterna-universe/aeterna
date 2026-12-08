@@ -1960,22 +1960,20 @@ async fn s9_export_jobs_are_visible_only_to_their_tenants_admins() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let tenant_b = admin.create_tenant("tenant-b").await;
     let uid_c = provision_user(&env.pool, "user-c").await;
-    // TenantAdmin of tenant-b. (`POST /admin/roles/grant` at tenant scope
-    // fails on the `user_roles.unit_id` foreign key, so the role is written
-    // as the IdP sync would, on a unit of the tenant.)
-    let b_org = admin
-        .create_unit("tenant-b", "/org", json!({"name": "tenant-b-org"}))
+    // TenantAdmin of tenant-b, granted at tenant scope through the API.
+    let (status, body) = admin
+        .post(
+            "/admin/roles/grant",
+            Some("tenant-b"),
+            json!({
+                "userId": uid_c,
+                "role": "TenantAdmin",
+                "resourceType": "tenant",
+                "resourceId": tenant_b,
+            }),
+        )
         .await;
-    sqlx::query(
-        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at)
-         VALUES ($1, $2, $3, 'TenantAdmin', NOW())",
-    )
-    .bind(&uid_c)
-    .bind(&tenant_b)
-    .bind(&b_org)
-    .execute(&env.pool)
-    .await
-    .expect("grant TenantAdmin");
+    assert_eq!(status, StatusCode::OK, "grant TenantAdmin: {body}");
     let c = Api::new(&server, "user-c").without_default_project();
 
     let (status, body) = admin

@@ -352,7 +352,7 @@ impl PostgresBackend {
             "CREATE TABLE IF NOT EXISTS user_roles (
                 user_id TEXT NOT NULL,
                 tenant_id TEXT NOT NULL,
-                unit_id TEXT NOT NULL REFERENCES organizational_units(id),
+                unit_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (user_id, tenant_id, unit_id, role)

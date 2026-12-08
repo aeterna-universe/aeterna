@@ -870,3 +870,44 @@ async fn test_postgres_backend_event_publisher_subscribe() {
     let events = backend.get_governance_events(ctx, 0, 10).await.unwrap();
     assert!(!events.is_empty());
 }
+
+/// A tenant-scope role is stored on the tenant itself (`unit_id` = the
+/// tenant id), the way `POST /admin/roles/grant` with `resource_type`
+/// `tenant` and tenant manifests without a unit record it. No hierarchy
+/// unit has that id, so the grant must not depend on one.
+#[tokio::test]
+async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let user_id = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), user_id.clone());
+
+    backend
+        .assign_role_scoped(
+            &ctx,
+            &user_id,
+            tenant_id.as_str(),
+            Role::TenantAdmin.into(),
+        )
+        .await
+        .expect("tenant-scope grant");
+
+    let roles = backend
+        .get_user_roles_for_auth_bootstrap(user_id.as_str(), tenant_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(roles, vec![RoleIdentifier::Known(Role::TenantAdmin)]);
+
+    backend
+        .remove_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .unwrap();
+    let roles = backend
+        .get_user_roles_for_auth_bootstrap(user_id.as_str(), tenant_id.as_str())
+        .await
+        .unwrap();
+    assert!(roles.is_empty(), "{roles:?}");
+}
