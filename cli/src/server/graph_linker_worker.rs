@@ -560,9 +560,23 @@ mod tests {
         log.append(TENANT, "unknown_kind", serde_json::json!({}))
             .await
             .expect("append");
-        // The projector sleeps a full hour before its first poll.
-        let barrier =
-            EventLogProjectorBarrier::new(log.clone(), projector_for(log, Duration::from_hours(1)));
+        // The projector tails once at start, then sleeps a full hour
+        // before its next poll. Let it apply the first event, then append
+        // a second one it will not see in time.
+        let projector = projector_for(log.clone(), Duration::from_hours(1));
+        projector.start_tenant(TENANT.to_string());
+        let started = Instant::now();
+        while projector.last_applied_seq(TENANT).expect("seq") < 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "first tail did not run"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        log.append(TENANT, "unknown_kind", serde_json::json!({}))
+            .await
+            .expect("append");
+        let barrier = EventLogProjectorBarrier::new(log.clone(), projector);
         assert!(
             !barrier
                 .wait_caught_up(&tenant_ctx(), Duration::from_millis(100))

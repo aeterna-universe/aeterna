@@ -294,6 +294,12 @@ async fn test_app_state_with_plugin_auth(
     ));
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let tenant_store = Arc::new(TenantStore::new(postgres.pool().clone()));
+    // Requests without a tenant header act in the dev default tenant
+    // ("default"), which must exist like any other tenant. Tests share the
+    // database, so a concurrent create may win the race.
+    if tenant_store.ensure_tenant("default").await.is_err() {
+        tenant_store.ensure_tenant("default").await.ok()?;
+    }
     let tenant_repository_binding_store =
         Arc::new(TenantRepositoryBindingStore::new(postgres.pool().clone()));
     let git_provider_connection_registry =
@@ -399,6 +405,26 @@ async fn seed_unit_of_type(
     unit_type: mk_core::types::UnitType,
     name: &str,
 ) -> String {
+    use mk_core::types::UnitType;
+    // Only organizations are roots: a team hangs under an organization, a
+    // project under a team.
+    let parent_type = match unit_type {
+        UnitType::Team => Some(UnitType::Organization),
+        UnitType::Project => Some(UnitType::Team),
+        _ => None,
+    };
+    let parent_id = match parent_type {
+        Some(t) => Some(
+            Box::pin(seed_unit_of_type(
+                state,
+                tenant_id,
+                t,
+                &format!("{name}-parent"),
+            ))
+            .await,
+        ),
+        None => None,
+    };
     let unit_id = uuid::Uuid::new_v4().to_string();
     state
         .postgres
@@ -406,7 +432,7 @@ async fn seed_unit_of_type(
             id: unit_id.clone(),
             name: name.to_string(),
             unit_type,
-            parent_id: None,
+            parent_id,
             tenant_id: tenant_id.clone(),
             metadata: HashMap::new(),
             created_at: chrono::Utc::now(),
@@ -494,6 +520,8 @@ async fn server_ready_route_returns_503_with_unavailable_backend() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
+    // Make the backend unavailable: the readiness check's query fails.
+    state.postgres.pool().close().await;
     let app = health::router(state);
     let response = app
         .oneshot(
@@ -5355,7 +5383,10 @@ fn plugin_client_calls() -> (Vec<(String, String)>, Vec<String>) {
         .collect();
     routes.sort();
     routes.dedup();
-    let mut tools: Vec<String> = tool.captures_iter(&source).map(|c| c[1].to_string()).collect();
+    let mut tools: Vec<String> = tool
+        .captures_iter(&source)
+        .map(|c| c[1].to_string())
+        .collect();
     tools.sort();
     tools.dedup();
     (routes, tools)
@@ -5369,7 +5400,8 @@ async fn plugin_client_routes_and_tools_exist_on_the_server() {
         "the client was not parsed: {routes:?}"
     );
     assert!(
-        routes.iter().any(|(_, p)| p == "/mcp/message") && tool_calls.contains(&"graph_query".to_string()),
+        routes.iter().any(|(_, p)| p == "/mcp/message")
+            && tool_calls.contains(&"graph_query".to_string()),
         "the client's MCP calls were not parsed: {routes:?} {tool_calls:?}"
     );
     let Some((state, _tmp)) = test_app_state().await else {
@@ -5392,7 +5424,11 @@ async fn plugin_client_routes_and_tools_exist_on_the_server() {
         .collect();
     {
         use tools::tools::Tool as _;
-        registered.insert(tools::memory::GraphQueryTool::new(graph.clone()).name().to_string());
+        registered.insert(
+            tools::memory::GraphQueryTool::new(graph.clone())
+                .name()
+                .to_string(),
+        );
         registered.insert(
             tools::memory::GraphNeighborsTool::new(graph.clone())
                 .name()

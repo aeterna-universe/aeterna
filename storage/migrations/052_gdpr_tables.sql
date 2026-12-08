@@ -47,3 +47,11 @@ CREATE POLICY tenant_isolation_gdpr_consents ON gdpr_consents
 DROP POLICY IF EXISTS tenant_isolation_gdpr_audit ON gdpr_audit_logs;
 CREATE POLICY tenant_isolation_gdpr_audit ON gdpr_audit_logs
     USING (tenant_id = current_setting('app.tenant_id', true));
+
+DO $mig$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aeterna_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON gdpr_consents, gdpr_audit_logs TO aeterna_app;
+    END IF;
+END
+$mig$;

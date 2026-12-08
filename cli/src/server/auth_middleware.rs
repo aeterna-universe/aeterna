@@ -668,7 +668,9 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["tenant_id"], "tenant-1");
-        assert_eq!(json["user_id"], "testuser");
+        // The context names the user by its id in `users`, not by the
+        // IdP login the token carries.
+        assert_eq!(json["user_id"], user_id.as_str());
         assert_eq!(json["roles"], serde_json::json!(["PlatformAdmin"]));
     }
 
@@ -734,7 +736,10 @@ mod tests {
             Router::new()
                 .route("/items/{id}", get(echo_context).post(echo_context))
                 .route("/other", get(echo_context))
-                .layer(AuthenticationLayer::new(state_for_only.clone()).accepting_service_tokens_on(ROUTES))
+                .layer(
+                    AuthenticationLayer::new(state_for_only.clone())
+                        .accepting_service_tokens_on(ROUTES),
+                )
         };
         let send = |method: &str, uri: &str| {
             Request::builder()

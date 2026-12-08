@@ -1876,6 +1876,16 @@ mod tests {
         let fixture = postgres().await?;
         let postgres = Arc::new(PostgresBackend::new(fixture.url()).await.ok()?);
         postgres.initialize_schema().await.ok()?;
+        // Requests without a tenant header act in the dev default tenant,
+        // which must exist like any other tenant.
+        // (Tests share the database: a concurrent create may win the race.)
+        let tenants = TenantStore::new(postgres.pool().clone());
+        if tenants.ensure_tenant("default").await.is_err() {
+            tenants
+                .ensure_tenant("default")
+                .await
+                .expect("default tenant");
+        }
         let governance_engine = Arc::new(GovernanceEngine::new());
         let knowledge_manager = Arc::new(KnowledgeManager::new(
             Arc::new(
@@ -2465,6 +2475,16 @@ mod tests {
         let fixture = postgres().await?;
         let postgres = Arc::new(PostgresBackend::new(fixture.url()).await.ok()?);
         postgres.initialize_schema().await.ok()?;
+        // Requests without a tenant header act in the dev default tenant,
+        // which must exist like any other tenant.
+        // (Tests share the database: a concurrent create may win the race.)
+        let tenants = TenantStore::new(postgres.pool().clone());
+        if tenants.ensure_tenant("default").await.is_err() {
+            tenants
+                .ensure_tenant("default")
+                .await
+                .expect("default tenant");
+        }
         let governance_engine = Arc::new(GovernanceEngine::new());
         let knowledge_manager = Arc::new(KnowledgeManager::new(
             Arc::new(

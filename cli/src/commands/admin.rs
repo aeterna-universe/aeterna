@@ -1005,6 +1005,14 @@ async fn backup_client(tenant: Option<String>) -> anyhow::Result<crate::client::
     })
 }
 
+/// The `--json` output of a backup command that has no server to talk to.
+fn print_not_connected(operation: &str) {
+    println!(
+        "{}",
+        json!({"success": false, "error": "server_not_connected", "operation": operation})
+    );
+}
+
 /// The JSON body of `resp`, or an error naming the HTTP status and body.
 async fn json_or_error(resp: reqwest::Response, what: &str) -> anyhow::Result<serde_json::Value> {
     let status = resp.status();
@@ -1071,7 +1079,9 @@ async fn run_export(args: AdminExportArgs) -> anyhow::Result<()> {
     let client = match backup_client(args.tenant.clone()).await {
         Ok(c) => c,
         Err(e) => {
-            if !args.json {
+            if args.json {
+                print_not_connected("admin_export");
+            } else {
                 crate::ux_error::server_not_connected().display();
             }
             return Err(e.context("Export requires a configured, reachable server"));
@@ -1087,20 +1097,28 @@ async fn run_export(args: AdminExportArgs) -> anyhow::Result<()> {
         println!();
     }
 
-    let started = json_or_error(
-        client
-            .post(
-                "/api/v1/admin/export",
-                &json!({
-                    "target": target,
-                    "scope": args.scope,
-                    "includeAudit": args.include_audit,
-                }),
-            )
-            .await?,
-        "starting the export",
-    )
-    .await?;
+    let resp = match client
+        .post(
+            "/api/v1/admin/export",
+            &json!({
+                "target": target,
+                "scope": args.scope,
+                "includeAudit": args.include_audit,
+            }),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if args.json {
+                print_not_connected("admin_export");
+            } else {
+                crate::ux_error::server_not_connected().display();
+            }
+            return Err(e.context("Export requires a configured, reachable server"));
+        }
+    };
+    let started = json_or_error(resp, "starting the export").await?;
     let job_id = started["jobId"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("the server returned no job id: {started}"))?
@@ -1195,7 +1213,9 @@ async fn run_import(args: AdminImportArgs) -> anyhow::Result<()> {
     let client = match backup_client(args.tenant.clone()).await {
         Ok(c) => c,
         Err(e) => {
-            if !args.json {
+            if args.json {
+                print_not_connected("admin_import");
+            } else {
                 ux_error::UxError::new("Cannot import: server not connected")
                     .why("Import writes to the live memory and knowledge backends")
                     .fix("Ensure AETERNA_SERVER_URL is set and the server is reachable")
@@ -1220,17 +1240,23 @@ async fn run_import(args: AdminImportArgs) -> anyhow::Result<()> {
     }
 
     let archive = std::fs::read(&args.input)?;
-    let started = json_or_error(
-        client
-            .post_bytes(
-                &format!("/api/v1/admin/import?mode={mode}&dryRun={}", args.dry_run),
-                "application/gzip",
-                archive,
-            )
-            .await?,
-        "uploading the archive",
-    )
-    .await?;
+    let resp = match client
+        .post_bytes(
+            &format!("/api/v1/admin/import?mode={mode}&dryRun={}", args.dry_run),
+            "application/gzip",
+            archive,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if args.json {
+                print_not_connected("admin_import");
+            }
+            return Err(e.context("Import requires a configured, reachable server"));
+        }
+    };
+    let started = json_or_error(resp, "uploading the archive").await?;
     let job_id = started["jobId"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("the server returned no job id: {started}"))?
@@ -1970,7 +1996,11 @@ mod tests {
         assert_eq!(ImportMode::Merge.as_api_str(), "merge");
         assert_eq!(ImportMode::Replace.as_api_str(), "replace");
         assert_eq!(ImportMode::SkipExisting.as_api_str(), "skip_existing");
-        for mode in [ImportMode::Merge, ImportMode::Replace, ImportMode::SkipExisting] {
+        for mode in [
+            ImportMode::Merge,
+            ImportMode::Replace,
+            ImportMode::SkipExisting,
+        ] {
             assert!(
                 mode.as_api_str()
                     .parse::<mk_core::types::RestoreMode>()
