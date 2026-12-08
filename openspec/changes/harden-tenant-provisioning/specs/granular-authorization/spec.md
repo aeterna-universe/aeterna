@@ -63,3 +63,65 @@ The CLI SHALL NOT accept a `--token` command-line flag, to prevent tokens leakin
 - **WHEN** a user invokes any CLI command with `--token <value>`
 - **THEN** the CLI SHALL exit with code 1
 - **AND** the error message SHALL list the three accepted sources
+
+### Requirement: Platform-Owned Backup Destination
+Backup destination settings (`backup_s3_*` tenant configuration keys) SHALL be set only by a PlatformAdmin or an instance service token, and exports and imports SHALL use only destination values owned by the platform.
+
+#### Scenario: Tenant admin cannot redirect backups
+- **WHEN** a TenantAdmin writes a `backup_s3_endpoint` or `backup_s3_bucket` key in its tenant configuration
+- **THEN** the server SHALL refuse the write
+- **AND** a later export SHALL NOT connect to an endpoint the tenant chose
+
+#### Scenario: Tenant config upsert keeps platform fields
+- **WHEN** a TenantAdmin replaces its tenant configuration document
+- **THEN** the platform-owned backup fields SHALL be kept unchanged
+
+### Requirement: Knowledge Curation Requires a Role at the Layer
+Creating, changing, deleting, approving or rejecting knowledge SHALL require a stored role at or above the item's layer, checked in code on the caller's server-stored roles.
+
+#### Scenario: Developer cannot curate organization knowledge
+- **WHEN** a Developer on a project approves or edits a knowledge item on the Org layer
+- **THEN** the server SHALL refuse with 403 and leave the item unchanged
+
+#### Scenario: Layer roles
+- **WHEN** a caller curates knowledge
+- **THEN** TenantAdmin SHALL be allowed on every layer, Architect on Org, Team and Project, TechLead on Team and Project, and Developer on Project
+- **AND** Viewer and Agent SHALL be refused on every layer
+
+### Requirement: Authenticated Live-Update Channel
+The `/ws` live-update channel SHALL accept only a valid user access token and SHALL let a client join only rooms of the token's tenant.
+
+#### Scenario: Connection without a valid token
+- **WHEN** a client connects to `/ws` with a missing, forged or service token, or no JWT secret is configured
+- **THEN** the server SHALL refuse the connection
+
+#### Scenario: Foreign room
+- **WHEN** a client subscribes to a room not named `tenant:<its tenant>:...`, or to more than 64 rooms
+- **THEN** the server SHALL refuse the subscription
+
+### Requirement: Fail-Closed Identity Provider Webhooks
+IdP webhooks SHALL be refused unless a webhook secret is configured and the call proves knowledge of it.
+
+#### Scenario: No secret configured
+- **WHEN** `AETERNA_IDP_WEBHOOK_SECRET` is unset
+- **THEN** every Okta and Azure AD webhook call SHALL be answered with 401
+
+#### Scenario: Replayed Okta call
+- **WHEN** an Okta webhook carries a valid signature over a timestamp more than 300 seconds from the server clock
+- **THEN** the server SHALL answer 401
+
+#### Scenario: Azure notification without clientState
+- **WHEN** any Azure AD notification in a batch lacks the configured secret as its `clientState`
+- **THEN** the server SHALL answer 401 and process none of the batch
+
+### Requirement: Backup Jobs Survive Replica Loss
+A backup job SHALL run under a lease held by one replica; a job whose lease lapses SHALL be taken over by exactly one other replica, and SHALL never run on two replicas at once.
+
+#### Scenario: Replica dies mid-job
+- **WHEN** the replica running an export or import stops renewing its lease
+- **THEN** another replica SHALL claim the job within about 1.5 lease periods and run it to completion
+- **AND** the job SHALL be failed as abandoned after 3 claims
+
+#### Scenario: Superseded replica
+- **WHEN** a replica finds its claim on a job taken over or cancelled
+- **THEN** it SHALL stop the job and its updates SHALL NOT be written

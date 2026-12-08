@@ -24,6 +24,8 @@ The guiding principle is **fail closed**: when in doubt, reject the request rath
 | MCP `tools/call` | ✅ Payload `tenantContext` validated or injected | ❌ -32003 if payload tenant ≠ caller |
 | Webhook events | ✅ Tenant derived from config | ⚠️ Warning logged, falls back to default |
 | A2A agent | ✅ API key or trusted-identity validated | ❌ 401 if auth enabled and no credential |
+| `/ws` live updates | ✅ Plugin user access token; joins only `tenant:<its tenant>:...` rooms | ❌ Refused (also when no JWT secret is configured) |
+| `/webhooks/okta`, `/webhooks/azure` (IdP) | ✅ Okta signature over a fresh timestamp / Azure `clientState` | ❌ 401, and always 401 without `AETERNA_IDP_WEBHOOK_SECRET` |
 
 ### Required configuration
 

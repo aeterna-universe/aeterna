@@ -26,6 +26,15 @@
 //! there. PlatformAdmin is granted only by a PlatformAdmin and only in the
 //! instance scope; TenantAdmin only on the tenant itself.
 //!
+//! # Knowledge curation
+//!
+//! [`Caller::may_curate_knowledge`] (see [`curates`]) allows creating,
+//! changing, approving or rejecting knowledge on a layer only with a stored
+//! role at or above it: TenantAdmin (or Admin on the tenant) for every layer,
+//! Admin on a unit for its level and below, Architect for Org/Team/Project,
+//! TechLead for Team/Project, Developer for Project. Viewer and Agent curate
+//! nothing.
+//!
 //! ```
 //! use mk_core::authz::{rank, Caller};
 //! use mk_core::types::Role;
