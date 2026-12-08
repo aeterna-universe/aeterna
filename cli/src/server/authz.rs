@@ -37,6 +37,24 @@ pub fn authz_response(err: &AuthzError) -> Response {
         .into_response()
 }
 
+/// Map a failed `user_roles` removal to a response: `409 last_tenant_admin`
+/// when the database refused to leave the tenant without a TenantAdmin
+/// (migration 059 serialises removals per tenant and checks at commit), else
+/// `400` with `code`.
+#[must_use]
+pub fn role_removal_failed(err: &storage::postgres::PostgresError, code: &str) -> Response {
+    if err.is_last_tenant_admin() {
+        return authz_response(&AuthzError::Conflict(
+            "refusing to remove the last TenantAdmin of the tenant".into(),
+        ));
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": code, "message": err.to_string() })),
+    )
+        .into_response()
+}
+
 /// The caller's stored roles in the tenant of `ctx`.
 ///
 /// # Errors

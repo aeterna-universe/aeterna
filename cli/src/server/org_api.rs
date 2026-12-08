@@ -525,11 +525,7 @@ async fn remove_member(
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &org_id).await {
         Ok(entries) => entries,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_remove_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_remove_failed");
         }
     };
 
@@ -559,11 +555,7 @@ async fn remove_member(
             .remove_role_scoped(&ctx, &user_id, &org_id, role.clone())
             .await
         {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_remove_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_remove_failed");
         }
     }
 
@@ -612,11 +604,7 @@ async fn set_member_role(
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &org_id).await {
         Ok(entries) => entries,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_set_role_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_set_role_failed");
         }
     };
     let current_roles: Vec<RoleIdentifier> = existing
@@ -638,11 +626,7 @@ async fn set_member_role(
             .remove_role_scoped(&ctx, &user_id, &org_id, current_role)
             .await
         {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_set_role_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_set_role_failed");
         }
     }
     match state

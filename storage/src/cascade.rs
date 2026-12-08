@@ -618,10 +618,18 @@ impl CascadeDeleter {
     }
 
     async fn pg_delete_all_tenant_user_roles(&self, tenant_id: &str) -> Result<u64, sqlx::Error> {
+        // The whole tenant goes, so the last-TenantAdmin guard (migration
+        // 059) is lifted for this tenant and this transaction only.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('aeterna.purging_tenant', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
         let result = sqlx::query("DELETE FROM user_roles WHERE tenant_id = $1")
             .bind(tenant_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 

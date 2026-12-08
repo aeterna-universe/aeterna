@@ -19,6 +19,24 @@ pub enum PostgresError {
     NotFound(String),
 }
 
+/// SQLSTATE raised by the `user_roles_keep_a_tenant_admin` trigger
+/// (migration 059) when a transaction would leave a tenant without a
+/// TenantAdmin.
+pub const LAST_TENANT_ADMIN_SQLSTATE: &str = "AE409";
+
+/// Whether `err` is the database refusing to remove a tenant's last
+/// TenantAdmin.
+pub fn is_last_tenant_admin(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some(LAST_TENANT_ADMIN_SQLSTATE))
+}
+
+impl PostgresError {
+    /// Whether the database refused to remove a tenant's last TenantAdmin.
+    pub fn is_last_tenant_admin(&self) -> bool {
+        matches!(self, Self::Database(e) if is_last_tenant_admin(e))
+    }
+}
+
 /// Application-facing Postgres backend.
 ///
 /// Carries two connection pools:

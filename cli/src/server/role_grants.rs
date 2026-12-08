@@ -367,11 +367,7 @@ async fn handle_revoke_role(
     };
     match removed {
         Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
-        Err(err) => error_response(
-            StatusCode::BAD_REQUEST,
-            "role_revoke_failed",
-            &err.to_string(),
-        ),
+        Err(err) => authz::role_removal_failed(&err, "role_revoke_failed"),
     }
 }
 

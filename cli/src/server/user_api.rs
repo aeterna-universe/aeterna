@@ -1156,7 +1156,7 @@ async fn revoke_user_role(
     }
     match state.postgres.remove_role_scoped(&ctx, &user_id, &matches[0], role.clone()).await {
         Ok(()) => Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response(),
-        Err(err) => error_response(StatusCode::BAD_REQUEST, "user_role_revoke_failed", &err.to_string()),
+        Err(err) => super::authz::role_removal_failed(&err, "user_role_revoke_failed"),
     }
 }
 

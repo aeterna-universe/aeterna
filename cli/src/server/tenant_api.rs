@@ -2622,11 +2622,7 @@ async fn remove_unit_role(
 
             (StatusCode::OK, Json(json!({ "success": true }))).into_response()
         }
-        Err(err) => error_response(
-            StatusCode::BAD_REQUEST,
-            "membership_remove_failed",
-            &err.to_string(),
-        ),
+        Err(err) => super::authz::role_removal_failed(&err, "membership_remove_failed"),
     }
 }
 
