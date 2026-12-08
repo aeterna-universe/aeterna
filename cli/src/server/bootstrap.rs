@@ -554,10 +554,10 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         llm_service,
     ));
 
-    let knowledge_manager = Arc::new(KnowledgeManager::new(
-        knowledge_repository.clone(),
-        governance_engine.clone(),
-    ));
+    let knowledge_manager = Arc::new(
+        KnowledgeManager::new(knowledge_repository.clone(), governance_engine.clone())
+            .with_grant_store(postgres.clone()),
+    );
     memory_manager = memory_manager.with_knowledge_manager(knowledge_manager.clone());
 
     let memory_manager = Arc::new(memory_manager);

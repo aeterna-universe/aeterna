@@ -101,6 +101,11 @@ pub struct KnowledgeManager {
     governance: Arc<GovernanceEngine>,
     /// Task 11.1 / 11.3 — promotion lifecycle metrics
     telemetry: KnowledgeTelemetry,
+    /// The stored role assignments curation is decided on (see
+    /// [`KnowledgeManager::authorize_curation`]). The server always sets
+    /// it; without it (embedded use, tests) the roles carried by the
+    /// context decide.
+    grant_store: Option<Arc<dyn mk_core::authz::GrantStore>>,
 }
 
 impl KnowledgeManager {
@@ -109,6 +114,47 @@ impl KnowledgeManager {
             repository,
             governance,
             telemetry: KnowledgeTelemetry,
+            grant_store: None,
+        }
+    }
+
+    /// Decide curation on the roles stored in `store`.
+    #[must_use]
+    pub fn with_grant_store(mut self, store: Arc<dyn mk_core::authz::GrantStore>) -> Self {
+        self.grant_store = Some(store);
+        self
+    }
+
+    /// Require that the caller may curate knowledge at `layer`: write its
+    /// items directly, or approve, reject or retarget promotions into it.
+    /// Decided on the caller's stored roles, which must be held on a unit
+    /// at or above the layer's level ([`mk_core::authz::Caller::may_curate_knowledge`]).
+    ///
+    /// # Errors
+    /// [`KnowledgeManagerError::Authorization`] when the caller may not, or
+    /// the roles cannot be read.
+    pub async fn authorize_curation(
+        &self,
+        ctx: &TenantContext,
+        layer: KnowledgeLayer,
+    ) -> Result<(), KnowledgeManagerError> {
+        let Some(store) = self.grant_store.as_deref() else {
+            return Self::enforce_reviewer_layer_authority(ctx, layer);
+        };
+        let caller =
+            mk_core::authz::Caller::load(store, ctx.user_id.as_str(), ctx.tenant_id.as_str())
+                .await
+                .map_err(|e| KnowledgeManagerError::Authorization(e.to_string()))?;
+        let allowed = caller
+            .may_curate_knowledge(store, layer)
+            .await
+            .map_err(|e| KnowledgeManagerError::Authorization(e.to_string()))?;
+        if allowed {
+            Ok(())
+        } else {
+            Err(KnowledgeManagerError::Authorization(format!(
+                "no role on a unit at or above the {layer:?} layer allows curating its knowledge"
+            )))
         }
     }
 
@@ -151,39 +197,23 @@ impl KnowledgeManager {
         Ok(())
     }
 
+    /// The decision without a grant store: on the roles the context
+    /// carries (not tied to units).
     fn enforce_reviewer_layer_authority(
         ctx: &TenantContext,
         target_layer: KnowledgeLayer,
     ) -> Result<(), KnowledgeManagerError> {
-        use mk_core::types::Role;
-
-        let highest_role = ctx
-            .highest_precedence_role()
-            .and_then(|role| match role {
-                mk_core::types::RoleIdentifier::Known(role) => Some(role),
-                mk_core::types::RoleIdentifier::Custom(_) => None,
-            })
-            .ok_or_else(|| {
-                KnowledgeManagerError::Authorization(
-                    "No reviewer role available for promotion lifecycle action".to_string(),
-                )
-            })?;
-
-        let allowed = match highest_role {
-            Role::PlatformAdmin | Role::TenantAdmin | Role::Admin => true,
-            Role::Architect => matches!(target_layer, KnowledgeLayer::Team | KnowledgeLayer::Org),
-            Role::TechLead => matches!(target_layer, KnowledgeLayer::Team),
-            _ => false,
-        };
-
-        if !allowed {
-            return Err(KnowledgeManagerError::Authorization(format!(
-                "Role {:?} is not authorized to review promotions targeting {:?}",
-                highest_role, target_layer
-            )));
+        if ctx
+            .roles
+            .iter()
+            .any(|role| mk_core::authz::curates(role, target_layer))
+        {
+            Ok(())
+        } else {
+            Err(KnowledgeManagerError::Authorization(format!(
+                "no role allows curating {target_layer:?} knowledge"
+            )))
         }
-
-        Ok(())
     }
 
     async fn enforce_promotion_policy(
@@ -719,7 +749,7 @@ impl KnowledgeManager {
         let mut req = self.load_promotion(ctx.clone(), promotion_id).await?;
 
         Self::enforce_tenant_match(&ctx, &req.tenant_id)?;
-        Self::enforce_reviewer_layer_authority(&ctx, req.target_layer)?;
+        self.authorize_curation(&ctx, req.target_layer).await?;
 
         self.enforce_promotion_policy(
             &ctx,
@@ -839,7 +869,7 @@ impl KnowledgeManager {
         let mut req = self.load_promotion(ctx.clone(), promotion_id).await?;
 
         Self::enforce_tenant_match(&ctx, &req.tenant_id)?;
-        Self::enforce_reviewer_layer_authority(&ctx, req.target_layer)?;
+        self.authorize_curation(&ctx, req.target_layer).await?;
 
         // Task 8.1 — optimistic concurrency
         if let Some(v) = client_version
@@ -901,7 +931,7 @@ impl KnowledgeManager {
         let mut req = self.load_promotion(ctx.clone(), promotion_id).await?;
 
         Self::enforce_tenant_match(&ctx, &req.tenant_id)?;
-        Self::enforce_reviewer_layer_authority(&ctx, req.target_layer)?;
+        self.authorize_curation(&ctx, req.target_layer).await?;
 
         // Task 8.1 — optimistic concurrency
         if let Some(v) = client_version
@@ -926,7 +956,7 @@ impl KnowledgeManager {
             .validate_layer_direction()
             .map_err(KnowledgeManagerError::Validation)?;
 
-        Self::enforce_reviewer_layer_authority(&ctx, new_target_layer)?;
+        self.authorize_curation(&ctx, new_target_layer).await?;
 
         req.target_layer = new_target_layer;
         req.latest_decision = Some(PromotionDecision::RetargetLayer);

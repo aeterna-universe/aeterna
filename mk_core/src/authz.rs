@@ -39,7 +39,7 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::types::{INSTANCE_SCOPE_TENANT_ID, Role, RoleIdentifier};
+use crate::types::{INSTANCE_SCOPE_TENANT_ID, KnowledgeLayer, Role, RoleIdentifier};
 
 /// Why an authorisation decision did not allow the operation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -134,6 +134,32 @@ const RANK_PLATFORM_ADMIN: u8 = 6;
 
 fn is_role(role: &RoleIdentifier, wanted: &Role) -> bool {
     matches!(role, RoleIdentifier::Known(r) if r == wanted)
+}
+
+/// Depth of the units of a knowledge layer: tenant 0, organization 1,
+/// team 2, project 3 (the length of a unit's chain minus one).
+fn layer_level(layer: KnowledgeLayer) -> usize {
+    match layer {
+        KnowledgeLayer::Tenant => 0,
+        KnowledgeLayer::Org => 1,
+        KnowledgeLayer::Team => 2,
+        KnowledgeLayer::Project => 3,
+    }
+}
+
+/// Whether `role` (held on a unit at or above the layer) curates `layer`.
+#[must_use]
+pub fn curates(role: &RoleIdentifier, layer: KnowledgeLayer) -> bool {
+    let RoleIdentifier::Known(role) = role else {
+        return false;
+    };
+    match role {
+        Role::Admin | Role::TenantAdmin | Role::PlatformAdmin => true,
+        Role::Architect => !matches!(layer, KnowledgeLayer::Tenant),
+        Role::TechLead => matches!(layer, KnowledgeLayer::Team | KnowledgeLayer::Project),
+        Role::Developer => matches!(layer, KnowledgeLayer::Project),
+        Role::Viewer | Role::Agent => false,
+    }
 }
 
 /// The caller's stored roles in one tenant, loaded from a [`GrantStore`].
@@ -247,6 +273,45 @@ impl Caller {
     #[must_use]
     pub fn is_member_of(&self, chain: &[String]) -> bool {
         self.rank_on(chain).is_some()
+    }
+
+    /// Whether the caller may curate knowledge at `layer`: write items of
+    /// the layer directly, and approve, reject or retarget promotions into
+    /// it. Knowledge items carry a layer but no unit, so the role must be
+    /// held on a unit at or above the layer's level (tenant, organization,
+    /// team, project), never flattened from a lower unit:
+    ///
+    /// * TenantAdmin (or PlatformAdmin), or `Admin` at tenant scope: every
+    ///   layer.
+    /// * `Admin` on a unit: the unit's level and below.
+    /// * `Architect`: Org, Team and Project, from an organization (or
+    ///   tenant) grant for Org.
+    /// * `TechLead`: Team and Project.
+    /// * `Developer`: Project only.
+    ///
+    /// # Errors
+    /// [`AuthzError::Store`] when the hierarchy cannot be read.
+    pub async fn may_curate_knowledge(
+        &self,
+        store: &dyn GrantStore,
+        layer: KnowledgeLayer,
+    ) -> Result<bool, AuthzError> {
+        if self.is_tenant_admin() {
+            return Ok(true);
+        }
+        let wanted = layer_level(layer);
+        for (unit, role) in &self.grants {
+            if !curates(role, layer) {
+                continue;
+            }
+            let Some(chain) = store.unit_chain(&self.tenant_id, unit).await? else {
+                continue;
+            };
+            if chain.len().saturating_sub(1) <= wanted {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Require PlatformAdmin (instance scope).
@@ -695,5 +760,42 @@ mod tests {
         let tl = caller(&s, "tl").await;
         assert!(tl.may_view_grant(&s, "alice", "p1").await.unwrap());
         assert!(!tl.may_view_grant(&s, "alice", "p3").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn knowledge_curation_needs_a_role_at_or_above_the_layer() {
+        use crate::types::KnowledgeLayer::{Org, Project, Team, Tenant};
+        let s = Mem::world();
+        s.grant("carol", "t1", "p3", Role::Admin);
+        s.grant("arch", "t1", "team1", Role::Architect);
+        s.grant("orgarch", "t1", "org1", Role::Architect);
+        s.grant("lead", "t1", "team2", Role::TechLead);
+        s.grant("dev", "t1", "p1", Role::Developer);
+        s.grant("viewer", "t1", "p1", Role::Viewer);
+        s.grant("tadmin", "t1", "t1", Role::TenantAdmin);
+        s.grant("tscope", "t1", "t1", Role::Admin);
+        s.grant("pa", "__root__", "__root__", Role::PlatformAdmin);
+        let cases: [(&str, [bool; 4]); 9] = [
+            // user: [Tenant, Org, Team, Project]
+            ("carol", [false, false, false, true]),
+            ("arch", [false, false, true, true]),
+            ("orgarch", [false, true, true, true]),
+            ("lead", [false, false, true, true]),
+            ("dev", [false, false, false, true]),
+            ("viewer", [false, false, false, false]),
+            ("tadmin", [true, true, true, true]),
+            ("tscope", [true, true, true, true]),
+            ("pa", [true, true, true, true]),
+        ];
+        for (user, expected) in cases {
+            let c = Caller::load(&s, user, "t1").await.unwrap();
+            for (layer, want) in [Tenant, Org, Team, Project].into_iter().zip(expected) {
+                assert_eq!(
+                    c.may_curate_knowledge(&s, layer).await.unwrap(),
+                    want,
+                    "{user} on {layer:?}"
+                );
+            }
+        }
     }
 }

@@ -1688,3 +1688,171 @@ async fn s10_tenant_admins_cannot_redirect_backups() {
     assert_eq!(b["config"]["fields"]["team_note"]["value"], "hi", "{b}");
     w.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Knowledge curation is decided on roles held at the layer's level
+// ---------------------------------------------------------------------------
+
+/// Set the stored status of knowledge item `path` (under the test's
+/// directory) to `Accepted`.
+fn accept_knowledge_item(dir: &std::path::Path, path: &str) {
+    fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = find(&p, name) {
+                    return Some(found);
+                }
+            } else if p.file_name().is_some_and(|n| n == name) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    let file = find(dir, &format!("{path}.metadata.json")).expect("knowledge metadata file");
+    let mut meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("json");
+    meta["status"] = json!("Accepted");
+    std::fs::write(&file, meta.to_string()).expect("write");
+}
+
+/// Review of knowledge promotions and direct writes of knowledge items
+/// need a role held on a unit at or above the target layer: carol, Admin of
+/// one project, cannot approve tenant-wide knowledge (over HTTP or MCP),
+/// and a project developer cannot rewrite or delete tenant-wide items.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker"]
+async fn s10_knowledge_curation_needs_a_role_at_the_layer() {
+    let w = World::build("s10_knowledge").await;
+    let alice = w.api("alice");
+    let carol = w.api("carol");
+    let tadmin = w.api("tadmin");
+
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "alice project convention", "path": "alice-convention", "layer": "project"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // Mark it accepted, as a merged review would (the API creates drafts).
+    accept_knowledge_item(&w.env.dir, "alice-convention");
+    let promote = |api: Api| async move {
+        let (s, b) = api
+            .post(
+                "/knowledge/alice-convention/promotions",
+                Some("acme"),
+                json!({"target_layer": "tenant", "shared_content": "the convention, tenant-wide"}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        b["id"].as_str().expect("promotion id").to_string()
+    };
+    let pid = promote(alice.clone()).await;
+
+    let (s, b) = carol
+        .post(
+            &format!("/knowledge/promotions/{pid}/approve"),
+            Some("acme"),
+            json!({"decision": "ApproveAsReplacement"}),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "carol approved tenant knowledge: {b}"
+    );
+    let (s, b) = carol
+        .post(
+            &format!("/knowledge/promotions/{pid}/reject"),
+            Some("acme"),
+            json!({"reason": "no"}),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "carol rejected tenant knowledge: {b}"
+    );
+    let resp = carol
+        .mcp_call(
+            "aeterna_knowledge_approve",
+            ctx("acme"),
+            json!({"promotionId": pid, "decision": "ApproveAsReplacement"}),
+        )
+        .await;
+    assert!(mcp_refused(&resp), "carol approved over MCP: {resp}");
+
+    let (s, b) = tadmin
+        .post(
+            &format!("/knowledge/promotions/{pid}/approve"),
+            Some("acme"),
+            json!({"decision": "ApproveAsReplacement"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "tenant admin approves: {b}");
+
+    // Direct writes of tenant-layer items.
+    let (s, b) = tadmin
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "tenant rule", "path": "tenant-rule", "layer": "tenant"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "alice overwrote it", "path": "tenant-rule", "layer": "tenant"}),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "alice wrote tenant knowledge: {b}"
+    );
+    let (s, b) = alice
+        .send(
+            Method::PUT,
+            "/knowledge/tenant-rule",
+            Some("acme"),
+            Some(json!({"content": "alice rewrote it"})),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "alice updated tenant knowledge: {b}"
+    );
+    let (s, b) = alice
+        .send(Method::DELETE, "/knowledge/tenant-rule", Some("acme"), None)
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "alice deleted tenant knowledge: {b}"
+    );
+    let (s, b) = alice
+        .post(
+            "/knowledge/batch",
+            Some("acme"),
+            json!({"operations": [{"action": "delete", "id": "tenant-rule"}]}),
+        )
+        .await;
+    assert!(
+        s == StatusCode::FORBIDDEN || !b.to_string().contains("\"success\":true"),
+        "alice batch-deleted tenant knowledge: {b}"
+    );
+    let (s, b) = tadmin
+        .send(Method::DELETE, "/knowledge/tenant-rule", Some("acme"), None)
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::NO_CONTENT,
+        "the tenant item is still there: {b}"
+    );
+    w.teardown().await;
+}
