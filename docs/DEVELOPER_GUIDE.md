@@ -242,6 +242,15 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
 3. Add NDJSON deserialization in the import handler.
 4. Update checksum verification to include the new file.
 
+### IdP Webhooks
+
+`/webhooks/okta` and `/webhooks/azure` (mounted when `AETERNA_IDP_PROVIDER` is set)
+fail closed: without `AETERNA_IDP_WEBHOOK_SECRET` every call is refused with `401`.
+An Okta call needs `x-okta-request-signature` = hex SHA-256 of the secret followed by
+`x-okta-request-timestamp` (unix seconds, at most 300 s from the server clock); an
+Azure AD notification batch is accepted only if every notification carries the secret
+as its `clientState` (set it when creating the Graph subscription).
+
 ### Working with Per-Tenant Providers
 
 The `TenantProviderRegistry` (`memory/src/provider_registry.rs`) manages per-tenant LLM and embedding services.

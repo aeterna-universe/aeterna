@@ -118,10 +118,12 @@ async fn handle_okta_webhook(
     headers: HeaderMap,
     Json(payload): Json<OktaWebhookPayload>,
 ) -> StatusCode {
-    if let Some(ref secret) = state.webhook_secret
-        && !verify_okta_signature(&headers, secret)
-    {
-        warn!("Invalid Okta webhook signature");
+    if !okta_request_is_authentic(
+        state.webhook_secret.as_deref(),
+        &headers,
+        Utc::now().timestamp(),
+    ) {
+        warn!("Refused an Okta webhook without a valid, fresh signature");
         return StatusCode::UNAUTHORIZED;
     }
 
@@ -170,25 +172,52 @@ async fn process_okta_event(state: &AppState, event: &OktaEvent) -> IdpSyncResul
     Ok(())
 }
 
-fn verify_okta_signature(headers: &HeaderMap, secret: &str) -> bool {
-    let signature = match headers.get("x-okta-request-signature") {
-        Some(sig) => match sig.to_str() {
-            Ok(s) => s,
-            Err(_) => return false,
-        },
-        None => return false,
-    };
+/// How far an Okta webhook timestamp may be from the server clock.
+const OKTA_MAX_SKEW_SECS: i64 = 300;
 
-    let timestamp = match headers.get("x-okta-request-timestamp") {
-        Some(ts) => match ts.to_str() {
-            Ok(s) => s,
-            Err(_) => return false,
-        },
-        None => return false,
+/// An Okta webhook is accepted only when a secret is configured (no secret
+/// means every call is refused), the signature matches the secret and the
+/// timestamp, and the timestamp is within [`OKTA_MAX_SKEW_SECS`] of `now`.
+fn okta_request_is_authentic(secret: Option<&str>, headers: &HeaderMap, now: i64) -> bool {
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
+        return false;
     };
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let (Some(signature), Some(timestamp)) = (
+        header("x-okta-request-signature"),
+        header("x-okta-request-timestamp"),
+    ) else {
+        return false;
+    };
+    let Ok(sent_at) = timestamp.parse::<i64>() else {
+        return false;
+    };
+    if (now - sent_at).abs() > OKTA_MAX_SKEW_SECS {
+        return false;
+    }
+    constant_time_eq(
+        signature.as_bytes(),
+        compute_okta_signature(secret, timestamp).as_bytes(),
+    )
+}
 
-    let expected = compute_okta_signature(secret, timestamp);
-    signature == expected
+/// An Azure AD change notification batch is accepted only when a secret is
+/// configured and every notification carries it as its `clientState` (the
+/// value set when the subscription was created).
+fn azure_payload_is_authentic(secret: Option<&str>, payload: &AzureWebhookPayload) -> bool {
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !payload.value.is_empty()
+        && payload.value.iter().all(|n| {
+            n.client_state
+                .as_deref()
+                .is_some_and(|cs| constant_time_eq(cs.as_bytes(), secret.as_bytes()))
+        })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn compute_okta_signature(secret: &str, timestamp: &str) -> String {
@@ -208,6 +237,8 @@ struct AzureWebhookPayload {
 struct AzureNotification {
     change_type: String,
     resource: String,
+    #[serde(default)]
+    client_state: Option<String>,
     resource_data: AzureResourceData,
 }
 
@@ -220,9 +251,12 @@ struct AzureResourceData {
 
 async fn handle_azure_webhook(
     State(state): State<AppState>,
-    _headers: HeaderMap,
     Json(payload): Json<AzureWebhookPayload>,
 ) -> StatusCode {
+    if !azure_payload_is_authentic(state.webhook_secret.as_deref(), &payload) {
+        warn!("Refused an Azure AD webhook without the subscription clientState");
+        return StatusCode::UNAUTHORIZED;
+    }
     debug!("Received Azure AD webhook");
 
     for notification in payload.value {
@@ -285,6 +319,72 @@ mod tests {
         let sig = compute_okta_signature(secret, timestamp);
         assert!(!sig.is_empty());
         assert_eq!(sig.len(), 64);
+    }
+
+    fn okta_headers(signature: &str, timestamp: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-okta-request-signature", signature.parse().unwrap());
+        headers.insert("x-okta-request-timestamp", timestamp.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn okta_webhooks_are_refused_without_a_configured_secret() {
+        let now = Utc::now().timestamp();
+        let ts = now.to_string();
+        let headers = okta_headers(&compute_okta_signature("anything", &ts), &ts);
+        assert!(!okta_request_is_authentic(None, &headers, now));
+    }
+
+    #[test]
+    fn okta_webhooks_need_a_fresh_signed_timestamp() {
+        let now = Utc::now().timestamp();
+        let ts = now.to_string();
+        let good = okta_headers(&compute_okta_signature("s3cret", &ts), &ts);
+        assert!(okta_request_is_authentic(Some("s3cret"), &good, now));
+
+        let wrong = okta_headers(&compute_okta_signature("other", &ts), &ts);
+        assert!(!okta_request_is_authentic(Some("s3cret"), &wrong, now));
+
+        let old = (now - 3600).to_string();
+        let replayed = okta_headers(&compute_okta_signature("s3cret", &old), &old);
+        assert!(!okta_request_is_authentic(Some("s3cret"), &replayed, now));
+
+        assert!(!okta_request_is_authentic(
+            Some("s3cret"),
+            &HeaderMap::new(),
+            now
+        ));
+    }
+
+    fn azure(client_state: Option<&str>) -> AzureWebhookPayload {
+        serde_json::from_value(serde_json::json!({
+            "value": [{
+                "changeType": "updated",
+                "resource": "users/1",
+                "clientState": client_state,
+                "resourceData": {"id": "1", "@odata.type": "#microsoft.graph.user"}
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn azure_notifications_need_the_subscription_client_state() {
+        assert!(azure_payload_is_authentic(
+            Some("s3cret"),
+            &azure(Some("s3cret"))
+        ));
+        assert!(!azure_payload_is_authentic(
+            Some("s3cret"),
+            &azure(Some("guess"))
+        ));
+        assert!(!azure_payload_is_authentic(Some("s3cret"), &azure(None)));
+        assert!(!azure_payload_is_authentic(None, &azure(Some("s3cret"))));
+        assert!(!azure_payload_is_authentic(
+            Some("s3cret"),
+            &AzureWebhookPayload { value: vec![] }
+        ));
     }
 
     #[test]
