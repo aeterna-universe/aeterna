@@ -93,6 +93,35 @@ pub(crate) fn tagged_http_client() -> Client {
     build_http_client()
 }
 
+/// `id` as one URL path segment. Knowledge item ids are repository paths
+/// (`specs/api.md`); the server's `/knowledge/{id}` routes match one
+/// segment, so every byte outside RFC 3986's unreserved set, `/`
+/// included, is percent-encoded. The server decodes the segment back.
+fn path_segment(id: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod path_segment_tests {
+    use super::path_segment;
+
+    #[test]
+    fn knowledge_ids_are_one_path_segment() {
+        assert_eq!(path_segment("specs/api.md"), "specs%2Fapi.md");
+        assert_eq!(path_segment("a b/ü"), "a%20b%2F%C3%BC");
+        assert_eq!(path_segment("plain-id_1.md~"), "plain-id_1.md~");
+    }
+}
+
 #[cfg(test)]
 mod client_kind_tagging_tests {
     //! B2 §7.7 — pin that `tagged_http_client()` installs the two
@@ -918,7 +947,7 @@ impl AeternaClient {
     /// GET /api/v1/knowledge/{id}/metadata — get metadata for a knowledge item.
     pub async fn knowledge_metadata(&self, id: &str) -> Result<serde_json::Value> {
         parse_json_response(
-            self.get(&format!("/api/v1/knowledge/{id}/metadata"))
+            self.get(&format!("/api/v1/knowledge/{}/metadata", path_segment(id)))
                 .await?,
         )
         .await
@@ -935,7 +964,11 @@ impl AeternaClient {
         // We handle that by returning a synthetic success value.
         let resp = self
             .inner
-            .delete(format!("{}/api/v1/knowledge/{}", self.server_url, id))
+            .delete(format!(
+                "{}/api/v1/knowledge/{}",
+                self.server_url,
+                path_segment(id)
+            ))
             .bearer_auth(&self.access_token)
             .send()
             .await
@@ -962,8 +995,11 @@ impl AeternaClient {
             body["mode"] = serde_json::json!(m);
         }
         parse_json_response(
-            self.post(&format!("/api/v1/knowledge/{id}/promotions/preview"), &body)
-                .await?,
+            self.post(
+                &format!("/api/v1/knowledge/{}/promotions/preview", path_segment(id)),
+                &body,
+            )
+            .await?,
         )
         .await
     }
@@ -975,8 +1011,11 @@ impl AeternaClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         parse_json_response(
-            self.post(&format!("/api/v1/knowledge/{id}/promotions"), body)
-                .await?,
+            self.post(
+                &format!("/api/v1/knowledge/{}/promotions", path_segment(id)),
+                body,
+            )
+            .await?,
         )
         .await
     }
@@ -1057,8 +1096,11 @@ impl AeternaClient {
             "relation_type": relation_type,
         });
         parse_json_response(
-            self.post(&format!("/api/v1/knowledge/{id}/relations"), &body)
-                .await?,
+            self.post(
+                &format!("/api/v1/knowledge/{}/relations", path_segment(id)),
+                &body,
+            )
+            .await?,
         )
         .await
     }

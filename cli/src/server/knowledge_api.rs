@@ -529,9 +529,9 @@ async fn update_handler(
     if let Some(path) = req.path {
         entry.path = path;
     }
-    if let Some(tags) = req.tags {
-        set_tags(&mut entry.metadata, tags);
-    }
+    // Tags live in the metadata: the request's tags apply last, and a
+    // metadata replacement without tags keeps the existing ones.
+    let previous_tags = tags_from_metadata(&entry.metadata);
     if let Some(metadata) = req.metadata {
         if metadata.get("status").is_some() || metadata.get("variant_role").is_some() {
             return error_response(
@@ -543,6 +543,13 @@ async fn update_handler(
         if let Ok(m) = serde_json::from_value(metadata) {
             entry.metadata = m;
         }
+    }
+    match req.tags {
+        Some(tags) => set_tags(&mut entry.metadata, tags),
+        None if !entry.metadata.contains_key("tags") => {
+            set_tags(&mut entry.metadata, previous_tags);
+        }
+        None => {}
     }
 
     match state
@@ -1887,11 +1894,10 @@ mod tests {
                 .expect("default tenant");
         }
         let governance_engine = Arc::new(GovernanceEngine::new());
+        // The handlers read through the manager and write through
+        // `knowledge_repository`; like production, both use one repository.
         let knowledge_manager = Arc::new(KnowledgeManager::new(
-            Arc::new(
-                knowledge::repository::GitRepository::new(tempfile::tempdir().unwrap().path())
-                    .unwrap(),
-            ),
+            repo.clone(),
             governance_engine.clone(),
         ));
         let memory_manager = Arc::new(MemoryManager::new());
@@ -2120,7 +2126,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("PUT")
-                    .uri("/knowledge/specs/new.md")
+                    .uri("/knowledge/specs%2Fnew.md")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2140,7 +2146,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/knowledge/specs/new.md/metadata")
+                    .uri("/knowledge/specs%2Fnew.md/metadata")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2173,7 +2179,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/knowledge/specs/new.md")
+                    .uri("/knowledge/specs%2Fnew.md")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2281,7 +2287,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/promo.md/promotions/preview")
+                    .uri("/knowledge/specs%2Fpromo.md/promotions/preview")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2301,7 +2307,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/promo.md/promotions")
+                    .uri("/knowledge/specs%2Fpromo.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2355,6 +2361,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promotion_id}/retarget"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2374,6 +2381,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promotion_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2392,7 +2400,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/other.md/promotions")
+                    .uri("/knowledge/specs%2Fother.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2414,7 +2422,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/promo.md/relations")
+                    .uri("/knowledge/specs%2Fpromo.md/relations")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2450,7 +2458,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("PUT")
-                    .uri("/knowledge/specs/mutate.md")
+                    .uri("/knowledge/specs%2Fmutate.md")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2486,11 +2494,10 @@ mod tests {
                 .expect("default tenant");
         }
         let governance_engine = Arc::new(GovernanceEngine::new());
+        // The handlers read through the manager and write through
+        // `knowledge_repository`; like production, both use one repository.
         let knowledge_manager = Arc::new(KnowledgeManager::new(
-            Arc::new(
-                knowledge::repository::GitRepository::new(tempfile::tempdir().unwrap().path())
-                    .unwrap(),
-            ),
+            repo.clone(),
             governance_engine.clone(),
         ));
         let memory_manager = Arc::new(MemoryManager::new());
@@ -2707,7 +2714,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/reject-test.md/promotions")
+                    .uri("/knowledge/specs%2Freject-test.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2736,6 +2743,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/reject"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2753,7 +2761,7 @@ mod tests {
             .unwrap();
         let reject_json: serde_json::Value = serde_json::from_slice(&reject_body).unwrap();
         assert_eq!(
-            reject_json["status"], "rejected",
+            reject_json["status"], "Rejected",
             "status must be 'rejected' after reject endpoint"
         );
         assert_eq!(reject_json["id"], promo_id);
@@ -2791,7 +2799,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/approve-shape.md/promotions")
+                    .uri("/knowledge/specs%2Fapprove-shape.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2819,6 +2827,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2840,7 +2849,7 @@ mod tests {
             "response must include the promotion id"
         );
         assert_eq!(
-            approve_json["status"], "approved",
+            approve_json["status"], "Approved",
             "status must be 'approved' after approve endpoint"
         );
     }
@@ -2894,6 +2903,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2961,6 +2971,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/reject"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3014,7 +3025,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/secret-item.md/promotions")
+                    .uri("/knowledge/specs%2Fsecret-item.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3073,7 +3084,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/api-key-item.md/promotions")
+                    .uri("/knowledge/specs%2Fapi-key-item.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3130,7 +3141,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/idempotent.md/promotions")
+                    .uri("/knowledge/specs%2Fidempotent.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3163,6 +3174,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(approve_body.clone()))
                     .unwrap(),
@@ -3182,6 +3194,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(approve_body))
                     .unwrap(),
@@ -3248,7 +3261,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/conflict.md/promotions")
+                    .uri("/knowledge/specs%2Fconflict.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3279,6 +3292,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3337,7 +3351,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/stale-src.md/promotions")
+                    .uri("/knowledge/specs%2Fstale-src.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3386,6 +3400,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({

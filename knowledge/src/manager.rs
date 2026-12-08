@@ -1,5 +1,5 @@
 use crate::governance::GovernanceEngine;
-use crate::repository::{GitRepository, RepositoryError};
+use crate::repository::RepositoryError;
 use crate::telemetry::KnowledgeTelemetry;
 use mk_core::traits::KnowledgeRepository;
 use mk_core::types::{
@@ -90,15 +90,21 @@ fn layer_authority(layer: KnowledgeLayer) -> u8 {
 
 // ── Manager ───────────────────────────────────────────────────────────────────
 
+/// The repository a `KnowledgeManager` reads and writes. Production passes
+/// the tenant's `GitRepository`; the HTTP handlers' `knowledge_repository`
+/// must be the same instance, so both views agree.
+pub type SharedKnowledgeRepository =
+    Arc<dyn KnowledgeRepository<Error = RepositoryError> + Send + Sync>;
+
 pub struct KnowledgeManager {
-    repository: Arc<GitRepository>,
+    repository: SharedKnowledgeRepository,
     governance: Arc<GovernanceEngine>,
     /// Task 11.1 / 11.3 — promotion lifecycle metrics
     telemetry: KnowledgeTelemetry,
 }
 
 impl KnowledgeManager {
-    pub fn new(repository: Arc<GitRepository>, governance: Arc<GovernanceEngine>) -> Self {
+    pub fn new(repository: SharedKnowledgeRepository, governance: Arc<GovernanceEngine>) -> Self {
         Self {
             repository,
             governance,
@@ -485,7 +491,7 @@ impl KnowledgeManager {
     }
 
     pub fn root_path(&self) -> Option<std::path::PathBuf> {
-        Some(self.repository.root_path().to_path_buf())
+        self.repository.root_path()
     }
 
     /// Proxy for test access to relations stored in the repository.
