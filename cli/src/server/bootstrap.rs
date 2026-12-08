@@ -235,6 +235,11 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     validate_required_env()?;
 
     let config = Arc::new(config::load_from_env()?);
+    require_authentication_provider(
+        config.plugin_auth.enabled,
+        config.k8s_auth.enabled,
+        std::env::var(ENV_ALLOW_PERMISSIVE_AUTH).ok().as_deref(),
+    )?;
     bootstrap_tracker.complete("env_and_config");
 
     bootstrap_tracker.begin("database");
@@ -1231,8 +1236,45 @@ fn build_governance_engine(
     engine
 }
 
-/// Env var that, set to `dev`, permits the allow-all authoriser.
+/// Env var that, set to `dev`, permits the allow-all authoriser and
+/// running without an authentication provider (dev-header mode).
 const ENV_ALLOW_PERMISSIVE_AUTH: &str = "AETERNA_ALLOW_PERMISSIVE_AUTH";
+
+/// Refuse to serve without an authentication provider unless the operator
+/// opted into development mode.
+///
+/// With neither plugin (JWT) nor Kubernetes authentication enabled the
+/// server trusts the `X-User-Id` / `X-User-Role` / `X-Tenant-ID` headers of
+/// every request (dev-header mode), which makes any caller a PlatformAdmin.
+/// That mode is accepted only with `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`, and
+/// logged as an error.
+///
+/// # Errors
+/// No provider is enabled and `permissive` is not `Some("dev")`.
+pub(crate) fn require_authentication_provider(
+    plugin_auth_enabled: bool,
+    k8s_auth_enabled: bool,
+    permissive: Option<&str>,
+) -> anyhow::Result<()> {
+    if plugin_auth_enabled || k8s_auth_enabled {
+        return Ok(());
+    }
+    if permissive != Some("dev") {
+        anyhow::bail!(
+            "refusing to start: no authentication provider is enabled \
+             (AETERNA_PLUGIN_AUTH_ENABLED / Kubernetes auth), so every request's \
+             X-User-Id / X-User-Role / X-Tenant-ID headers would be trusted; enable a \
+             provider, or set {ENV_ALLOW_PERMISSIVE_AUTH}=dev to run dev-header mode in \
+             development"
+        );
+    }
+    tracing::error!(
+        "no authentication provider with {ENV_ALLOW_PERMISSIVE_AUTH}=dev: request headers \
+         are trusted as identity (dev-header mode). Development only; never run this in \
+         production."
+    );
+    Ok(())
+}
 /// Seconds cached OPAL entities are used while the fetcher is unreachable
 /// before Cedar checks fail closed (default 60).
 const ENV_CEDAR_MAX_STALENESS_SECS: &str = "AETERNA_CEDAR_MAX_STALENESS_SECS";
@@ -2362,6 +2404,18 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn dev_header_mode_is_refused_without_the_dev_flag() {
+        let error = require_authentication_provider(false, false, None)
+            .err()
+            .expect("refused");
+        assert!(error.to_string().contains("refusing to start"), "{error}");
+        assert!(require_authentication_provider(false, false, Some("yes")).is_err());
+        assert!(require_authentication_provider(false, false, Some("dev")).is_ok());
+        assert!(require_authentication_provider(true, false, None).is_ok());
+        assert!(require_authentication_provider(false, true, None).is_ok());
     }
 
     #[test]

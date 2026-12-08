@@ -53,13 +53,17 @@ AETERNA_DEFAULT_TENANT_ID=<tenant-id>
 
 ## Development / Permissive Mode
 
-**Explicit opt-in required.** Two independent switches relax production
-behaviour; neither is on by default.
+**Explicit opt-in required.** Two independent relaxations exist; each
+needs `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`, and the server refuses to start
+without it.
 
-### Dev-header identity (`plugin_auth.enabled = false`)
+### Dev-header identity (no authentication provider)
 
 With no authentication provider configured (neither plugin auth nor
-Kubernetes auth), the server trusts the request headers:
+Kubernetes auth) the server **refuses to start** unless
+`AETERNA_ALLOW_PERMISSIVE_AUTH=dev` is set, and then logs an `ERROR`
+("request headers are trusted as identity (dev-header mode)") and trusts
+the request headers:
 
 - `X-User-ID`, `X-Tenant-ID` and `X-User-Role` are taken as given (no
   signature validation); the role in `X-User-Role` is the role the request
