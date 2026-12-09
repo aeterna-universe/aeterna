@@ -2184,10 +2184,12 @@ mod tests {
         register_qdrant_providers(&manager, "bootstrap_it", &url, None, 8)
             .await
             .expect("register");
-        let ctx = TenantContext::new(
+        let mut ctx = TenantContext::new(
             TenantId::new("bootstrap-it".to_string()).expect("tenant id"),
             UserId::new("bootstrap-it".to_string()).expect("user id"),
         );
+        // A Project-layer memory belongs to a project (memory scope rules).
+        ctx.scope.project_id = Some("bootstrap-it-project".to_string());
         let id = manager
             .add(ctx.clone(), "hello", MemoryLayer::Project)
             .await
