@@ -1,0 +1,139 @@
+## ADDED Requirements
+
+### Requirement: Scoped Memory Identity Within a Tenant
+Memory writes SHALL record the project, team, org and session of the request, alongside tenant, user and agent. When scoped search is enabled, each layer SHALL be searched only for its owner: agent, user, session, project, the project's team, or the project's org. A layer whose identifier is absent from the request SHALL be skipped.
+
+#### Scenario: Another user's User-layer memory
+- **WHEN** users U1 and U2 of the same tenant both have User-layer memories and U2 searches with scoped search enabled
+- **THEN** no memory written by U1 in the User layer SHALL be returned
+
+#### Scenario: Project not given
+- **WHEN** a search request carries no project id
+- **THEN** the Project, Team and Org layers SHALL NOT be searched for that request
+
+#### Scenario: Flag off
+- **WHEN** `AETERNA_SCOPED_SEARCH` is false
+- **THEN** the search filter SHALL be the tenant-only filter used before this change
+
+### Requirement: Session Layer Storage
+The Session layer SHALL be stored in Redis, keyed by tenant and session, with a TTL refreshed on every write and a per-session entry cap. A search without a session id SHALL NOT search the Session layer.
+
+#### Scenario: Session expiry
+- **WHEN** no write reaches session S for longer than the session TTL
+- **THEN** S's Session-layer entries SHALL no longer be returned
+
+#### Scenario: Entry cap
+- **WHEN** a write would exceed the per-session cap
+- **THEN** the oldest entry of that session SHALL be evicted
+
+### Requirement: Turn Ingestion With Fact Extraction
+The system SHALL provide an ingest operation. It accepts one conversation turn with a session id and an idempotency key, stores the raw turn as a Session-layer episode record, and extracts durable facts asynchronously into the User, Project or Agent layer. Fact ids SHALL be deterministic. Extraction SHALL run on any replica without duplicating work.
+
+#### Scenario: Duplicate turn
+- **WHEN** a turn is ingested twice with the same idempotency key
+- **THEN** the second request SHALL return `duplicate`
+- **AND** no additional memory SHALL be written
+
+#### Scenario: Crash during extraction
+- **WHEN** extraction stops after writing some facts and is run again
+- **THEN** the same fact ids SHALL be written and no duplicates SHALL exist
+
+#### Scenario: No LLM or budget exhausted
+- **WHEN** the tenant has no LLM or its extraction budget is exhausted
+- **THEN** the raw turn SHALL be kept and extraction SHALL be marked deferred and retried later
+
+#### Scenario: Near-duplicate fact
+- **WHEN** an extracted fact is at least as similar as the dedup threshold to an existing memory in the same scope
+- **THEN** no new memory SHALL be written and a positive reward SHALL be recorded on the existing one
+
+### Requirement: Session Outcome Reward
+Ending a session SHALL accept an outcome. A `failure` outcome SHALL record a negative reward on episode `session:<id>`. A `success` outcome SHALL record a positive reward. `unknown` and `abandoned` SHALL record nothing. Feedback that names a session SHALL attribute its reward to that session's episode.
+
+#### Scenario: Failed session reaches replay
+- **WHEN** session S ends with outcome `failure`
+- **THEN** hindsight replay's closed-episode query SHALL report episode `session:S` as failed once it is closed
+
+#### Scenario: Feedback in a later session
+- **WHEN** memory M, created in session A, receives negative feedback naming session B
+- **THEN** the reward event SHALL belong to episode `session:B`
+
+### Requirement: Search Deadline
+A search request MAY carry a deadline. When the remaining time is too short for graph re-ranking or compaction zoom-in, the system SHALL skip those stages, return the vector-ranked results, and list the skipped stages in the response as degraded.
+
+#### Scenario: Slow graph store
+- **WHEN** a search with `deadlineMs: 250` reaches graph re-ranking with under 30 % of the deadline left
+- **THEN** vector-ranked results SHALL be returned with `degraded` containing `graph`
+
+### Requirement: Memory Graph Neighbours Endpoint
+The HTTP API SHALL expose the graph neighbours of a memory, limited to depth 2. The memory and every neighbour returned SHALL be within the caller's scope.
+
+#### Scenario: Memory outside scope
+- **WHEN** the caller requests neighbours of a memory outside its scope
+- **THEN** the response SHALL be 404
+
+## MODIFIED Requirements
+
+### Requirement: Memory Add Operation
+The system SHALL provide a method to store information in memory with automatic embedding generation and governance validation. The caller MAY supply an occurrence time and an idempotency key.
+
+#### Scenario: Add memory with content, layer, and tenant context
+- **WHEN** adding a memory with valid content, layer, and TenantContext
+- **THEN** system SHALL validate TenantContext authorization
+- **AND** system SHALL validate memory content against governance policies
+- **AND** system SHALL generate a unique ID
+- **AND** system SHALL generate vector embedding
+- **AND** system SHALL persist memory to provider with tenant isolation
+- **AND** system SHALL return memory entry with all fields
+
+#### Scenario: Add memory with missing tenant context
+- **WHEN** adding a memory without TenantContext
+- **THEN** system SHALL return MISSING_TENANT_CONTEXT error
+- **AND** error SHALL indicate TenantContext is required
+
+#### Scenario: Add memory with missing identifier
+- **WHEN** adding a memory without required layer identifier
+- **THEN** system SHALL return MISSING_IDENTIFIER error
+- **AND** error SHALL indicate which identifier is required
+
+#### Scenario: Add with occurrence time
+- **WHEN** adding a memory with `occurredAt` in the past
+- **THEN** the memory's creation time and its graph node's valid-from time SHALL equal `occurredAt`
+- **AND** its update time SHALL be the time of the request
+
+#### Scenario: Occurrence time in the future
+- **WHEN** `occurredAt` is more than 300 seconds after the server's current time
+- **THEN** the system SHALL reject the request with a validation error
+
+#### Scenario: Retried add with idempotency key
+- **WHEN** the same user adds a memory twice with the same idempotency key
+- **THEN** both calls SHALL return the same memory id and exactly one memory SHALL exist
+
+### Requirement: Complexity-Based Query Routing
+The system SHALL automatically route memory search queries based on computed complexity, using the RLM executor for complex queries and standard vector search for simple queries. RLM routing SHALL be disabled by default. A request that sets a graph mode or the standard strategy SHALL bypass RLM.
+
+#### Scenario: Simple query routed to standard search
+- **WHEN** a memory search query has complexity score below routing threshold (default: 0.3)
+- **THEN** system SHALL route to standard vector search
+- **AND** system SHALL NOT invoke RLM executor
+- **AND** system SHALL return results with standard latency
+
+#### Scenario: Complex query routed to RLM executor
+- **WHEN** RLM routing is enabled and a memory search query has complexity score at or above routing threshold
+- **THEN** system SHALL route to RLM executor internally
+- **AND** system SHALL execute decomposition strategy
+- **AND** system SHALL return unified results (user sees results, not decomposition)
+
+#### Scenario: RLM failure falls back to standard search
+- **WHEN** RLM executor fails (timeout, error, or depth limit)
+- **THEN** system SHALL fall back to standard vector search
+- **AND** system SHALL log failure for observability
+- **AND** system SHALL return best-effort results
+
+#### Scenario: Explicit graph mode bypasses RLM
+- **WHEN** RLM routing is enabled and a complex query is sent with `graphMode` set
+- **THEN** system SHALL use standard search with the requested graph mode
+- **AND** the threshold and compaction zoom-in SHALL apply
+
+#### Scenario: Default configuration
+- **WHEN** the server starts without RLM configuration
+- **THEN** RLM routing SHALL be disabled

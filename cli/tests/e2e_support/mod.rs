@@ -487,7 +487,13 @@ pub fn bench_judge(prompt: &str) -> String {
             .trim_matches('"')
             .to_lowercase()
     };
-    let response = field("Model Response:");
+    // The response can span paragraphs: it runs to the closing question.
+    let response = prompt
+        .split("Model Response:")
+        .nth(1)
+        .and_then(|rest| rest.rsplit_once("\n\n"))
+        .map(|(r, _)| r.trim().to_lowercase())
+        .unwrap_or_default();
     let verdict = if prompt.contains("unanswerable") {
         response.contains("do not know")
     } else {
@@ -890,7 +896,7 @@ pub async fn wait_jobs_settled(
     tenant_id: &str,
     expected: i64,
 ) -> HashMap<String, i64> {
-    eventually("link jobs to settle", Duration::from_secs(60), || async {
+    eventually("link jobs to settle", Duration::from_mins(1), || async {
         let c = job_counts(pool, tenant_id).await;
         let total: i64 = c.values().sum();
         let open = c.get("pending").copied().unwrap_or(0) + c.get("leased").copied().unwrap_or(0);
@@ -931,11 +937,16 @@ pub struct Env {
 
 impl Env {
     pub async fn new(name: &str) -> Self {
+        Self::new_with_dim(name, EMBEDDING_DIM).await
+    }
+
+    /// Like [`Env::new`] with a stub embedding `dim` dimensions.
+    pub async fn new_with_dim(name: &str, dim: usize) -> Self {
         let dir = test_dir(name);
         let backends = Backends::start().await;
         backends.migrate(&dir);
         let pool = backends.pool().await;
-        let stub = Stub::start().await;
+        let stub = Stub::start_with_dim(dim).await;
         Self {
             backends: Some(backends),
             stub,
