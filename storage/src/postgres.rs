@@ -1557,10 +1557,10 @@ impl PostgresBackend {
         unit_id: &str,
         role: RoleIdentifier,
     ) -> Result<(), PostgresError> {
-        if !Self::is_tenant_member(&mut **tx, tenant_id.as_str(), user_id.as_str()).await? {
+        if !Self::is_tenant_member(tx, tenant_id.as_str(), user_id.as_str()).await? {
             return Err(PostgresError::NotAMember(user_id.as_str().to_string()));
         }
-        Self::admit_member(&mut **tx, tenant_id.as_str(), user_id.as_str(), "role").await?;
+        Self::admit_member(tx, tenant_id.as_str(), user_id.as_str(), "role").await?;
         sqlx::query(
             "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at)
              VALUES ($1, $2, $3, $4, $5)
