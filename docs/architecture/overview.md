@@ -29,3 +29,18 @@ The Memory-Knowledge System is a hierarchical storage and governed knowledge fra
 - `config`: System-wide configuration.
 - `utils`: Shared utilities.
 - `errors`: Unified error handling.
+
+## Memory layer providers at startup
+
+`cli/src/server/bootstrap.rs` registers one `QdrantProvider` per layer
+(`agent`, `user`, `project`, `team`, `org`, `tenant`) on the `MemoryManager`,
+using a separate collection per layer (`{QD_COLLECTION}_{layer}`). Qdrant
+search filters on tenant only, so layers must not share a collection.
+
+- Enabled when `QD_HOST` is set and a platform embedding provider is
+  configured (its dimension sizes the collections). Otherwise the server still
+  starts and logs a warning; memory add/search then fail.
+- The Rust client uses gRPC: `QD_GRPC_PORT` (default 6334), not `QD_PORT`.
+  `AETERNA_VECTOR_STORE_API_KEY` is used as the API key when set.
+- `session` is intended for Redis; no Redis provider exists yet, so it stays
+  unregistered and the server logs a warning at startup.

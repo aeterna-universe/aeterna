@@ -20,9 +20,14 @@
 //! * An *episode* is the set of events with the same `episode_id` inside one
 //!   tenant. Its `last_event_at` is the newest `created_at` of any of its
 //!   events, whatever the layer.
-//! * An [`EpisodeSummary`] reports the layer of the episode's **most recent**
-//!   event; the `layers` filter of [`TrajectoryStore::closed_episodes`] is
-//!   applied to that layer.
+//! * [`TrajectoryStore::closed_episodes`] selects an episode when **any** of
+//!   its events is in `layers`. The [`EpisodeSummary`] then reports the layer
+//!   of the most recent event *in those layers*, and its `negative_rewards`
+//!   and `reward_sum` count only rewards on events in those layers; `events`
+//!   and `last_event_at` cover the whole episode. (Before, the filter applied
+//!   to the layer of the episode's most recent event, so any later write in
+//!   another layer, e.g. a project memory in the same "user x hour" window,
+//!   hid a failed agent or session episode from hindsight replay.)
 //! * `closed_episodes` selects episodes with `since <= last_event_at <
 //!   closed_before`, oldest first (ties by `episode_id`).
 //! * `for_memory` returns the most recent `limit` events, oldest first.
@@ -94,12 +99,14 @@ pub struct TrajectoryRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpisodeSummary {
     pub episode_id: String,
-    /// Layer of the episode's most recent event.
+    /// Layer of the episode's most recent event among the selected layers.
     pub layer: MemoryLayer,
+    /// Number of events of the episode, in any layer.
     pub events: u32,
-    /// Number of events whose reward score is below zero.
+    /// Number of events in the selected layers whose reward score is below
+    /// zero.
     pub negative_rewards: u32,
-    /// Sum of all reward scores in the episode.
+    /// Sum of the reward scores of the events in the selected layers.
     pub reward_sum: f32,
     pub last_event_at: i64,
 }
@@ -107,7 +114,8 @@ pub struct EpisodeSummary {
 /// Selection of [`TrajectoryStore::failed_closed_episodes`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailedEpisodeQuery {
-    /// Layers of the episode's most recent event.
+    /// An episode is selected when at least one of its events is in these
+    /// layers; only rewards on those events count (see [`EpisodeSummary`]).
     pub layers: Vec<MemoryLayer>,
     /// Inclusive lower bound of `last_event_at` (epoch seconds).
     pub since: i64,
@@ -168,9 +176,9 @@ pub trait TrajectoryStore: Send + Sync {
     /// Number of events recorded for the tenant.
     async fn operation_count(&self, ctx: &TenantContext) -> Result<u64, TrajectoryError>;
 
-    /// Episodes whose most recent event is in `layers`, was written at or
-    /// after `since` and strictly before `closed_before` (epoch seconds),
-    /// oldest first, at most `limit`.
+    /// Episodes with at least one event in `layers` whose most recent event
+    /// (in any layer) was written at or after `since` and strictly before
+    /// `closed_before` (epoch seconds), oldest first, at most `limit`.
     async fn closed_episodes(
         &self,
         ctx: &TenantContext,
@@ -376,34 +384,37 @@ impl TrajectoryStore for InMemoryTrajectoryStore {
         let Some(records) = guard.get(ctx.tenant_id.as_str()) else {
             return Ok(Vec::new());
         };
-        // episode_id -> (events, negatives, sum, last_at, (last_at, idx, layer))
-        let mut agg: BTreeMap<&str, (u32, u32, f32, i64, (i64, usize, MemoryLayer))> =
-            BTreeMap::new();
+        // episode_id -> (events, negatives, sum, last_at,
+        //                latest event in `layers`: (at, idx, layer))
+        type Agg = (u32, u32, f32, i64, Option<(i64, usize, MemoryLayer)>);
+        let mut agg: BTreeMap<&str, Agg> = BTreeMap::new();
         for (idx, r) in records.iter().enumerate() {
-            let score = r.reward.as_ref().map(|w| w.score);
-            let e = agg.entry(r.episode_id.as_str()).or_insert((
-                0,
-                0,
-                0.0,
-                i64::MIN,
-                (i64::MIN, 0, r.layer),
-            ));
+            let e = agg
+                .entry(r.episode_id.as_str())
+                .or_insert((0, 0, 0.0, i64::MIN, None));
             e.0 += 1;
+            e.3 = e.3.max(r.created_at);
+            if !layers.contains(&r.layer) {
+                continue;
+            }
+            let score = r.reward.as_ref().map(|w| w.score);
             if score.is_some_and(|s| s < 0.0) {
                 e.1 += 1;
             }
             e.2 += score.unwrap_or(0.0);
-            e.3 = e.3.max(r.created_at);
-            if (r.created_at, idx) >= (e.4.0, e.4.1) {
-                e.4 = (r.created_at, idx, r.layer);
+            if e.4.is_none_or(|(at, i, _)| (r.created_at, idx) >= (at, i)) {
+                e.4 = Some((r.created_at, idx, r.layer));
             }
         }
         let mut out: Vec<EpisodeSummary> = agg
             .into_iter()
-            .filter(|(_, v)| v.3 >= since && v.3 < closed_before && layers.contains(&v.4.2))
-            .map(|(id, v)| EpisodeSummary {
+            .filter_map(|(id, v)| {
+                let (_, _, layer) = v.4?;
+                (v.3 >= since && v.3 < closed_before).then_some((id, v, layer))
+            })
+            .map(|(id, v, layer)| EpisodeSummary {
                 episode_id: id.to_string(),
-                layer: v.4.2,
+                layer,
                 events: v.0,
                 negative_rewards: v.1,
                 reward_sum: v.2,
@@ -522,20 +533,25 @@ FROM memory_trajectory_events
 WHERE tenant_id = $1 AND episode_id = $2
 ORDER BY created_at, id";
 
-/// Episode aggregation. `layer` is the layer of the most recent event.
+/// Episode aggregation. An episode qualifies when one of its events is in
+/// `$4`; `layer` is the layer of its most recent event in `$4`, and the
+/// reward aggregates count only events in `$4`.
 const CLOSED_EPISODES_SQL: &str = r"
 SELECT episode_id, layer, events, negative, reward_sum, last_event_at FROM (
     SELECT episode_id,
            count(*)::bigint                                          AS events,
-           (count(*) FILTER (WHERE reward_score < 0))::bigint        AS negative,
-           COALESCE(sum(reward_score), 0)::float8                    AS reward_sum,
+           (count(*) FILTER (WHERE reward_score < 0
+                               AND memory_layer = ANY($4)))::bigint  AS negative,
+           COALESCE(sum(reward_score) FILTER (WHERE memory_layer = ANY($4)), 0)::float8
+                                                                     AS reward_sum,
            max(created_at)                                           AS last_event_at,
-           (array_agg(memory_layer ORDER BY created_at DESC, id DESC))[1] AS layer
+           (array_agg(memory_layer ORDER BY created_at DESC, id DESC)
+                FILTER (WHERE memory_layer = ANY($4)))[1]            AS layer
     FROM memory_trajectory_events
     WHERE tenant_id = $1
     GROUP BY episode_id
 ) ep
-WHERE last_event_at >= $2 AND last_event_at < $3 AND layer = ANY($4)
+WHERE last_event_at >= $2 AND last_event_at < $3 AND layer IS NOT NULL
 ORDER BY last_event_at, episode_id
 LIMIT $5";
 
@@ -545,15 +561,18 @@ const FAILED_EPISODES_SQL: &str = r"
 SELECT episode_id, layer, events, negative, reward_sum, last_event_at FROM (
     SELECT episode_id,
            count(*)::bigint                                          AS events,
-           (count(*) FILTER (WHERE reward_score < 0))::bigint        AS negative,
-           COALESCE(sum(reward_score), 0)::float8                    AS reward_sum,
+           (count(*) FILTER (WHERE reward_score < 0
+                               AND memory_layer = ANY($4)))::bigint  AS negative,
+           COALESCE(sum(reward_score) FILTER (WHERE memory_layer = ANY($4)), 0)::float8
+                                                                     AS reward_sum,
            max(created_at)                                           AS last_event_at,
-           (array_agg(memory_layer ORDER BY created_at DESC, id DESC))[1] AS layer
+           (array_agg(memory_layer ORDER BY created_at DESC, id DESC)
+                FILTER (WHERE memory_layer = ANY($4)))[1]            AS layer
     FROM memory_trajectory_events
     WHERE tenant_id = $1
     GROUP BY episode_id
 ) ep
-WHERE last_event_at >= $2 AND last_event_at < $3 AND layer = ANY($4)
+WHERE last_event_at >= $2 AND last_event_at < $3 AND layer IS NOT NULL
   AND (negative >= $5 OR reward_sum <= $6)
   AND (last_event_at, episode_id) > ($7, $8)
   AND (NOT $9 OR NOT EXISTS (
@@ -1090,6 +1109,69 @@ mod tests {
         assert_eq!(ids, vec!["a", "b", "d"]);
         assert_eq!(got[2].layer, MemoryLayer::Session);
         assert_eq!(got[2].events, 2);
+    }
+
+    /// G1: without a session id an episode is "user x hour"; a failed agent
+    /// episode followed by project-layer activity in the same window must
+    /// still be selected, and the project-layer rewards must not count.
+    #[tokio::test]
+    async fn later_events_in_other_layers_do_not_hide_an_episode() {
+        let s = InMemoryTrajectoryStore::new();
+        put(
+            &s,
+            rec("t1", "e", "m1", MemoryLayer::Agent, 100, Some(-0.8)),
+        )
+        .await;
+        put(
+            &s,
+            rec("t1", "e", "m2", MemoryLayer::Agent, 110, Some(-0.8)),
+        )
+        .await;
+        put(
+            &s,
+            rec("t1", "e", "m3", MemoryLayer::Project, 120, Some(1.0)),
+        )
+        .await;
+        put(&s, rec("t1", "e", "m3", MemoryLayer::Project, 130, None)).await;
+        let got = s
+            .closed_episodes(
+                &ctx("t1"),
+                &[MemoryLayer::Session, MemoryLayer::Agent],
+                0,
+                1_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].layer, MemoryLayer::Agent);
+        assert_eq!(got[0].events, 4);
+        assert_eq!(got[0].negative_rewards, 2);
+        assert!((got[0].reward_sum - -1.6).abs() < 1e-5, "{got:?}");
+        assert_eq!(got[0].last_event_at, 130);
+        let q = FailedEpisodeQuery {
+            layers: vec![MemoryLayer::Session, MemoryLayer::Agent],
+            since: 0,
+            closed_before: 1_000,
+            min_negative: 2,
+            max_reward_sum: -1.0,
+            after: None,
+            skip_finished_replays: false,
+            limit: 10,
+        };
+        assert_eq!(
+            s.failed_closed_episodes(&ctx("t1"), &q)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // An episode with no event in the layers is not selected.
+        let none = s
+            .closed_episodes(&ctx("t1"), &[MemoryLayer::Org], 0, 1_000, 10)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
     }
 
     #[tokio::test]

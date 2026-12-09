@@ -262,24 +262,75 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "045_graph_app_grants",
         sql: include_str!("../migrations/045_graph_app_grants.sql"),
     },
+    EmbeddedMigration {
+        version: 46,
+        name: "046_fix_governance_notify_trigger",
+        sql: include_str!("../migrations/046_fix_governance_notify_trigger.sql"),
+    },
+    EmbeddedMigration {
+        version: 47,
+        name: "047_scope_check_security_definer",
+        sql: include_str!("../migrations/047_scope_check_security_definer.sql"),
+    },
 ];
 
-/// Apply every embedded migration in order, transactionally.
+/// Advisory-lock key serialising [`apply_all`] callers on one database.
+const APPLY_ALL_LOCK_KEY: i64 = 0x6165_7465_726e_6100; // "aeterna\0"
+
+/// Apply every embedded migration that is not yet applied, in order, one
+/// transaction per migration.
 ///
-/// Intended for test setup (fresh PostgreSQL container). Every migration
-/// file is idempotent (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF
-/// NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, …), so repeated invocation
-/// on the same database is safe — but the production code path
-/// (`aeterna admin migrate`) uses the `_aeterna_migrations` tracking
-/// table to skip already-applied migrations and verify checksums. Tests
-/// don't need that machinery since they always start from a fresh DB.
+/// Intended for test setup. Applied migrations are recorded in the same
+/// `_aeterna_migrations` table (version, name, SHA-256 checksum) that
+/// `aeterna admin migrate` uses, and skipped on later calls, so calling it
+/// again on an already migrated database (for example the shared test
+/// fixture) is a no-op. That matters because not every historical
+/// migration can be re-run: some reference columns that later migrations
+/// renamed. Concurrent callers are serialised with a transaction-scoped
+/// advisory lock. Checksums are not verified here; the admin runner does
+/// that.
+///
+/// # Errors
+/// Any database error; the failing migration's transaction is rolled back.
 pub async fn apply_all(pool: &PgPool) -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
     for migration in MIGRATIONS {
         let mut tx = pool.begin().await?;
-        // `raw_sql` is required here because migration files contain
-        // multiple statements; `sqlx::query()` sends a prepared statement
-        // which allows only one command per call.
-        sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(APPLY_ALL_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS _aeterna_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM _aeterna_migrations WHERE version = $1)",
+        )
+        .bind(migration.version)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !applied {
+            // `raw_sql` is required here because migration files contain
+            // multiple statements; `sqlx::query()` sends a prepared
+            // statement which allows only one command per call.
+            sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO _aeterna_migrations (version, name, checksum) VALUES ($1, $2, $3) \
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(hex::encode(Sha256::digest(migration.sql.as_bytes())))
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
     }
     Ok(())

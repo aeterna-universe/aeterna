@@ -811,10 +811,19 @@ impl ZoomIn {
         Self { store, config }
     }
 
-    /// Replace each summary in `results` whose score is below the threshold
-    /// (or every summary when `force`) by its sources that score at least
-    /// as well against `query_vector`, best first, tagged `expanded_from`.
-    /// The summary stays when no source beats it, on error and on timeout.
+    /// Zoom-in over `results`.
+    ///
+    /// * `force == false` (default search): each summary whose score is
+    ///   below the threshold is replaced by those of its sources that score
+    ///   at least as well against `query_vector`. The summary stays when no
+    ///   source beats it.
+    /// * `force == true` (`expandCompacted: true`): **every** summary is
+    ///   replaced by all of its sources (up to `max_sources`), whatever their
+    ///   score.
+    ///
+    /// Inserted sources are ordered best first (ties by id) and tagged
+    /// `expanded_from` and `score`. On error and on timeout the summary
+    /// stays.
     pub async fn expand(
         &self,
         memory: &MemoryManager,
@@ -834,7 +843,13 @@ impl ZoomIn {
             let started = Instant::now();
             let result = tokio::time::timeout(
                 self.config.timeout,
-                self.better_sources(memory, ctx, &entry.id, score, query_vector),
+                self.sources(
+                    memory,
+                    ctx,
+                    &entry.id,
+                    (!force).then_some(score),
+                    query_vector,
+                ),
             )
             .await;
             let (outcome, sources) = match result {
@@ -862,12 +877,14 @@ impl ZoomIn {
         out
     }
 
-    async fn better_sources(
+    /// The summary's sources scored against `query_vector`, best first;
+    /// with `min_score`, only those scoring at least that.
+    async fn sources(
         &self,
         memory: &MemoryManager,
         ctx: &TenantContext,
         summary_id: &str,
-        summary_score: f32,
+        min_score: Option<f32>,
         query_vector: &[f32],
     ) -> Result<Vec<MemoryEntry>, ConsolidationError> {
         let members = self.store.members(ctx, summary_id).await?;
@@ -882,20 +899,25 @@ impl ZoomIn {
                 continue;
             };
             let vector = match source.embedding.clone() {
-                Some(v) => v,
+                Some(v) => Some(v),
                 None => match memory.resolve_embedding_service(ctx).await {
-                    Some(service) => service
-                        .embed(&source.content)
-                        .await
-                        .map_err(ConsolidationError::memory)?,
-                    None => continue,
+                    Some(service) => Some(
+                        service
+                            .embed(&source.content)
+                            .await
+                            .map_err(ConsolidationError::memory)?,
+                    ),
+                    None => None,
                 },
             };
-            let Some(sim) = cosine(query_vector, &vector) else {
-                continue;
+            // An unscorable source (no vector, dimension mismatch) can only
+            // be returned by a forced expansion, with score 0.
+            let sim = match vector.and_then(|v| cosine(query_vector, &v)) {
+                Some(sim) => sim.clamp(0.0, 1.0),
+                None if min_score.is_none() => 0.0,
+                None => continue,
             };
-            let sim = sim.clamp(0.0, 1.0);
-            if sim >= summary_score {
+            if min_score.is_none_or(|min| sim >= min) {
                 source
                     .metadata
                     .insert(EXPANDED_FROM_KEY.to_string(), serde_json::json!(summary_id));
@@ -1972,10 +1994,30 @@ mod tests {
                 true,
             )
             .await;
-        assert_eq!(forced[0].id, "near");
+        // Forced (`expandCompacted: true`): every source replaces the
+        // summary, best first, even those that score below it.
+        let got: Vec<&str> = forced.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(got, vec!["near", "far"]);
+        for e in &forced {
+            assert_eq!(e.metadata[EXPANDED_FROM_KEY], serde_json::json!(summary_id));
+        }
 
-        // No source beats the summary: it stays.
+        // Automatic zoom-in (low score) where no source beats the summary:
+        // it stays.
         let kept = zoom
+            .expand(
+                &f.memory,
+                &ctx(),
+                vec![summary_hit(&summary_id, 0.5)],
+                &[0.0, 0.0, 1.0],
+                false,
+            )
+            .await;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, summary_id);
+
+        // Forced with a query no source matches: still expanded.
+        let all = zoom
             .expand(
                 &f.memory,
                 &ctx(),
@@ -1984,7 +2026,8 @@ mod tests {
                 true,
             )
             .await;
-        assert_eq!(kept[0].id, summary_id);
+        let got: Vec<&str> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(got, vec!["far", "near"], "ties by id");
     }
 
     /// Store whose `members` never answers in time.

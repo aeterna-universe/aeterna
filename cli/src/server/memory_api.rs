@@ -15,6 +15,8 @@ pub struct MemorySearchRequest {
     pub query: String,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Minimum vector similarity (`metadata.score`) of a hit; lower hits are
+    /// dropped before graph re-ranking. Default `0`: no minimum.
     #[serde(default)]
     pub threshold: f32,
     #[serde(default)]
@@ -30,8 +32,13 @@ pub struct MemorySearchRequest {
     /// Omitted: now.
     #[serde(rename = "asOf", default)]
     pub as_of: Option<String>,
-    /// Expand every compaction summary in the results into the memories it
-    /// replaced (zoom-in), not only the low-scoring ones. Default `false`.
+    /// `true`: replace every compaction summary in the results by all the
+    /// memories it replaced (up to `AETERNA_ZOOM_IN_MAX_SOURCES`, best first,
+    /// tagged `metadata.expanded_from`), whatever their score; the list is
+    /// then cut to `limit`. A summary stays only if its sources cannot be
+    /// loaded within `AETERNA_ZOOM_IN_TIMEOUT_MS`. Default `false`: only
+    /// summaries scoring below `AETERNA_ZOOM_IN_THRESHOLD` are zoomed, and
+    /// only into sources that score at least as well as the summary.
     #[serde(rename = "expandCompacted", default)]
     pub expand_compacted: bool,
 }
@@ -117,6 +124,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/memory/add", post(add_handler))
         .route("/memory/list", post(list_handler))
         .route("/memory/feedback", post(feedback_handler))
+        .route("/memory/link-status", get(link_status_handler))
         .route("/memory/{id}", delete(delete_handler))
         .route("/memory/{id}/uncompact", post(uncompact_handler))
         .with_state(state)
@@ -151,6 +159,11 @@ async fn discovery_handler() -> impl IntoResponse {
                 path: "/api/v1/memory/feedback",
                 method: "POST",
                 description: "Record memory feedback",
+            },
+            EndpointInfo {
+                path: "/api/v1/memory/link-status",
+                method: "GET",
+                description: "Graph-linker job counts for the caller's tenant",
             },
             EndpointInfo {
                 path: "/api/v1/memory/{id}",
@@ -261,7 +274,15 @@ async fn add_handler(
         Err(message) => return error_response(StatusCode::BAD_REQUEST, "invalid_layer", message),
     };
 
-    match state.memory_manager.add(ctx, &req.content, layer).await {
+    if let Err(response) = check_add_metadata(&req.metadata) {
+        return response;
+    }
+
+    match state
+        .memory_manager
+        .add_with_metadata(ctx, &req.content, layer, req.metadata.into_iter().collect())
+        .await
+    {
         Ok(memory_id) => (
             StatusCode::OK,
             Json(MemoryAddResponse {
@@ -279,6 +300,57 @@ async fn add_handler(
             )
         }
     }
+}
+
+/// `GET /api/v1/memory/link-status`: the caller's tenant's graph-linker
+/// jobs by status. Clients use `open == 0 && total >= memories added` to know
+/// that linking of what they wrote has finished (enqueue is asynchronous, so
+/// `total` can lag the adds briefly).
+async fn link_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    use storage::graph_link_queue::{GraphLinkQueue, PgGraphLinkQueue};
+
+    let ctx = match tenant_context_from_request(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let enabled = state.config.providers.graph.linker.enabled;
+    let queue = PgGraphLinkQueue::new(state.postgres.pool().clone());
+    match queue.tenant_status_counts(ctx.tenant_id.as_str()).await {
+        Ok(counts) => (
+            StatusCode::OK,
+            Json(link_status_body(enabled, ctx.tenant_id.as_str(), counts)),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "link status query failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "link_status_failed",
+                &err.to_string(),
+            )
+        }
+    }
+}
+
+fn link_status_body(
+    linker_enabled: bool,
+    tenant_id: &str,
+    counts: storage::graph_link_queue::LinkStatusCounts,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "linkerEnabled": linker_enabled,
+        "pending": counts.pending,
+        "leased": counts.leased,
+        "done": counts.done,
+        "skipped": counts.skipped,
+        "dead": counts.dead,
+        "open": counts.open(),
+        "total": counts.total(),
+    })
 }
 
 async fn list_handler(
@@ -397,10 +469,17 @@ async fn delete_handler(
 
     match state
         .memory_manager
-        .delete_from_layer(ctx, layer, &memory_id)
+        .delete_existing_from_layer(ctx, layer, &memory_id)
         .await
     {
-        Ok(()) => (
+        // Unknown in this tenant (also: another tenant's id): nothing was
+        // deleted, so do not report success.
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            "memory_not_found",
+            "No memory with this id in this layer",
+        ),
+        Ok(true) => (
             StatusCode::OK,
             Json(MessageResponse {
                 success: true,
@@ -422,6 +501,25 @@ async fn delete_handler(
             )
         }
     }
+}
+
+/// `400 reserved_metadata_key` when the caller's metadata sets a key the
+/// system writes itself (`memory::providers::RESERVED_METADATA_KEYS`).
+fn check_add_metadata(
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), axum::response::Response> {
+    let reserved = memory::providers::reserved_metadata_keys(metadata.keys());
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    Err(error_response(
+        StatusCode::BAD_REQUEST,
+        "reserved_metadata_key",
+        &format!(
+            "metadata key(s) reserved for internal use: {}",
+            reserved.join(", ")
+        ),
+    ))
 }
 
 /// Per-request search options from the parsed request.
@@ -587,6 +685,26 @@ mod tests {
     use memory::graph_retrieval::GraphRetrievalMode;
 
     #[test]
+    fn link_status_body_reports_counts_open_and_total() {
+        let body = link_status_body(
+            true,
+            "t-1",
+            storage::graph_link_queue::LinkStatusCounts {
+                pending: 2,
+                leased: 1,
+                done: 5,
+                skipped: 1,
+                dead: 0,
+            },
+        );
+        assert_eq!(body["tenantId"], "t-1");
+        assert_eq!(body["linkerEnabled"], true);
+        assert_eq!(body["open"], 3);
+        assert_eq!(body["total"], 9);
+        assert_eq!(body["done"], 5);
+    }
+
+    #[test]
     fn legacy_search_request_without_graph_fields_deserializes_unchanged() {
         let req: MemorySearchRequest =
             serde_json::from_str(r#"{"query": "q", "limit": 3}"#).expect("legacy body");
@@ -679,6 +797,21 @@ mod tests {
             "fallback",
         ] {
             assert!(graph.get(key).is_some(), "missing metadata.graph.{key}");
+        }
+    }
+
+    #[test]
+    fn add_metadata_with_reserved_keys_is_a_400() {
+        let ok: MemoryAddRequest = serde_json::from_str(
+            r#"{"content": "c", "layer": "project", "metadata": {"session_id": "s", "source": "x"}}"#,
+        )
+        .expect("body");
+        assert!(check_add_metadata(&ok.metadata).is_ok());
+        for key in memory::providers::RESERVED_METADATA_KEYS {
+            let mut metadata = serde_json::Map::new();
+            metadata.insert(key.to_string(), serde_json::json!("forged"));
+            let response = check_add_metadata(&metadata).expect_err(key);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
         }
     }
 

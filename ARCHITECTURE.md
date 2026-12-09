@@ -359,7 +359,7 @@ The `TenantProviderRegistry` (`memory/src/provider_registry.rs`) resolves LLM an
 
 | Field | Purpose |
 |---|---|
-| `llm_provider` | Provider type: `openai`, `google`, `bedrock` |
+| `llm_provider` | Provider type: `openai`, `google`, `bedrock`, `anthropic` |
 | `llm_model` | Model identifier (e.g., `gpt-4o`) |
 | `llm_api_key` | Secret logical name for API key |
 | `llm_google_project_id` | Google Cloud project (Vertex AI) |

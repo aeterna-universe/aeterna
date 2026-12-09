@@ -57,6 +57,8 @@ llm-integration = ["dep:async-openai", "dep:aisdk"]
 embedding-integration = ["dep:async-openai"]
 postgres-graph = ["storage/postgres-graph"]
 google-provider = ["dep:reqwest", "dep:gcp_auth"]
+# Anthropic Messages API LLM provider (`memory::llm::anthropic`).
+anthropic-provider = ["dep:reqwest"]
 bedrock-provider = ["dep:aws-config", "dep:aws-sdk-bedrockruntime"]
 pinecone = ["dep:reqwest"]
 vertex-ai = ["dep:reqwest"]

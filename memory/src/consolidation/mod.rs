@@ -246,6 +246,15 @@ pub async fn run_job(
             tracing::warn!(job = %kind, tenant_id = %tenant, error = %e, "consolidation cursor advance failed");
         }
     }
+    // One per run. `complete="true"`: every listed tenant was visited before
+    // the deadline, so a client that saw this counter rise twice after its
+    // writes knows a full pass started after them has finished.
+    metrics::counter!(
+        "consolidation_runs_total",
+        "job" => kind.as_str(),
+        "complete" => if report.deadline_hit { "false" } else { "true" }
+    )
+    .increment(1);
     report
 }
 
@@ -761,6 +770,48 @@ mod tests {
             *job.visited.lock().unwrap(),
             vec!["t1", "t2", "t3", "t4", "t1", "t2"]
         );
+    }
+
+    #[test]
+    fn each_run_is_counted_with_its_completeness() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let cursor = InMemoryConsolidationCursor::new();
+                let job = ScriptedJob {
+                    sleep: Duration::ZERO,
+                    fail_tenant: None,
+                    calls: AtomicU32::new(0),
+                    visited: std::sync::Mutex::new(Vec::new()),
+                };
+                let deadline = || JobDeadline::after(Duration::from_secs(10));
+                run_job(&job, tenants(), &cursor, deadline()).await;
+                run_job(&job, tenants(), &cursor, deadline()).await;
+                run_job(&job, tenants(), &cursor, JobDeadline::after(Duration::ZERO)).await;
+            });
+        });
+        // A snapshot drains the counters: take one and read both labels.
+        let snapshot = snapshotter.snapshot().into_vec();
+        let count = |complete: &str| {
+            snapshot
+                .iter()
+                .find(|(key, ..)| {
+                    key.key().name() == "consolidation_runs_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|l| l.key() == "complete" && l.value() == complete)
+                })
+                .map(|(_, _, _, v)| v.clone())
+        };
+        assert!(matches!(count("true"), Some(DebugValue::Counter(2))));
+        assert!(matches!(count("false"), Some(DebugValue::Counter(1))));
     }
 
     #[tokio::test]

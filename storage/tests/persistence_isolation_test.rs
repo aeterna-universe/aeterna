@@ -186,8 +186,10 @@ mod postgres_isolation {
 
         sqlx::query(
             "INSERT INTO approval_requests (
-                id, request_type, target_type, tenant_id, title, requestor_type, requestor_id
-             ) VALUES ($1, 'policy_change', 'policy', $2, 'Tenant A change', 'user', $3)",
+                id, request_type, target_type, tenant_id, title, payload, requestor_type,
+                requestor_id
+             ) VALUES ($1, 'policy_change', 'policy', $2, 'Tenant A change', '{}'::jsonb,
+                       'user', $3)",
         )
         .bind(request_id)
         .bind(company_a)
@@ -235,6 +237,13 @@ mod postgres_isolation {
         assert_eq!(visible_to_owner, (1, 1, 1, 1));
 
         let mut attacker_conn = backend.pool().acquire().await.expect("attacker connection");
+        // The fixture logs in as the (superuser) table owner, which RLS never
+        // restricts; the server runs as the NOBYPASSRLS `aeterna_app` role
+        // (migration 025), so the attacker reads as that role.
+        sqlx::query("SET ROLE aeterna_app")
+            .execute(attacker_conn.as_mut())
+            .await
+            .expect("switch to the application role");
         sqlx::query("SELECT set_config('app.tenant_id', $1, false)")
             .bind(company_b.to_string())
             .execute(attacker_conn.as_mut())
@@ -257,6 +266,29 @@ mod postgres_isolation {
             (0, 0, 0, 0),
             "SECURITY REGRESSION: tenant-scoped governance rows leaked across tenants"
         );
+
+        // The same role does see tenant A's rows under tenant A's scope, so
+        // the zeros above come from RLS, not from missing grants.
+        sqlx::query("SELECT set_config('app.tenant_id', $1, false)")
+            .bind(company_a.to_string())
+            .execute(attacker_conn.as_mut())
+            .await
+            .expect("set tenant A scope");
+        let visible_to_app_role: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM governance_configs),
+                (SELECT COUNT(*) FROM approval_requests),
+                (SELECT COUNT(*) FROM governance_roles),
+                (SELECT COUNT(*) FROM approval_decisions)",
+        )
+        .fetch_one(attacker_conn.as_mut())
+        .await
+        .expect("app-role visibility query");
+        sqlx::query("RESET ROLE")
+            .execute(attacker_conn.as_mut())
+            .await
+            .expect("reset role");
+        assert_eq!(visible_to_app_role, (1, 1, 1, 1));
     }
 }
 

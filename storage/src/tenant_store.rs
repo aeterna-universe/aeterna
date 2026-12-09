@@ -129,6 +129,16 @@ struct TenantDomainRow {
     tenant_id: String,
 }
 
+/// Column value of a [`RecordSource`]: lower case, as the column default
+/// (`'admin'`) and the ownership guards expect. (`RecordSource`'s `Display`
+/// is `Admin`/`Sync`; reads parse case-insensitively.)
+fn record_source_column(source: &RecordSource) -> &'static str {
+    match source {
+        RecordSource::Admin => "admin",
+        RecordSource::Sync => "sync",
+    }
+}
+
 impl TenantStore {
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
@@ -185,7 +195,7 @@ impl TenantStore {
         )
         .bind(slug)
         .bind(name)
-        .bind(source_owner.to_string())
+        .bind(record_source_column(&source_owner))
         .bind(account_id)
         .bind(environment)
         .fetch_one(&self.pool)
@@ -489,17 +499,17 @@ impl TenantStore {
             ON CONFLICT (tenant_id, domain)
             DO UPDATE SET
                 verified = CASE
-                    WHEN tenant_domain_mappings.source = 'admin' AND EXCLUDED.source <> 'admin'
+                    WHEN lower(tenant_domain_mappings.source) = 'admin' AND lower(EXCLUDED.source) <> 'admin'
                         THEN tenant_domain_mappings.verified
                     ELSE EXCLUDED.verified
                 END,
                 source = CASE
-                    WHEN tenant_domain_mappings.source = 'admin' AND EXCLUDED.source <> 'admin'
+                    WHEN lower(tenant_domain_mappings.source) = 'admin' AND lower(EXCLUDED.source) <> 'admin'
                         THEN tenant_domain_mappings.source
                     ELSE EXCLUDED.source
                 END,
                 updated_at = CASE
-                    WHEN tenant_domain_mappings.source = 'admin' AND EXCLUDED.source <> 'admin'
+                    WHEN lower(tenant_domain_mappings.source) = 'admin' AND lower(EXCLUDED.source) <> 'admin'
                         THEN tenant_domain_mappings.updated_at
                     ELSE NOW()
                 END
@@ -507,7 +517,7 @@ impl TenantStore {
         )
         .bind(tenant.id.as_str())
         .bind(domain.trim())
-        .bind(source_owner.to_string())
+        .bind(record_source_column(&source_owner))
         .execute(&self.pool)
         .await?;
 
@@ -870,6 +880,9 @@ impl TenantRepositoryBindingStore {
     ///
     /// Admin-originated requests (`source_owner = 'admin'`) always overwrite
     /// regardless of what the existing row holds.
+    ///
+    /// The comparison ignores case: rows written before the source was
+    /// stored in lower case hold `Admin`/`Sync`.
     pub async fn upsert_binding(
         &self,
         req: UpsertTenantRepositoryBinding,
@@ -885,37 +898,37 @@ impl TenantRepositoryBindingStore {
                  $6, $7, $8,
                  $9, $10, $11)
             ON CONFLICT (tenant_id) DO UPDATE SET
-                kind            = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                kind            = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.kind
                                        ELSE EXCLUDED.kind            END,
-                local_path      = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                local_path      = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.local_path
                                        ELSE EXCLUDED.local_path      END,
-                remote_url      = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                remote_url      = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.remote_url
                                        ELSE EXCLUDED.remote_url      END,
-                branch          = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                branch          = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.branch
                                        ELSE EXCLUDED.branch          END,
-                branch_policy   = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                branch_policy   = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.branch_policy
                                        ELSE EXCLUDED.branch_policy   END,
-                credential_kind = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                credential_kind = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.credential_kind
                                        ELSE EXCLUDED.credential_kind END,
-                credential_ref  = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                credential_ref  = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.credential_ref
                                        ELSE EXCLUDED.credential_ref  END,
-                github_owner    = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                github_owner    = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.github_owner
                                        ELSE EXCLUDED.github_owner    END,
-                github_repo     = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                github_repo     = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.github_repo
                                        ELSE EXCLUDED.github_repo     END,
-                source_owner    = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                source_owner    = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.source_owner
                                        ELSE EXCLUDED.source_owner    END,
-                updated_at      = CASE WHEN tenant_repository_bindings.source_owner = 'admin' AND EXCLUDED.source_owner <> 'admin'
+                updated_at      = CASE WHEN lower(tenant_repository_bindings.source_owner) = 'admin' AND lower(EXCLUDED.source_owner) <> 'admin'
                                        THEN tenant_repository_bindings.updated_at
                                        ELSE NOW()                    END
             RETURNING
@@ -945,7 +958,7 @@ impl TenantRepositoryBindingStore {
         .bind(&req.credential_ref)
         .bind(&req.github_owner)
         .bind(&req.github_repo)
-        .bind(req.source_owner.to_string())
+        .bind(record_source_column(&req.source_owner))
         .fetch_one(&self.pool)
         .await?;
 

@@ -26,10 +26,16 @@ const POINT_ID_NAMESPACE: uuid::Uuid =
 /// deterministic, so `get` and `delete` find the point `add` wrote. The
 /// logical id is stored in the payload field `id` and is what reads return.
 pub(crate) fn point_id_for(id: &str) -> PointId {
+    PointId::from(storage_uuid_for(id))
+}
+
+/// `id` itself when it is a UUID, else `UUIDv5(namespace, id)`: the id under
+/// which stores that accept only UUIDs (Qdrant, Weaviate) keep record `id`.
+pub(crate) fn storage_uuid_for(id: &str) -> String {
     if uuid::Uuid::parse_str(id).is_ok() {
-        PointId::from(id.to_string())
+        id.to_string()
     } else {
-        PointId::from(uuid::Uuid::new_v5(&POINT_ID_NAMESPACE, id.as_bytes()).to_string())
+        uuid::Uuid::new_v5(&POINT_ID_NAMESPACE, id.as_bytes()).to_string()
     }
 }
 
@@ -114,6 +120,30 @@ impl QdrantProvider {
         }
     }
 
+    /// Builds a provider from a Qdrant gRPC endpoint URL.
+    ///
+    /// The client connects lazily, so this succeeds while Qdrant is down; the
+    /// collection is created on first use (`ensure_collection`).
+    ///
+    /// # Errors
+    /// Returns an error if the URL is not a valid endpoint.
+    pub fn from_url(
+        url: &str,
+        api_key: Option<String>,
+        collection_name: String,
+        embedding_dimension: usize,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut builder = Qdrant::from_url(url);
+        if let Some(key) = api_key {
+            builder = builder.api_key(key);
+        }
+        Ok(Self::new(
+            builder.build()?,
+            collection_name,
+            embedding_dimension,
+        ))
+    }
+
     pub async fn ensure_collection(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let collections_list = self.client.list_collections().await?;
         let collection_exists = collections_list
@@ -132,7 +162,20 @@ impl QdrantProvider {
                     })),
                 });
 
-            self.client.create_collection(request).await?;
+            // Another caller (a concurrent request on this pod, the linker
+            // worker, or another replica) may create the collection between
+            // the check above and this call. Losing that race is success.
+            if let Err(e) = self.client.create_collection(request).await {
+                if self
+                    .client
+                    .collection_exists(self.collection_name.clone())
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
 
         Ok(())
@@ -330,7 +373,12 @@ impl MemoryProviderAdapter for QdrantProvider {
 
         let point = self.entry_to_point(&entry)?;
         use qdrant_client::qdrant::UpsertPointsBuilder;
-        let request = UpsertPointsBuilder::new(self.collection_name.clone(), vec![point]);
+        // `wait`: without it Qdrant only acknowledges the request and applies
+        // it later, so a rejected write (e.g. a vector of the wrong
+        // dimension) still returns Ok and the memory is silently lost, and a
+        // read right after the add may not see it.
+        let request =
+            UpsertPointsBuilder::new(self.collection_name.clone(), vec![point]).wait(true);
         self.client.upsert_points(request).await?;
         Ok(entry.id)
     }
@@ -423,8 +471,9 @@ impl MemoryProviderAdapter for QdrantProvider {
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant delete point");
 
         use qdrant_client::qdrant::DeletePointsBuilder;
-        let request =
-            DeletePointsBuilder::new(self.collection_name.clone()).points(vec![point_id_for(id)]);
+        let request = DeletePointsBuilder::new(self.collection_name.clone())
+            .points(vec![point_id_for(id)])
+            .wait(true);
         self.client.delete_points(request).await?;
         Ok(())
     }
@@ -539,6 +588,13 @@ mod tests {
 
     use qdrant_client::qdrant::vectors_output::VectorsOptions;
     use qdrant_client::qdrant::{VectorOutput, VectorsOutput};
+
+    #[test]
+    fn from_url_builds_without_a_live_server() {
+        assert!(
+            QdrantProvider::from_url("http://127.0.0.1:6334", None, "c".to_string(), 3).is_ok()
+        );
+    }
 
     fn setup_provider() -> QdrantProvider {
         let client = Qdrant::from_url("http://localhost:6334").build().unwrap();

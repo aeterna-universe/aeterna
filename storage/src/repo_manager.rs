@@ -6,8 +6,12 @@ use sqlx::{FromRow, PgPool, Type};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Stored in a `VARCHAR` column with a `CHECK` constraint, not a Postgres
+/// enum type, so this and the other status enums are bound and decoded as
+/// `varchar`; without `type_name`, sqlx binds them as a type named after the
+/// Rust enum (`repositorytype`), which does not exist.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
-#[sqlx(rename_all = "lowercase")]
+#[sqlx(type_name = "varchar", rename_all = "lowercase")]
 pub enum RepositoryType {
     Local,
     Remote,
@@ -15,7 +19,7 @@ pub enum RepositoryType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
-#[sqlx(rename_all = "lowercase")]
+#[sqlx(type_name = "varchar", rename_all = "lowercase")]
 pub enum SyncStrategy {
     Hook,
     Job,
@@ -23,7 +27,7 @@ pub enum SyncStrategy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
-#[sqlx(rename_all = "lowercase")]
+#[sqlx(type_name = "varchar", rename_all = "lowercase")]
 pub enum RepositoryStatus {
     Requested,
     Pending,
@@ -35,7 +39,7 @@ pub enum RepositoryStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
-#[sqlx(rename_all = "lowercase")]
+#[sqlx(type_name = "varchar", rename_all = "lowercase")]
 pub enum RepoRequestStatus {
     Requested,
     Pending,

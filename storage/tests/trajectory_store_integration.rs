@@ -140,6 +140,31 @@ fn fixture(tenant: &str) -> Vec<TrajectoryRecord> {
     ]
 }
 
+/// A failed agent episode followed by project-layer activity in the same
+/// episode (G1): still selected, layer Agent, project rewards not counted.
+fn mixed_layer_fixture(tenant: &str) -> Vec<TrajectoryRecord> {
+    let e = |n: &str| format!("{tenant}-{n}");
+    vec![
+        rec(
+            tenant,
+            &e("mixed"),
+            "m8",
+            MemoryLayer::Agent,
+            300,
+            Some(reward(-0.8, RewardType::Inaccurate, 300, None)),
+        ),
+        rec(
+            tenant,
+            &e("mixed"),
+            "m9",
+            MemoryLayer::Project,
+            310,
+            Some(reward(1.0, RewardType::Helpful, 310, None)),
+        ),
+        rec(tenant, &e("mixed"), "m9", MemoryLayer::Project, 320, None),
+    ]
+}
+
 #[tokio::test]
 #[ignore = "requires Docker (Postgres)"]
 async fn tenant_b_cannot_read_tenant_a_events_rls() {
@@ -237,7 +262,10 @@ async fn episode_aggregation_matches_the_in_memory_store() {
     let mem = InMemoryTrajectoryStore::new();
     let tenant = testing::unique_id("traj-agg");
     let c = ctx(&tenant);
-    for r in fixture(&tenant) {
+    for r in fixture(&tenant)
+        .into_iter()
+        .chain(mixed_layer_fixture(&tenant))
+    {
         pg.record(&c, r.clone()).await.expect("pg record");
         mem.record(&c, r).await.expect("mem record");
     }
@@ -273,6 +301,19 @@ async fn episode_aggregation_matches_the_in_memory_store() {
             assert!((a.reward_sum - b.reward_sum).abs() < 1e-5);
         }
     }
+    let all = pg
+        .closed_episodes(&c, &layers, 0, 1_000, 50)
+        .await
+        .expect("pg closed");
+    let mixed = all
+        .iter()
+        .find(|e| e.episode_id == format!("{tenant}-mixed"))
+        .expect("the mixed agent/project episode is selected");
+    assert_eq!(mixed.layer, MemoryLayer::Agent);
+    assert_eq!((mixed.events, mixed.negative_rewards), (3, 1));
+    assert!((mixed.reward_sum - -0.8).abs() < 1e-5, "{mixed:?}");
+    assert_eq!(mixed.last_event_at, 320);
+
     let limited = pg
         .closed_episodes(&c, &layers, 0, 1_000, 1)
         .await

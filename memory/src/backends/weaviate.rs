@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Instant;
 
+use crate::providers::qdrant::storage_uuid_for;
+
 pub struct WeaviateBackend {
     client: Client,
     config: WeaviateConfig,
@@ -29,6 +31,20 @@ struct WeaviateObject {
     properties: HashMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tenant: Option<String>,
+}
+
+/// Key inside `metadata_json` holding the caller's record id. Weaviate
+/// object ids must be UUIDs, so a non-UUID record id is stored under a
+/// derived UUIDv5 object id and read back from here.
+const RECORD_ID_KEY: &str = "_record_id";
+
+/// Splits the stored record id out of `metadata`, falling back to the
+/// object id for objects written before the record id was stored.
+fn take_record_id(metadata: &mut HashMap<String, serde_json::Value>, object_id: String) -> String {
+    match metadata.remove(RECORD_ID_KEY) {
+        Some(serde_json::Value::String(id)) => id,
+        _ => object_id,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -218,15 +234,17 @@ impl VectorBackend for WeaviateBackend {
         let objects: Vec<WeaviateObject> = vectors
             .into_iter()
             .map(|r| {
+                let mut metadata = r.metadata;
+                metadata.insert(RECORD_ID_KEY.to_string(), serde_json::json!(r.id));
                 let mut properties = HashMap::new();
                 properties.insert(
                     "metadata_json".to_string(),
-                    serde_json::json!(serde_json::to_string(&r.metadata).unwrap_or_default()),
+                    serde_json::json!(serde_json::to_string(&metadata).unwrap_or_default()),
                 );
 
                 WeaviateObject {
                     class: self.config.class_name.clone(),
-                    id: r.id,
+                    id: storage_uuid_for(&r.id),
                     vector: r.vector,
                     properties,
                     tenant: Some(tenant_id.to_string()),
@@ -257,6 +275,7 @@ impl VectorBackend for WeaviateBackend {
         tenant_id: &str,
         query: SearchQuery,
     ) -> Result<Vec<SearchResult>, BackendError> {
+        self.ensure_tenant(tenant_id).await?;
         let url = format!("{}/v1/graphql", self.config.url);
 
         let vector_str = query
@@ -335,12 +354,13 @@ impl VectorBackend for WeaviateBackend {
         Ok(results
             .into_iter()
             .map(|obj| {
-                let metadata: HashMap<String, serde_json::Value> = obj
+                let mut metadata: HashMap<String, serde_json::Value> = obj
                     .properties
                     .get("metadata_json")
                     .and_then(|v| v.as_str())
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_default();
+                let id = take_record_id(&mut metadata, obj._additional.id);
 
                 let score = obj
                     ._additional
@@ -350,7 +370,7 @@ impl VectorBackend for WeaviateBackend {
                     .unwrap_or(0.0);
 
                 SearchResult {
-                    id: obj._additional.id,
+                    id,
                     score,
                     vector: obj._additional.vector,
                     metadata,
@@ -369,7 +389,10 @@ impl VectorBackend for WeaviateBackend {
         for id in ids {
             let url = format!(
                 "{}/v1/objects/{}/{}?tenant={}",
-                self.config.url, self.config.class_name, id, tenant_id
+                self.config.url,
+                self.config.class_name,
+                storage_uuid_for(&id),
+                tenant_id
             );
 
             let _ = self.client.delete(&url).send().await;
@@ -379,9 +402,15 @@ impl VectorBackend for WeaviateBackend {
     }
 
     async fn get(&self, tenant_id: &str, id: &str) -> Result<Option<VectorRecord>, BackendError> {
+        // Reads of a tenant that never wrote fail with "tenant not found"
+        // otherwise; like the Qdrant backend, create it on first use.
+        self.ensure_tenant(tenant_id).await?;
         let url = format!(
             "{}/v1/objects/{}/{}?tenant={}&include=vector",
-            self.config.url, self.config.class_name, id, tenant_id
+            self.config.url,
+            self.config.class_name,
+            storage_uuid_for(id),
+            tenant_id
         );
 
         let resp = self
@@ -405,15 +434,16 @@ impl VectorBackend for WeaviateBackend {
             .await
             .map_err(|e| BackendError::Serialization(e.to_string()))?;
 
-        let metadata: HashMap<String, serde_json::Value> = obj
+        let mut metadata: HashMap<String, serde_json::Value> = obj
             .properties
             .get("metadata_json")
             .and_then(|v| v.as_str())
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+        let id = take_record_id(&mut metadata, obj.id);
 
         Ok(Some(VectorRecord {
-            id: obj.id,
+            id,
             vector: obj.vector,
             metadata,
         }))
@@ -433,5 +463,18 @@ mod tests {
         let config = WeaviateConfig::default();
         assert_eq!(config.url, "http://localhost:8080");
         assert_eq!(config.class_name, "AeternaMemory");
+    }
+
+    #[test]
+    fn record_id_is_read_back_from_the_metadata() {
+        let mut metadata = HashMap::from([
+            (RECORD_ID_KEY.to_string(), serde_json::json!("wv-1")),
+            ("k".to_string(), serde_json::json!("v")),
+        ]);
+        let object_id = storage_uuid_for("wv-1");
+        assert!(uuid::Uuid::parse_str(&object_id).is_ok());
+        assert_eq!(take_record_id(&mut metadata, object_id.clone()), "wv-1");
+        assert!(!metadata.contains_key(RECORD_ID_KEY));
+        assert_eq!(take_record_id(&mut metadata, object_id.clone()), object_id);
     }
 }

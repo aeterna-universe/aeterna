@@ -1050,7 +1050,18 @@ pub struct DuckDbGraphStore {
     config: DuckDbGraphConfig,
     event_log: Option<Arc<dyn crate::graph_event_log::GraphEventStore>>,
     projector: Option<Arc<crate::graph_projector::GraphProjector>>,
+    /// Tenants whose first read on this pod already waited for the
+    /// projector (see [`Self::catch_up_before_first_read`]). Per-pod state
+    /// about this pod's own projection, not shared state.
+    first_read_done: Mutex<std::collections::HashSet<String>>,
 }
+
+/// Bound of the wait of a tenant's first graph read on a pod for its
+/// projector to reach the event-log head. Kept below the default graph
+/// retrieval budget (80 ms) so a slow catch-up degrades to the previous
+/// behaviour (a possibly incomplete graph) instead of a retrieval timeout.
+pub const FIRST_READ_CATCH_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+const FIRST_READ_CATCH_UP_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 impl DuckDbGraphStore {
     #[instrument(skip(config), fields(path = %config.path))]
@@ -1092,6 +1103,7 @@ impl DuckDbGraphStore {
             config,
             event_log: None,
             projector: None,
+            first_read_done: Mutex::new(std::collections::HashSet::new()),
         };
 
         store.initialize_schema()?;
@@ -1139,6 +1151,65 @@ impl DuckDbGraphStore {
     ) {
         self.event_log = Some(event_log);
         self.projector = Some(projector);
+    }
+
+    /// With event sourcing on, make sure this pod projects `tenant_id`
+    /// before it serves a read for it. Idempotent and cheap once running.
+    ///
+    /// Tenants are otherwise only discovered periodically (every 30 s in the
+    /// server), so a replica that never wrote for a new tenant would serve an
+    /// empty graph for that long; the linker barrier starts tenants the same
+    /// way. Must be called from within a Tokio runtime.
+    pub fn ensure_projecting(&self, tenant_id: &str) {
+        if let Some(projector) = &self.projector {
+            projector.start_tenant(tenant_id.to_string());
+        }
+    }
+
+    /// With event sourcing on, before the first read of `tenant_id` on this
+    /// pod: start its projector and wait, at most
+    /// [`FIRST_READ_CATCH_UP_TIMEOUT`], until it has applied the event-log
+    /// head observed now. Without this, the first read on a replica that
+    /// never served the tenant runs against an empty projection and misses
+    /// every edge written elsewhere. Later reads do not wait. On timeout or
+    /// error the read proceeds as before and
+    /// `graph_first_read_catch_up_total{outcome}` counts it.
+    pub async fn catch_up_before_first_read(&self, tenant_id: &str) {
+        let (Some(projector), Some(log)) = (&self.projector, &self.event_log) else {
+            return;
+        };
+        if self.first_read_done.lock().contains(tenant_id) {
+            return;
+        }
+        projector.start_tenant(tenant_id.to_string());
+        let wait = async {
+            let head = log.head_seq(tenant_id).await.map_err(|e| e.to_string())?;
+            loop {
+                let applied = projector
+                    .last_applied_seq(tenant_id)
+                    .map_err(|e| e.to_string())?;
+                if applied >= head {
+                    return Ok::<(), String>(());
+                }
+                tokio::time::sleep(FIRST_READ_CATCH_UP_POLL).await;
+            }
+        };
+        let outcome = match tokio::time::timeout(FIRST_READ_CATCH_UP_TIMEOUT, wait).await {
+            Ok(Ok(())) => "caught_up",
+            Ok(Err(e)) => {
+                warn!(tenant_id, error = %e, "first graph read: projector catch-up failed");
+                "error"
+            }
+            Err(_) => {
+                warn!(
+                    tenant_id,
+                    "first graph read: projector did not reach the log head in time"
+                );
+                "timeout"
+            }
+        };
+        graph_metrics::record_first_read_catch_up(outcome);
+        self.first_read_done.lock().insert(tenant_id.to_string());
     }
 
     /// `true` once [`Self::enable_event_sourcing`] has attached an event log.
@@ -5040,6 +5111,7 @@ impl GraphStore for DuckDbGraphStore {
         let tenant_id = self
             .validate_tenant(&ctx)
             .map_err(|e| Box::new(e) as Self::Error)?;
+        self.catch_up_before_first_read(&tenant_id).await;
         let (pred, pred_binds) = at.sql_predicate("e");
         let sql = format!(
             r#"
@@ -5155,6 +5227,8 @@ impl GraphStore for DuckDbGraphStore {
         bounds: SubgraphBounds,
         at: TemporalFilter,
     ) -> Result<Subgraph, Self::Error> {
+        self.catch_up_before_first_read(ctx.tenant_id.as_str())
+            .await;
         self.load_subgraph_sync(&ctx, seeds, bounds, at)
             .map_err(|e| Box::new(e) as Self::Error)
     }
@@ -5985,6 +6059,157 @@ mod tests {
         );
         store.enable_event_sourcing(log.clone(), projector);
         (store, log)
+    }
+
+    /// Regression (e2e_product scenario 5): a replica that never wrote for a
+    /// tenant served an empty graph until the periodic tenant discovery
+    /// started its projector. A read now starts it.
+    #[tokio::test]
+    async fn reads_start_projecting_a_tenant_written_by_another_replica() {
+        let (reader, log) = event_sourced_store();
+        // The "other replica": its own DuckDB, the same event log.
+        let mut writer = create_test_store();
+        let writer_projector = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                writer.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        writer.enable_event_sourcing(log.clone(), writer_projector);
+        let ctx = ctx_for("t-remote");
+        writer
+            .add_node(ctx.clone(), gnode("t-remote", "a", Some("a")))
+            .await
+            .unwrap();
+
+        let seeds = vec!["a".to_string()];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let sub = reader
+                .load_subgraph(
+                    ctx.clone(),
+                    &seeds,
+                    SubgraphBounds::default(),
+                    TemporalFilter::current(),
+                )
+                .await
+                .unwrap();
+            if sub.node_ids == seeds {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never projected the tenant"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Item G: the very first read for a tenant on a replica that never
+    /// served it waits (bounded) for the projector to reach the log head it
+    /// observed, so it does not miss edges written by another replica.
+    #[tokio::test]
+    async fn the_first_read_on_a_cold_replica_sees_the_log_head() {
+        let (reader, log) = event_sourced_store();
+        let mut writer = create_test_store();
+        let writer_projector = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                writer.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        writer.enable_event_sourcing(log.clone(), writer_projector);
+        let ctx = ctx_for("t-cold");
+        writer
+            .add_node(ctx.clone(), gnode("t-cold", "a", Some("a")))
+            .await
+            .unwrap();
+        let seeds = vec!["a".to_string()];
+        let sub = reader
+            .load_subgraph(
+                ctx.clone(),
+                &seeds,
+                SubgraphBounds::default(),
+                TemporalFilter::current(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub.node_ids, seeds, "first read missed the remote node");
+    }
+
+    /// Event log whose reads never answer: the first-read wait must give up
+    /// after its bound and the read must still be served.
+    struct HangingLog;
+
+    #[async_trait]
+    impl crate::graph_event_log::GraphEventStore for HangingLog {
+        async fn append(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+        ) -> Result<i64, crate::graph_event_log::GraphEventLogError> {
+            Ok(1)
+        }
+        async fn append_batch(
+            &self,
+            _: &str,
+            events: Vec<(String, serde_json::Value)>,
+        ) -> Result<Vec<i64>, crate::graph_event_log::GraphEventLogError> {
+            Ok((1..=events.len() as i64).collect())
+        }
+        async fn tail(
+            &self,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<
+            Vec<crate::graph_event_log::GraphEvent>,
+            crate::graph_event_log::GraphEventLogError,
+        > {
+            std::future::pending().await
+        }
+        async fn head_seq(
+            &self,
+            _: &str,
+        ) -> Result<i64, crate::graph_event_log::GraphEventLogError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_read_wait_is_bounded() {
+        let mut store = create_test_store();
+        let log: Arc<dyn crate::graph_event_log::GraphEventStore> = Arc::new(HangingLog);
+        let projector = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                store.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        store.enable_event_sourcing(log, projector);
+        let started = std::time::Instant::now();
+        let sub = store
+            .load_subgraph(
+                ctx_for("t-hang"),
+                &["a".to_string()],
+                SubgraphBounds::default(),
+                TemporalFilter::current(),
+            )
+            .await
+            .unwrap();
+        assert!(sub.node_ids.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "first read waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

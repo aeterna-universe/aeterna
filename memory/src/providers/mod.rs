@@ -23,6 +23,67 @@ pub const REWARD_REASONING_KEY: &str = "reward_reasoning";
 pub const PATCHABLE_METADATA_KEYS: [&str; 3] =
     [COMPACTED_INTO_KEY, REWARD_KEY, REWARD_REASONING_KEY];
 
+/// Metadata keys the system writes or interprets itself. A caller may not
+/// set them when adding a memory (`MemoryManager::add_with_metadata`, `POST
+/// /api/v1/memory/add`): they would let a client forge another tenant or
+/// user, hide memories behind a fake summary, forge summaries, corrective
+/// notes or promotions, or fake rewards and search annotations.
+///
+/// * identity, set by the provider from the request context: `tenant_id`,
+///   `user_id`, `agent_id`;
+/// * patchable fields ([`PATCHABLE_METADATA_KEYS`]): `compacted_into`,
+///   `reward`, `reward_reasoning`;
+/// * compaction summaries (`pruning.rs`) and zoom-in: `kind`,
+///   `compaction_version`, `source_layer`, `compressed_from`,
+///   `compression_ratio`, `source_rewards`, `expanded_from`;
+/// * hindsight corrective memories (`consolidation/replay.rs`):
+///   `source_episode`, `hindsight_note_id`, `failed_memory_ids`;
+/// * promotion (`promotion/mod.rs`): `original_memory_id`, `promoted_at`,
+///   `promotion_score`, `access_count`, `last_accessed_at`;
+/// * search annotations: `score` (similarity), `graph` (graph re-ranking).
+pub const RESERVED_METADATA_KEYS: [&str; 23] = [
+    "tenant_id",
+    "user_id",
+    "agent_id",
+    COMPACTED_INTO_KEY,
+    REWARD_KEY,
+    REWARD_REASONING_KEY,
+    "kind",
+    "compaction_version",
+    "source_layer",
+    "compressed_from",
+    "compression_ratio",
+    "source_rewards",
+    "expanded_from",
+    "source_episode",
+    "hindsight_note_id",
+    "failed_memory_ids",
+    "original_memory_id",
+    "promoted_at",
+    "promotion_score",
+    "access_count",
+    "last_accessed_at",
+    "score",
+    "graph",
+];
+
+/// The keys among `keys` that are in [`RESERVED_METADATA_KEYS`], sorted and
+/// deduplicated.
+#[must_use]
+pub fn reserved_metadata_keys<'a, I>(keys: I) -> Vec<&'a str>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut out: Vec<&str> = keys
+        .into_iter()
+        .map(String::as_str)
+        .filter(|k| RESERVED_METADATA_KEYS.contains(k))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// `true` when `filters["include_compacted"]` is the boolean `true`.
 #[must_use]
 pub fn include_compacted<S: std::hash::BuildHasher>(

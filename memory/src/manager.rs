@@ -46,6 +46,28 @@ fn hit_similarity(e: &MemoryEntry) -> f64 {
         .clamp(0.0, 1.0)
 }
 
+/// Sort key of the plain search: the importance score, with a missing or
+/// non-finite (NaN, infinite) score ranked as `0.0`, so the sort is a total
+/// order and never panics.
+fn importance_rank(e: &MemoryEntry) -> f32 {
+    e.importance_score.filter(|s| s.is_finite()).unwrap_or(0.0)
+}
+
+/// `true` when a vector hit's similarity (`metadata.score`, as reported by
+/// the provider) is at least `threshold`. A `threshold` of 0 or less keeps
+/// everything; a hit that carries no similarity score is kept, since it
+/// cannot be compared.
+fn meets_threshold(e: &MemoryEntry, threshold: f32) -> bool {
+    if threshold.is_nan() || threshold <= 0.0 {
+        return true;
+    }
+    match e.metadata.get("score").and_then(serde_json::Value::as_f64) {
+        Some(score) if score.is_finite() => score >= f64::from(threshold),
+        Some(_) => false,
+        None => true,
+    }
+}
+
 pub type ProviderMap = HashMap<
     MemoryLayer,
     Arc<dyn MemoryProviderAdapter<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync>,
@@ -422,6 +444,30 @@ impl MemoryManager {
         content: &str,
         layer: MemoryLayer,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.add_with_metadata(ctx, content, layer, HashMap::new())
+            .await
+    }
+
+    /// [`MemoryManager::add`] with caller metadata stored on the memory. A
+    /// `session_id` key groups the memory's trajectory events into that
+    /// session's episode.
+    ///
+    /// # Errors
+    /// A key of [`crate::providers::RESERVED_METADATA_KEYS`] in `metadata`
+    /// ("reserved metadata key"), a denied `memory:add` permission, or an
+    /// embedding or provider failure.
+    #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    pub async fn add_with_metadata(
+        &self,
+        ctx: TenantContext,
+        content: &str,
+        layer: MemoryLayer,
+        metadata: HashMap<String, serde_json::Value>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let reserved = crate::providers::reserved_metadata_keys(metadata.keys());
+        if !reserved.is_empty() {
+            return Err(format!("reserved metadata key(s): {}", reserved.join(", ")).into());
+        }
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(&ctx, "memory:add", layer.to_string().as_str())
@@ -444,6 +490,7 @@ impl MemoryManager {
             layer,
             created_at: chrono::Utc::now().timestamp(),
             updated_at: chrono::Utc::now().timestamp(),
+            metadata,
             ..Default::default()
         };
 
@@ -611,13 +658,18 @@ impl MemoryManager {
     /// The full search: optional reasoning, vector search on every layer,
     /// optional graph re-ranking and, when compaction is configured,
     /// zoom-in of compaction summaries (see [`SearchOptions`]).
+    ///
+    /// `threshold` is a minimum vector similarity: vector hits whose
+    /// `metadata.score` is below it are dropped before graph re-ranking
+    /// (memories reached only through the graph are not vector hits and are
+    /// not filtered). `0` keeps every hit. The RLM path ignores it.
     #[tracing::instrument(skip_all, fields(limit))]
     pub async fn search_text_with_options(
         &self,
         ctx: mk_core::types::TenantContext,
         query_text: &str,
         limit: usize,
-        _threshold: f32,
+        threshold: f32,
         filters: HashMap<String, serde_json::Value>,
         context_summary: Option<&str>,
         options: SearchOptions,
@@ -814,12 +866,8 @@ impl MemoryManager {
             all_results.extend(results);
         }
 
-        all_results.sort_by(|a, b| {
-            b.importance_score
-                .unwrap_or(0.0)
-                .partial_cmp(&a.importance_score.unwrap_or(0.0))
-                .unwrap()
-        });
+        all_results.retain(|h| meets_threshold(h, threshold));
+        all_results.sort_by(|a, b| importance_rank(b).total_cmp(&importance_rank(a)));
 
         drop(providers);
 
@@ -1274,12 +1322,7 @@ impl MemoryManager {
             all_results.extend(results);
         }
 
-        all_results.sort_by(|a, b| {
-            b.importance_score
-                .unwrap_or(0.0)
-                .partial_cmp(&a.importance_score.unwrap_or(0.0))
-                .unwrap()
-        });
+        all_results.sort_by(|a, b| importance_rank(b).total_cmp(&importance_rank(a)));
         all_results.truncate(limit);
 
         Ok(all_results)
@@ -1432,6 +1475,27 @@ impl MemoryManager {
     }
 
     #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
+    /// Delete `id` from `layer` if it exists in the caller's tenant, as
+    /// [`MemoryManager::delete_from_layer`] does. Returns `false`, deleting
+    /// nothing, when the tenant has no such memory, including when the id
+    /// belongs to another tenant.
+    ///
+    /// # Errors
+    /// No provider for `layer`, or a provider, graph-cascade or compaction
+    /// cleanup failure.
+    pub async fn delete_existing_from_layer(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        layer: MemoryLayer,
+        id: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if self.get_from_layer(ctx.clone(), layer, id).await?.is_none() {
+            return Ok(false);
+        }
+        self.delete_from_layer(ctx, layer, id).await?;
+        Ok(true)
+    }
+
     pub async fn delete_from_layer(
         &self,
         ctx: mk_core::types::TenantContext,
@@ -1835,6 +1899,104 @@ pub mod tests {
             metadata,
             ..MemoryEntry::default()
         }
+    }
+
+    /// Item F: deleting another tenant's id reports "not found" and leaves
+    /// the memory in place.
+    #[tokio::test]
+    async fn delete_existing_reports_foreign_and_unknown_ids_as_missing() {
+        use std::str::FromStr;
+        let m = manager_with_provider().await;
+        let id = m
+            .add(test_ctx(), "tenant memory", MemoryLayer::Project)
+            .await
+            .expect("add");
+        let other = TenantContext::new(
+            TenantId::from_str("tenant-b").expect("tenant"),
+            UserId::from_str("test-user").expect("user"),
+        );
+        assert!(
+            !m.delete_existing_from_layer(other, MemoryLayer::Project, &id)
+                .await
+                .expect("foreign delete")
+        );
+        assert!(
+            m.get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+                .await
+                .expect("get")
+                .is_some(),
+            "the foreign delete removed the memory"
+        );
+        assert!(
+            !m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, "nope")
+                .await
+                .expect("unknown delete")
+        );
+        assert!(
+            m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, &id)
+                .await
+                .expect("own delete")
+        );
+        assert!(
+            m.get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+                .await
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    /// G4: `threshold` drops vector hits whose similarity is below it.
+    #[tokio::test]
+    async fn search_drops_hits_below_the_threshold() {
+        let m = manager_with_provider().await;
+        for e in [
+            graph_entry("near", "hit", Some(0.9)),
+            graph_entry("edge", "hit", Some(0.5)),
+            graph_entry("far", "hit", Some(0.2)),
+        ] {
+            m.add_to_layer(test_ctx(), MemoryLayer::Project, e)
+                .await
+                .unwrap();
+        }
+        let ids = |r: Vec<MemoryEntry>| {
+            let mut v: Vec<String> = r.into_iter().map(|e| e.id).collect();
+            v.sort();
+            v
+        };
+        let all = m
+            .search(test_ctx(), "query words here", 10, 0.0, hit_filter())
+            .await
+            .unwrap();
+        assert_eq!(ids(all), vec!["edge", "far", "near"]);
+        let some = m
+            .search(test_ctx(), "query words here", 10, 0.5, hit_filter())
+            .await
+            .unwrap();
+        assert_eq!(ids(some), vec!["edge", "near"]);
+    }
+
+    /// Item I: a NaN importance must not panic the search sort.
+    #[tokio::test]
+    async fn search_tolerates_nan_importance() {
+        let m = manager_with_provider().await;
+        for (id, importance) in [("a", f32::NAN), ("b", 0.7), ("c", 0.2)] {
+            let mut e = graph_entry(id, "hit", None);
+            e.importance_score = Some(importance);
+            m.add_to_layer(test_ctx(), MemoryLayer::Project, e)
+                .await
+                .unwrap();
+        }
+        let r = m
+            .search(test_ctx(), "query words here", 10, 0.0, hit_filter())
+            .await
+            .expect("search");
+        let got: Vec<&str> = r.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(got, vec!["b", "c", "a"], "NaN importance ranks as 0");
+        let h = m
+            .search_hierarchical(test_ctx(), vec![0.0; 384], 10, hit_filter())
+            .await
+            .expect("hierarchical");
+        assert_eq!(h.len(), 3);
     }
 
     /// Manager with memories `a` (vector hit), `b` and `gold` (graph-only),
@@ -2315,6 +2477,62 @@ pub mod tests {
         assert!((0..100).all(|_| optimization_sampled(1)));
         let fired = (0..20_000).filter(|_| optimization_sampled(100)).count();
         assert!((100..=320).contains(&fired), "fired {fired} times");
+    }
+
+    /// G3: caller metadata is stored with the memory, a `session_id` keys
+    /// the trajectory episode, and reserved keys are refused.
+    #[tokio::test]
+    async fn add_with_metadata_keeps_caller_metadata_and_refuses_reserved_keys() {
+        let m = manager_with_provider().await;
+        let meta = HashMap::from([
+            (
+                crate::trajectory::SESSION_ID_KEY.to_string(),
+                serde_json::json!("s-42"),
+            ),
+            ("source".to_string(), serde_json::json!("e2e")),
+        ]);
+        let id = m
+            .add_with_metadata(test_ctx(), "remember", MemoryLayer::Project, meta)
+            .await
+            .expect("add");
+        let stored = m
+            .get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(stored.metadata["session_id"], serde_json::json!("s-42"));
+        assert_eq!(stored.metadata["source"], serde_json::json!("e2e"));
+        let records = m
+            .trajectory_store()
+            .for_memory(&test_ctx(), &id, 10)
+            .await
+            .expect("trajectory");
+        assert_eq!(records[0].episode_id, "session:s-42");
+
+        for key in crate::providers::RESERVED_METADATA_KEYS {
+            let meta = HashMap::from([(key.to_string(), serde_json::json!("x"))]);
+            let err = m
+                .add_with_metadata(test_ctx(), "forged", MemoryLayer::Project, meta)
+                .await
+                .expect_err(key);
+            assert!(err.to_string().contains("reserved"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn reserved_metadata_keys_lists_the_offending_keys_sorted() {
+        let meta = serde_json::json!({
+            "tenant_id": "tenant-b", "kind": "summary", "source": "ok", "compacted_into": "x"
+        });
+        let map = meta.as_object().expect("object");
+        assert_eq!(
+            crate::providers::reserved_metadata_keys(map.keys()),
+            vec!["compacted_into", "kind", "tenant_id"]
+        );
+        let ok = serde_json::json!({"session_id": "s", "source": "e2e"});
+        assert!(
+            crate::providers::reserved_metadata_keys(ok.as_object().expect("o").keys()).is_empty()
+        );
     }
 
     #[tokio::test]

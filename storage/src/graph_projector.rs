@@ -1015,8 +1015,13 @@ impl GraphProjector {
 
         let handle = tokio::spawn(async move {
             let mut current_seq = initial_seq;
+            // The first tail runs at once, so a tenant started by a read
+            // catches up without waiting a poll interval.
+            let mut delay = Duration::ZERO;
 
             loop {
+                let wait = delay;
+                delay = config.poll_interval;
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -1028,7 +1033,7 @@ impl GraphProjector {
                             break;
                         }
                     }
-                    _ = time::sleep(config.poll_interval) => {
+                    _ = time::sleep(wait) => {
                         match event_log.tail(&tid, current_seq, config.batch_size).await {
                             Ok(events) if !events.is_empty() => {
                                 let conn = writer.lock();

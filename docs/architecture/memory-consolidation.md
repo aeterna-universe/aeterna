@@ -148,12 +148,17 @@ index is in process memory, and it is not wired into the server.
 `MemoryManager::search_text_with_options` runs zoom-in after vector ranking and
 graph re-ranking, then cuts the list to `limit` again.
 
-- Trigger: a result has `metadata.kind = "summary"` and either its score is below
-  `AETERNA_ZOOM_IN_THRESHOLD` (default 0.6) or the request sets `expandCompacted: true`.
-- Action: load the members, fetch up to `AETERNA_ZOOM_IN_MAX_SOURCES` (default 10)
-  sources, score them against the query, and insert those that score at or above the
-  summary's score in place of the summary. Inserted sources get `metadata.expanded_from`.
-- Bound: `AETERNA_ZOOM_IN_TIMEOUT_MS` (default 50). On timeout the summary is returned
+- Default search (automatic zoom-in): a result with `metadata.kind = "summary"` whose
+  score is below `AETERNA_ZOOM_IN_THRESHOLD` (default 0.6). Load the members, fetch up
+  to `AETERNA_ZOOM_IN_MAX_SOURCES` (default 10) sources, score them against the query,
+  and insert those that score at or above the summary's score in place of the summary.
+  The summary stays when no source beats it.
+- `expandCompacted: true`: **every** summary in the results is replaced by all of its
+  sources (up to `AETERNA_ZOOM_IN_MAX_SOURCES`), whatever their score.
+- In both cases inserted sources are ordered best first and carry
+  `metadata.expanded_from = <summary id>` and `metadata.score`, and the expanded list is
+  cut to the request's `limit` again, so sources can be cut off by `limit`.
+- Bound: `AETERNA_ZOOM_IN_TIMEOUT_MS` (default 50) per summary. On timeout or error the summary is returned
   unchanged and `memory_zoom_in_total{outcome="timeout"}` is incremented.
 
 The RLM search path does not run zoom-in.
@@ -317,6 +322,7 @@ Metric labels never carry `tenant_id`.
 | `lifecycle_task_deadline_hit_total{task}`                       | Counter   | Runs stopped by the job deadline                                         |
 | `consolidation_items_total{job, outcome}`                       | Counter   | Items by outcome: `done`, `skipped`, `failed`, `already_handled`         |
 | `consolidation_budget_exhausted_total{job}`                     | Counter   | Items stopped by the LLM budget                                          |
+| `consolidation_runs_total{job, complete}`                       | Counter   | Runs; `complete="true"` when every tenant was visited before the deadline |
 | `consolidation_proposals_total{outcome}`                        | Counter   | Proposals: `proposed`, `no_provider`, `provider_error`                   |
 | `memory_compaction_sources_hidden_total`                        | Counter   | Sources marked as compacted                                              |
 | `memory_zoom_in_total{outcome}`                                 | Counter   | Zoom-in: `expanded`, `kept_summary`, `timeout`, `error`                  |

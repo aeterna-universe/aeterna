@@ -1,0 +1,1014 @@
+//! End-to-end product tests.
+//!
+//! Every test drives the real `aeterna serve` binary over HTTP against real
+//! Postgres 16, Redis 7 and Qdrant 1.12 containers. The only stubbed
+//! dependency is the OpenAI-compatible embedding and chat API, served by an
+//! in-process axum app ([`Stub`]):
+//!
+//! * `POST /v1/embeddings` returns a deterministic hashed bag-of-words vector
+//!   (1536 dimensions, L2-normalised), so texts that share words are near
+//!   each other and texts that share none are orthogonal.
+//! * `POST /v1/chat/completions` recognises the prompt type (graph linker,
+//!   compaction summary, hindsight note) and answers with canned output in
+//!   the shape the product parses. Every call is recorded so tests can
+//!   assert on call counts.
+//!
+//! Each test owns its containers and server processes and removes them on
+//! drop, also when an assertion fails.
+//!
+//! Run (one test binary, sequentially):
+//!
+//! ```text
+//! # scenarios s1..s6 (expected to pass)
+//! cargo test -p aeterna --test e2e_product -- --ignored --test-threads=1 --skip gap_
+//! # known product gaps (expected to fail until fixed; see each #[ignore] reason)
+//! cargo test -p aeterna --test e2e_product -- --ignored --test-threads=1 gap_
+//! ```
+//!
+//! Server logs are kept under `target/tmp/e2e_product/<test>/`.
+
+mod e2e_support;
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use e2e_support::*;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use sqlx::Row;
+
+// Texts for the graph scenarios. The query shares four words with
+// `ANCHOR`, one word with each distractor and none with `LINKED`; `LINKED`
+// shares five words with `ANCHOR` (cosine 0.59, above the linker's 0.55
+// similarity floor) and contains the `postgres` rule word.
+const QUERY: &str = "kubernetes deploy pipeline rollout";
+const ANCHOR: &str = "kubernetes deploy pipeline rollout payments ledger service helm charts";
+const LINKED: &str = "payments ledger service helm charts pin postgres operator version";
+const SUPERSEDER: &str =
+    "operator upgrade replaces pinned operator version payments ledger helm charts";
+const DISTRACTORS: [&str; 4] = [
+    "rollout office coffee machine schedule",
+    "rollout marketing newsletter template draft",
+    "rollout cafeteria menu winter season",
+    "rollout parking garage access badges",
+];
+
+fn graph_rules() -> Vec<LinkRule> {
+    vec![
+        LinkRule {
+            subject: "postgres",
+            target: "kubernetes",
+            relation: "relates_to",
+        },
+        LinkRule {
+            subject: "replaces",
+            target: "postgres",
+            relation: "supersedes",
+        },
+    ]
+}
+
+fn graph_search(mode: &str, as_of: Option<&str>) -> Value {
+    let mut body = json!({"query": QUERY, "limit": 4, "graphMode": mode});
+    if let Some(t) = as_of {
+        body["asOf"] = json!(t);
+    }
+    body
+}
+
+/// Adds the anchor, the distractors and the linked memory; returns
+/// `(anchor_id, linked_id, memory_count)`.
+async fn seed_graph_memories(api: &Api, tenant: &str) -> (String, String, i64) {
+    let anchor = api.add(tenant, "project", ANCHOR).await;
+    for d in DISTRACTORS {
+        api.add(tenant, "project", d).await;
+    }
+    let linked = api.add(tenant, "project", LINKED).await;
+    (anchor, linked, 2 + DISTRACTORS.len() as i64)
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: memory round trip
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s1_memory_round_trip_survives_restart() {
+    let env = Env::new("s1_round_trip").await;
+    let opts = ServerOpts::default();
+    let mut server = env.server("server", &opts).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+
+    let texts = [
+        "the billing service retries failed card payments three times",
+        "office plants are watered every monday morning",
+        "quarterly planning offsite happens in the mountains",
+        "the search cluster rebuilds its index nightly",
+    ];
+    let mut added = Vec::new();
+    for t in texts {
+        added.push(admin.add("tenant-a", "project", t).await);
+    }
+    let query = json!({"query": "how many times are failed card payments retried", "limit": 3});
+    let items = admin.search("tenant-a", query.clone()).await;
+    assert!(!items.is_empty(), "search returned nothing");
+    assert_eq!(
+        items[0]["id"].as_str(),
+        Some(added[0].as_str()),
+        "{items:#?}"
+    );
+    assert_eq!(items[0]["content"].as_str(), Some(texts[0]));
+
+    // The vectors are in Qdrant, not in the process: a fresh process finds them.
+    server.stop();
+    let server = env.server("server-restarted", &opts).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let items = admin.search("tenant-a", query).await;
+    assert_eq!(
+        items.first().and_then(|i| i["id"].as_str()),
+        Some(added[0].as_str()),
+        "after restart: {items:#?}"
+    );
+    let http = reqwest::Client::new();
+    let count: Value = http
+        .post(format!(
+            "http://127.0.0.1:{}/collections/memory_embeddings_project/points/count",
+            env.backends().qdrant_http_port
+        ))
+        .json(&json!({"exact": true}))
+        .send()
+        .await
+        .expect("qdrant count")
+        .json()
+        .await
+        .expect("qdrant json");
+    assert_eq!(
+        count["result"]["count"].as_u64(),
+        Some(texts.len() as u64),
+        "{count}"
+    );
+
+    drop(server);
+    env.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: tenant isolation
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s2_tenant_isolation() {
+    let env = Env::new("s2_isolation").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+    let tb = admin.create_tenant("tenant-b").await;
+
+    // Same content in both tenants: identical vectors, identical prompts.
+    let (a_anchor, a_linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    let (b_anchor, b_linked, _) = seed_graph_memories(&admin, "tenant-b").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    wait_jobs_settled(&env.pool, &tb, n).await;
+
+    let a_ids: BTreeSet<String> = ids(&admin
+        .search("tenant-a", json!({"query": QUERY, "limit": 20}))
+        .await)
+    .into_iter()
+    .collect();
+    let b_ids: BTreeSet<String> = ids(&admin
+        .search("tenant-b", json!({"query": QUERY, "limit": 20}))
+        .await)
+    .into_iter()
+    .collect();
+    assert!(
+        a_ids.contains(&a_anchor) && !a_ids.contains(&b_anchor),
+        "{a_ids:?}"
+    );
+    assert!(
+        b_ids.contains(&b_anchor) && !b_ids.contains(&a_anchor),
+        "{b_ids:?}"
+    );
+    assert!(a_ids.is_disjoint(&b_ids), "tenant results overlap");
+
+    // Graph-aware search stays inside the tenant.
+    for mode in ["ppr", "fixed_depth", "anchor_intersection"] {
+        let items = admin.search("tenant-b", graph_search(mode, None)).await;
+        let got: BTreeSet<String> = ids(&items).into_iter().collect();
+        assert!(
+            got.is_disjoint(&a_ids),
+            "{mode}: tenant-b saw tenant-a: {got:?}"
+        );
+    }
+    // Graph events carry only the tenant's own memory ids.
+    for (_, payload) in graph_events(&env.pool, &tb).await {
+        let text = payload.to_string();
+        assert!(
+            !text.contains(&a_anchor) && !text.contains(&a_linked),
+            "{text}"
+        );
+    }
+    assert!(
+        !graph_events(&env.pool, &ta).await.is_empty(),
+        "tenant-a has no edges"
+    );
+    assert!(
+        !graph_events(&env.pool, &tb).await.is_empty(),
+        "tenant-b has no edges"
+    );
+
+    // tenant-b addresses tenant-a's ids: nothing of tenant-a changes.
+    let (status, body) = admin
+        .post(
+            "/memory/feedback",
+            Some("tenant-b"),
+            json!({
+                "memoryId": a_anchor, "layer": "project", "rewardType": "irrelevant", "score": -1.0
+            }),
+        )
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "feedback on a foreign id succeeded: {body}"
+    );
+    let (status, body) = admin
+        .post(
+            &format!("/memory/{a_anchor}/uncompact"),
+            Some("tenant-b"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = admin
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/memory/{a_linked}"),
+            Some("tenant-b"),
+            Some(json!({"layer": "project"})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "tenant-b DELETE of a tenant-a id: {body}"
+    );
+    let a_after = admin
+        .search("tenant-a", json!({"query": QUERY, "limit": 20}))
+        .await;
+    let anchor_after = find(&a_after, &a_anchor).expect("tenant-a anchor still visible");
+    assert!(
+        find(&a_after, &a_linked).is_some() || {
+            // the linked memory shares no query word; look it up by its own text
+            let items = admin
+                .search("tenant-a", json!({"query": LINKED, "limit": 3}))
+                .await;
+            find(&items, &a_linked).is_some()
+        },
+        "tenant-b deleted tenant-a's memory"
+    );
+    assert!(
+        anchor_after["importanceScore"].is_null()
+            || anchor_after["importanceScore"].as_f64() != Some(0.0),
+        "tenant-b's feedback changed tenant-a's importance: {anchor_after}"
+    );
+    // tenant-b's own linked memory is still there too.
+    let items = admin
+        .search("tenant-b", json!({"query": LINKED, "limit": 3}))
+        .await;
+    assert!(find(&items, &b_linked).is_some());
+
+    // An identity that is not provisioned is rejected outright.
+    let stranger = Api::new(&server, "not-provisioned");
+    let (status, _) = stranger
+        .post("/memory/search", Some("tenant-a"), json!({"query": QUERY}))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    drop(server);
+    env.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: automatic linking and graph-aware recall
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s3_linker_links_and_graph_search_recalls() {
+    let env = Env::new("s3_linking").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    let counts = wait_jobs_settled(&env.pool, &ta, n).await;
+    eprintln!("job statuses: {counts:?}");
+    assert_eq!(counts.get("dead"), None, "dead link jobs: {counts:?}");
+    assert!(
+        env.stub.count(PromptKind::Link) >= 1,
+        "linker never called the LLM"
+    );
+    let edges: Vec<Value> = graph_events(&env.pool, &ta)
+        .await
+        .into_iter()
+        .filter(|(k, _)| k.contains("edge"))
+        .map(|(_, p)| p)
+        .collect();
+    assert!(
+        edges.iter().any(|e| {
+            let t = e.to_string();
+            t.contains(&anchor) && t.contains(&linked)
+        }),
+        "no anchor-linked edge in the event log: {edges:#?}"
+    );
+
+    let plain = admin.search("tenant-a", graph_search("off", None)).await;
+    assert!(
+        find(&plain, &anchor).is_some(),
+        "anchor not in plain results"
+    );
+    assert!(
+        find(&plain, &linked).is_none(),
+        "linked memory already in plain top results: {:?}",
+        ids(&plain)
+    );
+
+    let graph = eventually(
+        "graph search to surface the linked memory",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin.search("tenant-a", graph_search("ppr", None)).await;
+                find(&items, &linked).is_some().then_some(items)
+            }
+        },
+    )
+    .await;
+    let hit = find(&graph, &linked).expect("linked hit");
+    assert_eq!(hit["metadata"]["graph"]["viaGraph"], json!(true), "{hit}");
+    assert!(
+        graph.iter().all(|i| i["metadata"]["graph"].is_object()),
+        "metadata.graph missing: {graph:#?}"
+    );
+    assert_eq!(hit["metadata"]["graph"]["fallback"], Value::Null, "{hit}");
+
+    drop(server);
+    env.teardown().await;
+}
+
+/// Scenario 3 with the configured default graph mode (`graphMode` omitted,
+/// i.e. `anchor_intersection`) instead of `ppr`: does the default mode bring
+/// back the linked memory that vector-only search misses?
+///
+/// Observed answer: no. The linked memory is reached from one anchor only;
+/// with more than one vector anchor (here four: the anchor and three
+/// distractors) design D19 makes a node reached by a single anchor
+/// ineligible, so its graph score is 0 and the default result equals the
+/// vector top-k. Which mode is the default is a product decision; this test
+/// documents the behaviour and is not forced green.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant); product decision pending: the default mode anchor_intersection only surfaces nodes reached by two or more vector anchors, so a memory linked to a single anchor is not recalled (ppr recalls it)"]
+async fn gap_default_graph_mode_recalls_the_linked_memory() {
+    let env = Env::new("s3_default_mode").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    let plain = admin.search("tenant-a", graph_search("off", None)).await;
+    assert!(find(&plain, &linked).is_none(), "{:?}", ids(&plain));
+    // ppr finds it (scenario 3); wait for that so the projector has caught up
+    // before the default mode is judged.
+    eventually(
+        "ppr to surface the linked memory",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin.search("tenant-a", graph_search("ppr", None)).await;
+                find(&items, &linked).is_some().then_some(())
+            }
+        },
+    )
+    .await;
+
+    let summary = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} {} graph={}",
+                    if i["id"] == json!(anchor) {
+                        "ANCHOR"
+                    } else if i["id"] == json!(linked) {
+                        "LINKED"
+                    } else {
+                        "other"
+                    },
+                    i["content"].as_str().unwrap_or(""),
+                    i["metadata"]["graph"]
+                )
+            })
+            .collect()
+    };
+    let omitted = admin
+        .search("tenant-a", json!({"query": QUERY, "limit": 4}))
+        .await;
+    let explicit = admin
+        .search("tenant-a", graph_search("anchor_intersection", None))
+        .await;
+    eprintln!("default (omitted): {:#?}", summary(&omitted));
+    eprintln!("anchor_intersection: {:#?}", summary(&explicit));
+    drop(server);
+    env.teardown().await;
+    for (name, items) in [("omitted", &omitted), ("anchor_intersection", &explicit)] {
+        assert!(
+            find(items, &linked).is_some(),
+            "{name}: the default graph mode does not recall the linked memory: {:#?}",
+            summary(items)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: time travel
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s4_superseded_edge_time_travel() {
+    let env = Env::new("s4_time_travel").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (_anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    // Valid time has second resolution: leave a clear gap on both sides.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = chrono::Utc::now();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let superseder = admin.add("tenant-a", "project", SUPERSEDER).await;
+    wait_jobs_settled(&env.pool, &ta, n + 1).await;
+    let after = chrono::Utc::now() + chrono::Duration::seconds(1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let events = graph_events(&env.pool, &ta).await;
+    let text: Vec<String> = events.iter().map(|(k, p)| format!("{k} {p}")).collect();
+    assert!(
+        text.iter()
+            .any(|t| t.contains(&superseder) && t.contains("supersedes")),
+        "no supersedes edge: {text:#?}"
+    );
+    assert!(
+        events.iter().any(|(k, _)| k.contains("invalidat")),
+        "no invalidation event: {text:#?}"
+    );
+
+    let before_s = before.to_rfc3339();
+    let after_s = after.to_rfc3339();
+    let past = eventually(
+        "linked memory visible as of before",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let before_s = before_s.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin
+                    .search("tenant-a", graph_search("ppr", Some(&before_s)))
+                    .await;
+                find(&items, &linked).is_some().then_some(items)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        find(&past, &linked).expect("hit")["metadata"]["graph"]["viaGraph"],
+        json!(true)
+    );
+
+    let now = admin
+        .search("tenant-a", graph_search("ppr", Some(&after_s)))
+        .await;
+    assert!(
+        find(&now, &linked).is_none(),
+        "invalidated edge still used after T: {now:#?}"
+    );
+    let current = admin.search("tenant-a", graph_search("ppr", None)).await;
+    assert!(find(&current, &linked).is_none(), "{current:#?}");
+
+    drop(server);
+    env.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: three replicas
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s5_three_replicas_share_the_graph_and_link_once() {
+    let env = Env::new("s5_replicas").await;
+    env.stub.set_link_rules(graph_rules());
+    let opts = ServerOpts::default();
+    let r1 = env.server("replica-1", &opts).await;
+    let r2 = env.server("replica-2", &opts).await;
+    let r3 = env.server("replica-3", &opts).await;
+    let a1 = Api::new(&r1, ADMIN_LOGIN);
+    let ta = a1.create_tenant("tenant-a").await;
+
+    let (_anchor, linked, n) = seed_graph_memories(&a1, "tenant-a").await;
+    let counts = wait_jobs_settled(&env.pool, &ta, n).await;
+
+    // Every replica projects the shared event log into its own DuckDB. The
+    // projector polls every 200 ms here, so a few seconds is generous.
+    let settled = Instant::now();
+    for (name, server) in [("replica-1", &r1), ("replica-2", &r2), ("replica-3", &r3)] {
+        let api = Api::new(server, ADMIN_LOGIN);
+        let items = eventually(
+            &format!("{name} to see the linked memory through the graph"),
+            Duration::from_secs(5),
+            || {
+                let api = api.clone();
+                let linked = linked.clone();
+                async move {
+                    let items = api.search("tenant-a", graph_search("ppr", None)).await;
+                    find(&items, &linked).is_some().then_some(items)
+                }
+            },
+        )
+        .await;
+        eprintln!(
+            "{name} saw the edge {:?} after the jobs settled",
+            settled.elapsed()
+        );
+        assert_eq!(
+            find(&items, &linked).expect("hit")["metadata"]["graph"]["viaGraph"],
+            json!(true),
+            "{name}"
+        );
+    }
+
+    // Exactly once: one LLM call per job that reached the proposer, and no
+    // subject was proposed twice.
+    let calls = env.stub.calls(PromptKind::Link);
+    let mut subjects: HashMap<String, usize> = HashMap::new();
+    for c in &calls {
+        for (id, role, _) in memory_blocks(&c.prompt) {
+            if role == "subject" {
+                *subjects.entry(id).or_default() += 1;
+            }
+        }
+    }
+    let dupes: Vec<_> = subjects.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(
+        dupes.is_empty(),
+        "subjects linked more than once: {dupes:?}"
+    );
+    let done = counts.get("done").copied().unwrap_or(0) as usize;
+    assert_eq!(calls.len(), done, "LLM calls vs done jobs: {counts:?}");
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(attempts), 0)::BIGINT FROM graph_link_jobs WHERE tenant_id = $1",
+    )
+    .bind(&ta)
+    .fetch_one(&env.pool)
+    .await
+    .expect("attempts");
+    assert!(attempts <= 1, "a job needed {attempts} attempts");
+    let owners: BTreeSet<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT lease_owner FROM graph_link_jobs WHERE tenant_id = $1",
+    )
+    .bind(&ta)
+    .fetch_all(&env.pool)
+    .await
+    .expect("owners")
+    .into_iter()
+    .flatten()
+    .collect();
+    eprintln!("lease owners: {owners:?}");
+
+    drop((r1, r2, r3));
+    env.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: consolidation
+// ---------------------------------------------------------------------------
+
+fn consolidation_opts(no_redis: bool) -> ServerOpts {
+    let extra = [
+        ("AETERNA_CONSOLIDATION_ENABLED", "true"),
+        ("AETERNA_HINDSIGHT_REPLAY_INTERVAL_SECS", "3"),
+        ("AETERNA_HINDSIGHT_REPLAY_EPISODE_IDLE_SECS", "2"),
+        ("AETERNA_COMPACTION_INTERVAL_SECS", "3"),
+        ("AETERNA_COMPACTION_MIN_AGE_SECS", "1"),
+        ("AETERNA_REWARD_PROPOSAL_ENABLED", "false"),
+    ];
+    ServerOpts {
+        no_redis,
+        extra_env: extra
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+    }
+}
+
+const BACKUP: [&str; 3] = [
+    "nightly backup job billing database failed timeout storage volume alpha",
+    "nightly backup job billing database failed timeout storage volume beta",
+    "nightly backup job billing database failed timeout storage volume gamma",
+];
+const BACKUP_QUERY: &str = "nightly backup job billing database failed timeout storage volume";
+
+/// A failed episode: two agent-layer memories, each with a negative reward.
+async fn seed_failed_episode(api: &Api) -> Vec<String> {
+    let mut episode = Vec::new();
+    for t in [
+        "agent answered from a stale cached quote for the customer",
+        "agent reused the stale cached quote again",
+    ] {
+        let id = api.add("tenant-a", "agent", t).await;
+        api.feedback("tenant-a", &id, "agent", "inaccurate", -0.8)
+            .await;
+        episode.push(id);
+    }
+    episode
+}
+
+/// Three near-identical project memories made low-importance by negative
+/// feedback (the add API takes no importance).
+async fn seed_cluster(api: &Api) -> Vec<String> {
+    let mut cluster = Vec::new();
+    for t in BACKUP {
+        let id = api.add("tenant-a", "project", t).await;
+        api.feedback("tenant-a", &id, "project", "irrelevant", -0.6)
+            .await;
+        cluster.push(id);
+    }
+    cluster
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s6_consolidation_hindsight_and_reversible_compaction() {
+    let env = Env::new("s6_consolidation").await;
+    let server = env.server("server", &consolidation_opts(false)).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+    seed_failed_episode(&admin).await;
+
+    // Hindsight: exactly one note for the failed episode.
+    eventually("a hindsight note", Duration::from_secs(60), || async {
+        (env.stub.count(PromptKind::Hindsight) >= 1).then_some(())
+    })
+    .await;
+    let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hindsight_notes")
+        .fetch_one(&env.pool)
+        .await
+        .expect("notes");
+    assert_eq!(notes, 1, "hindsight notes in Postgres");
+
+    // Compaction: one summary replaces the three sources in default search.
+    let cluster = seed_cluster(&admin).await;
+    eventually("a compaction summary", Duration::from_secs(60), || async {
+        (env.stub.count(PromptKind::Summary) >= 1).then_some(())
+    })
+    .await;
+    let summary = eventually("the summary in search", Duration::from_secs(20), || {
+        let admin = admin.clone();
+        async move {
+            let items = admin
+                .search("tenant-a", json!({"query": BACKUP_QUERY, "limit": 5}))
+                .await;
+            items
+                .iter()
+                .find(|i| i["metadata"]["kind"] == json!("summary"))
+                .cloned()
+        }
+    })
+    .await;
+    let summary_id = summary["id"].as_str().expect("summary id").to_string();
+    let default = admin
+        .search("tenant-a", json!({"query": BACKUP_QUERY, "limit": 5}))
+        .await;
+    for id in &cluster {
+        assert!(
+            find(&default, id).is_none(),
+            "source {id} visible: {:?}",
+            ids(&default)
+        );
+    }
+    // Zoom-in (as designed in docs/architecture/memory-consolidation.md):
+    // `expandCompacted` replaces a summary by those sources that score at
+    // least as well as the summary for the query. A query aimed at one
+    // source brings that source back, tagged with `expanded_from`.
+    let expanded = admin
+        .search(
+            "tenant-a",
+            json!({"query": "backup storage volume alpha", "limit": 5, "expandCompacted": true}),
+        )
+        .await;
+    let alpha = find(&expanded, &cluster[0])
+        .unwrap_or_else(|| panic!("expandCompacted lacks the alpha source: {expanded:#?}"));
+    assert_eq!(
+        alpha["metadata"]["expanded_from"],
+        json!(summary_id),
+        "{alpha}"
+    );
+
+    // Further runs create nothing new.
+    let hindsight_calls = env.stub.count(PromptKind::Hindsight);
+    let summary_calls = env.stub.count(PromptKind::Summary);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(env.stub.count(PromptKind::Hindsight), hindsight_calls);
+    assert_eq!(env.stub.count(PromptKind::Summary), summary_calls);
+    assert_eq!(hindsight_calls, 1, "hindsight LLM calls");
+    assert_eq!(summary_calls, 1, "summary LLM calls");
+
+    // Uncompact brings the sources back and the summary goes away.
+    let (status, body) = admin
+        .post(
+            &format!("/memory/{summary_id}/uncompact"),
+            Some("tenant-a"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let restored = admin
+        .search("tenant-a", json!({"query": BACKUP_QUERY, "limit": 5}))
+        .await;
+    for id in &cluster {
+        assert!(
+            find(&restored, id).is_some(),
+            "uncompact lacks {id}: {:?}",
+            ids(&restored)
+        );
+    }
+    assert!(
+        find(&restored, &summary_id).is_none(),
+        "summary survived uncompact"
+    );
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(
+        env.stub.count(PromptKind::Summary),
+        summary_calls,
+        "reverted cluster recompacted"
+    );
+    let ledger: Vec<(String, String)> = sqlx::query(
+        "SELECT job_kind, status FROM consolidation_ledger WHERE tenant_id = $1 ORDER BY job_kind",
+    )
+    .bind(&ta)
+    .fetch_all(&env.pool)
+    .await
+    .map(|rows| {
+        rows.into_iter()
+            .map(|r| (r.get::<String, _>(0), r.get::<String, _>(1)))
+            .collect()
+    })
+    .unwrap_or_default();
+    eprintln!("ledger: {ledger:?}");
+
+    drop(server);
+    env.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s6_consolidation_does_not_run_without_redis() {
+    let env = Env::new("s6_no_redis").await;
+    let server = env.server("server", &consolidation_opts(true)).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    seed_failed_episode(&admin).await;
+    seed_cluster(&admin).await;
+
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(
+        env.stub.count(PromptKind::Hindsight),
+        0,
+        "replay ran without Redis"
+    );
+    assert_eq!(
+        env.stub.count(PromptKind::Summary),
+        0,
+        "compaction ran without Redis"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM consolidation_ledger")
+        .fetch_one(&env.pool)
+        .await
+        .expect("ledger");
+    assert_eq!(rows, 0);
+    let log = server.log_text();
+    for task in ["hindsight_replay", "memory_compaction"] {
+        assert!(
+            log.lines()
+                .any(|l| l.contains("requires a Redis distributed lock")
+                    && l.contains(&format!("\"{task}\""))),
+            "no 'will not run without Redis' warning for {task}"
+        );
+    }
+
+    drop(server);
+    env.teardown().await;
+}
+
+/// Without a client session id every event of a user in the same hour forms
+/// one episode. A failed agent episode followed by a project-layer write in
+/// that window is still replayed: replay selects episodes with any event in
+/// the agent/session layers (formerly: only when the *last* event was).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s6_failed_agent_episode_followed_by_project_activity_is_replayed() {
+    let env = Env::new("s6_episode_layers").await;
+    let server = env.server("server", &consolidation_opts(false)).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    seed_failed_episode(&admin).await;
+    admin
+        .add("tenant-a", "project", "release checklist lives in the wiki")
+        .await;
+    let replayed = tokio::time::timeout(Duration::from_secs(30), async {
+        while env.stub.count(PromptKind::Hindsight) == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .is_ok();
+    drop(server);
+    env.teardown().await;
+    assert!(replayed, "the failed agent episode was never replayed");
+}
+
+/// `expandCompacted: true` replaces every compaction summary by all of the
+/// memories it replaced, also for a broad query where the summary scores at
+/// least as well as each source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s6_expand_compacted_returns_the_replaced_memories() {
+    let env = Env::new("s6_expand").await;
+    let server = env.server("server", &consolidation_opts(false)).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    let cluster = seed_cluster(&admin).await;
+    // Wait until default search returns the summary instead of the sources.
+    let summary_id = eventually("the summary in search", Duration::from_secs(60), || {
+        let admin = admin.clone();
+        async move {
+            let items = admin
+                .search("tenant-a", json!({"query": BACKUP_QUERY, "limit": 5}))
+                .await;
+            items
+                .iter()
+                .find(|i| i["metadata"]["kind"] == json!("summary"))
+                .and_then(|i| i["id"].as_str().map(str::to_string))
+        }
+    })
+    .await;
+    let expanded = admin
+        .search(
+            "tenant-a",
+            json!({"query": BACKUP_QUERY, "limit": 5, "expandCompacted": true}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+    let missing: Vec<&String> = cluster
+        .iter()
+        .filter(|id| find(&expanded, id).is_none())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "expandCompacted lacks {missing:?}: {:?}",
+        ids(&expanded)
+    );
+    for id in &cluster {
+        assert_eq!(
+            find(&expanded, id).expect("source")["metadata"]["expanded_from"],
+            json!(summary_id)
+        );
+    }
+    assert!(
+        find(&expanded, &summary_id).is_none(),
+        "the summary survived an explicit expansion: {:?}",
+        ids(&expanded)
+    );
+}
+
+/// `POST /memory/add` stores the caller's `metadata` and returns it on
+/// search; reserved keys used internally are rejected with 400.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s1_add_keeps_client_metadata() {
+    let env = Env::new("s1_metadata").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    let (status, body) = admin
+        .post(
+            "/memory/add",
+            Some("tenant-a"),
+            json!({
+                "content": "the billing service retries failed card payments",
+                "layer": "project",
+                "metadata": {"session_id": "s-42", "source": "e2e"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = admin
+        .search(
+            "tenant-a",
+            json!({"query": "billing card payments", "limit": 1}),
+        )
+        .await;
+    let mut rejected = Vec::new();
+    for key in ["compacted_into", "kind", "tenant_id"] {
+        let (status, body) = admin
+            .post(
+                "/memory/add",
+                Some("tenant-a"),
+                json!({
+                    "content": "forged entry",
+                    "layer": "project",
+                    "metadata": {key: "tenant-b"}
+                }),
+            )
+            .await;
+        rejected.push((key, status, body));
+    }
+    let forged = admin
+        .search("tenant-a", json!({"query": "forged entry", "limit": 5}))
+        .await;
+    drop(server);
+    env.teardown().await;
+    let meta = &items.first().expect("hit")["metadata"];
+    assert_eq!(
+        meta["session_id"],
+        json!("s-42"),
+        "metadata dropped: {meta}"
+    );
+    assert_eq!(meta["source"], json!("e2e"), "{meta}");
+    for (key, status, body) in rejected {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {body}");
+        assert_eq!(body["error"], json!("reserved_metadata_key"), "{body}");
+    }
+    assert!(
+        forged.iter().all(|i| i["content"] != json!("forged entry")),
+        "a rejected add was stored: {forged:#?}"
+    );
+}
+
+/// The search request's `threshold` drops hits below that similarity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s1_search_honours_threshold() {
+    let env = Env::new("s1_threshold").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    admin.create_tenant("tenant-a").await;
+    admin
+        .add(
+            "tenant-a",
+            "project",
+            "the billing service retries failed card payments",
+        )
+        .await;
+    admin
+        .add(
+            "tenant-a",
+            "project",
+            "office plants are watered every monday",
+        )
+        .await;
+    let items = admin
+        .search(
+            "tenant-a",
+            json!({"query": "billing card payments", "limit": 5, "threshold": 0.5}),
+        )
+        .await;
+    let unfiltered = admin
+        .search(
+            "tenant-a",
+            json!({"query": "billing card payments", "limit": 5}),
+        )
+        .await;
+    drop(server);
+    env.teardown().await;
+    assert_eq!(unfiltered.len(), 2, "without threshold: {unfiltered:#?}");
+    assert_eq!(items.len(), 1, "threshold 0.5 returned: {items:#?}");
+    assert_eq!(
+        items[0]["content"],
+        json!("the billing service retries failed card payments")
+    );
+}

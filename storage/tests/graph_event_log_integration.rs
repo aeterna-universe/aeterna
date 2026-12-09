@@ -12,7 +12,12 @@ async fn fixture_pool() -> Option<sqlx::PgPool> {
     let fx = testing::postgres().await?;
     Some(
         PgPoolOptions::new()
-            .max_connections(120) // enough for 100 concurrent tasks + overhead
+            // Stock Postgres allows 100 connections in total and the test
+            // binary runs several tests at once, each with its own pool.
+            // 40 connections still put dozens of appenders into the
+            // advisory-lock queue at the same time; the remaining tasks
+            // wait for a pooled connection instead of being refused.
+            .max_connections(40)
             .connect(fx.url())
             .await
             .expect("pool"),
