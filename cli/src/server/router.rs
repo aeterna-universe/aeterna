@@ -63,10 +63,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // - Auth bootstrap: /api/v1/auth/plugin/{bootstrap,refresh,logout}
     // - The GitHub webhook, authenticated by the HMAC signature of each
     //   delivery (GitHub cannot present a bearer token)
+    // The authentication endpoints are rate limited per client across
+    // replicas (`auth_rate_limit`).
+    let auth_limit = axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::auth_rate_limit::limit_auth_requests,
+    );
     let unauthenticated = Router::new()
         .merge(health::router(state.clone()))
-        .nest("/api/v1", plugin_auth::router(state.clone()))
-        .nest("/api/v1", plugin_auth::web_oauth_router(state.clone()))
+        .nest(
+            "/api/v1",
+            plugin_auth::router(state.clone()).layer(auth_limit.clone()),
+        )
+        .nest(
+            "/api/v1",
+            plugin_auth::web_oauth_router(state.clone()).layer(auth_limit),
+        )
         .nest("/api/v1", webhooks::router(state.clone()));
 
     // All other /api/v1/* routes go through the auth layer.

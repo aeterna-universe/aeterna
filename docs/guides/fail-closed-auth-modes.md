@@ -41,6 +41,16 @@ logout that revokes nothing (no token of that login kind) answers 404
 for those only the bearer itself is revoked. The CLI (`aeterna auth logout`)
 and the OpenCode plugin send both tokens.
 
+The unauthenticated authentication endpoints (`/api/v1/auth/plugin/*`,
+`/api/v1/auth/admin-ui/*`, `/api/v1/auth/web/*`) are rate limited per client
+address in one-minute windows counted in Redis, so the count is shared by
+every replica: `AETERNA_AUTH_RATE_LIMIT_PER_MINUTE` (default 30) requests,
+then `429` with `Retry-After`. The client address is the TCP peer; behind
+load balancers set `AETERNA_TRUSTED_PROXY_HOPS` to the number of proxies
+that append to `X-Forwarded-For` (entries further left are client-supplied
+and ignored). Without Redis the limit is not enforced, and a Redis error
+lets the request through (logged).
+
 Cross-origin requests are allowed only from the origins listed in
 `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none
 (any origin only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`).

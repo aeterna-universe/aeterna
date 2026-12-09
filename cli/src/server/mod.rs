@@ -1,5 +1,6 @@
 pub mod admin_sync;
 pub mod auth_middleware;
+pub mod auth_rate_limit;
 pub mod authz;
 pub mod backup_api;
 pub(crate) mod backup_tables;

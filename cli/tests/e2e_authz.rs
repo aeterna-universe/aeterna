@@ -3223,7 +3223,11 @@ fn router_mounts() -> Vec<Mount> {
         }
     };
     for (name, text) in &statements {
-        if !call_re.is_match(text) && !ws_re.is_match(text) {
+        let mounts_routers = call_re
+            .captures_iter(text)
+            .any(|c| module_file(&c[2], &c[3]).1.exists())
+            || ws_re.is_match(text);
+        if !mounts_routers {
             continue;
         }
         let (outer, gated) = match name.as_str() {
@@ -5123,6 +5127,53 @@ async fn r4_lifecycle_stores_are_shared_between_replicas() {
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["status"], "approved", "{b}");
+    drop(replica);
+    w.teardown().await;
+}
+
+/// Left-over: the unauthenticated auth endpoints are rate limited per
+/// client, with the count shared by every replica (Redis).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
+    let opts = ServerOpts {
+        extra_env: vec![("AETERNA_AUTH_RATE_LIMIT_PER_MINUTE".into(), "5".into())],
+        ..ServerOpts::default()
+    };
+    let w = World::build_with("r4_auth_rate", &opts).await;
+    let replica = w.env.server("replica-b", &opts).await;
+    let http = reqwest::Client::new();
+    let mut statuses = Vec::new();
+    for i in 0..8 {
+        let base = if i % 2 == 0 {
+            &w.server.base
+        } else {
+            &replica.base
+        };
+        let resp = http
+            .post(format!("{base}/api/v1/auth/plugin/refresh"))
+            .json(&json!({"refresh_token": format!("guess-{i}")}))
+            .send()
+            .await
+            .expect("refresh");
+        statuses.push(resp.status());
+    }
+    assert!(
+        statuses[..5].iter().all(|s| *s == StatusCode::UNAUTHORIZED),
+        "{statuses:?}"
+    );
+    assert!(
+        statuses[5..]
+            .iter()
+            .all(|s| *s == StatusCode::TOO_MANY_REQUESTS),
+        "the sixth guess within a minute, on any replica, must be refused: {statuses:?}"
+    );
+    // Authenticated API traffic is not counted against it.
+    let (s, b) = w
+        .api("alice")
+        .send(Method::GET, "/auth/session", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
     drop(replica);
     w.teardown().await;
 }
