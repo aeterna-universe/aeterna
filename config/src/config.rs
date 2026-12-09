@@ -807,6 +807,14 @@ pub struct GraphConfig {
     #[serde(default)]
     pub event_sourcing_enabled: bool,
 
+    /// How often each per-tenant graph projector polls the event log, in
+    /// milliseconds (env `GR_PROJECTOR_POLL_INTERVAL_MS`). Every replica runs
+    /// one projector per tenant with graph events, so the idle query rate is
+    /// `tenants x replicas / interval`.
+    #[serde(default = "default_graph_projector_poll_interval_ms")]
+    #[validate(range(min = 10, max = 60000))]
+    pub projector_poll_interval_ms: u64,
+
     /// Alerting thresholds for write contention
     #[serde(default)]
     pub contention_alerts: ContentionAlertConfig,
@@ -1189,12 +1197,19 @@ impl Default for GraphConfig {
             snapshot_full_interval_secs: default_graph_snapshot_full_interval_secs(),
             snapshot_delta_interval_secs: default_graph_snapshot_delta_interval_secs(),
             event_sourcing_enabled: false,
+            projector_poll_interval_ms: default_graph_projector_poll_interval_ms(),
             contention_alerts: ContentionAlertConfig::default(),
             retrieval: GraphRetrievalConfig::default(),
             ppr: PprConfig::default(),
             linker: LinkerConfig::default(),
         }
     }
+}
+
+/// Default projector poll interval: 500 ms (was a fixed 100 ms).
+#[must_use]
+pub fn default_graph_projector_poll_interval_ms() -> u64 {
+    500
 }
 
 /// Synchronization configuration.

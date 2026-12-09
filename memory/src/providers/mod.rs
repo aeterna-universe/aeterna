@@ -2,11 +2,48 @@ pub mod qdrant;
 
 use async_trait::async_trait;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// Metadata key naming the compaction summary a memory was hidden behind.
+pub const COMPACTED_INTO_KEY: &str = "compacted_into";
+/// Search filter key; `true` returns compacted (hidden) memories too.
+pub const INCLUDE_COMPACTED_FILTER: &str = "include_compacted";
+
+/// Metadata key of the last reward score (`record_reward`).
+pub const REWARD_KEY: &str = "reward";
+/// Metadata key of the last reward reasoning (`record_reward`).
+pub const REWARD_REASONING_KEY: &str = "reward_reasoning";
+
+/// Metadata keys that [`MemoryProviderAdapter::patch`] may change. A
+/// provider that stores metadata as one blob (Qdrant) keeps these keys as
+/// separate, authoritative fields so they can be updated in place.
+pub const PATCHABLE_METADATA_KEYS: [&str; 3] =
+    [COMPACTED_INTO_KEY, REWARD_KEY, REWARD_REASONING_KEY];
+
+/// `true` when `filters["include_compacted"]` is the boolean `true`.
+#[must_use]
+pub fn include_compacted<S: std::hash::BuildHasher>(
+    filters: &HashMap<String, serde_json::Value, S>,
+) -> bool {
+    filters.get(INCLUDE_COMPACTED_FILTER) == Some(&serde_json::Value::Bool(true))
+}
+
+/// `true` when `entry` carries a non-empty `compacted_into`.
+#[must_use]
+pub fn is_compacted(entry: &MemoryEntry) -> bool {
+    entry
+        .metadata
+        .get(COMPACTED_INTO_KEY)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// In-process provider for tests. Search mirrors the production filter
+/// semantics: compacted entries are hidden unless `include_compacted` is
+/// `true`; every other filter key must equal the entry's metadata value.
 pub struct MockProvider {
     entries: Arc<RwLock<HashMap<String, MemoryEntry>>>,
 }
@@ -52,6 +89,7 @@ impl MemoryProviderAdapter for MockProvider {
         filters: HashMap<String, serde_json::Value>,
     ) -> Result<Vec<MemoryEntry>, Self::Error> {
         let entries = self.entries.read().await;
+        let with_compacted = include_compacted(&filters);
         let results: Vec<MemoryEntry> = entries
             .values()
             .filter(|entry| {
@@ -59,7 +97,13 @@ impl MemoryProviderAdapter for MockProvider {
                 if entry.metadata.get("tenant_id") != Some(&serde_json::json!(ctx.tenant_id)) {
                     return false;
                 }
+                if !with_compacted && is_compacted(entry) {
+                    return false;
+                }
                 for (key, val) in &filters {
+                    if key == INCLUDE_COMPACTED_FILTER {
+                        continue;
+                    }
                     if entry.metadata.get(key) != Some(val) {
                         return false;
                     }
@@ -164,6 +208,23 @@ impl MemoryProviderAdapter for MockProvider {
 
         Ok((page, next_cursor))
     }
+
+    /// Atomic under the store lock, like Qdrant's per-point payload update.
+    async fn patch(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        id: &str,
+        patch: MemoryPatch,
+    ) -> Result<(), Self::Error> {
+        let mut entries = self.entries.write().await;
+        if let Some(entry) = entries.get_mut(id)
+            && entry.metadata.get("tenant_id") == Some(&serde_json::json!(ctx.tenant_id))
+            && patch.matches(entry)
+        {
+            patch.apply_to(entry);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +305,47 @@ mod tests {
             updated_at: 0,
         };
         assert!(provider.update(ctx, entry).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_hides_compacted_unless_included() {
+        let provider = MockProvider::new();
+        let ctx = test_ctx();
+        let mut hidden = MemoryEntry {
+            id: "hidden".to_string(),
+            ..MemoryEntry::default()
+        };
+        hidden
+            .metadata
+            .insert(COMPACTED_INTO_KEY.to_string(), serde_json::json!("cmp_x"));
+        let visible = MemoryEntry {
+            id: "visible".to_string(),
+            ..MemoryEntry::default()
+        };
+        provider.add(ctx.clone(), hidden).await.unwrap();
+        provider.add(ctx.clone(), visible).await.unwrap();
+
+        let default = provider
+            .search(ctx.clone(), vec![], 10, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].id, "visible");
+
+        let all = provider
+            .search(
+                ctx.clone(),
+                vec![],
+                10,
+                HashMap::from([(
+                    INCLUDE_COMPACTED_FILTER.to_string(),
+                    serde_json::json!(true),
+                )]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(provider.get(ctx, "hidden").await.unwrap().is_some());
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ pub mod backup_api;
 pub mod bootstrap;
 pub mod bootstrap_api;
 pub mod bootstrap_tracker;
+pub mod consolidation_jobs;
 pub mod context;
 pub mod govern_api;
 pub mod graph_digest_api;

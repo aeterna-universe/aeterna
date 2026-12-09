@@ -1298,6 +1298,94 @@ impl Default for MemoryEntry {
     }
 }
 
+/// A partial update of one stored memory: only the named fields change,
+/// every other field of the stored entry is left as it is.
+///
+/// Used where two writers may touch the same entry concurrently (a reward
+/// and the compaction job), so neither overwrites the other's fields.
+///
+/// # Examples
+///
+/// ```
+/// use mk_core::types::MemoryPatch;
+/// let patch = MemoryPatch::default()
+///     .set("compacted_into", serde_json::json!("cmp_0123"))
+///     .only_if("compacted_into", None);
+/// assert!(!patch.is_empty());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemoryPatch {
+    /// Metadata keys to set.
+    pub set_metadata: std::collections::HashMap<String, serde_json::Value>,
+    /// Metadata keys to remove.
+    pub remove_metadata: Vec<String>,
+    /// New importance score.
+    pub importance_score: Option<f32>,
+    /// Apply only when metadata `key` currently equals the value
+    /// (`None` = the key is absent). `None` here means unconditional.
+    pub condition: Option<(String, Option<serde_json::Value>)>,
+}
+
+impl MemoryPatch {
+    /// Set metadata `key` to `value`.
+    #[must_use]
+    pub fn set(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.set_metadata.insert(key.into(), value);
+        self
+    }
+
+    /// Remove metadata `key`.
+    #[must_use]
+    pub fn remove(mut self, key: impl Into<String>) -> Self {
+        self.remove_metadata.push(key.into());
+        self
+    }
+
+    /// Set the importance score.
+    #[must_use]
+    pub fn importance(mut self, score: f32) -> Self {
+        self.importance_score = Some(score);
+        self
+    }
+
+    /// Apply only when metadata `key` equals `value` (`None` = absent).
+    #[must_use]
+    pub fn only_if(mut self, key: impl Into<String>, value: Option<serde_json::Value>) -> Self {
+        self.condition = Some((key.into(), value));
+        self
+    }
+
+    /// `true` when the patch changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.set_metadata.is_empty()
+            && self.remove_metadata.is_empty()
+            && self.importance_score.is_none()
+    }
+
+    /// `true` when `entry` satisfies the condition (or there is none).
+    #[must_use]
+    pub fn matches(&self, entry: &MemoryEntry) -> bool {
+        match &self.condition {
+            None => true,
+            Some((key, expected)) => entry.metadata.get(key) == expected.as_ref(),
+        }
+    }
+
+    /// Apply the patch to `entry` in memory (condition not checked).
+    pub fn apply_to(&self, entry: &mut MemoryEntry) {
+        for key in &self.remove_metadata {
+            entry.metadata.remove(key);
+        }
+        for (key, value) in &self.set_metadata {
+            entry.metadata.insert(key.clone(), value.clone());
+        }
+        if let Some(score) = self.importance_score {
+            entry.importance_score = Some(score);
+        }
+    }
+}
+
 impl MemoryEntry {
     pub fn needs_summary_update(&self, config: &SummaryConfig, current_time: i64) -> bool {
         use sha2::{Digest, Sha256};

@@ -5,7 +5,9 @@
 //! `storage::graph_link_queue`). A worker on every replica claims jobs and
 //! calls [`GraphLinker::process`], which
 //!
-//! 1. loads the subject memory and its nearest neighbours,
+//! 1. loads the subject memory and its nearest neighbours, then waits for
+//!    this pod's projector to catch up with the event log (a timeout defers
+//!    the job, about 30-45 s, before anything is spent),
 //! 2. spends one unit of the tenant's hourly LLM budget,
 //! 3. asks a [`LinkProposer`] for typed links,
 //! 4. validates the (untrusted) proposals, and
@@ -54,8 +56,17 @@ pub const MAX_RATIONALE_CHARS: usize = 200;
 const MAX_RAW_LINKS: usize = 64;
 /// Budget job kind used with [`LlmJobBudget::try_consume`].
 pub const BUDGET_JOB_KIND: &str = "graph_linker";
-/// Delay applied when the projector barrier times out.
-const BARRIER_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Base delay, in milliseconds, before a job deferred by the projector
+/// barrier is retried.
+const BARRIER_RETRY_MS: i64 = 30_000;
+
+/// When a job deferred by the projector barrier is retried:
+/// [`BARRIER_RETRY_MS`] plus up to 50 % random jitter, so the jobs of a
+/// lagging tenant do not all come back at once.
+fn barrier_retry_at(now: DateTime<Utc>) -> DateTime<Utc> {
+    let delay = BARRIER_RETRY_MS + rand::random_range(0..=BARRIER_RETRY_MS / 2);
+    now + chrono::Duration::milliseconds(delay)
+}
 /// Default wall-clock limit of one LLM call.
 const LLM_CALL_TIMEOUT: Duration = Duration::from_mins(1);
 
@@ -626,6 +637,20 @@ impl GraphLinker {
             return Ok(LinkOutcome::Skipped(SkipReason::NoNeighbours));
         }
 
+        // Barrier first (review M6): a lagging projector must not cost an LLM
+        // call per retry. One `head_seq` read, usually immediate; with event
+        // sourcing off the barrier is a no-op. On timeout nothing was spent,
+        // and the job backs off instead of retrying every few seconds.
+        if !self
+            .barrier
+            .wait_caught_up(&ctx, Duration::from_millis(self.config.barrier_timeout_ms))
+            .await?
+        {
+            return Ok(LinkOutcome::Deferred {
+                until: barrier_retry_at(Utc::now()),
+            });
+        }
+
         // 4. budget
         let allowed = self
             .budget
@@ -709,9 +734,10 @@ impl GraphLinker {
                 .wait_caught_up(&ctx, Duration::from_millis(self.config.barrier_timeout_ms))
                 .await?;
             if !caught_up {
+                // Only reachable when the projector fell behind during the
+                // LLM call itself; the pre-check above passed.
                 return Ok(LinkOutcome::Deferred {
-                    until: Utc::now()
-                        + chrono::Duration::from_std(BARRIER_RETRY_DELAY).unwrap_or_default(),
+                    until: barrier_retry_at(Utc::now()),
                 });
             }
         }
@@ -1695,6 +1721,37 @@ mod tests {
         );
     }
 
+    /// Review M6: a lagging projector defers the job before any budget is
+    /// spent or the LLM is called, and the retry backs off.
+    #[tokio::test]
+    async fn barrier_timeout_spends_no_budget_and_backs_off() {
+        let proposer = MockLinkProposer::new().with_link(
+            "new",
+            link("old", R::Supersedes, LinkDirection::SubjectToTarget, 0.95),
+        );
+        let config = LinkerConfig {
+            llm_calls_per_tenant_per_hour: 1,
+            ..LinkerConfig::default()
+        };
+        let h = harness(proposer, two_memory_neighbours(), false, config);
+        let before = Utc::now();
+        for _ in 0..3 {
+            let out = h.linker.process(&job("new")).await.expect("process");
+            let LinkOutcome::Deferred { until } = out else {
+                panic!("expected Deferred, got {out:?}");
+            };
+            assert!(until >= before + chrono::Duration::seconds(30));
+        }
+        assert_eq!(h.proposer.calls(), 0);
+        assert!(
+            h.queue
+                .try_consume(TENANT, BUDGET_JOB_KIND, 1)
+                .await
+                .expect("budget"),
+            "the deferrals must not have consumed the budget"
+        );
+    }
+
     #[tokio::test]
     async fn barrier_timeout_defers_with_no_edges_written() {
         let proposer = MockLinkProposer::new().with_link(
@@ -1718,24 +1775,6 @@ mod tests {
             n.is_empty(),
             "no edge may be written before the barrier passes"
         );
-    }
-
-    #[tokio::test]
-    async fn barrier_is_not_consulted_without_supersedes() {
-        let proposer = MockLinkProposer::new().with_link(
-            "new",
-            link("old", R::References, LinkDirection::SubjectToTarget, 0.9),
-        );
-        let h = harness(
-            proposer,
-            two_memory_neighbours(),
-            false,
-            LinkerConfig::default(),
-        );
-        assert!(matches!(
-            h.linker.process(&job("new")).await.expect("process"),
-            LinkOutcome::Linked { edges: 1, .. }
-        ));
     }
 
     #[tokio::test]

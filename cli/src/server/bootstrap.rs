@@ -479,6 +479,20 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         }
     }
 
+    memory_manager = wire_consolidation(
+        memory_manager,
+        Arc::new(storage::trajectory_store::PgTrajectoryStore::new(
+            postgres.clone(),
+        )),
+        Arc::new(storage::consolidation_store::PgCompactionStore::new(
+            postgres.clone(),
+        )),
+        Arc::new(storage::consolidation_store::PgConsolidationLedger::new(
+            postgres.clone(),
+        )),
+        &memory::consolidation::ConsolidationConfig::from_env(),
+    );
+
     let governance_engine = Arc::new(build_governance_engine(
         postgres.clone(),
         knowledge_repository.clone(),
@@ -723,15 +737,36 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     let event_sourcing = graph_runtime
         .as_ref()
         .and_then(|r| r.event_log.clone().zip(r.projector.clone()));
-    if let Some((_, projector)) = &event_sourcing {
-        let pool = worker_pool.clone();
+    if let Some((event_log, projector)) = &event_sourcing {
+        let tenant_store = state.tenant_store.clone();
+        let event_log = event_log.clone();
+        let running = projector.clone();
         spawn_graph_projector_discovery(
             projector.clone(),
             GRAPH_PROJECTOR_DISCOVERY_INTERVAL,
             state.shutdown_tx.subscribe(),
             move || {
-                let pool = pool.clone();
-                async move { list_graph_event_tenants(&pool).await }
+                let tenant_store = tenant_store.clone();
+                let event_log = event_log.clone();
+                let running = running.clone();
+                async move {
+                    let tenants = tenant_store
+                        .list_tenants(false)
+                        .await
+                        .context("Failed to list tenants")?
+                        .into_iter()
+                        .map(|t| t.id.as_str().to_string())
+                        .collect();
+                    Ok(tenants_with_graph_events(
+                        tenants,
+                        |t| running.is_running(t),
+                        |t| {
+                            let event_log = event_log.clone();
+                            async move { event_log.head_seq(&t).await.map_err(anyhow::Error::from) }
+                        },
+                    )
+                    .await)
+                }
             },
         );
     }
@@ -882,6 +917,27 @@ async fn vault_marker_self_test(registry: &TenantProviderRegistry) {
     }
 }
 
+/// Wire the sleep-consolidation services into the memory manager: the shared
+/// trajectory store (every replica records into and reads from Postgres, not
+/// a process-local map), the episode window, and compaction support (zoom-in,
+/// `uncompact` and the summary cleanup when a source is deleted).
+///
+/// This is independent of `AETERNA_CONSOLIDATION_ENABLED`: trajectories are
+/// recorded and compaction summaries stay reversible even while the jobs are
+/// switched off.
+pub(crate) fn wire_consolidation(
+    memory_manager: MemoryManager,
+    trajectories: Arc<dyn storage::trajectory_store::TrajectoryStore>,
+    compaction_store: Arc<dyn storage::consolidation_store::CompactionStore>,
+    ledger: Arc<dyn storage::consolidation_store::ConsolidationLedger>,
+    config: &memory::consolidation::ConsolidationConfig,
+) -> MemoryManager {
+    memory_manager
+        .with_trajectory_store(trajectories)
+        .with_episode_window_secs(config.trajectory_episode_window_secs)
+        .with_compaction(compaction_store, ledger, config.zoom_in.clone())
+}
+
 /// How often the projector discovery loop looks for tenants that have graph
 /// events (written by this or any other replica).
 const GRAPH_PROJECTOR_DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -932,7 +988,12 @@ fn create_graph_store(
             GraphProjector::new(
                 event_log.clone(),
                 graph.db_handle(),
-                ProjectorConfig::default(),
+                ProjectorConfig {
+                    poll_interval: std::time::Duration::from_millis(
+                        config.providers.graph.projector_poll_interval_ms,
+                    ),
+                    ..ProjectorConfig::default()
+                },
             )
             .context("Failed to initialise the graph projector")?,
         );
@@ -990,12 +1051,38 @@ where
     })
 }
 
-/// Tenants that have at least one graph event.
-async fn list_graph_event_tenants(pool: &sqlx::PgPool) -> anyhow::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT DISTINCT tenant_id FROM graph_events")
-        .fetch_all(pool)
-        .await
-        .context("Failed to list tenants with graph events")
+/// Tenants among `tenants` (from the tenants table, like the other
+/// scheduled per-tenant jobs) whose projector is not running yet and that
+/// have at least one graph event.
+///
+/// Replaces `SELECT DISTINCT tenant_id FROM graph_events`, which scanned the
+/// whole, never-truncated log on every pod every 30 s and returned nothing
+/// under the NOBYPASSRLS application role (`graph_events` has RLS). Each
+/// probe is a tenant-scoped `MAX(seq)` on the `(tenant_id, seq)` index, and
+/// only for tenants not already projected. A failed probe is logged and the
+/// tenant is retried on the next round.
+async fn tenants_with_graph_events<R, H, Fut>(
+    tenants: Vec<String>,
+    is_running: R,
+    head_seq: H,
+) -> Vec<String>
+where
+    R: Fn(&str) -> bool,
+    H: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<i64>>,
+{
+    let mut out = Vec::new();
+    for tenant in tenants {
+        if is_running(&tenant) {
+            continue;
+        }
+        match head_seq(tenant.clone()).await {
+            Ok(seq) if seq > 0 => out.push(tenant),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(tenant_id = %tenant, error = %e, "graph event probe failed"),
+        }
+    }
+    out
 }
 
 fn build_governance_engine(
@@ -1798,6 +1885,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_probes_only_new_tenants_and_keeps_those_with_events() {
+        use std::sync::Mutex;
+        let probed = Arc::new(Mutex::new(Vec::new()));
+        let p = probed.clone();
+        let found = tenants_with_graph_events(
+            vec![
+                "running".into(),
+                "empty".into(),
+                "busy".into(),
+                "broken".into(),
+            ],
+            |t| t == "running",
+            move |t: String| {
+                p.lock().expect("lock").push(t.clone());
+                async move {
+                    match t.as_str() {
+                        "busy" => Ok(7),
+                        "broken" => Err(anyhow::anyhow!("db down")),
+                        _ => Ok(0),
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(found, vec!["busy".to_string()]);
+        assert_eq!(
+            *probed.lock().expect("lock"),
+            vec![
+                "empty".to_string(),
+                "busy".to_string(),
+                "broken".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn projector_discovery_starts_new_tenants_and_stops_on_shutdown() {
         use std::sync::Mutex;
         use storage::graph_event_log::InMemoryGraphEventLog;
@@ -2077,6 +2200,39 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("conflicts with existing registry metadata")
+        );
+    }
+
+    // ----- consolidation wiring (task 4.4) -----------------------------------
+
+    #[tokio::test]
+    async fn consolidation_wiring_installs_the_shared_trajectory_store_and_compaction() {
+        use memory::consolidation::ConsolidationConfig;
+        use storage::consolidation_store::{InMemoryCompactionStore, InMemoryConsolidationLedger};
+        use storage::trajectory_store::{InMemoryTrajectoryStore, TrajectoryStore};
+
+        let trajectories: Arc<dyn TrajectoryStore> = Arc::new(InMemoryTrajectoryStore::new());
+        let mut config = ConsolidationConfig::default();
+        config.trajectory_episode_window_secs = 120;
+        let manager = wire_consolidation(
+            MemoryManager::new(),
+            trajectories.clone(),
+            Arc::new(InMemoryCompactionStore::new()),
+            Arc::new(InMemoryConsolidationLedger::new()),
+            &config,
+        );
+        assert!(
+            Arc::ptr_eq(&manager.trajectory_store(), &trajectories),
+            "the manager must record into the injected (shared) store"
+        );
+        // Compaction is configured: an unknown summary is "not found", not
+        // "Compaction is not configured".
+        let ctx = memory::consolidation::system_context("t1").expect("ctx");
+        assert!(
+            !manager
+                .uncompact(&ctx, "unknown")
+                .await
+                .expect("configured")
         );
     }
 }

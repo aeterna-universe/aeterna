@@ -260,9 +260,210 @@ impl TenantRepositoryResolver {
         self.cache.remove(tenant_id);
     }
 
+    /// Returns the Git provider (API client) of the tenant's repository
+    /// binding, for callers that open pull requests without touching the
+    /// local checkout (for example reward-driven proposal drafting).
+    ///
+    /// * `Ok(None)` when the tenant has no binding, or its binding has no API
+    ///   access (local or plain git remote, no credentials). This is **not**
+    ///   fail-closed like [`Self::resolve`]: "nothing to propose to" is a
+    ///   normal state for such callers, which retry on a later run.
+    /// * `Err` when the binding is structurally invalid or its credentials
+    ///   cannot be initialised, or the database lookup fails.
+    ///
+    /// Each call builds the provider from the binding; nothing is cached.
+    #[instrument(skip(self), fields(tenant_id = %tenant_id))]
+    pub async fn resolve_git_provider(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<Arc<dyn crate::git_provider::GitProvider>>, RepoResolutionError> {
+        let binding = self
+            .binding_store
+            .get_binding(tenant_id)
+            .await
+            .map_err(|source| RepoResolutionError::Storage {
+                tenant_id: tenant_id.clone(),
+                source,
+            })?;
+        self.git_provider_for_binding(tenant_id, binding.as_ref())
+            .await
+    }
+
     // -----------------------------------------------------------------------
     // Private helpers
     // -----------------------------------------------------------------------
+
+    /// The database-free part of [`Self::resolve_git_provider`].
+    async fn git_provider_for_binding(
+        &self,
+        tenant_id: &TenantId,
+        binding: Option<&TenantRepositoryBinding>,
+    ) -> Result<Option<Arc<dyn crate::git_provider::GitProvider>>, RepoResolutionError> {
+        let Some(binding) = binding else {
+            return Ok(None);
+        };
+        if !binding.is_structurally_valid() {
+            return Err(RepoResolutionError::InvalidBinding {
+                tenant_id: tenant_id.clone(),
+                reason: structural_invalidity_reason(binding),
+            });
+        }
+        match binding.kind {
+            RepositoryKind::GitHub => self.build_git_provider(tenant_id, binding).await,
+            RepositoryKind::Local | RepositoryKind::GitRemote => Ok(None),
+        }
+    }
+
+    /// Builds the API-level [`GitProvider`] for a `GitHub`-kind binding from its
+    /// credentials. `Ok(None)` when the credential kind carries no API access
+    /// (`None`, `SshKey`).
+    async fn build_git_provider(
+        &self,
+        tenant_id: &TenantId,
+        binding: &TenantRepositoryBinding,
+    ) -> Result<Option<Arc<dyn crate::git_provider::GitProvider>>, RepoResolutionError> {
+        let owner = binding.github_owner.as_deref().expect("validated above");
+        let repo_name = binding.github_repo.as_deref().expect("validated above");
+
+        let git_provider: Option<Arc<dyn crate::git_provider::GitProvider>> = match binding
+            .credential_kind
+        {
+            CredentialKind::PersonalAccessToken => {
+                let token_ref = binding.credential_ref.as_deref().unwrap_or_default();
+                // `credential_ref` is an opaque handle; for PAT the handle IS the
+                // token (the caller is responsible for secret-provider resolution in
+                // task 3.5 — for now we use it directly so the PAT path works).
+                Some(Arc::new(
+                    GitHubProvider::new(token_ref, owner.to_string(), repo_name.to_string(), None)
+                        .map_err(|e| RepoResolutionError::Credentials {
+                            tenant_id: tenant_id.clone(),
+                            reason: e.to_string(),
+                        })?,
+                ))
+            }
+            CredentialKind::GitHubApp => {
+                // Path 1: platform-owned connection registry (preferred).
+                if let Some(connection_id) = &binding.git_provider_connection_id {
+                    let registry = self.connection_registry.as_ref()
+                        .ok_or_else(|| RepoResolutionError::Credentials {
+                            tenant_id: tenant_id.clone(),
+                            reason: format!(
+                                "binding references connection_id '{connection_id}' but                                          no GitProviderConnectionRegistry is configured"
+                            ),
+                        })?;
+
+                    // Enforce visibility.
+                    let allowed = registry
+                        .tenant_can_use(connection_id, tenant_id)
+                        .await
+                        .map_err(|source| RepoResolutionError::ConnectionRegistry {
+                            tenant_id: tenant_id.clone(),
+                            source,
+                        })?;
+                    if !allowed {
+                        return Err(RepoResolutionError::ConnectionNotAllowed {
+                            tenant_id: tenant_id.clone(),
+                            connection_id: connection_id.clone(),
+                        });
+                    }
+
+                    let conn = registry
+                        .get_connection(connection_id)
+                        .await
+                        .map_err(|source| RepoResolutionError::ConnectionRegistry {
+                            tenant_id: tenant_id.clone(),
+                            source,
+                        })?
+                        .ok_or_else(|| RepoResolutionError::ConnectionNotFound {
+                            connection_id: connection_id.clone(),
+                        })?;
+
+                    let pem = self
+                        .secret_provider
+                        .get_secret(&conn.pem_secret_ref)
+                        .await
+                        .map_err(|source| RepoResolutionError::SecretResolution {
+                            tenant_id: tenant_id.clone(),
+                            source,
+                        })?;
+
+                    Some(Arc::new(
+                        GitHubProvider::new_with_app(
+                            conn.app_id,
+                            conn.installation_id,
+                            &pem,
+                            owner.to_string(),
+                            repo_name.to_string(),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| RepoResolutionError::Credentials {
+                            tenant_id: tenant_id.clone(),
+                            reason: e.to_string(),
+                        })?,
+                    ))
+                } else {
+                    // Path 2: legacy credential_ref ("app_id:installation_id:pem_ref").
+                    let cred = binding.credential_ref.as_deref().unwrap_or_default();
+                    let parts: Vec<&str> = cred.splitn(3, ':').collect();
+                    if parts.len() < 3 {
+                        return Err(RepoResolutionError::Credentials {
+                            tenant_id: tenant_id.clone(),
+                            reason: format!(
+                                "GitHubApp credential_ref must be                                          'app_id:installation_id:pem_ref'; got: {cred}"
+                            ),
+                        });
+                    }
+                    let app_id: u64 =
+                        parts[0]
+                            .parse()
+                            .map_err(|_| RepoResolutionError::Credentials {
+                                tenant_id: tenant_id.clone(),
+                                reason: format!(
+                                    "GitHubApp app_id is not a valid u64: {}",
+                                    parts[0]
+                                ),
+                            })?;
+                    let installation_id: u64 =
+                        parts[1]
+                            .parse()
+                            .map_err(|_| RepoResolutionError::Credentials {
+                                tenant_id: tenant_id.clone(),
+                                reason: format!(
+                                    "GitHubApp installation_id is not a valid u64: {}",
+                                    parts[1]
+                                ),
+                            })?;
+                    let pem_ref = parts[2];
+                    let pem = self
+                        .secret_provider
+                        .get_secret(pem_ref)
+                        .await
+                        .map_err(|source| RepoResolutionError::SecretResolution {
+                            tenant_id: tenant_id.clone(),
+                            source,
+                        })?;
+                    Some(Arc::new(
+                        GitHubProvider::new_with_app(
+                            app_id,
+                            installation_id,
+                            &pem,
+                            owner.to_string(),
+                            repo_name.to_string(),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| RepoResolutionError::Credentials {
+                            tenant_id: tenant_id.clone(),
+                            reason: e.to_string(),
+                        })?,
+                    ))
+                }
+            }
+            CredentialKind::None | CredentialKind::SshKey => None,
+        };
+        Ok(git_provider)
+    }
 
     async fn build_repository(
         &self,
@@ -288,157 +489,9 @@ impl TenantRepositoryResolver {
 
             RepositoryKind::GitHub => {
                 let remote_url = binding.remote_url.as_deref().expect("validated above");
-                let owner = binding.github_owner.as_deref().expect("validated above");
-                let repo_name = binding.github_repo.as_deref().expect("validated above");
                 let branch = binding.branch.clone();
 
-                let git_provider: Option<Arc<dyn crate::git_provider::GitProvider>> = match binding
-                    .credential_kind
-                {
-                    CredentialKind::PersonalAccessToken => {
-                        let token_ref = binding.credential_ref.as_deref().unwrap_or_default();
-                        // `credential_ref` is an opaque handle; for PAT the handle IS the
-                        // token (the caller is responsible for secret-provider resolution in
-                        // task 3.5 — for now we use it directly so the PAT path works).
-                        Some(Arc::new(
-                            GitHubProvider::new(
-                                token_ref,
-                                owner.to_string(),
-                                repo_name.to_string(),
-                                None,
-                            )
-                            .map_err(|e| {
-                                RepoResolutionError::Credentials {
-                                    tenant_id: tenant_id.clone(),
-                                    reason: e.to_string(),
-                                }
-                            })?,
-                        ))
-                    }
-                    CredentialKind::GitHubApp => {
-                        // Path 1: platform-owned connection registry (preferred).
-                        if let Some(connection_id) = &binding.git_provider_connection_id {
-                            let registry = self.connection_registry.as_ref()
-                                .ok_or_else(|| RepoResolutionError::Credentials {
-                                    tenant_id: tenant_id.clone(),
-                                    reason: format!(
-                                        "binding references connection_id '{connection_id}' but                                          no GitProviderConnectionRegistry is configured"
-                                    ),
-                                })?;
-
-                            // Enforce visibility.
-                            let allowed =
-                                registry
-                                    .tenant_can_use(connection_id, tenant_id)
-                                    .await
-                                    .map_err(|source| RepoResolutionError::ConnectionRegistry {
-                                        tenant_id: tenant_id.clone(),
-                                        source,
-                                    })?;
-                            if !allowed {
-                                return Err(RepoResolutionError::ConnectionNotAllowed {
-                                    tenant_id: tenant_id.clone(),
-                                    connection_id: connection_id.clone(),
-                                });
-                            }
-
-                            let conn = registry
-                                .get_connection(connection_id)
-                                .await
-                                .map_err(|source| RepoResolutionError::ConnectionRegistry {
-                                    tenant_id: tenant_id.clone(),
-                                    source,
-                                })?
-                                .ok_or_else(|| RepoResolutionError::ConnectionNotFound {
-                                    connection_id: connection_id.clone(),
-                                })?;
-
-                            let pem = self
-                                .secret_provider
-                                .get_secret(&conn.pem_secret_ref)
-                                .await
-                                .map_err(|source| RepoResolutionError::SecretResolution {
-                                    tenant_id: tenant_id.clone(),
-                                    source,
-                                })?;
-
-                            Some(Arc::new(
-                                GitHubProvider::new_with_app(
-                                    conn.app_id,
-                                    conn.installation_id,
-                                    &pem,
-                                    owner.to_string(),
-                                    repo_name.to_string(),
-                                    None,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    RepoResolutionError::Credentials {
-                                        tenant_id: tenant_id.clone(),
-                                        reason: e.to_string(),
-                                    }
-                                })?,
-                            ))
-                        } else {
-                            // Path 2: legacy credential_ref ("app_id:installation_id:pem_ref").
-                            let cred = binding.credential_ref.as_deref().unwrap_or_default();
-                            let parts: Vec<&str> = cred.splitn(3, ':').collect();
-                            if parts.len() < 3 {
-                                return Err(RepoResolutionError::Credentials {
-                                    tenant_id: tenant_id.clone(),
-                                    reason: format!(
-                                        "GitHubApp credential_ref must be                                          'app_id:installation_id:pem_ref'; got: {cred}"
-                                    ),
-                                });
-                            }
-                            let app_id: u64 =
-                                parts[0]
-                                    .parse()
-                                    .map_err(|_| RepoResolutionError::Credentials {
-                                        tenant_id: tenant_id.clone(),
-                                        reason: format!(
-                                            "GitHubApp app_id is not a valid u64: {}",
-                                            parts[0]
-                                        ),
-                                    })?;
-                            let installation_id: u64 =
-                                parts[1]
-                                    .parse()
-                                    .map_err(|_| RepoResolutionError::Credentials {
-                                        tenant_id: tenant_id.clone(),
-                                        reason: format!(
-                                            "GitHubApp installation_id is not a valid u64: {}",
-                                            parts[1]
-                                        ),
-                                    })?;
-                            let pem_ref = parts[2];
-                            let pem = self.secret_provider.get_secret(pem_ref).await.map_err(
-                                |source| RepoResolutionError::SecretResolution {
-                                    tenant_id: tenant_id.clone(),
-                                    source,
-                                },
-                            )?;
-                            Some(Arc::new(
-                                GitHubProvider::new_with_app(
-                                    app_id,
-                                    installation_id,
-                                    &pem,
-                                    owner.to_string(),
-                                    repo_name.to_string(),
-                                    None,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    RepoResolutionError::Credentials {
-                                        tenant_id: tenant_id.clone(),
-                                        reason: e.to_string(),
-                                    }
-                                })?,
-                            ))
-                        }
-                    }
-                    CredentialKind::None | CredentialKind::SshKey => None,
-                };
+                let git_provider = self.build_git_provider(tenant_id, binding).await?;
 
                 let root = self.base_path.join(tenant_id.as_str()).join("repo");
                 let remote_config = RemoteConfig {
@@ -824,5 +877,103 @@ mod tests {
             err.to_string().contains("no-such-key"),
             "expected key in error, got: {err}"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // resolve_git_provider
+    // -------------------------------------------------------------------------
+
+    /// Resolver over a pool that never connects: the database-free helper
+    /// `git_provider_for_binding` is the code under test.
+    fn lazy_resolver() -> TenantRepositoryResolver {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/aeterna_unused")
+            .expect("lazy pool");
+        TenantRepositoryResolver::new(
+            Arc::new(TenantRepositoryBindingStore::new(pool)),
+            "/tmp/aeterna-resolver-test",
+            make_test_secret_provider(),
+        )
+    }
+
+    #[tokio::test]
+    async fn git_provider_for_a_github_pat_binding_is_some() {
+        let resolver = lazy_resolver();
+        let binding = make_binding(RepositoryKind::GitHub);
+        let provider = resolver
+            .git_provider_for_binding(&binding.tenant_id, Some(&binding))
+            .await
+            .expect("resolution should succeed");
+        assert!(provider.is_some());
+    }
+
+    #[tokio::test]
+    async fn git_provider_without_a_binding_is_ok_none() {
+        let resolver = lazy_resolver();
+        let tid = TenantId::new("unbound".to_string()).unwrap();
+        let provider = resolver
+            .git_provider_for_binding(&tid, None)
+            .await
+            .expect("a missing binding is not an error");
+        assert!(provider.is_none());
+    }
+
+    #[tokio::test]
+    async fn git_provider_for_bindings_without_api_access_is_ok_none() {
+        let resolver = lazy_resolver();
+        for kind in [RepositoryKind::Local, RepositoryKind::GitRemote] {
+            let binding = make_binding(kind);
+            let provider = resolver
+                .git_provider_for_binding(&binding.tenant_id, Some(&binding))
+                .await
+                .expect("resolution should succeed");
+            assert!(provider.is_none());
+        }
+        let mut no_creds = make_binding(RepositoryKind::GitHub);
+        no_creds.credential_kind = CredentialKind::None;
+        no_creds.credential_ref = None;
+        assert!(
+            resolver
+                .git_provider_for_binding(&no_creds.tenant_id, Some(&no_creds))
+                .await
+                .expect("resolution should succeed")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn git_provider_for_an_invalid_binding_is_an_error() {
+        let resolver = lazy_resolver();
+        let mut binding = make_binding(RepositoryKind::GitHub);
+        binding.github_owner = None;
+        let err = resolver
+            .git_provider_for_binding(&binding.tenant_id, Some(&binding))
+            .await
+            .err()
+            .expect("an invalid binding must not yield a provider");
+        assert!(matches!(err, RepoResolutionError::InvalidBinding { .. }));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (Postgres)"]
+    async fn resolve_git_provider_without_a_stored_binding_is_ok_none() {
+        let fx = testing::postgres()
+            .await
+            .expect("Docker / Postgres fixture required");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(fx.url())
+            .await
+            .expect("pool");
+        let resolver = TenantRepositoryResolver::new(
+            Arc::new(TenantRepositoryBindingStore::new(pool)),
+            "/tmp/aeterna-resolver-test",
+            make_test_secret_provider(),
+        );
+        let tid = TenantId::new(testing::unique_id("no-binding")).unwrap();
+        let provider = resolver
+            .resolve_git_provider(&tid)
+            .await
+            .expect("no binding is Ok(None)");
+        assert!(provider.is_none());
     }
 }
