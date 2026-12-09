@@ -1207,9 +1207,38 @@ pub(crate) fn signing_key() -> Option<Vec<u8>> {
         .filter(|k| !k.is_empty())
 }
 
+/// Default number of archives one replica unpacks and verifies at once.
+const DEFAULT_MAX_CONCURRENT_EXTRACTIONS: usize = 2;
+
+/// Permits for archive extraction on this replica
+/// (`AETERNA_IMPORT_MAX_CONCURRENT_EXTRACTIONS`, default 2). Unpacking and
+/// checksumming is CPU and scratch-disk work of the replica doing it, so the
+/// bound is per replica; imports beyond it wait for a permit.
+static EXTRACTION_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| {
+        let permits = std::env::var("AETERNA_IMPORT_MAX_CONCURRENT_EXTRACTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_EXTRACTIONS);
+        tokio::sync::Semaphore::new(permits)
+    });
+
 /// Open and verify the archive at `path` off the async runtime (see
-/// [`ArchiveReader`]).
+/// [`ArchiveReader`]), at most [`EXTRACTION_PERMITS`] at a time.
 async fn open_archive(path: PathBuf) -> anyhow::Result<ArchiveReader> {
+    open_archive_with(&EXTRACTION_PERMITS, path).await
+}
+
+/// [`open_archive`] with the permits given.
+async fn open_archive_with(
+    permits: &tokio::sync::Semaphore,
+    path: PathBuf,
+) -> anyhow::Result<ArchiveReader> {
+    let _permit = permits
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("archive extraction permits closed: {e}"))?;
     tokio::task::spawn_blocking(move || ArchiveReader::open(&path))
         .await
         .map_err(|e| anyhow::anyhow!("archive check task failed: {e}"))?
@@ -2231,6 +2260,29 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Extraction waits for a permit: no more archives are unpacked at once
+    /// than the replica's bound.
+    #[tokio::test]
+    async fn archive_extraction_waits_for_a_permit() {
+        let permits = tokio::sync::Semaphore::new(1);
+        let held = permits.acquire().await.expect("permit");
+        let missing = std::path::PathBuf::from("/nonexistent/archive.tar.gz");
+        let waiting = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            open_archive_with(&permits, missing.clone()),
+        )
+        .await;
+        assert!(waiting.is_err(), "extraction ran without a permit");
+        drop(held);
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            open_archive_with(&permits, missing),
+        )
+        .await
+        .expect("extraction ran once a permit was free");
+        assert!(done.is_err(), "a missing archive cannot open");
+    }
     use mk_core::types::Role;
 
     #[test]

@@ -219,6 +219,11 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
   (taken over or cancelled) stops the job, and job updates are fenced on the claim. A
   resumed export starts again from scratch; an archive the dead replica may have
   uploaded is left to the archive retention sweep.
+  A resumed import also starts again: a stored row identical to the archived one
+  (e.g. written by the first run) is neither rewritten nor reported as a conflict,
+  in any mode; vector memories restored by the first run are still reported as
+  kept. Each replica unpacks at most `AETERNA_IMPORT_MAX_CONCURRENT_EXTRACTIONS`
+  archives at once (default 2); further imports wait.
 - An import writes into the caller's tenant only. A row or memory whose id is stored
   for another tenant is never overwritten (reported as a conflict); references
   (units, parents, role scopes) must resolve inside the tenant; PlatformAdmin role
