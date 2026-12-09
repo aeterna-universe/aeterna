@@ -126,15 +126,18 @@ impl BackupManifest {
         }
     }
 
-    /// What the signature covers: the schema version, the scope and the
+    /// What the signature covers: the schema version, the scope (with the
+    /// source tenant of a tenant archive), the creation time and the
     /// checksum of every data file (sorted by name), so no data file can be
-    /// changed, added or removed without invalidating it.
+    /// changed, added or removed, and the archive cannot be attributed to
+    /// another tenant or time, without invalidating it.
     #[must_use]
     pub fn signing_payload(&self) -> Vec<u8> {
         let mut payload = format!(
-            "aeterna-backup-v1\nschema {}\nscope {}\n",
+            "aeterna-backup-v2\nschema {}\nscope {}\ncreated {}\n",
             self.schema_version,
-            serde_json::to_string(&self.scope).unwrap_or_default()
+            serde_json::to_string(&self.scope).unwrap_or_default(),
+            self.created_at
         );
         let mut files: Vec<_> = self.file_checksums.iter().collect();
         files.sort();
@@ -325,6 +328,21 @@ mod tests {
             tenant_id: "t".into(),
         };
         assert!(!rescoped.signature_is_valid(key), "changed scope");
+        // F9: the creation time is covered, so an archive cannot be passed
+        // off as newer (or older) than it is.
+        let mut redated = m.clone();
+        redated.created_at = "2030-01-01T00:00:00Z".into();
+        assert!(!redated.signature_is_valid(key), "changed creation time");
+        let mut tenant_a = m.clone();
+        tenant_a.scope = ExportScope::Tenant {
+            tenant_id: "a".into(),
+        };
+        tenant_a.sign(key).expect("sign");
+        let mut as_b = tenant_a.clone();
+        as_b.scope = ExportScope::Tenant {
+            tenant_id: "b".into(),
+        };
+        assert!(!as_b.signature_is_valid(key), "changed source tenant");
         let json = serde_json::to_string(&m).expect("serialize");
         let back: BackupManifest = serde_json::from_str(&json).expect("deserialize");
         assert!(back.signature_is_valid(key), "survives serialisation");

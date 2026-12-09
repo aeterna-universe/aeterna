@@ -24,8 +24,33 @@ The guiding principle is **fail closed**: when in doubt, reject the request rath
 | MCP `tools/call` | ✅ Payload `tenantContext` validated or injected | ❌ -32003 if payload tenant ≠ caller |
 | Webhook events | ✅ Tenant derived from config | ⚠️ Warning logged, falls back to default |
 | A2A agent | ✅ API key or trusted-identity validated | ❌ 401 if auth enabled and no credential |
-| `/ws` live updates | ✅ Plugin user access token; joins only `tenant:<its tenant>:...` rooms | ❌ Refused (also when no JWT secret is configured) |
+| `/ws` live updates | ✅ Plugin user access token of an active user; acts in the token's tenant only if the user is a member of it (else the user's only tenant) and joins only that tenant's `tenant:<id>:...` rooms | ❌ Refused (also when no JWT secret is configured, the user is suspended or not a member, or the token was revoked) |
 | `/webhooks/okta`, `/webhooks/azure` (IdP) | ✅ Okta signature over a fresh timestamp / Azure `clientState` | ❌ 401, and always 401 without `AETERNA_IDP_WEBHOOK_SECRET` |
+
+Every bearer token must carry this server's issuer
+(`AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna`) and audience; the
+user it names must be provisioned and active (`users.status = 'active'`,
+not deactivated or deleted). Logging out (`/auth/plugin/logout`,
+`/auth/admin-ui/revoke`) with the access token as bearer revokes that token
+on every replica until it expires (`revoked_access_tokens`).
+
+Cross-origin requests are allowed only from the origins listed in
+`AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none
+(any origin only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`).
+
+The Admin UI web login (`/auth/web/authorize` → `/auth/web/callback`) binds
+its OAuth `state` to the browser that started it with an HttpOnly,
+`SameSite=Lax` cookie (`Secure` when the redirect base is `https://`); a
+callback without that browser's cookie is refused with
+`error=invalid_state`, so a callback link made by someone else cannot log a
+victim into the sender's account.
+
+Kubernetes authentication calls the TokenReview API only over `https://`
+and only with a CA bundle to verify the API server
+(`AETERNA_K8S_AUTH_CA_BUNDLE_PATH`, default the in-cluster service account
+CA). Without one the token is refused, so the reviewer's own token is
+never sent to an unverified server; plain HTTP or an unverified
+certificate is accepted only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`.
 
 ### Required configuration
 
@@ -53,13 +78,17 @@ AETERNA_DEFAULT_TENANT_ID=<tenant-id>
 
 ## Development / Permissive Mode
 
-**Explicit opt-in required.** Two independent switches relax production
-behaviour; neither is on by default.
+**Explicit opt-in required.** Two independent relaxations exist; each
+needs `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`, and the server refuses to start
+without it.
 
-### Dev-header identity (`plugin_auth.enabled = false`)
+### Dev-header identity (no authentication provider)
 
 With no authentication provider configured (neither plugin auth nor
-Kubernetes auth), the server trusts the request headers:
+Kubernetes auth) the server **refuses to start** unless
+`AETERNA_ALLOW_PERMISSIVE_AUTH=dev` is set, and then logs an `ERROR`
+("request headers are trusted as identity (dev-header mode)") and trusts
+the request headers:
 
 - `X-User-ID`, `X-Tenant-ID` and `X-User-Role` are taken as given (no
   signature validation); the role in `X-User-Role` is the role the request

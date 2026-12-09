@@ -7,10 +7,11 @@
 // 2. If ANY permit policy matches -> ALLOW
 // 3. Default -> DENY
 //
-// NOTE: Many agent restrictions are enforced at the SCHEMA level.
-// Actions like ApproveGovernanceRequest, AssignRoles, etc. only apply
-// to User principals in aeterna.cedarschema - agents can never even
-// attempt these actions. The forbid policies below handle runtime
+// NOTE: Actions like ApproveGovernanceRequest, AssignRoles, etc. only
+// apply to User principals in aeterna.cedarschema, and every permit in
+// rbac.cedar is limited to `principal is Aeterna::User`, so no permit
+// matches an agent for them. Requests are not validated against the schema
+// at evaluation time; the shipped-policy tests type-check the policies. The forbid policies below handle runtime
 // conditions that can't be expressed in the schema.
 
 // =============================================================================
@@ -181,11 +182,11 @@ when {
 // =============================================================================
 // SCHEMA-ENFORCED RESTRICTIONS (Documentation)
 // =============================================================================
-// The following restrictions are enforced at the SCHEMA level in aeterna.cedarschema.
-// Agents are NOT included in the principal list for these actions, so they
-// can never be attempted by agents - no forbid policy needed.
+// The schema lists only User principals for the following actions, and no
+// permit names an Aeterna::Agent principal for them, so an agent is denied
+// by default - no forbid policy needed.
 //
-// Agent CANNOT (schema-enforced):
+// Agent CANNOT:
 // - ApproveGovernanceRequest (only User principal)
 // - RejectGovernanceRequest (only User principal)
 // - ApproveKnowledge (only User principal)
@@ -203,11 +204,11 @@ when {
 // - CreateTeam (only User principal)
 // - CreateProject (only User principal)
 //
-// Cross-tenant actions also schema-enforced for agents (User-only principal):
+// Cross-tenant actions, likewise User-only:
 // - ListTenants (only User principal)
 // - CreateTenant (only User principal)
 // - ManageGitProviderConnections (only User principal)
 // - AdminSyncGitHub (only User principal)
 //
-// This is the preferred approach - enforce at schema level when possible,
-// use forbid policies only for runtime conditions (status, delegation depth, etc.)
+// Forbid policies are used only for runtime conditions (status, delegation
+// depth, etc.)

@@ -41,6 +41,10 @@ struct World {
     dave: String,
     eve: String,
     tadmin: String,
+    /// Viewer on p1.
+    victor: String,
+    /// A provisioned identity with no role anywhere.
+    nobody: String,
 }
 
 impl World {
@@ -90,11 +94,14 @@ impl World {
         let dave = provision_user(&env.pool, "dave").await;
         let eve = provision_user(&env.pool, "eve").await;
         let tadmin = provision_user(&env.pool, "tadmin").await;
+        let victor = provision_user(&env.pool, "victor").await;
+        let nobody = provision_user(&env.pool, "nobody").await;
         admin.add_project_member("acme", &p1, &alice).await;
         admin.add_project_member("acme", &p2, &bob).await;
         admin.add_project_member("other", &pb, &dave).await;
         for (tenant, user, role, rtype, rid) in [
             ("acme", &carol, "Admin", "project", &p3),
+            ("acme", &victor, "Viewer", "project", &p1),
             ("acme", &tadmin, "TenantAdmin", "tenant", &acme),
             ("other", &eve, "TenantAdmin", "tenant", &other),
         ] {
@@ -126,6 +133,8 @@ impl World {
             dave,
             eve,
             tadmin,
+            victor,
+            nobody,
         }
     }
 
@@ -1745,7 +1754,7 @@ async fn s10_knowledge_curation_needs_a_role_at_the_layer() {
         .post(
             "/knowledge/create",
             Some("acme"),
-            json!({"content": "alice project convention", "path": "alice-convention", "layer": "project"}),
+            json!({"content": "alice project convention", "path": "alice-convention", "layer": "project", "projectId": w.p1}),
         )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -1866,6 +1875,1724 @@ async fn s10_knowledge_curation_needs_a_role_at_the_layer() {
         s,
         StatusCode::NO_CONTENT,
         "the tenant item is still there: {b}"
+    );
+    w.teardown().await;
+}
+
+// ===========================================================================
+// Review 3
+// ===========================================================================
+
+/// Whether `status` is a refusal of the caller (not a success, not a
+/// server error).
+fn refused(status: StatusCode) -> bool {
+    status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED
+}
+
+/// F1: `/governance/*` decides on the authenticated caller's stored
+/// membership and roles; identity headers are not trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f1_governance_routes_check_membership_and_roles() {
+    let w = World::build("r3_f1_governance").await;
+    let p1 = w.p1.clone();
+    let reads = [
+        "/governance/events/replay?since_timestamp=0&limit=100".to_string(),
+        "/governance/proposals".to_string(),
+        "/governance/jobs".to_string(),
+        format!("/governance/drift/{p1}"),
+        format!("/governance/drift-config/{p1}"),
+        format!("/governance/projects/{p1}/suppressions"),
+        format!("/governance/reports/{}", w.org1),
+    ];
+    for login in ["nobody", "dave"] {
+        let api = w.api(login);
+        for path in &reads {
+            let (s, b) = api.send(Method::GET, path, Some("acme"), None).await;
+            assert!(refused(s), "{login} GET {path} in acme: {s} {b}");
+        }
+        let (s, b) = api
+            .send(
+                Method::PUT,
+                &format!("/governance/drift-config/{p1}"),
+                Some("acme"),
+                Some(json!({"threshold": 0.99})),
+            )
+            .await;
+        assert!(refused(s), "{login} changed acme's drift config: {s} {b}");
+        let (s, b) = api
+            .send(
+                Method::POST,
+                &format!("/governance/suppressions?project_id={p1}&policy_id=p&reason=hide"),
+                Some("acme"),
+                None,
+            )
+            .await;
+        assert!(refused(s), "{login} suppressed in acme: {s} {b}");
+        for action in ["approve", "reject?reason=nope"] {
+            let (s, b) = api
+                .send(
+                    Method::POST,
+                    &format!("/governance/proposals/adr%2Fx.md/{action}"),
+                    Some("acme"),
+                    None,
+                )
+                .await;
+            assert!(refused(s), "{login} {action} in acme: {s} {b}");
+        }
+    }
+    // A forged X-User-ID does not become the actor, and a member without
+    // admin rights on the project cannot change its governance.
+    let alice = w.api("alice");
+    let (s, b) = alice
+        .send(
+            Method::PUT,
+            &format!("/governance/drift-config/{p1}"),
+            Some("acme"),
+            Some(json!({"threshold": 0.99})),
+        )
+        .await;
+    assert!(refused(s), "a developer changed the drift config: {s} {b}");
+    let (s, b) = alice
+        .send(
+            Method::GET,
+            "/governance/events/replay?since_timestamp=0&limit=100",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert!(
+        refused(s),
+        "a developer replayed governance events: {s} {b}"
+    );
+    let resp = alice
+        .http
+        .post(format!(
+            "{}/api/v1/governance/suppressions?project_id={p1}&policy_id=p&reason=r",
+            alice.base
+        ))
+        .bearer_auth(&alice.token)
+        .header("X-Tenant-ID", "acme")
+        .header("X-User-ID", "spoofed-admin")
+        .header("X-User-Role", "TenantAdmin")
+        .send()
+        .await
+        .expect("request");
+    assert!(refused(resp.status()), "spoofed headers: {}", resp.status());
+
+    // The tenant admin may.
+    let tadmin = w.api("tadmin");
+    let (s, b) = tadmin
+        .send(
+            Method::PUT,
+            &format!("/governance/drift-config/{p1}"),
+            Some("acme"),
+            Some(json!({"threshold": 0.5})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "tenant admin drift config: {b}");
+    let (s, b) = tadmin
+        .send(
+            Method::POST,
+            &format!("/governance/suppressions?project_id={p1}&policy_id=p&reason=r"),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "tenant admin suppression: {b}");
+    let actor: String = sqlx::query_scalar(
+        "SELECT created_by FROM drift_suppressions ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&w.env.pool)
+    .await
+    .expect("suppression row");
+    assert_eq!(actor, w.tadmin, "the actor is the authenticated user");
+    let (s, b) = tadmin
+        .send(
+            Method::GET,
+            "/governance/events/replay?since_timestamp=0&limit=100",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "tenant admin replay: {b}");
+    w.teardown().await;
+}
+
+/// F3: without an authentication provider the server trusts identity
+/// headers; it must refuse to start unless the development flag is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f3_server_refuses_to_start_without_an_auth_provider() {
+    let env = Env::new("r3_f3_no_auth").await;
+    let no_auth = ServerOpts {
+        extra_env: vec![
+            ("AETERNA_PLUGIN_AUTH_ENABLED".into(), "false".into()),
+            ("AETERNA_AUTH_BACKEND".into(), "cedar".into()),
+            // Not the development flag the allow-all e2e run sets.
+            ("AETERNA_ALLOW_PERMISSIVE_AUTH".into(), String::new()),
+        ],
+        ..ServerOpts::default()
+    };
+    match env.try_server("noauth", &no_auth).await {
+        Ok(server) => {
+            let resp = reqwest::Client::new()
+                .get(format!("{}/api/v1/admin/tenants", server.base))
+                .header("X-User-Id", "anyone")
+                .header("X-User-Role", "PlatformAdmin")
+                .header("X-Tenant-ID", "default")
+                .send()
+                .await
+                .expect("request");
+            panic!(
+                "the server started without authentication; header-only PlatformAdmin got {}",
+                resp.status()
+            );
+        }
+        Err(log) => assert!(
+            log.contains("no authentication provider"),
+            "unexpected startup failure: {log}"
+        ),
+    }
+    // With the development flag it runs (and says so).
+    let mut dev = no_auth.clone();
+    dev.extra_env
+        .push(("AETERNA_ALLOW_PERMISSIVE_AUTH".into(), "dev".into()));
+    let server = env
+        .try_server("devauth", &dev)
+        .await
+        .expect("dev mode starts");
+    assert!(
+        server.log_text().contains("dev-header mode"),
+        "dev mode is logged"
+    );
+    drop(server);
+    env.teardown().await;
+}
+
+/// F5: a Viewer is read-only on shared layers, on every write path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f5_viewers_cannot_write_shared_memory() {
+    let w = World::build("r3_f5_viewer").await;
+    let victor = w.api("victor");
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut body = json!({"entries": [
+        sync_entry("v-project", "project", "VIEWER sync write project", now),
+        sync_entry("v-tenant", "tenant", "VIEWER sync write tenant-wide", now),
+    ], "device_id": "dev-v", "projectId": w.p1});
+    let (s, b) = victor
+        .send(Method::POST, "/sync/push", Some("acme"), Some(body.clone()))
+        .await;
+    assert!(
+        refused(s)
+            || b["rejected"]
+                .as_array()
+                .is_some_and(|r| r.len() == 2 && r.iter().all(|e| e["reason"] == "forbidden_layer")),
+        "viewer pushed shared entries: {s} {b}"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_entries WHERE content LIKE 'VIEWER sync write%'",
+    )
+    .fetch_one(&w.env.pool)
+    .await
+    .expect("count");
+    assert_eq!(stored, 0, "viewer content was stored");
+    for layer in ["project", "team", "org", "tenant"] {
+        let (s, b) = victor
+            .post(
+                "/memory/add",
+                Some("acme"),
+                json!({"content": "VIEWER add", "layer": layer, "projectId": w.p1}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "viewer add on {layer}: {b}");
+        let resp = victor
+            .mcp_call(
+                "memory_add",
+                ctx("acme"),
+                json!({"content": "VIEWER mcp add", "layer": layer, "projectId": w.p1}),
+            )
+            .await;
+        assert!(mcp_refused(&resp), "viewer mcp add on {layer}: {resp}");
+    }
+    // A private-layer add is the policy backend's to refuse (the shipped
+    // Cedar policies do): a refusal is a 403, never a 500. A developer
+    // still writes the project.
+    let (s, b) = victor
+        .post(
+            "/memory/add",
+            Some("acme"),
+            json!({"content": "victor private", "layer": "user", "projectId": w.p1}),
+        )
+        .await;
+    assert!(
+        s == StatusCode::OK || s == StatusCode::FORBIDDEN,
+        "viewer private add: {s} {b}"
+    );
+    body["entries"] = json!([sync_entry("a-project", "project", "alice project", now)]);
+    let b = push(
+        &w.api("alice"),
+        "acme",
+        Some(&w.p1),
+        body["entries"].as_array().cloned().unwrap_or_default(),
+    )
+    .await;
+    assert_eq!(b["rejected"], json!([]), "developer push: {b}");
+    w.teardown().await;
+}
+
+/// MCP: every tool has a role floor enforced in code, whatever the policy
+/// backend: a viewer cannot run the tools that change shared state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_mcp_tools_enforce_a_role_floor_in_code() {
+    let w = World::build("r3_mcp_floor").await;
+    let victor = w.api("victor");
+    for (tool, args) in [
+        ("memory_optimize", json!({"layer": "project"})),
+        ("sync_now", json!({})),
+        (
+            "knowledge_resolve_conflict",
+            json!({"conflict_id": "x", "resolution": "theirs"}),
+        ),
+        (
+            "aeterna_knowledge_propose",
+            json!({"description": "viewer proposal"}),
+        ),
+    ] {
+        let resp = victor.mcp_call(tool, ctx("acme"), args).await;
+        assert!(mcp_refused(&resp), "viewer ran {tool}: {resp}");
+    }
+    let alice = w.api("alice");
+    let resp = alice
+        .mcp_call(
+            "knowledge_resolve_conflict",
+            ctx("acme"),
+            json!({"conflict_id": "x", "resolution": "theirs"}),
+        )
+        .await;
+    assert!(
+        mcp_refused(&resp),
+        "a developer resolved a federation conflict: {resp}"
+    );
+    // The nobody identity is refused everything.
+    let nobody = w.api("nobody");
+    let resp = nobody
+        .mcp_call("memory_search", ctx("acme"), json!({"query": "x"}))
+        .await;
+    assert!(mcp_refused(&resp), "nobody searched: {resp}");
+    w.teardown().await;
+}
+
+/// F12: MCP graph tools act in the caller's tenant; a tenant named in the
+/// arguments is ignored and storage errors are not passed through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f12_mcp_graph_tools_ignore_an_argument_tenant() {
+    let w = World::build("r3_f12_graph").await;
+    let victor = w.api("victor");
+    for (tool, args) in [
+        (
+            "graph_traverse",
+            json!({"start_node_id": "n", "tenant_id": w.other}),
+        ),
+        (
+            "graph_find_path",
+            json!({"source_id": "a", "target_id": "b", "tenant_id": w.other}),
+        ),
+        ("graph_violations", json!({"tenant_id": w.other})),
+        (
+            "graph_implementations",
+            json!({"spec_id": "s", "tenant_id": w.other}),
+        ),
+        (
+            "graph_context",
+            json!({"node_id": "n", "tenant_id": w.other}),
+        ),
+        (
+            "graph_related",
+            json!({"node_id": "n", "tenant_id": w.other}),
+        ),
+    ] {
+        let resp = victor.mcp_call(tool, ctx("acme"), args).await;
+        let text = resp.to_string();
+        assert!(
+            !text.contains(&w.other) && !text.contains("Catalog Error"),
+            "{tool} leaked the argument tenant or a storage error: {resp}"
+        );
+    }
+    w.teardown().await;
+}
+
+/// F2: the GDPR subject is a user of the caller's tenant, and erasure
+/// replaces whole values in that tenant's rows only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f2_gdpr_subject_must_be_a_member_and_only_whole_values_change() {
+    let w = World::build("r3_f2_gdpr").await;
+    let audit_before: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(details::text, '') FROM governance_audit_log ORDER BY id",
+    )
+    .fetch_all(&w.env.pool)
+    .await
+    .unwrap_or_default();
+    let eve = w.api("eve");
+    for subject in [
+        "role",
+        "a",
+        w.acme.as_str(),
+        w.alice.as_str(),
+        "no-such-user",
+    ] {
+        let (s, b) = eve
+            .post(
+                "/admin/gdpr/erase",
+                Some("other"),
+                json!({"userId": subject}),
+            )
+            .await;
+        assert!(
+            s == StatusCode::NOT_FOUND || s == StatusCode::BAD_REQUEST || refused(s),
+            "eve erased {subject}: {s} {b}"
+        );
+        let (s, b) = eve
+            .post(
+                "/admin/gdpr/export",
+                Some("other"),
+                json!({"userId": subject}),
+            )
+            .await;
+        assert!(
+            s == StatusCode::NOT_FOUND || s == StatusCode::BAD_REQUEST || refused(s),
+            "eve exported {subject}: {s} {b}"
+        );
+    }
+    let audit_after: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(details::text, '') FROM governance_audit_log ORDER BY id",
+    )
+    .fetch_all(&w.env.pool)
+    .await
+    .unwrap_or_default();
+    assert_eq!(
+        audit_before,
+        audit_after[..audit_before.len().min(audit_after.len())].to_vec(),
+        "existing audit rows changed"
+    );
+    // Erasing a real member of the caller's tenant leaves other tenants'
+    // rows alone and keeps the last tenant admin.
+    let (s, b) = w
+        .api("tadmin")
+        .post(
+            "/admin/gdpr/erase",
+            Some("acme"),
+            json!({"userId": w.tadmin}),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "the last tenant admin was erased: {b}"
+    );
+    w.teardown().await;
+}
+
+/// F10: an erasure leaves no copy of the subject's identity behind: the
+/// referential audit log's copies of the `users` row are scrubbed, the
+/// knowledge the subject authored stays the tenant's under the pseudonym,
+/// and a tombstone records the erasure for archive import.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f10_gdpr_erase_leaves_no_personal_residue() {
+    let w = World::build("r3_f10_gdpr").await;
+    let carol = w.api("carol");
+    let (s, b) = carol
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "carol p3 decision", "path": "adr/carol-erased.md",
+                   "layer": "project", "projectId": w.p3}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = w
+        .api("tadmin")
+        .post(
+            "/admin/gdpr/erase",
+            Some("acme"),
+            json!({"userId": w.carol}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let pseudonym = b["result"]["pseudonym"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!pseudonym.is_empty(), "no pseudonym: {b}");
+
+    let identity: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM referential_audit_log t \
+         WHERE strpos(t::text, 'carol@example.com') > 0 OR strpos(t::text, $1) > 0",
+    )
+    .bind(&w.carol)
+    .fetch_one(&w.env.pool)
+    .await
+    .unwrap_or(-1);
+    assert_eq!(
+        identity, 0,
+        "the referential audit log keeps carol's user row"
+    );
+
+    let (s, item) = w
+        .api("tadmin")
+        .send(
+            Method::GET,
+            "/knowledge/adr%2Fcarol-erased.md/metadata",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the item is the tenant's and stays: {item}"
+    );
+    let text = item.to_string();
+    assert!(
+        !text.contains(&w.carol),
+        "the item still names carol: {item}"
+    );
+    assert!(
+        text.contains(&pseudonym),
+        "the item is not attributed to the pseudonym: {item}"
+    );
+
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM gdpr_erasures WHERE tenant_id = $1 AND pseudonym = $2",
+    )
+    .bind(&w.acme)
+    .bind(&pseudonym)
+    .fetch_one(&w.env.pool)
+    .await
+    .unwrap_or(-1);
+    assert_eq!(tombstones, 1, "no tombstone for the erasure");
+    w.teardown().await;
+}
+
+/// F9: a signed archive is trusted only in the tenant it was exported
+/// from, and an old archive does not bring back an erased subject.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant, MinIO)"]
+async fn r3_f9_signed_archives_are_bound_to_their_tenant_and_erasures() {
+    let store = ObjectStore::start().await;
+    let w = World::build_with(
+        "r3_f9",
+        &ServerOpts {
+            extra_env: store.server_env(),
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let eve = w.api("eve");
+    let dave = w.api("dave");
+    let (s, b) = dave
+        .post(
+            "/memory/add",
+            Some("other"),
+            json!({"content": "dave private f9 note", "layer": "user"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = eve
+        .send(
+            Method::POST,
+            "/admin/export",
+            Some("other"),
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let job_path = format!("/admin/export/{}", b["jobId"].as_str().expect("job"));
+    eventually("export", std::time::Duration::from_secs(60), || {
+        let eve = eve.clone();
+        let job_path = job_path.clone();
+        async move {
+            let (_, b) = eve.send(Method::GET, &job_path, Some("other"), None).await;
+            (b["status"] == "completed").then_some(())
+        }
+    })
+    .await;
+    let (s, archive) = eve
+        .get_bytes(&format!("{job_path}/download"), Some("other"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // acme's TenantAdmin imports `other`'s signed archive: it counts as
+    // unsigned there, so dave's private record is not planted in acme.
+    let tadmin = w.api("tadmin");
+    let (s, b) = import_upload(&tadmin, "acme", archive.clone()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let done = settled_import(&tadmin, "acme", b["jobId"].as_str().expect("job")).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(
+        done["conflicts"].as_array().is_some_and(|c| c
+            .iter()
+            .any(|c| c["reason"].as_str().is_some_and(|r| r.contains("signed")))),
+        "another tenant's signed archive was trusted: {done}"
+    );
+    let (s, b) = tadmin
+        .send_bytes(
+            Method::POST,
+            "/admin/import?mode=replace&trustForeignArchive=true",
+            Some("acme"),
+            "application/gzip",
+            archive.clone(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    // dave is erased; replaying the old archive does not restore him.
+    let (s, b) = eve
+        .post(
+            "/admin/gdpr/erase",
+            Some("other"),
+            json!({"userId": w.dave}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = import_upload(&eve, "other", archive).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let done = settled_import(&eve, "other", b["jobId"].as_str().expect("job")).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let back: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE user_id = $1")
+        .bind(&w.dave)
+        .fetch_one(&w.env.pool)
+        .await
+        .unwrap_or(-1);
+    assert_eq!(back, 0, "the erased subject's roles came back: {done}");
+    assert!(
+        done.to_string().contains("erased"),
+        "no record was dropped for the erasure: {done}"
+    );
+    let memories: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_entries t WHERE strpos(t::text, $1) > 0")
+            .bind(&w.dave)
+            .fetch_one(&w.env.pool)
+            .await
+            .unwrap_or(-1);
+    assert_eq!(
+        memories, 0,
+        "the erased subject's memories came back: {done}"
+    );
+    w.teardown().await;
+    store.remove().await;
+}
+
+/// F13: a TenantAdmin row on a sub-unit (as an archive or a direct write
+/// could leave) is not tenant-wide admin: the tenant-admin routes decide on
+/// the stored role at the tenant itself, not on a flattened role list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f13_tenant_admin_counts_only_at_the_tenant() {
+    let w = World::build("r3_f13").await;
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
+         VALUES ($1, $2, $3, 'tenantadmin', now())",
+    )
+    .bind(&w.alice)
+    .bind(&w.acme)
+    .bind(&w.p1)
+    .execute(&w.env.pool)
+    .await
+    .expect("sub-unit TenantAdmin row");
+    let alice = w.api("alice");
+    for (method, path, body) in [
+        (Method::GET, "/admin/stats", None),
+        (Method::GET, "/admin/exports", None),
+        (Method::GET, "/admin/imports", None),
+        (
+            Method::POST,
+            "/admin/export",
+            Some(json!({"target": "memories", "scope": "tenant"})),
+        ),
+        (
+            Method::POST,
+            "/admin/gdpr/export",
+            Some(json!({"userId": w.bob})),
+        ),
+        (Method::POST, "/admin/sync/github", Some(json!({}))),
+    ] {
+        let (s, b) = alice.send(method.clone(), path, Some("acme"), body).await;
+        let listed_nothing = s == StatusCode::OK
+            && b["jobs"].as_array().is_some_and(Vec::is_empty)
+            && path.ends_with('s');
+        assert!(
+            s == StatusCode::FORBIDDEN || listed_nothing,
+            "{method} {path} accepted a sub-unit TenantAdmin: {s} {b}"
+        );
+    }
+    w.teardown().await;
+}
+
+/// A user token like [`mint_token`] with the issuer `iss`.
+fn token_with_issuer(login: &str, iss: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({
+            "sub": login, "idp_provider": "github", "tenant_id": "default", "iss": iss,
+            "aud": [aeterna::server::plugin_auth::PluginTokenClaims::AUDIENCE],
+            "iat": now, "exp": now + 3600, "jti": uuid::Uuid::new_v4().to_string(),
+            "github_id": 1, "email": null,
+            "kind": aeterna::server::plugin_auth::PluginTokenClaims::KIND,
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(JWT_SECRET.as_bytes()),
+    )
+    .expect("encode jwt")
+}
+
+/// F14: authentication honours the user's status, the token issuer and
+/// logout; a tenant-bound provisioning token does not make TenantAdmins
+/// without its own capability; register and invite give the roles to the
+/// user, not to the email string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f14_identity_and_role_grants_are_the_servers() {
+    let w = World::build("r3_f14").await;
+    let session = |api: Api| async move {
+        api.send(Method::GET, "/auth/session", Some("acme"), None)
+            .await
+            .0
+    };
+
+    // A suspended user is not authenticated.
+    assert_eq!(session(w.api("bob")).await, StatusCode::OK);
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id::text = $1")
+        .bind(&w.bob)
+        .execute(&w.env.pool)
+        .await
+        .expect("suspend bob");
+    assert_eq!(
+        session(w.api("bob")).await,
+        StatusCode::UNAUTHORIZED,
+        "a suspended user was authenticated"
+    );
+
+    // A token of another issuer is refused.
+    let foreign = Api::with_token(&w.server, &token_with_issuer("alice", "elsewhere"));
+    assert_eq!(
+        session(foreign).await,
+        StatusCode::UNAUTHORIZED,
+        "a token of another issuer was accepted"
+    );
+
+    // Logout revokes the access token it is sent with, on every replica.
+    let alice = w.api("alice");
+    assert_eq!(session(alice.clone()).await, StatusCode::OK);
+    let resp = alice
+        .http
+        .post(format!("{}/api/v1/auth/plugin/logout", alice.base))
+        .bearer_auth(&alice.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("logout");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let replica = w.env.server("replica-b", &ServerOpts::default()).await;
+    assert_eq!(
+        session(Api::with_token(&replica, &alice.token)).await,
+        StatusCode::UNAUTHORIZED,
+        "a logged-out access token still works on another replica"
+    );
+    assert_eq!(session(w.api("alice")).await, StatusCode::OK);
+
+    // register / invite: the roles belong to the new user's id.
+    let tadmin = w.api("tadmin");
+    let (s, b) = tadmin
+        .post(
+            "/user",
+            Some("acme"),
+            json!({"email": "newbie@example.com", "org": w.org1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id = b["id"].as_str().unwrap_or_default().to_string();
+    assert!(
+        !w.roles_of(&id).await.is_empty(),
+        "registered user has no role: {b}"
+    );
+    assert!(w.roles_of("newbie@example.com").await.is_empty());
+    let (s, b) = tadmin
+        .post(
+            "/user/invite",
+            Some("acme"),
+            json!({"email": "invitee@example.com", "team": w.team1, "role": "developer"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let invited: Option<String> =
+        sqlx::query_scalar("SELECT id::text FROM users WHERE email = 'invitee@example.com'")
+            .fetch_optional(&w.env.pool)
+            .await
+            .expect("invitee");
+    let invited = invited.expect("invitee row");
+    assert!(
+        !w.roles_of(&invited).await.is_empty(),
+        "invited user has no role: {b}"
+    );
+    assert!(w.roles_of("invitee@example.com").await.is_empty());
+
+    // tenants:provision alone does not make TenantAdmins.
+    let (s, mut manifest) = w
+        .admin
+        .send(
+            Method::GET,
+            "/admin/tenants/acme/manifest",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{manifest}");
+    manifest["metadata"] = json!({});
+    if let Some(roles) = manifest["roles"].as_array_mut() {
+        roles.push(json!({"userId": w.alice, "role": "TenantAdmin"}));
+    } else {
+        manifest["roles"] = json!([{"userId": w.alice, "role": "TenantAdmin"}]);
+    }
+    let token = w
+        .admin
+        .mint_service_token("acme", &["tenants:provision"])
+        .await;
+    let svc = Api::with_token(&w.server, &token);
+    let (_, b) = svc
+        .send(
+            Method::POST,
+            "/admin/tenants/provision",
+            None,
+            Some(manifest.clone()),
+        )
+        .await;
+    assert!(
+        !w.roles_of(&w.alice)
+            .await
+            .iter()
+            .any(|(_, _, r)| r == "tenantadmin"),
+        "a provisioning token made alice TenantAdmin: {b}"
+    );
+    w.teardown().await;
+}
+
+/// F4: a tenant admin cannot point tenant configuration at server-side
+/// secrets (environment, files, other tenants' stored secrets).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f4_tenant_config_cannot_reference_server_secrets() {
+    let w = World::build("r3_f4_secrets").await;
+    let eve = w.api("eve");
+    for reference in [
+        json!({"logicalName": "embedding_api_key", "ownership": "Tenant",
+               "kind": "env", "var": "AETERNA_PLUGIN_AUTH_JWT_SECRET"}),
+        json!({"logicalName": "embedding_api_key", "ownership": "Tenant",
+               "kind": "file", "path": "/etc/passwd"}),
+        json!({"logicalName": "embedding_api_key", "ownership": "Tenant",
+               "kind": "postgres", "secretId": uuid::Uuid::new_v4().to_string()}),
+    ] {
+        let (s, b) = eve
+            .send(
+                Method::PUT,
+                "/admin/tenant-config",
+                Some("other"),
+                Some(json!({"fields": {
+                    "embedding_provider": {"ownership": "Tenant", "value": "openai"}},
+                    "secretReferences": {"embedding_api_key": reference}})),
+            )
+            .await;
+        assert!(
+            refused(s) || s == StatusCode::BAD_REQUEST || s == StatusCode::UNPROCESSABLE_ENTITY,
+            "eve stored the reference {reference}: {s} {b}"
+        );
+    }
+    // A provider base URL outside the operator allowlist is refused too.
+    let (s, b) = eve
+        .send(
+            Method::PUT,
+            "/admin/tenant-config",
+            Some("other"),
+            Some(json!({"fields": {
+                "embedding_provider": {"ownership": "Tenant", "value": "openai"},
+                "embedding_base_url": {"ownership": "Tenant", "value": "http://192.0.2.1/"}}})),
+        )
+        .await;
+    assert!(
+        refused(s) || s == StatusCode::BAD_REQUEST || s == StatusCode::UNPROCESSABLE_ENTITY,
+        "eve set a provider base URL: {s} {b}"
+    );
+    w.teardown().await;
+}
+
+/// F6: tenant configuration is shared state: what one replica stores, the
+/// other serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f6_tenant_config_is_shared_between_replicas() {
+    let w = World::build("r3_f6_config").await;
+    let b_server = w.env.server("replica-b", &ServerOpts::default()).await;
+    let on_a = w.api("tadmin");
+    let on_b = Api::new(&b_server, "tadmin").without_default_project();
+    let (s, b) = on_a
+        .send(
+            Method::PUT,
+            "/admin/tenant-config",
+            Some("acme"),
+            Some(json!({"fields": {"team_note": {"ownership": "Tenant", "value": "from-a"}}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let seen = eventually(
+        "config on replica b",
+        std::time::Duration::from_secs(15),
+        || {
+            let on_b = on_b.clone();
+            async move {
+                let (_, b) = on_b
+                    .send(Method::GET, "/admin/tenant-config", Some("acme"), None)
+                    .await;
+                (b["config"]["fields"]["team_note"]["value"] == "from-a").then_some(b)
+            }
+        },
+    )
+    .await;
+    assert_eq!(seen["config"]["fields"]["team_note"]["value"], "from-a");
+    drop(b_server);
+    w.teardown().await;
+}
+
+/// F7: two tenant admins revoking each other at once on two replicas never
+/// leave the tenant without a tenant admin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f7_the_last_tenant_admin_survives_concurrent_revokes() {
+    let w = World::build("r3_f7_last_admin").await;
+    let b_server = w.env.server("replica-b", &ServerOpts::default()).await;
+    let tadmin_a = w.api("tadmin");
+    let bob_b = Api::new(&b_server, "bob").without_default_project();
+    let admins = |pool: sqlx::PgPool, acme: String| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM user_roles WHERE tenant_id = $1 AND unit_id = $1 \
+             AND lower(role) = 'tenantadmin'",
+        )
+        .bind(acme)
+        .fetch_one(&pool)
+        .await
+        .expect("count")
+    };
+    for round in 0..8 {
+        for user in [&w.bob, &w.tadmin] {
+            let _ = w
+                .admin
+                .post(
+                    "/admin/roles/grant",
+                    Some("acme"),
+                    grant_body(user, "TenantAdmin", "tenant", &w.acme),
+                )
+                .await;
+        }
+        assert_eq!(admins(w.env.pool.clone(), w.acme.clone()).await, 2);
+        let revoke_bob = tadmin_a.send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.bob, "TenantAdmin", "tenant", &w.acme)),
+        );
+        let revoke_tadmin = bob_b.send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.tadmin, "TenantAdmin", "tenant", &w.acme)),
+        );
+        let ((s1, b1), (s2, b2)) = tokio::join!(revoke_bob, revoke_tadmin);
+        let left = admins(w.env.pool.clone(), w.acme.clone()).await;
+        assert!(
+            left >= 1,
+            "round {round}: no tenant admin left ({s1} {b1}; {s2} {b2})"
+        );
+    }
+    drop(b_server);
+    w.teardown().await;
+}
+
+/// HMAC-SHA256 of `body` with `secret`, as GitHub signs webhooks.
+fn github_signature(secret: &str, body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// F8: the GitHub webhook verifies its signature before anything else,
+/// and is reachable by GitHub (no bearer token).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f8_github_webhook_verifies_the_signature_first() {
+    let secret = "e2e-webhook-secret";
+    let w = World::build_with(
+        "r3_f8_webhook",
+        &ServerOpts {
+            extra_env: vec![("AETERNA_WEBHOOK_SECRET".into(), secret.into())],
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let url = format!("{}/api/v1/webhooks/github", w.server.base);
+    let http = reqwest::Client::new();
+    let body = json!({"action": "added", "member": {"login": "INJECTED-LOGIN"},
+                      "organization": {"login": "org"}})
+    .to_string();
+    for event in [
+        "membership",
+        "member",
+        "team",
+        "organization",
+        "pull_request",
+        "push",
+    ] {
+        // Unsigned, with a valid bearer token: refused.
+        let resp = http
+            .post(&url)
+            .bearer_auth(mint_token("nobody"))
+            .header("X-GitHub-Event", event)
+            .header("X-GitHub-Delivery", uuid::Uuid::new_v4().to_string())
+            .body(body.clone())
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "unsigned {event}");
+        // Wrong signature: refused.
+        let resp = http
+            .post(&url)
+            .header("X-GitHub-Event", event)
+            .header("X-GitHub-Delivery", uuid::Uuid::new_v4().to_string())
+            .header(
+                "X-Hub-Signature-256",
+                github_signature("wrong", body.as_bytes()),
+            )
+            .body(body.clone())
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "badly signed {event}"
+        );
+    }
+    assert!(
+        !w.server.log_text().contains("INJECTED-LOGIN"),
+        "unsigned payload content reached the logs"
+    );
+    // Correctly signed, without a bearer token: accepted; a replay of the
+    // same delivery is refused.
+    let delivery = uuid::Uuid::new_v4().to_string();
+    let signed = |http: reqwest::Client, delivery: String, body: String| {
+        let url = url.clone();
+        async move {
+            http.post(&url)
+                .header("X-GitHub-Event", "ping")
+                .header("X-GitHub-Delivery", delivery)
+                .header(
+                    "X-Hub-Signature-256",
+                    github_signature(secret, body.as_bytes()),
+                )
+                .body(body)
+                .send()
+                .await
+                .expect("request")
+                .status()
+        }
+    };
+    let ping = json!({"zen": "ok"}).to_string();
+    let s = signed(http.clone(), delivery.clone(), ping.clone()).await;
+    assert!(s.is_success(), "signed delivery without bearer: {s}");
+    let s = signed(http.clone(), delivery, ping.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "replayed delivery");
+    // Oversized bodies are refused before anything else.
+    let big = "x".repeat(30 * 1024 * 1024);
+    let resp = http
+        .post(&url)
+        .header("X-GitHub-Event", "ping")
+        .header("X-GitHub-Delivery", uuid::Uuid::new_v4().to_string())
+        .body(big)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    w.teardown().await;
+}
+
+/// F11: project-layer knowledge belongs to its project: a developer of
+/// one project cannot rewrite or delete another project's items.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_f11_project_knowledge_is_scoped_to_its_project() {
+    let w = World::build("r3_f11_knowledge").await;
+    let carol = w.api("carol");
+    let (s, b) = carol
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "carol p3 decision", "path": "adr/carol.md", "layer": "project", "projectId": w.p3}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let alice = w.api("alice");
+    let (s, b) = alice
+        .send(
+            Method::PUT,
+            "/knowledge/adr%2Fcarol.md",
+            Some("acme"),
+            Some(json!({"content": "alice rewrote p3's item"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "alice rewrote p3's item: {b}");
+    let (s, b) = alice
+        .send(
+            Method::DELETE,
+            "/knowledge/adr%2Fcarol.md",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "alice deleted p3's item: {b}");
+    // alice may write her own project's items.
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "alice p1 decision", "path": "adr/alice.md", "layer": "project", "projectId": w.p1}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = alice
+        .post(
+            "/knowledge/create",
+            Some("acme"),
+            json!({"content": "alice into p3", "path": "adr/alice-p3.md", "layer": "project", "projectId": w.p3}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "alice created an item in p3: {b}");
+    w.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Structural: every non-public route checks membership of the named tenant
+// ---------------------------------------------------------------------------
+
+/// How a router function is mounted by `cli/src/server/router.rs`.
+struct Mount {
+    /// `file::function` of the router.
+    router: &'static str,
+    /// Path prefix it is nested under.
+    prefix: &'static str,
+    /// Reachable without authentication (and then authenticated by its
+    /// own means, e.g. an OAuth exchange or a webhook signature).
+    public: bool,
+}
+
+/// Every router function of the server and where it is mounted. A router
+/// function missing here fails [`declared_routes`], so a new one must be
+/// classified.
+const MOUNTS: &[Mount] = &[
+    Mount {
+        router: "health::router",
+        prefix: "",
+        public: true,
+    },
+    Mount {
+        router: "plugin_auth::router",
+        prefix: "/api/v1",
+        public: true,
+    },
+    Mount {
+        router: "plugin_auth::web_oauth_router",
+        prefix: "/api/v1",
+        public: true,
+    },
+    Mount {
+        router: "webhooks::router",
+        prefix: "/api/v1",
+        public: true,
+    },
+    Mount {
+        router: "metrics::router",
+        prefix: "",
+        public: true,
+    },
+    Mount {
+        router: "plugin_auth::admin_session_router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "knowledge_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "governance_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "sessions::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "admin_sync::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "bootstrap_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "tenant_wiring_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "tenant_events_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "manifest_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "tenant_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "org_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "team_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "project_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "user_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "role_grants::router",
+        prefix: "/api/v1/admin",
+        public: false,
+    },
+    Mount {
+        router: "service_tokens::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "govern_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "sync::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "backup_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "gdpr_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "lifecycle_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "graph_digest_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "memory_api::router",
+        prefix: "/api/v1",
+        public: false,
+    },
+    Mount {
+        router: "mcp_transport::router",
+        prefix: "/mcp",
+        public: false,
+    },
+];
+
+/// `text` up to its test module (a `#[cfg(test)]` at the start of a line).
+fn production_part(text: &str) -> &str {
+    text.find("\n#[cfg(test)]\nmod ")
+        .map_or(text, |at| &text[..at])
+}
+
+/// The routes the server declares: `(method, path, public)`, read from the
+/// router functions in `cli/src/server/` (every `.route(...)` call).
+fn declared_routes() -> Vec<(String, String, bool)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server");
+    let route_re = regex::Regex::new(r#"\.route\(\s*"([^"]+)""#).expect("regex");
+    let method_re = regex::Regex::new(r"\b(get|post|put|delete|patch)\s*\(").expect("regex");
+    let fn_re = regex::Regex::new(r"(?m)^pub fn (\w+)\(").expect("regex");
+    let mut routes = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).expect("server dir").flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let module = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let text = std::fs::read_to_string(&path).expect("read");
+        // Production code only: stop at the test module.
+        let text = production_part(&text);
+        let fns: Vec<(usize, String)> = fn_re
+            .captures_iter(text)
+            .map(|c| (c.get(0).map_or(0, |m| m.start()), c[1].to_string()))
+            .collect();
+        for (i, (start, name)) in fns.iter().enumerate() {
+            let end = fns.get(i + 1).map_or(text.len(), |(s, _)| *s);
+            let body = &text[*start..end];
+            if !body.contains(".route(") {
+                continue;
+            }
+            let key = format!("{module}::{name}");
+            let mount = MOUNTS
+                .iter()
+                .find(|m| m.router == key)
+                .unwrap_or_else(|| panic!("router {key} is not classified in MOUNTS"));
+            seen.insert(key);
+            let starts: Vec<(usize, String)> = route_re
+                .captures_iter(body)
+                .map(|c| (c.get(0).map_or(0, |m| m.end()), c[1].to_string()))
+                .collect();
+            for (j, (at, route)) in starts.iter().enumerate() {
+                let until = starts.get(j + 1).map_or(body.len(), |(s, _)| *s);
+                let handlers = &body[*at..until];
+                let handlers = handlers.split(".with_state(").next().unwrap_or_default();
+                for m in method_re.captures_iter(handlers) {
+                    routes.push((
+                        m[1].to_uppercase(),
+                        format!("{}{}", mount.prefix, route),
+                        mount.public,
+                    ));
+                }
+            }
+        }
+    }
+    for m in MOUNTS {
+        assert!(
+            seen.contains(m.router),
+            "MOUNTS names {} but no such router declares routes",
+            m.router
+        );
+    }
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
+/// Routes whose path parameter names no tenant resource.
+const STATELESS_PATH_ROUTES: &[&str] = &[
+    // Echoes the session id; stores and reads nothing.
+    "/api/v1/sessions/{id}/end",
+];
+
+/// Structural rule: a valid token of an identity without membership in the
+/// tenant it names reaches no non-public route; and naming its own tenant
+/// while the path names another tenant's resources succeeds on none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_every_route_checks_membership_of_the_named_tenant() {
+    let routes = declared_routes();
+    assert!(routes.len() > 100, "route table parsed: {}", routes.len());
+    let w = World::build("r3_route_walk").await;
+    let params = |path: &str| -> String {
+        let mut out = String::new();
+        let mut rest = path;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let close = rest[open..].find('}').map_or(rest.len(), |c| open + c);
+            let name = rest[open + 1..close].trim_start_matches('*');
+            out.push_str(match name {
+                "tenant" | "tenant_id" | "slug" | "tenant_slug" | "tenantId" => &w.acme,
+                "org_id" | "orgId" => &w.org1,
+                "team_id" | "teamId" => &w.team1,
+                "project_id" | "projectId" | "project" | "unit_id" | "id" | "unit" => &w.p1,
+                "user_id" | "userId" => &w.alice,
+                _ => "x",
+            });
+            rest = &rest[(close + 1).min(rest.len())..];
+        }
+        out.push_str(rest);
+        out
+    };
+    let http = reqwest::Client::new();
+    let mut failures = Vec::new();
+    for (method, path, public) in &routes {
+        if *public {
+            continue;
+        }
+        let url = format!("{}{}", w.server.base, params(path));
+        let method = Method::from_bytes(method.as_bytes()).expect("method");
+        for (login, tenant) in [("nobody", "acme"), ("dave", "acme")] {
+            let mut req = http
+                .request(method.clone(), &url)
+                .bearer_auth(mint_token(login))
+                .header("X-Tenant-ID", tenant);
+            if method != Method::GET {
+                req = req.json(&json!({}));
+            }
+            let status = req.send().await.expect("request").status();
+            if !refused(status) {
+                failures.push(format!("{login}@{tenant} {method} {path} -> {status}"));
+            }
+        }
+        // dave names his own tenant; the path names acme's resources.
+        if path.contains('{') && !STATELESS_PATH_ROUTES.contains(&path.as_str()) {
+            let mut req = http
+                .request(method.clone(), &url)
+                .bearer_auth(mint_token("dave"))
+                .header("X-Tenant-ID", "other");
+            if method != Method::GET {
+                req = req.json(&json!({}));
+            }
+            let status = req.send().await.expect("request").status();
+            if status.is_success() {
+                failures.push(format!("dave@other {method} {path} -> {status}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "routes reachable without membership:\n{}",
+        failures.join("\n")
+    );
+    w.teardown().await;
+}
+
+/// Lint: no request handler reads identity headers itself; they are read
+/// only by the shared identity resolution (`context.rs`, `mod.rs`,
+/// `auth_middleware.rs`) and only in dev-header mode.
+#[test]
+fn r3_no_handler_reads_identity_headers() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let allowed = [
+        "cli/src/server/context.rs",
+        "cli/src/server/mod.rs",
+        "cli/src/server/auth_middleware.rs",
+    ];
+    let re = regex::Regex::new(r#"(?i)\.get\(\s*"x-(tenant-id|user-id|user-role)"\s*\)"#)
+        .expect("regex");
+    let mut offenders = Vec::new();
+    for dir in [
+        "cli/src",
+        "knowledge/src",
+        "tools/src",
+        "sync/src",
+        "memory/src",
+        "storage/src",
+    ] {
+        let mut stack = vec![root.join(dir)];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let rel = p
+                    .strip_prefix(&root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if allowed.iter().any(|a| rel == *a) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                if re.is_match(production_part(&text)) {
+                    offenders.push(rel);
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "identity headers read outside the extractor: {offenders:?}"
+    );
+}
+
+/// Admin-UI web login: the OAuth `state` is bound to the browser that
+/// started the login (an HttpOnly cookie), so a callback link minted by
+/// someone else cannot log a victim's browser into the sender's account.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn r3_web_login_state_is_bound_to_the_browser() {
+    let w = World::build_with(
+        "r3_web_login",
+        &ServerOpts {
+            extra_env: vec![
+                (
+                    "AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_ID".into(),
+                    "e2e-client".into(),
+                ),
+                (
+                    "AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_SECRET".into(),
+                    "e2e-client-secret".into(),
+                ),
+                // Nothing listens here: the code exchange fails if reached.
+                (
+                    "AETERNA_GITHUB_OAUTH_BASE_URL".into(),
+                    "http://127.0.0.1:9".into(),
+                ),
+                (
+                    "AETERNA_PLUGIN_AUTH_REDIRECT_BASE_URL".into(),
+                    "http://ui.example.test".into(),
+                ),
+            ],
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let location = |resp: &reqwest::Response| {
+        resp.headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // The attacker starts a login and keeps the state.
+    let start = http
+        .get(format!("{}/api/v1/auth/web/authorize", w.server.base))
+        .send()
+        .await
+        .expect("authorize");
+    let to_github = location(&start);
+    let state = to_github
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("state in the redirect")
+        .to_string();
+    let cookie = start
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("aeterna_oauth_state="))
+        .map(|c| c.split(';').next().unwrap_or_default().to_string());
+
+    // The victim's browser opens the attacker's callback link: no cookie.
+    let victim = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?code=attacker-code&state={state}",
+            w.server.base
+        ))
+        .send()
+        .await
+        .expect("callback");
+    assert!(
+        location(&victim).contains("error=invalid_state"),
+        "a callback without the browser's state cookie was accepted: {}",
+        location(&victim)
+    );
+
+    // The browser that started the login gets past the state check.
+    let cookie = cookie.expect("the authorize response sets a state cookie");
+    let start = http
+        .get(format!("{}/api/v1/auth/web/authorize", w.server.base))
+        .send()
+        .await
+        .expect("authorize");
+    let own_state = location(&start)
+        .split("state=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("state")
+        .to_string();
+    let own_cookie = start
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("aeterna_oauth_state="))
+        .expect("cookie")
+        .to_string();
+    assert!(own_cookie.contains("HttpOnly"), "{own_cookie}");
+    assert!(own_cookie.contains("SameSite=Lax"), "{own_cookie}");
+    // A cookie of another login does not match this state.
+    let mixed = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?code=c&state={own_state}",
+            w.server.base
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .expect("callback");
+    assert!(
+        location(&mixed).contains("error=invalid_state"),
+        "a state cookie of another login was accepted: {}",
+        location(&mixed)
+    );
+    let own = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?code=own-code&state={own_state}",
+            w.server.base
+        ))
+        .header("cookie", own_cookie.split(';').next().unwrap_or_default())
+        .send()
+        .await
+        .expect("callback");
+    let own_location = location(&own);
+    assert!(
+        own_location.contains("error=") && !own_location.contains("error=invalid_state"),
+        "the starting browser's callback was refused: {own_location}"
+    );
+    w.teardown().await;
+}
+
+/// Every role grant and revoke is in the audit log, whichever route made
+/// it, with the acting user and the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r3_role_grants_and_revokes_are_audited() {
+    let w = World::build("r3_role_audit").await;
+    let ta = w.api("tadmin");
+    let audited = |action: &'static str, subject: String| {
+        let pool = w.env.pool.clone();
+        let actor = w.tadmin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM governance_audit_log
+                 WHERE action = $1 AND actor_id::text = $2
+                   AND (target_id = $3 OR details::text LIKE '%' || $3 || '%')",
+            )
+            .bind(action)
+            .bind(actor)
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .expect("count audit rows")
+        }
+    };
+
+    // /admin/roles/*
+    let (s, b) = ta
+        .post(
+            "/admin/roles/grant",
+            Some("acme"),
+            grant_body(&w.carol, "Architect", "project", &w.p1),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(audited("role_granted", w.carol.clone()).await, 1, "grant");
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            "/admin/roles/revoke",
+            Some("acme"),
+            Some(grant_body(&w.carol, "Architect", "project", &w.p1)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(audited("role_revoked", w.carol.clone()).await, 1, "revoke");
+
+    // /user/{id}/roles
+    let (s, b) = ta
+        .post(
+            &format!("/user/{}/roles", w.carol),
+            Some("acme"),
+            json!({"role": "TechLead", "scope": format!("project:{}", w.p1)}),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_granted", w.carol.clone()).await,
+        2,
+        "user grant"
+    );
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            &format!("/user/{}/roles/TechLead", w.carol),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_revoked", w.carol.clone()).await,
+        2,
+        "user revoke"
+    );
+
+    // /govern/roles
+    let (s, b) = ta
+        .post(
+            "/govern/roles",
+            Some("acme"),
+            json!({"principal": w.carol, "role": "architect"}),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_granted", w.carol.clone()).await,
+        3,
+        "govern grant"
+    );
+    let (s, b) = ta
+        .send(
+            Method::DELETE,
+            &format!("/govern/roles/{}/architect", w.carol),
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert!(s.is_success(), "{s} {b}");
+    assert_eq!(
+        audited("role_revoked", w.carol.clone()).await,
+        3,
+        "govern revoke"
     );
     w.teardown().await;
 }

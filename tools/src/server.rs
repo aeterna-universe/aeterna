@@ -12,10 +12,9 @@ use crate::graph::{
     GraphTraverseTool, GraphUnlinkTool, GraphViolationsTool,
 };
 use crate::knowledge::{
-    InMemoryKnowledgeProposalStorage, KnowledgeApproveTool, KnowledgeGetTool, KnowledgeLinkTool,
-    KnowledgeListTool, KnowledgePromoteTool, KnowledgePromotionPreviewTool, KnowledgeProposeTool,
-    KnowledgeQueryTool, KnowledgeRejectTool, KnowledgeReviewPendingTool,
-    SimpleKnowledgeInterpreter,
+    KnowledgeApproveTool, KnowledgeGetTool, KnowledgeLinkTool, KnowledgeListTool,
+    KnowledgePromoteTool, KnowledgePromotionPreviewTool, KnowledgeProposeTool, KnowledgeQueryTool,
+    KnowledgeRejectTool, KnowledgeReviewPendingTool, SimpleKnowledgeInterpreter,
 };
 use crate::memory::{
     DefaultPromotionGovernance, GraphNeighborsTool, GraphPathTool, GraphQueryTool, MemoryAddTool,
@@ -181,8 +180,10 @@ impl McpServer {
             memory_manager.clone(),
             knowledge_repository.clone(),
         )));
+        // Drafts are returned to the caller and kept nowhere: no replica
+        // holds state another cannot see.
         registry.register(Box::new(KnowledgeProposeTool::new(
-            Arc::new(InMemoryKnowledgeProposalStorage::default()),
+            Arc::new(crate::knowledge::ReturnedDraftStorage),
             Arc::new(SimpleKnowledgeInterpreter),
         )));
         registry.register(Box::new(KnowledgePromotionPreviewTool::new(
@@ -220,14 +221,14 @@ impl McpServer {
             storage_backend.clone(),
             governance_engine.clone(),
         )));
-        registry.register(Box::new(UserRoleAssignTool::new(
-            storage_backend.clone(),
-            governance_engine.clone(),
-        )));
-        registry.register(Box::new(UserRoleRemoveTool::new(
-            storage_backend.clone(),
-            governance_engine.clone(),
-        )));
+        registry.register(Box::new(
+            UserRoleAssignTool::new(storage_backend.clone(), governance_engine.clone())
+                .with_audit(governance_storage.clone()),
+        ));
+        registry.register(Box::new(
+            UserRoleRemoveTool::new(storage_backend.clone(), governance_engine.clone())
+                .with_audit(governance_storage.clone()),
+        ));
         registry.register(Box::new(HierarchyNavigateTool::new(storage_backend)));
 
         // Register UX-first governance workflow tools
@@ -508,6 +509,34 @@ impl McpServer {
                     }
                 }
 
+                // The tool's role floor, in code, for an authenticated
+                // caller (the policy check above is an additional layer).
+                // A service-token agent reaches only the tools its
+                // capability names (checked by the transport), all of which
+                // have the member floor.
+                if let Some(resolved) = caller {
+                    let floor = self
+                        .registry
+                        .required_role(&name)
+                        .unwrap_or(crate::tools::RoleFloor::PlatformAdmin);
+                    let met = if resolved.agent_authenticated {
+                        floor == crate::tools::RoleFloor::Member
+                    } else {
+                        floor.is_met_by(&resolved.context.roles)
+                    };
+                    if !met {
+                        warn!(tool = %name, ?floor, "caller below the tool's role floor");
+                        return JsonRpcResponse {
+                            jsonrpc: "2.0".to_string(),
+                            id: request.id,
+                            result: None,
+                            error: Some(JsonRpcError::unauthorized(format!(
+                                "forbidden: {name} requires the {floor:?} role floor in this tenant"
+                            ))),
+                        };
+                    }
+                }
+
                 let call_result = self
                     .registry
                     .call_as(&name, &tenant_context, tool_params)
@@ -743,6 +772,7 @@ impl McpServer {
             auth_context.agent_id = None;
         }
         let resolved = ResolvedCaller {
+            agent_authenticated: caller.agent_authenticated,
             context,
             auth_context,
         };
@@ -783,6 +813,8 @@ pub struct McpCaller {
 
 /// The contexts one `tools/call` runs with.
 struct ResolvedCaller {
+    /// The caller authenticated as an agent (service token).
+    agent_authenticated: bool,
     /// The context tools act in.
     context: mk_core::types::TenantContext,
     /// The context authorisation checks: the caller's, with an agent only
@@ -1538,12 +1570,15 @@ mod tests {
     // ── Task 4.2: MCP handle_request_for tenant scope enforcement ─────
 
     /// A user caller of `tenant` with no roles.
+    /// A Developer of `tenant`.
     fn caller(tenant: &str, user: &str) -> McpCaller {
+        let mut context = mk_core::types::TenantContext::new(
+            mk_core::types::TenantId::new(tenant.to_string()).expect("tenant"),
+            mk_core::types::UserId::new(user.to_string()).expect("user"),
+        );
+        context.roles = vec![mk_core::types::Role::Developer.into()];
         McpCaller {
-            context: mk_core::types::TenantContext::new(
-                mk_core::types::TenantId::new(tenant.to_string()).expect("tenant"),
-                mk_core::types::UserId::new(user.to_string()).expect("user"),
-            ),
+            context,
             tenant_names: vec![tenant.to_string()],
             agent_authenticated: false,
         }
@@ -1724,8 +1759,9 @@ mod tests {
             .await;
         let seen = seen.lock().expect("lock");
         let ctx = seen.last().expect("the call was authorised");
-        assert!(
-            ctx.roles.is_empty(),
+        assert_eq!(
+            ctx.roles,
+            vec![mk_core::types::Role::Developer.into()],
             "payload roles reached authorisation: {:?}",
             ctx.roles
         );
@@ -1737,6 +1773,96 @@ mod tests {
 
     /// The roles a caller holds are the server's: an authenticated caller
     /// with the developer role stays a developer whatever the payload says.
+    /// Every registered tool declares a role floor, and the tools that
+    /// change shared state or administer have one above "any member".
+    #[tokio::test]
+    async fn every_registered_tool_has_a_role_floor() {
+        use crate::tools::RoleFloor;
+        let server = setup_server().await;
+        let floors = server.registry().role_floors();
+        assert_eq!(floors.len(), server.list_tools().len());
+        let at_least = |name: &str, wanted: RoleFloor| {
+            // The governance workflow tools are registered only with
+            // governance storage, which the test server has not.
+            let Some(floor) = server.registry().required_role(name) else {
+                assert!(name.starts_with("governance_"), "{name} is not registered");
+                return;
+            };
+            assert!(floor >= wanted, "{name}: {floor:?} < {wanted:?}");
+        };
+        for name in [
+            "memory_optimize",
+            "sync_now",
+            "note_capture",
+            "aeterna_knowledge_propose",
+            "aeterna_knowledge_promote",
+            "aeterna_knowledge_approve",
+            "aeterna_knowledge_reject",
+            "aeterna_memory_promote",
+            "aeterna_memory_auto_promote",
+            "governance_request_create",
+        ] {
+            at_least(name, RoleFloor::Developer);
+        }
+        for name in [
+            "governance_unit_create",
+            "governance_policy_add",
+            "governance_role_assign",
+            "governance_role_remove",
+            "governance_role_revoke",
+            "governance_principal_role_assign",
+            "governance_approve",
+            "governance_reject",
+        ] {
+            at_least(name, RoleFloor::Admin);
+        }
+        for name in [
+            "knowledge_resolve_conflict",
+            "governance_configure",
+            "governance_audit_list",
+        ] {
+            at_least(name, RoleFloor::TenantAdmin);
+        }
+    }
+
+    /// The floor is enforced in dispatch, whatever the policy backend says
+    /// (the test server's backend allows everything).
+    #[tokio::test]
+    async fn a_caller_below_the_floor_is_refused() {
+        let server = setup_server().await;
+        let call = |name: &str| JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(1),
+            method: "tools/call".to_string(),
+            params: Some(json!({"name": name, "arguments": {}})),
+        };
+        let mut viewer = caller("tenant-a", "user-v");
+        viewer.context.roles = vec![mk_core::types::Role::Viewer.into()];
+        for name in ["sync_now", "knowledge_resolve_conflict", "memory_optimize"] {
+            let resp = server.handle_request_for(call(name), &viewer).await;
+            let err = resp
+                .error
+                .unwrap_or_else(|| panic!("{name} ran for a viewer"));
+            assert_eq!(err.code, -32003, "{name}: {}", err.message);
+        }
+        let mut nobody = caller("tenant-a", "user-n");
+        nobody.context.roles.clear();
+        let resp = server
+            .handle_request_for(call("memory_search"), &nobody)
+            .await;
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(-32003),
+            "a non-member searched"
+        );
+        let mut developer = caller("tenant-a", "user-d");
+        developer.context.roles = vec![mk_core::types::Role::Developer.into()];
+        let resp = server
+            .handle_request_for(call("knowledge_resolve_conflict"), &developer)
+            .await;
+        assert_eq!(resp.error.map(|e| e.code), Some(-32003));
+    }
+
     #[tokio::test]
     async fn the_callers_roles_come_from_the_server() {
         let (server, seen) = setup_server_recording().await;

@@ -12,12 +12,12 @@ use idp_sync::config::GitHubConfig;
 use idp_sync::sync::SyncReport;
 use memory::provider_registry::github_config_keys;
 use mk_core::traits::TenantConfigProvider;
-use mk_core::types::{Role, TenantId};
+use mk_core::types::TenantId;
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{AppState, authenticated_platform_context, authenticated_tenant_context};
+use super::{AppState, authenticated_tenant_context};
 
 static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TENANT_SYNC_LOCKS: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
@@ -52,19 +52,8 @@ async fn handle_github_sync(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let (_user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp,
-    };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        );
+    if let Err(resp) = crate::server::authz::require_platform_admin(&state, &headers).await {
+        return resp;
     }
 
     if SYNC_IN_PROGRESS
@@ -132,10 +121,11 @@ async fn sync_tenant_github(
 
     let same_tenant = ctx.tenant_id.as_str() == tenant_record.0.to_string()
         || ctx.tenant_id.as_str() == tenant_record.1;
-    #[allow(clippy::nonminimal_bool)] // Current form is clearer than De Morgan alternative
-    if !ctx.has_known_role(&Role::PlatformAdmin)
-        && !(ctx.has_known_role(&Role::TenantAdmin) && same_tenant)
-    {
+    let caller = match crate::server::authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
+    if !(caller.is_platform_admin() || (caller.is_tenant_admin() && same_tenant)) {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -603,6 +593,7 @@ mod tests {
     use knowledge::tenant_repo_resolver::TenantRepositoryResolver;
     use memory::manager::MemoryManager;
     use mk_core::traits::{AuthorizationService, KnowledgeRepository};
+    use mk_core::types::Role;
     use mk_core::types::{
         KnowledgeEntry, KnowledgeLayer, ReasoningStrategy, ReasoningTrace, RoleIdentifier,
         TenantContext, UserId,

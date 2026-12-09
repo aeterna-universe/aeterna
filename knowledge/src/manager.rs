@@ -158,6 +158,90 @@ impl KnowledgeManager {
         }
     }
 
+    /// The unit owning `entry` (its [`mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY`]),
+    /// or the tenant for a Tenant-layer item. An item of a lower layer
+    /// without an owner has none: only a TenantAdmin curates it.
+    #[must_use]
+    pub fn owner_unit_of(ctx: &TenantContext, entry: &KnowledgeEntry) -> Option<String> {
+        if entry.layer == KnowledgeLayer::Tenant {
+            return Some(ctx.tenant_id.as_str().to_string());
+        }
+        entry
+            .metadata
+            .get(mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// The unit at `layer`'s level above (or at) `source_owner`: the owner
+    /// of an item promoted from it. `None` for the Tenant layer (owned by
+    /// the tenant) or when the hierarchy cannot tell; such an item is then
+    /// curated by TenantAdmins only.
+    async fn owner_at_layer(
+        &self,
+        ctx: &TenantContext,
+        source_owner: Option<&str>,
+        layer: KnowledgeLayer,
+    ) -> Option<String> {
+        let level = match layer {
+            KnowledgeLayer::Tenant => return None,
+            KnowledgeLayer::Org => 1,
+            KnowledgeLayer::Team => 2,
+            KnowledgeLayer::Project => 3,
+        };
+        let store = self.grant_store.as_deref()?;
+        let chain = store
+            .unit_chain(ctx.tenant_id.as_str(), source_owner?)
+            .await
+            .ok()
+            .flatten()?;
+        let index = chain.len().checked_sub(1 + level)?;
+        chain.get(index).cloned()
+    }
+
+    /// Require that the caller may curate the item of `layer` owned by
+    /// `owner_unit` (create, change, delete or review it): a curating role
+    /// on that unit or an ancestor
+    /// ([`mk_core::authz::Caller::require_knowledge_curation`]). With no
+    /// owner (an item of a lower layer that names none) only a TenantAdmin
+    /// may.
+    ///
+    /// # Errors
+    /// [`KnowledgeManagerError::Authorization`] when the caller may not,
+    /// [`KnowledgeManagerError::Validation`] when the unit is not of the
+    /// layer or not in the tenant.
+    pub async fn authorize_item_curation(
+        &self,
+        ctx: &TenantContext,
+        layer: KnowledgeLayer,
+        owner_unit: Option<&str>,
+    ) -> Result<(), KnowledgeManagerError> {
+        let Some(store) = self.grant_store.as_deref() else {
+            return Self::enforce_reviewer_layer_authority(ctx, layer);
+        };
+        let caller =
+            mk_core::authz::Caller::load(store, ctx.user_id.as_str(), ctx.tenant_id.as_str())
+                .await
+                .map_err(|e| KnowledgeManagerError::Authorization(e.to_string()))?;
+        let unit = match (layer, owner_unit) {
+            (KnowledgeLayer::Tenant, _) => ctx.tenant_id.as_str(),
+            (_, Some(unit)) => unit,
+            (_, None) => {
+                return caller
+                    .require_tenant_admin()
+                    .map_err(|e| KnowledgeManagerError::Authorization(e.to_string()));
+            }
+        };
+        match caller.require_knowledge_curation(store, layer, unit).await {
+            Ok(()) => Ok(()),
+            Err(
+                e @ (mk_core::authz::AuthzError::Invalid(_)
+                | mk_core::authz::AuthzError::NotFound(_)),
+            ) => Err(KnowledgeManagerError::Validation(e.to_string())),
+            Err(e) => Err(KnowledgeManagerError::Authorization(e.to_string())),
+        }
+    }
+
     fn contains_sensitive_content(content: &str) -> bool {
         const SENSITIVE_PATTERNS: &[&str] = &[
             "password",
@@ -549,6 +633,99 @@ impl KnowledgeManager {
             }
         }
         Ok(None)
+    }
+
+    /// Record a review decision on the knowledge item at `path` in
+    /// `layer`: `Accepted`, or back to `Draft` with the rejection reason.
+    /// Requires curation rights on the item's unit
+    /// ([`Self::authorize_item_curation`]).
+    ///
+    /// # Errors
+    /// [`KnowledgeManagerError::Authorization`] when the caller may not
+    /// curate the item, [`KnowledgeManagerError::SourceNotFound`] when no
+    /// such item exists, or a repository error.
+    pub async fn review_item(
+        &self,
+        ctx: TenantContext,
+        layer: KnowledgeLayer,
+        path: &str,
+        rejection_reason: Option<&str>,
+    ) -> Result<String, KnowledgeManagerError> {
+        Self::enforce_cross_tenant_context(&ctx)?;
+        let mut entry = self
+            .repository
+            .get(ctx.clone(), layer, path)
+            .await?
+            .ok_or_else(|| KnowledgeManagerError::SourceNotFound(path.to_string()))?;
+        let owner = Self::owner_unit_of(&ctx, &entry);
+        self.authorize_item_curation(&ctx, layer, owner.as_deref())
+            .await?;
+        let message = match rejection_reason {
+            None => {
+                entry.status = mk_core::types::KnowledgeStatus::Accepted;
+                "Proposal approved".to_string()
+            }
+            Some(reason) => {
+                entry.status = mk_core::types::KnowledgeStatus::Draft;
+                entry
+                    .metadata
+                    .insert("rejection_reason".to_string(), serde_json::json!(reason));
+                "Proposal rejected".to_string()
+            }
+        };
+        Ok(self.repository.store(ctx, entry, &message).await?)
+    }
+
+    /// After a data-subject erasure: every item of `tenant` that `subject`
+    /// authored (`author`, or a metadata value equal to the subject's id) is
+    /// attributed to `pseudonym` instead. The item stays: it is the
+    /// tenant's knowledge. Returns the paths changed.
+    ///
+    /// # Errors
+    /// A repository failure; items changed before it stay changed, and a
+    /// retry changes the rest.
+    pub async fn reassign_author(
+        &self,
+        tenant: &mk_core::types::TenantId,
+        subject: &str,
+        pseudonym: &str,
+    ) -> Result<Vec<String>, KnowledgeManagerError> {
+        let system = mk_core::types::UserId::new("system:data-subject-request".to_string())
+            .ok_or_else(|| KnowledgeManagerError::Config("invalid system user id".into()))?;
+        let ctx = TenantContext::new(tenant.clone(), system);
+        let mut changed = Vec::new();
+        for layer in [
+            KnowledgeLayer::Tenant,
+            KnowledgeLayer::Org,
+            KnowledgeLayer::Team,
+            KnowledgeLayer::Project,
+        ] {
+            for mut entry in self.repository.list(ctx.clone(), layer, "").await? {
+                let mut touched = false;
+                if entry.author.as_deref() == Some(subject) {
+                    entry.author = Some(pseudonym.to_string());
+                    touched = true;
+                }
+                for value in entry.metadata.values_mut() {
+                    if value.as_str() == Some(subject) {
+                        *value = serde_json::json!(pseudonym);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let path = entry.path.clone();
+                    self.repository
+                        .store(
+                            ctx.clone(),
+                            entry,
+                            "Reassign authorship after a data-subject erasure",
+                        )
+                        .await?;
+                    changed.push(path);
+                }
+            }
+        }
+        Ok(changed)
     }
 
     pub async fn get_promotion_request(
@@ -1054,6 +1231,20 @@ impl KnowledgeManager {
             summaries: source_entry.summaries.clone(),
             metadata: {
                 let mut m = source_entry.metadata.clone();
+                m.remove(mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY);
+                if let Some(owner) = self
+                    .owner_at_layer(
+                        &ctx,
+                        Self::owner_unit_of(&ctx, &source_entry).as_deref(),
+                        req.target_layer,
+                    )
+                    .await
+                {
+                    m.insert(
+                        mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+                        serde_json::json!(owner),
+                    );
+                }
                 m.insert(
                     "variant_role".to_string(),
                     serde_json::json!(KnowledgeVariantRole::Canonical),
@@ -1115,6 +1306,15 @@ impl KnowledgeManager {
                         summaries: HashMap::new(),
                         metadata: {
                             let mut m = HashMap::new();
+                            if let Some(owner) = source_entry
+                                .metadata
+                                .get(mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY)
+                            {
+                                m.insert(
+                                    mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+                                    owner.clone(),
+                                );
+                            }
                             m.insert("variant_role".to_string(), serde_json::json!(variant_role));
                             m.insert(
                                 "residual_from_id".to_string(),

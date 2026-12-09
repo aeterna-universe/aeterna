@@ -196,7 +196,6 @@ jobs:
           AETERNA_ADMIN_BOOTSTRAP_EMAIL: bench-admin@example.com
           AETERNA_ADMIN_BOOTSTRAP_PROVIDER: github
           AETERNA_ADMIN_BOOTSTRAP_PROVIDER_SUBJECT: bench-admin
-          AETERNA_ALLOW_PERMISSIVE_AUTH: dev
           # Graph: event sourcing + linker, with a budget that does not throttle the run.
           GR_ENABLED: 'true'
           GR_DATABASE_PATH: ':memory:'

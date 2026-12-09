@@ -290,6 +290,10 @@ where
     R: ApproverResolver + 'static,
     N: NotificationService + 'static,
 {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_policy_propose"
     }
@@ -370,6 +374,10 @@ impl<S> Tool for PolicyListPendingTool<S>
 where
     S: PolicyProposalStorage + 'static,
 {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_policy_list_pending"
     }

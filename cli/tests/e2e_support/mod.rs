@@ -556,6 +556,12 @@ pub async fn stub_messages(
 // Server process
 // ---------------------------------------------------------------------------
 
+/// The policy backend e2e servers run with: `AETERNA_E2E_AUTH_BACKEND`, or
+/// the server's default (the shipped Cedar policies).
+pub fn e2e_auth_backend() -> String {
+    std::env::var("AETERNA_E2E_AUTH_BACKEND").unwrap_or_else(|_| "cedar".to_string())
+}
+
 pub fn free_port() -> u16 {
     StdTcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -599,6 +605,13 @@ impl Server {
         stub: &Stub,
         opts: &ServerOpts,
     ) -> Self {
+        let mut server = Self::spawn(name, dir, backends, stub, opts);
+        server.wait_ready().await;
+        server
+    }
+
+    /// Start the process without waiting for it to become ready.
+    fn spawn(name: &str, dir: &Path, backends: &Backends, stub: &Stub, opts: &ServerOpts) -> Self {
         let port = free_port();
         let metrics_port = free_port();
         let home = dir.join(format!("{name}-home"));
@@ -646,11 +659,7 @@ impl Server {
             // The policy engine: the server's default (the shipped Cedar
             // policies) unless `AETERNA_E2E_AUTH_BACKEND` names another,
             // e.g. `allow-all` (development only, hence the dev flag).
-            (
-                "AETERNA_AUTH_BACKEND",
-                std::env::var("AETERNA_E2E_AUTH_BACKEND").unwrap_or_else(|_| "cedar".to_string()),
-            ),
-            ("AETERNA_ALLOW_PERMISSIVE_AUTH", "dev".to_string()),
+            ("AETERNA_AUTH_BACKEND", e2e_auth_backend()),
             // Dev/CI KMS: base64 of 32 fixed test bytes.
             (
                 "AETERNA_LOCAL_KMS_KEY",
@@ -671,6 +680,11 @@ impl Server {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
+        // The development flag only where the allow-all backend needs it:
+        // every other run starts the way production does, without it.
+        if e2e_auth_backend() == "allow-all" {
+            env.push(("AETERNA_ALLOW_PERMISSIVE_AUTH".into(), "dev".into()));
+        }
         env.extend(opts.extra_env.iter().cloned());
 
         let child = Command::new(env!("CARGO_BIN_EXE_aeterna"))
@@ -691,38 +705,57 @@ impl Server {
             .stderr(log_file)
             .spawn()
             .expect("spawn aeterna serve");
-        let mut server = Self {
+        Self {
             child: Some(child),
             base: format!("http://127.0.0.1:{port}"),
             metrics_url: format!("http://127.0.0.1:{metrics_port}/metrics"),
             log,
-        };
-        server.wait_ready().await;
-        server
+        }
+    }
+
+    /// Like [`Self::start`], but a server that exits (or is not ready)
+    /// during startup is `Err(<its log tail>)` instead of a panic.
+    pub async fn try_start(
+        name: &str,
+        dir: &Path,
+        backends: &Backends,
+        stub: &Stub,
+        opts: &ServerOpts,
+    ) -> Result<Self, String> {
+        let mut server = Self::spawn(name, dir, backends, stub, opts);
+        server.try_wait_ready().await?;
+        Ok(server)
     }
 
     pub async fn wait_ready(&mut self) {
+        if let Err(log) = self.try_wait_ready().await {
+            panic!("{log}");
+        }
+    }
+
+    async fn try_wait_ready(&mut self) -> Result<(), String> {
         let http = reqwest::Client::new();
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             if let Some(child) = self.child.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
-                panic!(
+                return Err(format!(
                     "aeterna serve exited during startup ({status}):\n{}",
                     read_tail(&self.log)
-                );
+                ));
             }
             if let Ok(resp) = http.get(format!("{}/ready", self.base)).send().await
                 && resp.status() == StatusCode::OK
             {
-                return;
+                return Ok(());
             }
-            assert!(
-                Instant::now() < deadline,
-                "aeterna serve not ready after 90s:\n{}",
-                read_tail(&self.log)
-            );
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "aeterna serve not ready after 90s:\n{}",
+                    read_tail(&self.log)
+                ));
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
@@ -1268,6 +1301,11 @@ impl Env {
 
     pub async fn server(&self, name: &str, opts: &ServerOpts) -> Server {
         Server::start(name, &self.dir, self.backends(), &self.stub, opts).await
+    }
+
+    /// Like [`Self::server`]; a server that does not start is `Err(log)`.
+    pub async fn try_server(&self, name: &str, opts: &ServerOpts) -> Result<Server, String> {
+        Server::try_start(name, &self.dir, self.backends(), &self.stub, opts).await
     }
 
     pub async fn teardown(mut self) {

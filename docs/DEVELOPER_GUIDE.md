@@ -246,8 +246,9 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
 
 `/webhooks/okta` and `/webhooks/azure` (mounted when `AETERNA_IDP_PROVIDER` is set)
 fail closed: without `AETERNA_IDP_WEBHOOK_SECRET` every call is refused with `401`.
-An Okta call needs `x-okta-request-signature` = hex SHA-256 of the secret followed by
-`x-okta-request-timestamp` (unix seconds, at most 300 s from the server clock); an
+An Okta call needs `x-okta-request-signature` = hex HMAC-SHA256, keyed with the secret,
+of `x-okta-request-timestamp` (unix seconds, at most 300 s from the server clock), a `.`
+and the raw request body, so a signature authenticates only the body it was made for; an
 Azure AD notification batch is accepted only if every notification carries the secret
 as its `clientState` (set it when creating the Graph subscription).
 

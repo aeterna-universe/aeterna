@@ -17,8 +17,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use mk_core::types::{
-    DEFAULT_TENANT_SLUG, PROVIDER_GITHUB, RoleIdentifier, SYSTEM_USER_ID, TenantContext, TenantId,
-    UserId,
+    DEFAULT_TENANT_SLUG, PROVIDER_GITHUB, SYSTEM_USER_ID, TenantContext, TenantId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -420,6 +419,22 @@ pub struct PluginIdentity {
     /// Capability scopes carried by the token (§10.5). Empty for
     /// user tokens; populated for service tokens in §10.2.
     pub scopes: Vec<String>,
+
+    /// Expiry of the token (unix seconds): how long a revocation of its
+    /// `jti` must be kept.
+    pub expires_at: i64,
+}
+
+/// The issuer every token of this server carries (`iss`):
+/// `AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna` (the value the
+/// token minting uses). A token of another issuer is refused.
+#[must_use]
+pub fn configured_issuer() -> String {
+    std::env::var("AETERNA_PLUGIN_AUTH_TOKEN_ISSUER")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "aeterna".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -737,9 +752,30 @@ async fn refresh_for_kind(
 
 async fn revoke_for_kind(
     state: Arc<AppState>,
+    headers: &HeaderMap,
     req: PluginAuthLogoutRequest,
     kind: &str,
 ) -> axum::response::Response {
+    // The access token the request presents is revoked on every replica
+    // (Postgres) until it expires.
+    if let Some(secret) = state.plugin_auth_state.config.jwt_secret.as_deref()
+        && let Some(identity) = validate_plugin_bearer(headers, secret)
+        && identity.kind == kind
+        && let Some(postgres) = state.plugin_auth_state.postgres.as_ref()
+        && let Err(e) = postgres
+            .revoke_access_token(&identity.jti, identity.expires_at)
+            .await
+    {
+        tracing::error!(error = %e, "revoking the access token failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "logout_failed",
+                "message": "The access token could not be revoked"
+            })),
+        )
+            .into_response();
+    }
     if let Some(token) = &req.refresh_token {
         state
             .plugin_auth_state
@@ -792,9 +828,10 @@ async fn refresh_handler(
 #[tracing::instrument(skip_all)]
 async fn logout_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, req, PluginTokenClaims::KIND).await
+    revoke_for_kind(state, &headers, req, PluginTokenClaims::KIND).await
 }
 
 #[tracing::instrument(skip_all, fields(provider = %req.provider))]
@@ -834,9 +871,10 @@ async fn admin_ui_refresh_handler(
 #[tracing::instrument(skip_all)]
 async fn admin_ui_revoke_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, req, PluginTokenClaims::ADMIN_UI_KIND).await
+    revoke_for_kind(state, &headers, req, PluginTokenClaims::ADMIN_UI_KIND).await
 }
 
 // ---------------------------------------------------------------------------
@@ -939,12 +977,26 @@ async fn admin_session_handler(
         }
     };
 
-    let is_platform_admin = roles
-        .iter()
-        .any(|r| r == &RoleIdentifier::Known(mk_core::types::Role::PlatformAdmin));
-    let is_tenant_admin = roles
-        .iter()
-        .any(|r| r == &RoleIdentifier::Known(mk_core::types::Role::TenantAdmin));
+    // Decided on the stored roles per unit (TenantAdmin counts on the
+    // tenant itself only), as every route decides.
+    let caller =
+        match mk_core::authz::Caller::load(state.postgres.as_ref(), &user_id, &identity.tenant_id)
+            .await
+        {
+            Ok(caller) => caller,
+            Err(e) => {
+                tracing::error!("Failed to load the caller's roles: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "Failed to fetch user roles"
+                    })),
+                );
+            }
+        };
+    let is_platform_admin = caller.is_platform_admin();
+    let is_tenant_admin = caller.is_tenant_admin();
 
     let default_tenant_id = state
         .postgres
@@ -1033,7 +1085,8 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
         PluginTokenClaims::AUDIENCE,
         PluginTokenClaims::ADMIN_UI_AUDIENCE,
     ]);
-    validation.iss = None;
+    validation.set_issuer(&[configured_issuer()]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
     match decode::<PluginTokenClaims>(token, &key, &validation) {
         Ok(data)
@@ -1050,6 +1103,7 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
                 kind: data.claims.kind,
                 token_type: data.claims.token_type,
                 scopes: data.claims.scopes,
+                expires_at: data.claims.exp,
             })
         }
         Ok(_) => {
@@ -1290,6 +1344,30 @@ const DEFAULT_GITHUB_OAUTH_BASE: &str = "https://github.com";
 
 const OAUTH_STATE_TTL_SECS: usize = 600;
 
+/// Cookie binding a web login's OAuth `state` to the browser that started
+/// it: the callback is accepted only from that browser, so a callback link
+/// produced by someone else cannot log a victim into the sender's account.
+const OAUTH_STATE_COOKIE: &str = "aeterna_oauth_state";
+
+/// The `Set-Cookie` value carrying `state` (empty with `max_age` 0 clears it).
+fn oauth_state_cookie(state: &str, max_age: usize, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{OAUTH_STATE_COOKIE}={state}; Path=/api/v1/auth/web; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    )
+}
+
+/// Whether the request carries the state cookie for exactly `state`.
+fn oauth_state_cookie_matches(headers: &HeaderMap, state: &str) -> bool {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(name, value)| name == OAUTH_STATE_COOKIE && !value.is_empty() && value == state)
+}
+
 fn oauth_state_redis_key(state: &str) -> String {
     format!("oauth:state:{state}")
 }
@@ -1406,14 +1484,46 @@ async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     let redirect_url = format!(
         "{oauth_base}/login/oauth/authorize?client_id={client_id}&state={csrf_state}&scope=read:user,user:email"
     );
+    let secure = cfg
+        .redirect_base_url
+        .as_deref()
+        .is_some_and(|base| base.starts_with("https://"));
 
-    Ok(Redirect::to(&redirect_url))
+    Ok((
+        [(
+            axum::http::header::SET_COOKIE,
+            oauth_state_cookie(&csrf_state, OAUTH_STATE_TTL_SECS, secure),
+        )],
+        Redirect::to(&redirect_url),
+    ))
 }
 
 async fn web_callback_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<WebCallbackQuery>,
 ) -> impl IntoResponse {
+    let secure = state
+        .plugin_auth_state
+        .config
+        .redirect_base_url
+        .as_deref()
+        .is_some_and(|base| base.starts_with("https://"));
+    // The login is over whatever the outcome: the state cookie is cleared.
+    (
+        [(
+            axum::http::header::SET_COOKIE,
+            oauth_state_cookie("", 0, secure),
+        )],
+        web_callback(state, &headers, params).await,
+    )
+}
+
+async fn web_callback(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    params: WebCallbackQuery,
+) -> Redirect {
     let cfg = &state.plugin_auth_state.config;
 
     let redirect_base = cfg
@@ -1444,6 +1554,11 @@ async fn web_callback_handler(
             return Redirect::to(&format!("{error_redirect}?error=missing_state"));
         }
     };
+
+    if !oauth_state_cookie_matches(headers, &incoming_state) {
+        tracing::warn!("Web callback state is not this browser's login");
+        return Redirect::to(&format!("{error_redirect}?error=invalid_state"));
+    }
 
     let state_valid = if let Some(c) = state.redis_conn.as_ref() {
         let mut conn = c.as_ref().clone();
@@ -1642,6 +1757,22 @@ mod tests {
             PluginTokenClaims::ADMIN_UI_KIND,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_oauth_state_cookie_must_name_the_state() {
+        let mut headers = HeaderMap::new();
+        assert!(!oauth_state_cookie_matches(&headers, "s1"));
+        headers.insert(
+            axum::http::header::COOKIE,
+            "other=1; aeterna_oauth_state=s1".parse().unwrap(),
+        );
+        assert!(oauth_state_cookie_matches(&headers, "s1"));
+        assert!(!oauth_state_cookie_matches(&headers, "s2"));
+        assert!(!oauth_state_cookie_matches(&headers, ""));
+        let set = oauth_state_cookie("s1", 600, true);
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Secure"));
+        assert!(!oauth_state_cookie("s1", 600, false).contains("Secure"));
     }
 
     #[test]

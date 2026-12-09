@@ -38,6 +38,18 @@ pub struct CreateKnowledgeRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub metadata: serde_json::Value,
+    /// The unit that owns the item: the project, team or organization of a
+    /// Project, Team or Org layer item (`unitId`, or `projectId` /
+    /// `teamId` / `orgId`). Ignored for the Tenant layer. Curation of the
+    /// item later needs a role on this unit or an ancestor.
+    #[serde(
+        default,
+        alias = "unitId",
+        alias = "projectId",
+        alias = "teamId",
+        alias = "orgId"
+    )]
+    pub unit_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +209,10 @@ pub struct MetadataResponse {
     pub updated_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// The user who created the item (a pseudonym once that user's data
+    /// was erased).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -453,27 +469,32 @@ async fn create_handler(
             );
         }
     };
-    if let Some(response) = require_curation(&state, &ctx, layer).await {
+    let owner = match owner_unit_for(&ctx, layer, req.unit_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "unit_required", &msg),
+    };
+    if let Some(response) = require_item_curation(&state, &ctx, layer, Some(&owner)).await {
         return response;
     }
 
+    let mut metadata = match req.metadata {
+        serde_json::Value::Object(map) => metadata_with_tags(req.tags, map),
+        _ => metadata_with_tags(req.tags, serde_json::Map::new()),
+    };
+    metadata.insert(
+        mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+        serde_json::Value::String(owner),
+    );
     let entry = mk_core::types::KnowledgeEntry {
         content: req.content,
         path: req.path,
         layer,
         kind: mk_core::types::KnowledgeType::Spec,
         status: mk_core::types::KnowledgeStatus::Draft,
-        metadata: if req.metadata.is_null() {
-            metadata_with_tags(req.tags, serde_json::Map::new())
-        } else {
-            match req.metadata {
-                serde_json::Value::Object(map) => metadata_with_tags(req.tags, map),
-                _ => metadata_with_tags(req.tags, serde_json::Map::new()),
-            }
-        },
+        metadata,
         summaries: Default::default(),
         commit_hash: None,
-        author: None,
+        author: Some(ctx.user_id.as_str().to_string()),
         updated_at: 0,
     };
 
@@ -526,7 +547,9 @@ async fn update_handler(
         }
     };
 
-    if let Some(response) = require_curation(&state, &ctx, entry.layer).await {
+    let owner = knowledge::manager::KnowledgeManager::owner_unit_of(&ctx, &entry);
+    if let Some(response) = require_item_curation(&state, &ctx, entry.layer, owner.as_deref()).await
+    {
         return response;
     }
 
@@ -549,6 +572,19 @@ async fn update_handler(
         }
         if let Ok(m) = serde_json::from_value(metadata) {
             entry.metadata = m;
+        }
+        // The owning unit is the server's: a metadata replacement keeps it.
+        entry
+            .metadata
+            .remove(mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY);
+        if let Some(owner) = owner
+            .clone()
+            .filter(|_| entry.layer != mk_core::types::KnowledgeLayer::Tenant)
+        {
+            entry.metadata.insert(
+                mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+                serde_json::Value::String(owner),
+            );
         }
     }
     match req.tags {
@@ -598,7 +634,10 @@ async fn delete_handler(
     let existing = find_entry_by_id(&state, &ctx, &id).await;
     match existing {
         Some(entry) => {
-            if let Some(response) = require_curation(&state, &ctx, entry.layer).await {
+            let owner = knowledge::manager::KnowledgeManager::owner_unit_of(&ctx, &entry);
+            if let Some(response) =
+                require_item_curation(&state, &ctx, entry.layer, owner.as_deref()).await
+            {
                 return response;
             }
             match state
@@ -643,11 +682,16 @@ async fn batch_handler(
             BatchOperation::Create(create_req) => {
                 let layer = parse_layer(Some(&create_req.layer))
                     .unwrap_or(mk_core::types::KnowledgeLayer::Project);
-                if let Err(e) = state
-                    .knowledge_manager
-                    .authorize_curation(&ctx, layer)
-                    .await
-                {
+                let owner = owner_unit_for(&ctx, layer, create_req.unit_id.as_deref());
+                let allowed = match &owner {
+                    Ok(owner) => state
+                        .knowledge_manager
+                        .authorize_item_curation(&ctx, layer, Some(owner))
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(msg) => Err(msg.clone()),
+                };
+                if let Err(e) = allowed {
                     results.push(BatchOperationResult {
                         index,
                         success: false,
@@ -662,10 +706,20 @@ async fn batch_handler(
                     layer,
                     kind: mk_core::types::KnowledgeType::Spec,
                     status: mk_core::types::KnowledgeStatus::Draft,
-                    metadata: metadata_with_tags(create_req.tags, serde_json::Map::new()),
+                    metadata: {
+                        let mut metadata =
+                            metadata_with_tags(create_req.tags, serde_json::Map::new());
+                        if let Ok(owner) = owner {
+                            metadata.insert(
+                                mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+                                serde_json::Value::String(owner),
+                            );
+                        }
+                        metadata
+                    },
                     summaries: Default::default(),
                     commit_hash: None,
-                    author: None,
+                    author: Some(ctx.user_id.as_str().to_string()),
                     updated_at: 0,
                 };
                 let id = entry.path.clone();
@@ -690,9 +744,10 @@ async fn batch_handler(
             }
             BatchOperation::Delete { id } => match find_entry_by_id(&state, &ctx, &id).await {
                 Some(entry) => {
+                    let owner = knowledge::manager::KnowledgeManager::owner_unit_of(&ctx, &entry);
                     if let Err(e) = state
                         .knowledge_manager
-                        .authorize_curation(&ctx, entry.layer)
+                        .authorize_item_curation(&ctx, entry.layer, owner.as_deref())
                         .await
                     {
                         results.push(BatchOperationResult {
@@ -799,6 +854,7 @@ async fn metadata_handler(
                     } else {
                         Some(tags_from_metadata(&entry.metadata))
                     },
+                    author: entry.author,
                 }),
             )
                 .into_response()
@@ -1347,6 +1403,56 @@ async fn create_relation_handler(
 }
 
 // ── Task 7: Security, isolation, and policy helpers ──────────────────────────
+
+/// The unit a new item of `layer` belongs to: the tenant for the Tenant
+/// layer, else the unit the request names.
+fn owner_unit_for(
+    ctx: &mk_core::types::TenantContext,
+    layer: mk_core::types::KnowledgeLayer,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    if layer == mk_core::types::KnowledgeLayer::Tenant {
+        return Ok(ctx.tenant_id.as_str().to_string());
+    }
+    requested
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "a {layer:?} layer item needs the unit that owns it (projectId, teamId or orgId)"
+            )
+        })
+}
+
+/// Require that the caller may curate the item of `layer` owned by
+/// `owner` ([`knowledge::manager::KnowledgeManager::authorize_item_curation`]):
+/// `400` for a unit that is not of the layer or not in the tenant, `403`
+/// without a curating role on it.
+async fn require_item_curation(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    layer: mk_core::types::KnowledgeLayer,
+    owner: Option<&str>,
+) -> Option<axum::response::Response> {
+    match state
+        .knowledge_manager
+        .authorize_item_curation(ctx, layer, owner)
+        .await
+    {
+        Ok(()) => None,
+        Err(knowledge::manager::KnowledgeManagerError::Validation(msg)) => Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_owner_unit",
+            &msg,
+        )),
+        Err(e) => Some(error_response(
+            StatusCode::FORBIDDEN,
+            "curation_forbidden",
+            &e.to_string(),
+        )),
+    }
+}
 
 /// Task 7.4: Verify the caller has the `ApproveKnowledge` Cedar action.
 ///
@@ -2136,6 +2242,7 @@ mod tests {
                             "content": "hello world",
                             "path": "specs/new.md",
                             "layer": "project",
+                            "projectId": "proj-test",
                             "tags": ["alpha"]
                         }))
                         .unwrap(),
@@ -2276,6 +2383,7 @@ mod tests {
                                 "content": "batched",
                                 "path": "specs/batch.md",
                                 "layer": "project",
+                                "projectId": "proj-test",
                                 "tags": []
                             }]
                         }))

@@ -65,7 +65,15 @@ impl SecretRefResolver for PostgresRefResolver {
             });
         }
 
-        match self.backend.get(reference).await {
+        // A stored secret belongs to one tenant; the backend only returns
+        // it to that tenant.
+        let Ok(tenant_db_id) = uuid::Uuid::parse_str(tenant.as_str()) else {
+            return Err(ResolveError::NotFound {
+                tenant: tenant.clone(),
+                kind: "postgres",
+            });
+        };
+        match self.backend.get(tenant_db_id, reference).await {
             Ok(bytes) => Ok(bytes),
             Err(SecretBackendError::NotFound(_)) => Err(ResolveError::NotFound {
                 tenant: tenant.clone(),
@@ -144,6 +152,7 @@ mod tests {
         }
         async fn get(
             &self,
+            _tenant: Uuid,
             _reference: &SecretReference,
         ) -> Result<SecretBytes, SecretBackendError> {
             match self.response.lock().unwrap().as_ref() {
@@ -155,7 +164,11 @@ mod tests {
                 Some(Err(_)) | None => Err(SecretBackendError::Aead("stub".to_string())),
             }
         }
-        async fn delete(&self, _reference: &SecretReference) -> Result<(), SecretBackendError> {
+        async fn delete(
+            &self,
+            _tenant: Uuid,
+            _reference: &SecretReference,
+        ) -> Result<(), SecretBackendError> {
             Ok(())
         }
     }

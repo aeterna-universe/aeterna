@@ -2280,8 +2280,10 @@ async fn s9_backup_round_trip_through_the_cli() {
     assert_eq!(note_content().await.1, "sync note newest");
 
     // Another tenant's admin imports tenant-a's archive into tenant-b:
-    // nothing of tenant-a changes. Sync entry ids are per tenant, so the
-    // note becomes tenant-b's own copy; every other taken id is a conflict.
+    // nothing of tenant-a changes, and nothing of tenant-a's lands in
+    // tenant-b. The signature is trusted only in tenant-a, so user-a's
+    // User-layer note is refused (reported), and every taken id is a
+    // conflict.
     let tenant_b = admin.create_tenant("tenant-b").await;
     let uid_c = provision_user(&env.pool, "user-c").await;
     let (status, body) = admin
@@ -2306,26 +2308,33 @@ async fn s9_backup_round_trip_through_the_cli() {
     let foreign = foreign.json();
     let conflicts = foreign["conflicts"].as_array().cloned().unwrap_or_default();
     assert!(
-        !conflicts.iter().any(|c| c["entityId"]
+        conflicts.iter().any(|c| c["entityId"]
             .as_str()
-            .is_some_and(|e| e.ends_with(note.as_str()))),
-        "sync ids are per tenant: {foreign}"
+            .is_some_and(|e| e.ends_with(note.as_str()))
+            && c["reason"].as_str().is_some_and(|r| r.contains("signed"))),
+        "user-a's note was not refused in tenant-b: {foreign}"
     );
-    let copied: String =
-        sqlx::query_scalar("SELECT content FROM memory_entries WHERE id = $1 AND tenant_id = $2")
+    let copied: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_entries WHERE id = $1 AND tenant_id = $2")
             .bind(&note)
             .bind(&tenant_b)
             .fetch_one(&env.pool)
             .await
-            .expect("tenant-b copy");
-    assert_eq!(copied, "sync note original", "the archived version");
+            .expect("tenant-b rows");
+    assert_eq!(
+        copied, 0,
+        "tenant-a's private note was copied into tenant-b"
+    );
     let id = memory_id.as_str();
     assert!(
         conflicts.iter().any(|c| c["entityId"] == id
-            && c["reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("another tenant"))),
-        "{id} not reported as another tenant's: {foreign}"
+            && c["resolution"] == "skipped"
+            && c["reason"].as_str().is_some_and(|r| {
+                // Its id is taken in tenant-a, and its unit is tenant-a's:
+                // the unit check refuses it first.
+                r.contains("another tenant") || r.contains("not a unit of the importing tenant")
+            })),
+        "{id} not refused as tenant-a's: {foreign}"
     );
     assert_eq!(foreign["entityCounts"]["vectorMemories"], 0, "{foreign}");
     let (tenant, content, owner) = note_content().await;

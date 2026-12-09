@@ -887,9 +887,25 @@ async fn assign_role(
         granted_by,
         expires_at: None,
     };
+    let unit = scope_unit(&ctx, org_id, team_id, project_id);
     match storage.assign_role(&create).await {
-        Ok(id) => Json(json!({"id": id, "principal": req.principal, "principalType": principal_type.to_string(), "role": req.role, "scope": scope})).into_response(),
-        Err(err) => error_response(StatusCode::BAD_REQUEST, "govern_role_assign_failed", &err.to_string()),
+        Ok(id) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                &req.principal,
+                &unit,
+                &req.role,
+            )
+            .await;
+            Json(json!({"id": id, "principal": req.principal, "principalType": principal_type.to_string(), "role": req.role, "scope": scope})).into_response()
+        }
+        Err(err) => error_response(
+            StatusCode::BAD_REQUEST,
+            "govern_role_assign_failed",
+            &err.to_string(),
+        ),
     }
 }
 
@@ -939,6 +955,15 @@ async fn revoke_role(
             "The principal holds no such role in this tenant",
         ),
         Ok(_) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Revoked,
+                &principal,
+                ctx.tenant_id.as_str(),
+                &role,
+            )
+            .await;
             Json(json!({"success": true, "principal": principal, "role": role})).into_response()
         }
         Err(err) => error_response(

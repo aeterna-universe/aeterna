@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use std::sync::Arc;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::trace::TraceLayer;
 
 pub use auth::{AuthState, TenantContext};
 pub use config::Config;
@@ -27,7 +27,6 @@ pub fn create_router(config: Arc<Config>, auth_state: Arc<AuthState>) -> Router 
         .route("/.well-known/agent.json", get(agent_card_handler))
         .route("/tasks/send", post(tasks_send_handler))
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
         .layer(axum::Extension(auth_state.clone()))
         .layer(axum::middleware::from_fn_with_state(
             auth_state,

@@ -37,6 +37,24 @@ pub fn authz_response(err: &AuthzError) -> Response {
         .into_response()
 }
 
+/// Map a failed `user_roles` removal to a response: `409 last_tenant_admin`
+/// when the database refused to leave the tenant without a TenantAdmin
+/// (migration 059 serialises removals per tenant and checks at commit), else
+/// `400` with `code`.
+#[must_use]
+pub fn role_removal_failed(err: &storage::postgres::PostgresError, code: &str) -> Response {
+    if err.is_last_tenant_admin() {
+        return authz_response(&AuthzError::Conflict(
+            "refusing to remove the last TenantAdmin of the tenant".into(),
+        ));
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": code, "message": err.to_string() })),
+    )
+        .into_response()
+}
+
 /// The caller's stored roles in the tenant of `ctx`.
 ///
 /// # Errors
@@ -67,6 +85,45 @@ pub async fn caller_of(state: &AppState, ctx: &TenantContext) -> Result<Caller, 
     )
     .await
     .map_err(|e| authz_response(&e))
+}
+
+/// Require PlatformAdmin for an instance-scoped route (no tenant to
+/// resolve): decided on the caller's instance-scope role as stored
+/// ([`mk_core::authz::GrantStore::is_instance_platform_admin`]). Returns the
+/// caller's user id.
+///
+/// # Errors
+/// The authentication error, `403` when the caller is not a PlatformAdmin,
+/// `500` when the role store cannot be read.
+pub async fn require_platform_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<mk_core::types::UserId, Response> {
+    use mk_core::authz::GrantStore;
+    let (user_id, roles) = super::authenticated_platform_context(state, headers).await?;
+    let platform_admin = if state.plugin_auth_state.config.enabled || state.k8s_auth_config.enabled
+    {
+        state
+            .postgres
+            .is_instance_platform_admin(user_id.as_str())
+            .await
+            .map_err(|e| authz_response(&e))?
+    } else {
+        // Dev-header mode: the request is trusted as a whole (see
+        // `caller_of`).
+        roles
+            .iter()
+            .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
+    };
+    Caller::from_parts(
+        user_id.as_str(),
+        mk_core::types::INSTANCE_SCOPE_TENANT_ID,
+        platform_admin,
+        Vec::new(),
+    )
+    .require_platform_admin()
+    .map_err(|e| authz_response(&e))?;
+    Ok(user_id)
 }
 
 /// Resolve the request's tenant context and the caller's stored roles.
@@ -206,4 +263,70 @@ pub async fn require_revoke(
         .await
         .map(|_| ())
         .map_err(|e| authz_response(&e))
+}
+
+/// What a role change did, for [`audit_role_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleChange {
+    Granted,
+    Revoked,
+}
+
+impl RoleChange {
+    /// The audit action recorded for the change.
+    #[must_use]
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Granted => "role_granted",
+            Self::Revoked => "role_revoked",
+        }
+    }
+}
+
+/// Record a role grant or revoke in the governance audit log: the acting
+/// user, the subject, the unit, the role and the tenant. Every route that
+/// changes a role calls this after the change is written; a failure to
+/// record is logged as an error.
+pub async fn audit_role_change(
+    state: &AppState,
+    ctx: &TenantContext,
+    change: RoleChange,
+    subject: &str,
+    unit_id: &str,
+    role: &str,
+) {
+    let Some(storage) = &state.governance_storage else {
+        tracing::error!(
+            action = change.action(),
+            "role change not audited: no governance storage"
+        );
+        return;
+    };
+    let actor_id = uuid::Uuid::parse_str(ctx.user_id.as_str()).ok();
+    let acting_as = uuid::Uuid::parse_str(
+        ctx.target_tenant_id
+            .as_ref()
+            .map_or(ctx.tenant_id.as_str(), mk_core::TenantId::as_str),
+    )
+    .ok();
+    if let Err(err) = storage
+        .log_audit(
+            change.action(),
+            None,
+            Some("user"),
+            Some(subject),
+            storage::PrincipalType::User,
+            actor_id,
+            None,
+            json!({
+                "actorTenantId": ctx.tenant_id.as_str(),
+                "unitId": unit_id,
+                "role": role,
+            }),
+            acting_as,
+        )
+        .await
+    {
+        tracing::error!(error = %err, action = change.action(), "role change not audited");
+    }
 }

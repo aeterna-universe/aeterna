@@ -163,12 +163,13 @@ pub enum WriteOp<'a> {
 ///   layer (its own memories, by visibility); it reads the Tenant layer.
 /// - A context without a [`WriteGrant`](crate::types::WriteGrant) (internal
 ///   and system callers) is limited by visibility alone.
-/// - Team and Org need a role on that team or org itself, or tenant/platform
-///   administration; a role on a project beneath is not enough.
-/// - Tenant: any member may add; a change or delete needs the author or
-///   tenant/platform administration.
-/// - Agent, User, Session and Project: visibility (and, for Project, the
-///   role on the project the server checked) is enough.
+/// - Shared layers need a writing role (Developer and up): Project on the
+///   project, its team or its org; Team and Org on that team or org itself
+///   (a role on a project beneath is not enough); Tenant on some unit of
+///   the tenant, and a change or delete there also the authorship. A
+///   Viewer writes no shared layer. Tenant/platform administration writes
+///   every layer.
+/// - Agent, User and Session (private): visibility is enough.
 #[must_use]
 pub fn may_write(layer: MemoryLayer, ctx: &TenantContext, op: WriteOp<'_>) -> bool {
     if ctx.scope.service_principal {
@@ -178,17 +179,16 @@ pub fn may_write(layer: MemoryLayer, ctx: &TenantContext, op: WriteOp<'_>) -> bo
         return true;
     };
     match layer {
+        MemoryLayer::Project => grant.admin || grant.project,
         MemoryLayer::Team => grant.admin || grant.team,
         MemoryLayer::Org => grant.admin || grant.org,
         MemoryLayer::Tenant => match op {
-            WriteOp::Add => true,
+            WriteOp::Add => grant.admin || grant.tenant,
             WriteOp::Change { author } => {
-                grant.admin || author.is_some_and(|a| a == ctx.user_id.as_str())
+                grant.admin || (grant.tenant && author.is_some_and(|a| a == ctx.user_id.as_str()))
             }
         },
-        MemoryLayer::Agent | MemoryLayer::User | MemoryLayer::Session | MemoryLayer::Project => {
-            true
-        }
+        MemoryLayer::Agent | MemoryLayer::User | MemoryLayer::Session => true,
     }
 }
 
@@ -246,8 +246,31 @@ mod tests {
     fn shared_layer_writes_need_the_unit_role_or_authorship() {
         use crate::types::WriteGrant;
         let change = |author| WriteOp::Change { author };
+        // A read-only member (Viewer): private layers only.
+        let mut viewer = ctx("user-a");
+        viewer.scope.write_grant = Some(WriteGrant::default());
+        for layer in [
+            MemoryLayer::Project,
+            MemoryLayer::Team,
+            MemoryLayer::Org,
+            MemoryLayer::Tenant,
+        ] {
+            assert!(!may_write(layer, &viewer, WriteOp::Add), "{layer:?}");
+            assert!(
+                !may_write(layer, &viewer, change(Some("user-a"))),
+                "{layer:?}"
+            );
+        }
+        for layer in [MemoryLayer::User, MemoryLayer::Session, MemoryLayer::Agent] {
+            assert!(may_write(layer, &viewer, WriteOp::Add), "{layer:?}");
+        }
+        // A writer on the project (Developer and up) and in the tenant.
         let mut member = ctx("user-a");
-        member.scope.write_grant = Some(WriteGrant::default());
+        member.scope.write_grant = Some(WriteGrant {
+            project: true,
+            tenant: true,
+            ..WriteGrant::default()
+        });
         for layer in [MemoryLayer::Team, MemoryLayer::Org] {
             assert!(!may_write(layer, &member, WriteOp::Add));
             assert!(!may_write(layer, &member, change(Some("user-a"))));
@@ -269,6 +292,7 @@ mod tests {
         let mut team_member = member.clone();
         team_member.scope.write_grant = Some(WriteGrant {
             team: true,
+            tenant: true,
             ..WriteGrant::default()
         });
         assert!(may_write(MemoryLayer::Team, &team_member, WriteOp::Add));

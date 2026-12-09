@@ -10,6 +10,7 @@ pub mod consolidation_jobs;
 pub mod context;
 pub mod gdpr_api;
 pub mod govern_api;
+pub mod governance_api;
 pub mod graph_digest_api;
 pub mod graph_linker_worker;
 pub mod health;
@@ -261,6 +262,23 @@ pub(crate) async fn resolve_identity(
                         "service_token_not_accepted",
                         "This route does not accept service tokens",
                     ));
+                }
+                match state.postgres.is_access_token_revoked(&identity.jti).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(error_json(
+                            StatusCode::UNAUTHORIZED,
+                            "token_revoked",
+                            "The bearer token was revoked",
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(error_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "revocation_lookup_failed",
+                            &err.to_string(),
+                        ));
+                    }
                 }
                 Resolution::Provider {
                     provider: PROVIDER_GITHUB,

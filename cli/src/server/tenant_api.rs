@@ -25,7 +25,7 @@ use storage::tenant_config_provider::TenantConfigProviderError;
 use storage::tenant_store::UpsertTenantRepositoryBinding;
 use uuid::Uuid;
 
-use super::{AppState, authenticated_tenant_context, manifest_render, tenant_diff};
+use super::{AppState, manifest_render, tenant_diff};
 
 const OWNERSHIP_PLATFORM: &str = "platform";
 
@@ -513,11 +513,76 @@ fn platform_only_field_error(key: &str) -> axum::response::Response {
     )
 }
 
+/// Config keys naming where a platform cloud account runs a model (Google
+/// project and location, Bedrock region). Providers configured with them run
+/// on the platform's ambient cloud credentials, so only the platform sets
+/// them.
+fn is_ambient_credential_key(key: &str) -> bool {
+    ["google_project_id", "google_location", "bedrock_region"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+/// Provider kinds that authenticate with the platform's ambient cloud
+/// credentials instead of a key the tenant supplies.
+const AMBIENT_CREDENTIAL_PROVIDERS: [&str; 3] = ["google", "vertex", "bedrock"];
+
+/// Config keys naming an endpoint the server would call.
+fn is_endpoint_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["url", "endpoint", "base_url", "host"]
+        .iter()
+        .any(|suffix| key.ends_with(&format!("_{suffix}")) || key.ends_with(&format!(".{suffix}")))
+}
+
+/// Operator allowlist of endpoints a tenant may configure
+/// (`AETERNA_TENANT_ENDPOINT_ALLOWLIST`, comma-separated URL prefixes such as
+/// `https://api.openai.com/`). Empty by default: tenants configure no
+/// endpoint.
+fn tenant_endpoint_allowed(value: &serde_json::Value) -> bool {
+    let Some(url) = value.as_str() else {
+        return false;
+    };
+    std::env::var("AETERNA_TENANT_ENDPOINT_ALLOWLIST")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+        .any(|prefix| url.starts_with(prefix))
+}
+
+/// Why a tenant admin may not set field `key` to `field`, if not.
+fn tenant_field_refusal(key: &str, field: &TenantConfigField) -> Option<String> {
+    if is_platform_only_config_key(key) || is_ambient_credential_key(key) {
+        return Some(format!("config field '{key}' is set by the platform only"));
+    }
+    if key.ends_with("provider")
+        && field.value.as_str().is_some_and(|v| {
+            AMBIENT_CREDENTIAL_PROVIDERS.contains(&v.to_ascii_lowercase().as_str())
+        })
+    {
+        return Some(format!(
+            "config field '{key}': providers that run on the platform's cloud credentials \
+             are configured by the platform only"
+        ));
+    }
+    if is_endpoint_key(key) && !tenant_endpoint_allowed(&field.value) {
+        return Some(format!(
+            "config field '{key}': the endpoint is not on the operator's allowlist"
+        ));
+    }
+    None
+}
+
 fn reject_non_tenant_owned_config(
     doc: &TenantConfigDocument,
 ) -> Result<(), axum::response::Response> {
-    if let Some(key) = doc.fields.keys().find(|k| is_platform_only_config_key(k)) {
-        return Err(platform_only_field_error(key));
+    if let Some(message) = doc
+        .fields
+        .iter()
+        .find_map(|(key, field)| tenant_field_refusal(key, field))
+    {
+        return Err(error_response(StatusCode::FORBIDDEN, "forbidden", &message));
     }
     let platform_field = doc
         .fields
@@ -590,6 +655,14 @@ fn map_tenant_config_provider_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("tenant_config_{operation}_failed"),
                 "tenant secret backend is unavailable",
+            )
+        }
+        TenantConfigProviderError::Store(err) => {
+            tracing::error!(operation, error = %err, "tenant config store failure");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("tenant_config_{operation}_failed"),
+                "tenant config store is unavailable",
             )
         }
     }
@@ -796,30 +869,8 @@ async fn delete_tenant_secret(
             Err(response) => return response,
         };
 
-    // Guard: TenantAdmin cannot delete a platform-owned secret entry.
-    // Resolve the existing config to check ownership before proceeding.
-    if !ctx.has_known_role(&Role::PlatformAdmin) {
-        match state
-            .tenant_config_provider
-            .get_config(&tenant_record.id)
-            .await
-        {
-            Ok(Some(existing)) => {
-                if let Some(ref_entry) = existing.secret_references.get(&logical_name)
-                    && ref_entry.ownership == TenantConfigOwnership::Platform
-                {
-                    return error_response(
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        "TenantAdmin cannot delete a platform-owned secret entry",
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(err) => return map_tenant_config_provider_error("secret_delete", err),
-        }
-    }
-
+    // Only a PlatformAdmin reaches this point (`require_platform_admin`),
+    // so platform-owned entries may be deleted here.
     match state
         .tenant_config_provider
         .delete_secret_entry(&tenant_record.id, &logical_name)
@@ -1063,8 +1114,8 @@ async fn delete_my_tenant_secret(
     headers: HeaderMap,
     Path(logical_name): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_tenant_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match require_tenant_admin_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -1093,7 +1144,7 @@ async fn delete_my_tenant_secret(
         .as_ref()
         .and_then(|config| config.secret_references.get(&logical_name))
         && reference.ownership == TenantConfigOwnership::Platform
-        && !ctx.has_known_role(&Role::PlatformAdmin)
+        && !caller.is_platform_admin()
     {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -2622,11 +2673,7 @@ async fn remove_unit_role(
 
             (StatusCode::OK, Json(json!({ "success": true }))).into_response()
         }
-        Err(err) => error_response(
-            StatusCode::BAD_REQUEST,
-            "membership_remove_failed",
-            &err.to_string(),
-        ),
+        Err(err) => super::authz::role_removal_failed(&err, "membership_remove_failed"),
     }
 }
 
@@ -2683,8 +2730,8 @@ async fn require_platform_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
-    let ctx = authenticated_tenant_context(state, headers).await?;
-    if !ctx.has_known_role(&Role::PlatformAdmin) {
+    let (ctx, caller) = crate::server::authz::tenant_caller(state, headers).await?;
+    if !caller.is_platform_admin() {
         return Err(error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -2820,6 +2867,14 @@ async fn require_tenant_admin_context(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
+    Ok(require_tenant_admin_caller(state, headers).await?.0)
+}
+
+/// [`require_tenant_admin_context`], with the caller's stored roles.
+async fn require_tenant_admin_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(TenantContext, mk_core::authz::Caller), axum::response::Response> {
     let (ctx, caller) = crate::server::authz::require_tenant_admin(state, headers).await?;
     // A TenantAdmin is self-scoped: it MUST NOT target a different tenant.
     if !caller.is_platform_admin()
@@ -2832,7 +2887,7 @@ async fn require_tenant_admin_context(
             "TenantAdmin cannot target a different tenant",
         ));
     }
-    Ok(ctx)
+    Ok((ctx, caller))
 }
 
 /// B2 §11.4 — unified audit-attribution actor.
@@ -2865,6 +2920,46 @@ impl<'a> From<&'a TenantContext> for AuditActor<'a> {
 impl<'a> From<&'a crate::server::service_token_validator::ServicePrincipal> for AuditActor<'a> {
     fn from(p: &'a crate::server::service_token_validator::ServicePrincipal) -> Self {
         AuditActor::Service(p)
+    }
+}
+
+/// Capability a provisioning service token needs, beyond
+/// `tenants:provision`, to make someone TenantAdmin through a manifest:
+/// that is the tenant's highest role, so a token able to apply manifests
+/// does not confer it by default.
+pub const ASSIGN_TENANT_ADMIN_CAPABILITY: &str = "tenants:assign-admin";
+
+/// Why a manifest role assignment may not be applied by `principal`, if
+/// it may not: PlatformAdmin is never provisioned; TenantAdmin only on the
+/// tenant itself, and by a service token only with
+/// [`ASSIGN_TENANT_ADMIN_CAPABILITY`].
+fn provisioned_role_refusal(
+    principal: &AuthPrincipal,
+    role: &RoleIdentifier,
+    unit_id: &str,
+    tenant_id: &str,
+) -> Result<(), String> {
+    match role {
+        RoleIdentifier::Known(Role::PlatformAdmin) => {
+            Err("PlatformAdmin cannot be provisioned".to_string())
+        }
+        RoleIdentifier::Known(Role::TenantAdmin) => {
+            if unit_id != tenant_id {
+                return Err("TenantAdmin can only be assigned on the tenant itself".to_string());
+            }
+            match principal {
+                AuthPrincipal::Service(p)
+                    if !p.scopes.iter().any(|s| s == ASSIGN_TENANT_ADMIN_CAPABILITY) =>
+                {
+                    Err(format!(
+                        "assigning TenantAdmin needs the {ASSIGN_TENANT_ADMIN_CAPABILITY} capability"
+                    ))
+                }
+                _ => Ok(()),
+            }
+        }
+        RoleIdentifier::Known(_) => Ok(()),
+        RoleIdentifier::Custom(name) => Err(format!("unknown role '{name}'")),
     }
 }
 
@@ -4364,8 +4459,8 @@ async fn list_tenant_git_provider_connections(
     Path(tenant): Path<String>,
 ) -> impl IntoResponse {
     // Both PlatformAdmin (full list) and TenantAdmin (own-tenant view) are allowed.
-    let ctx = match require_tenant_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match require_tenant_admin_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -4376,7 +4471,7 @@ async fn list_tenant_git_provider_connections(
         };
 
     // TenantAdmin can only list for their own tenant.
-    if !ctx.has_known_role(&Role::PlatformAdmin) && tenant_record.id != ctx.tenant_id {
+    if !caller.is_platform_admin() && tenant_record.id != ctx.tenant_id {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -6124,6 +6219,12 @@ async fn provision_tenant(
                 // No unit specified — scope to tenant root (use tenant_id as unit)
                 tenant_id.as_str().to_string()
             };
+            if let Err(reason) =
+                provisioned_role_refusal(&principal, &assignment.role, &unit_id, tenant_id.as_str())
+            {
+                role_errors.push(format!("user '{}': {reason}", assignment.user_id));
+                continue;
+            }
 
             match state
                 .postgres

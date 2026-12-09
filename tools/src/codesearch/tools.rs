@@ -49,6 +49,10 @@ pub struct CodeSearchParams {
 
 #[async_trait]
 impl Tool for CodeSearchTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "codesearch_search"
     }
@@ -169,6 +173,10 @@ pub struct CodeTraceCallersParams {
 
 #[async_trait]
 impl Tool for CodeTraceCallersTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "codesearch_trace_callers"
     }
@@ -279,6 +287,10 @@ pub struct CodeTraceCalleesParams {
 
 #[async_trait]
 impl Tool for CodeTraceCalleesTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "codesearch_trace_callees"
     }
@@ -392,6 +404,10 @@ pub struct CodeGraphParams {
 
 #[async_trait]
 impl Tool for CodeGraphTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "codesearch_graph"
     }
@@ -499,6 +515,10 @@ pub struct CodeIndexStatusParams {
 
 #[async_trait]
 impl Tool for CodeIndexStatusTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "codesearch_index_status"
     }
@@ -595,6 +615,10 @@ pub struct CodeSearchRepoRequestParams {
 
 #[async_trait]
 impl Tool for CodeSearchRepoRequestTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "codesearch_repo_request"
     }

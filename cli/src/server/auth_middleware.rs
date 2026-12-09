@@ -62,6 +62,7 @@ use super::request_context::RequestContext;
 pub struct AuthenticationLayer {
     auth_state: Arc<PluginAuthState>,
     accept_service_tokens: ServiceTokenRoutes,
+    membership: Option<Arc<super::AppState>>,
 }
 
 /// Which routes behind an [`AuthenticationLayer`] let service tokens
@@ -95,7 +96,21 @@ impl AuthenticationLayer {
         Self {
             auth_state,
             accept_service_tokens: ServiceTokenRoutes::None,
+            membership: None,
         }
+    }
+
+    /// Check, before any handler runs, that a user naming a tenant with
+    /// `X-Tenant-ID` holds a role in it (or is PlatformAdmin), on the
+    /// server's stored memberships ([`super::context::request_context`]):
+    /// `403 forbidden_tenant` otherwise, `404` for an unknown tenant. A
+    /// handler that reads no tenant still cannot be reached in a tenant the
+    /// caller does not belong to. Service tokens are checked by their
+    /// routes (bound to their own tenant).
+    #[must_use]
+    pub fn with_membership_gate(mut self, state: Arc<super::AppState>) -> Self {
+        self.membership = Some(state);
+        self
     }
 
     /// Let service tokens through, unresolved, to routes whose handlers
@@ -129,6 +144,7 @@ impl<S> Layer<S> for AuthenticationLayer {
             inner,
             auth_state: self.auth_state.clone(),
             accept_service_tokens: self.accept_service_tokens,
+            membership: self.membership.clone(),
         }
     }
 }
@@ -146,6 +162,7 @@ pub struct AuthenticationService<S> {
     inner: S,
     auth_state: Arc<PluginAuthState>,
     accept_service_tokens: ServiceTokenRoutes,
+    membership: Option<Arc<super::AppState>>,
 }
 
 impl<S> Service<Request<Body>> for AuthenticationService<S>
@@ -168,6 +185,7 @@ where
 
         let auth_state = self.auth_state.clone();
         let accept_service_tokens = self.accept_service_tokens;
+        let membership = self.membership.clone();
 
         Box::pin(async move {
             // B2 §11.2 / §11.3 — extract the client-kind header ONCE here,
@@ -179,8 +197,15 @@ where
             let request_ctx = RequestContext::from_headers(req.headers());
             req.extensions_mut().insert(request_ctx);
 
-            // ── Pass-through when auth is disabled ──────────────────────
+            // ── Pass-through when plugin auth is disabled ───────────────
             if !auth_state.config.enabled {
+                // Kubernetes authentication: the gate still applies.
+                if let Some(state) = membership.as_deref()
+                    && state.k8s_auth_config.enabled
+                    && let Err(response) = membership_gate(state, req.headers()).await
+                {
+                    return Ok(response);
+                }
                 // Development / service-to-service mode: inject synthetic context
                 // derived from legacy headers (X-Tenant-ID, X-User-ID) or defaults.
                 let ctx = dev_context_from_headers(req.headers());
@@ -230,6 +255,34 @@ where
                 ));
             }
 
+            // A token revoked by logout is refused on every replica.
+            if let Some(postgres) = auth_state.postgres.as_ref() {
+                match postgres.is_access_token_revoked(&identity.jti).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Ok(error_response(
+                            StatusCode::UNAUTHORIZED,
+                            "token_revoked",
+                            "The bearer token was revoked",
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "reading token revocations failed");
+                        return Ok(error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "revocation_lookup_failed",
+                            "Token revocations could not be read",
+                        ));
+                    }
+                }
+            }
+
+            if let Some(state) = membership.as_deref()
+                && let Err(response) = membership_gate(state, req.headers()).await
+            {
+                return Ok(response);
+            }
+
             // Build TenantContext from validated identity.
             match tenant_context_from_identity(&auth_state, &identity, req.headers()).await {
                 Some(ctx) => {
@@ -249,6 +302,20 @@ where
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The membership check of [`AuthenticationLayer::with_membership_gate`]:
+/// a request naming a tenant must come from a member of it.
+async fn membership_gate(
+    state: &super::AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), Response> {
+    if super::context::named_tenant(headers).is_none() {
+        return Ok(());
+    }
+    super::context::request_context(state, headers)
+        .await
+        .map(|_| ())
+}
 
 /// Build a `TenantContext` from a validated plugin identity and optional
 /// header overrides (e.g. `X-Target-Tenant-ID` for PlatformAdmin cross-tenant

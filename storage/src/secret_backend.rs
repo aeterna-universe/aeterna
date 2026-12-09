@@ -171,13 +171,24 @@ pub trait SecretBackend: Send + Sync + 'static {
         value: SecretBytes,
     ) -> Result<SecretReference, SecretBackendError>;
 
-    /// Resolve a reference to the plaintext bytes. Callers MUST drop the
-    /// returned [`SecretBytes`] as soon as the value is consumed.
-    async fn get(&self, reference: &SecretReference) -> Result<SecretBytes, SecretBackendError>;
+    /// Resolve a reference of tenant `tenant_db_id` to the plaintext bytes.
+    /// A reference to another tenant's secret is [`SecretBackendError::NotFound`].
+    /// Callers MUST drop the returned [`SecretBytes`] as soon as the value is
+    /// consumed.
+    async fn get(
+        &self,
+        tenant_db_id: Uuid,
+        reference: &SecretReference,
+    ) -> Result<SecretBytes, SecretBackendError>;
 
-    /// Delete a secret by reference. Idempotent: deleting a non-existent
-    /// reference is not an error.
-    async fn delete(&self, reference: &SecretReference) -> Result<(), SecretBackendError>;
+    /// Delete a secret of tenant `tenant_db_id` by reference. Idempotent:
+    /// deleting a non-existent reference (or another tenant's) is not an
+    /// error and changes nothing.
+    async fn delete(
+        &self,
+        tenant_db_id: Uuid,
+        reference: &SecretReference,
+    ) -> Result<(), SecretBackendError>;
 
     /// List `(logical_name, reference)` pairs for the given tenant. Intended
     /// for admin UIs and manifest-render endpoints; callers MUST NOT dereference
@@ -298,15 +309,21 @@ impl SecretBackend for PostgresSecretBackend {
         Ok(SecretReference::Postgres { secret_id: id })
     }
 
-    async fn get(&self, reference: &SecretReference) -> Result<SecretBytes, SecretBackendError> {
+    async fn get(
+        &self,
+        tenant_db_id: Uuid,
+        reference: &SecretReference,
+    ) -> Result<SecretBytes, SecretBackendError> {
         let secret_id = match reference {
             SecretReference::Postgres { secret_id } => secret_id,
             other => return Err(SecretBackendError::UnsupportedReference(other.kind())),
         };
         let row = sqlx::query(
-            r#"SELECT wrapped_dek, ciphertext, nonce FROM tenant_secrets WHERE id = $1"#,
+            r#"SELECT wrapped_dek, ciphertext, nonce FROM tenant_secrets
+               WHERE id = $1 AND tenant_id = $2"#,
         )
         .bind(secret_id)
+        .bind(tenant_db_id)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| SecretBackendError::NotFound(secret_id.to_string()))?;
@@ -332,13 +349,18 @@ impl SecretBackend for PostgresSecretBackend {
         out
     }
 
-    async fn delete(&self, reference: &SecretReference) -> Result<(), SecretBackendError> {
+    async fn delete(
+        &self,
+        tenant_db_id: Uuid,
+        reference: &SecretReference,
+    ) -> Result<(), SecretBackendError> {
         let secret_id = match reference {
             SecretReference::Postgres { secret_id } => secret_id,
             other => return Err(SecretBackendError::UnsupportedReference(other.kind())),
         };
-        sqlx::query("DELETE FROM tenant_secrets WHERE id = $1")
+        sqlx::query("DELETE FROM tenant_secrets WHERE id = $1 AND tenant_id = $2")
             .bind(secret_id)
+            .bind(tenant_db_id)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -409,7 +431,11 @@ impl SecretBackend for InMemorySecretBackend {
         Ok(SecretReference::Postgres { secret_id })
     }
 
-    async fn get(&self, reference: &SecretReference) -> Result<SecretBytes, SecretBackendError> {
+    async fn get(
+        &self,
+        tenant_db_id: Uuid,
+        reference: &SecretReference,
+    ) -> Result<SecretBytes, SecretBackendError> {
         let secret_id = match reference {
             SecretReference::Postgres { secret_id } => secret_id,
             other => return Err(SecretBackendError::UnsupportedReference(other.kind())),
@@ -417,6 +443,7 @@ impl SecretBackend for InMemorySecretBackend {
         let by_id = self.by_id.lock().expect("poisoned");
         let key = by_id
             .get(secret_id)
+            .filter(|(tenant, _)| *tenant == tenant_db_id)
             .ok_or_else(|| SecretBackendError::NotFound(secret_id.to_string()))?
             .clone();
         drop(by_id);
@@ -427,13 +454,21 @@ impl SecretBackend for InMemorySecretBackend {
         Ok(SecretBytes::new(bytes.clone()))
     }
 
-    async fn delete(&self, reference: &SecretReference) -> Result<(), SecretBackendError> {
+    async fn delete(
+        &self,
+        tenant_db_id: Uuid,
+        reference: &SecretReference,
+    ) -> Result<(), SecretBackendError> {
         let secret_id = match reference {
             SecretReference::Postgres { secret_id } => secret_id,
             other => return Err(SecretBackendError::UnsupportedReference(other.kind())),
         };
         let mut by_id = self.by_id.lock().expect("poisoned");
-        if let Some(key) = by_id.remove(secret_id) {
+        if by_id
+            .get(secret_id)
+            .is_some_and(|(tenant, _)| *tenant == tenant_db_id)
+            && let Some(key) = by_id.remove(secret_id)
+        {
             self.inner.lock().expect("poisoned").remove(&key);
         }
         Ok(())

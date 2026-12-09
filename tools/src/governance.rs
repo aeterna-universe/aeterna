@@ -119,6 +119,10 @@ pub struct UnitCreateParams {
 
 #[async_trait]
 impl Tool for UnitCreateTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_unit_create"
     }
@@ -227,6 +231,10 @@ pub struct UnitPolicyAddParams {
 
 #[async_trait]
 impl Tool for UnitPolicyAddTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_policy_add"
     }
@@ -280,6 +288,7 @@ impl Tool for UnitPolicyAddTool {
 pub struct UserRoleAssignTool {
     backend: Arc<dyn mk_core::traits::StorageBackend<Error = storage::postgres::PostgresError>>,
     governance_engine: Arc<GovernanceEngine>,
+    audit: Option<Arc<storage::governance::GovernanceStorage>>,
 }
 
 impl UserRoleAssignTool {
@@ -290,7 +299,18 @@ impl UserRoleAssignTool {
         Self {
             backend,
             governance_engine,
+            audit: None,
         }
+    }
+
+    /// Record each role change in this governance audit log.
+    #[must_use]
+    pub fn with_audit(
+        mut self,
+        audit: Option<Arc<storage::governance::GovernanceStorage>>,
+    ) -> Self {
+        self.audit = audit;
+        self
     }
 }
 
@@ -305,6 +325,10 @@ pub struct UserRoleAssignParams {
 
 #[async_trait]
 impl Tool for UserRoleAssignTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_role_assign"
     }
@@ -347,6 +371,15 @@ impl Tool for UserRoleAssignTool {
         self.backend
             .assign_role(&user_id, &tenant, &p.unit_id, role.clone().into())
             .await?;
+        audit_role_change(
+            self.audit.as_deref(),
+            &ctx,
+            "role_granted",
+            user_id.as_str(),
+            &p.unit_id,
+            &role.to_string(),
+        )
+        .await;
 
         let _ = self
             .governance_engine
@@ -362,6 +395,43 @@ impl Tool for UserRoleAssignTool {
         Ok(json!({
             "success": true
         }))
+    }
+}
+
+/// Record a role change made through a tool in the governance audit log,
+/// as the HTTP role routes do (`role_granted` / `role_revoked`).
+async fn audit_role_change(
+    audit: Option<&storage::governance::GovernanceStorage>,
+    ctx: &TenantContext,
+    action: &str,
+    subject: &str,
+    unit_id: &str,
+    role: &str,
+) {
+    let Some(audit) = audit else {
+        tracing::error!(action, "role change not audited: no governance storage");
+        return;
+    };
+    let tenant = uuid::Uuid::parse_str(ctx.tenant_id.as_str()).ok();
+    if let Err(err) = audit
+        .log_audit(
+            action,
+            None,
+            Some("user"),
+            Some(subject),
+            storage::governance::PrincipalType::User,
+            uuid::Uuid::parse_str(ctx.user_id.as_str()).ok(),
+            None,
+            json!({
+                "actorTenantId": ctx.tenant_id.as_str(),
+                "unitId": unit_id,
+                "role": role,
+            }),
+            tenant,
+        )
+        .await
+    {
+        tracing::error!(error = %err, action, "role change not audited");
     }
 }
 
@@ -384,6 +454,7 @@ fn role_row_tenant(
 pub struct UserRoleRemoveTool {
     backend: Arc<dyn mk_core::traits::StorageBackend<Error = storage::postgres::PostgresError>>,
     governance_engine: Arc<GovernanceEngine>,
+    audit: Option<Arc<storage::governance::GovernanceStorage>>,
 }
 
 impl UserRoleRemoveTool {
@@ -394,7 +465,18 @@ impl UserRoleRemoveTool {
         Self {
             backend,
             governance_engine,
+            audit: None,
         }
+    }
+
+    /// Record each role change in this governance audit log.
+    #[must_use]
+    pub fn with_audit(
+        mut self,
+        audit: Option<Arc<storage::governance::GovernanceStorage>>,
+    ) -> Self {
+        self.audit = audit;
+        self
     }
 }
 
@@ -409,6 +491,10 @@ pub struct UserRoleRemoveParams {
 
 #[async_trait]
 impl Tool for UserRoleRemoveTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_role_remove"
     }
@@ -451,6 +537,15 @@ impl Tool for UserRoleRemoveTool {
         self.backend
             .remove_role(&user_id, &tenant, &p.unit_id, role.clone().into())
             .await?;
+        audit_role_change(
+            self.audit.as_deref(),
+            &ctx,
+            "role_revoked",
+            user_id.as_str(),
+            &p.unit_id,
+            &role.to_string(),
+        )
+        .await;
 
         let _ = self
             .governance_engine
@@ -491,6 +586,10 @@ pub struct HierarchyNavigateParams {
 
 #[async_trait]
 impl Tool for HierarchyNavigateTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_hierarchy_navigate"
     }
@@ -597,6 +696,10 @@ pub struct GovernanceConfigureParams {
 
 #[async_trait]
 impl Tool for GovernanceConfigureTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::TenantAdmin
+    }
+
     fn name(&self) -> &str {
         "governance_configure"
     }
@@ -739,6 +842,10 @@ pub struct GovernanceConfigGetParams {
 
 #[async_trait]
 impl Tool for GovernanceConfigGetTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_config_get"
     }
@@ -836,6 +943,10 @@ pub struct GovernanceRequestCreateParams {
 
 #[async_trait]
 impl Tool for GovernanceRequestCreateTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "governance_request_create"
     }
@@ -1020,6 +1131,10 @@ pub struct GovernanceApproveParams {
 
 #[async_trait]
 impl Tool for GovernanceApproveTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_approve"
     }
@@ -1172,6 +1287,10 @@ pub struct GovernanceRejectParams {
 
 #[async_trait]
 impl Tool for GovernanceRejectTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_reject"
     }
@@ -1315,6 +1434,10 @@ pub struct GovernanceRequestListParams {
 
 #[async_trait]
 impl Tool for GovernanceRequestListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_request_list"
     }
@@ -1423,6 +1546,10 @@ pub struct GovernanceRequestGetParams {
 
 #[async_trait]
 impl Tool for GovernanceRequestGetTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_request_get"
     }
@@ -1507,6 +1634,10 @@ pub struct GovernanceAuditListParams {
 
 #[async_trait]
 impl Tool for GovernanceAuditListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::TenantAdmin
+    }
+
     fn name(&self) -> &str {
         "governance_audit_list"
     }
@@ -1608,6 +1739,10 @@ pub struct GovernanceRoleAssignParams {
 
 #[async_trait]
 impl Tool for GovernanceRoleAssignTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_principal_role_assign"
     }
@@ -1725,6 +1860,10 @@ pub struct GovernanceRoleRevokeParams {
 
 #[async_trait]
 impl Tool for GovernanceRoleRevokeTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Admin
+    }
+
     fn name(&self) -> &str {
         "governance_role_revoke"
     }
@@ -1808,6 +1947,10 @@ pub struct GovernanceRoleListParams {
 
 #[async_trait]
 impl Tool for GovernanceRoleListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "governance_role_list"
     }

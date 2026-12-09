@@ -19,6 +19,24 @@ pub enum PostgresError {
     NotFound(String),
 }
 
+/// SQLSTATE raised by the `user_roles_keep_a_tenant_admin` trigger
+/// (migration 059) when a transaction would leave a tenant without a
+/// TenantAdmin.
+pub const LAST_TENANT_ADMIN_SQLSTATE: &str = "AE409";
+
+/// Whether `err` is the database refusing to remove a tenant's last
+/// TenantAdmin.
+pub fn is_last_tenant_admin(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some(LAST_TENANT_ADMIN_SQLSTATE))
+}
+
+impl PostgresError {
+    /// Whether the database refused to remove a tenant's last TenantAdmin.
+    pub fn is_last_tenant_admin(&self) -> bool {
+        matches!(self, Self::Database(e) if is_last_tenant_admin(e))
+    }
+}
+
 /// Application-facing Postgres backend.
 ///
 /// Carries two connection pools:
@@ -1838,7 +1856,8 @@ impl PostgresBackend {
     ) -> Result<Option<String>, PostgresError> {
         use sqlx::Row;
         let row = sqlx::query(
-            "SELECT id::text FROM users WHERE idp_provider = $1 AND idp_subject = $2 LIMIT 1",
+            "SELECT id::text FROM users WHERE idp_provider = $1 AND idp_subject = $2 \
+               AND status = 'active' AND is_active AND deleted_at IS NULL LIMIT 1",
         )
         .bind(idp_provider)
         .bind(idp_subject)
@@ -2016,6 +2035,44 @@ impl PostgresBackend {
             )
         })
         .await
+    }
+
+    /// Revoke the access token `jti` until it expires at `expires_at`
+    /// (unix seconds): every replica refuses it from now on
+    /// ([`Self::is_access_token_revoked`]). Expired revocations are purged.
+    ///
+    /// # Errors
+    /// The revocation cannot be stored.
+    pub async fn revoke_access_token(
+        &self,
+        jti: &str,
+        expires_at: i64,
+    ) -> Result<(), PostgresError> {
+        sqlx::query("DELETE FROM revoked_access_tokens WHERE expires_at < now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO revoked_access_tokens (jti, expires_at) VALUES ($1, to_timestamp($2)) \
+             ON CONFLICT (jti) DO NOTHING",
+        )
+        .bind(jti)
+        .bind(expires_at as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether the access token `jti` was revoked ([`Self::revoke_access_token`]).
+    ///
+    /// # Errors
+    /// The revocations cannot be read (callers fail closed).
+    pub async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, PostgresError> {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM revoked_access_tokens WHERE jti = $1")
+                .bind(jti)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
     }
 
     /// Bootstrap variant of [`Self::get_user_roles_for_auth`].
@@ -3471,6 +3528,27 @@ impl StorageBackend for PostgresBackend {
         .await?;
 
         Ok(())
+    }
+}
+
+impl PostgresBackend {
+    /// The project a drift suppression of `tenant_id` belongs to, or
+    /// `None` when the tenant has no suppression `suppression_id`.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn suppression_project(
+        &self,
+        tenant_id: &str,
+        suppression_id: &str,
+    ) -> Result<Option<String>, PostgresError> {
+        Ok(sqlx::query_scalar(
+            "SELECT project_id FROM drift_suppressions WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(suppression_id)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 }
 

@@ -246,13 +246,24 @@ async fn handle_grant_role(
             .await
     };
     match written {
-        Ok(()) => Json(ScopedRoleGrant {
-            user_id: req.user_id,
-            role: req.role,
-            resource_type: req.resource_type,
-            resource_id: req.resource_id,
-        })
-        .into_response(),
+        Ok(()) => {
+            authz::audit_role_change(
+                &state,
+                &ctx,
+                authz::RoleChange::Granted,
+                user_id.as_str(),
+                &req.resource_id,
+                &req.role.to_string(),
+            )
+            .await;
+            Json(ScopedRoleGrant {
+                user_id: req.user_id,
+                role: req.role,
+                resource_type: req.resource_type,
+                resource_id: req.resource_id,
+            })
+            .into_response()
+        }
         Err(err) => error_response(
             StatusCode::BAD_REQUEST,
             "role_grant_failed",
@@ -356,22 +367,29 @@ async fn handle_revoke_role(
                 &row_tenant,
                 &user_id,
                 &req.resource_id,
-                req.role,
+                req.role.clone(),
             )
             .await
     } else {
         state
             .postgres
-            .remove_role_scoped(&ctx, &user_id, &req.resource_id, req.role)
+            .remove_role_scoped(&ctx, &user_id, &req.resource_id, req.role.clone())
             .await
     };
     match removed {
-        Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
-        Err(err) => error_response(
-            StatusCode::BAD_REQUEST,
-            "role_revoke_failed",
-            &err.to_string(),
-        ),
+        Ok(()) => {
+            authz::audit_role_change(
+                &state,
+                &ctx,
+                authz::RoleChange::Revoked,
+                user_id.as_str(),
+                &req.resource_id,
+                &req.role.to_string(),
+            )
+            .await;
+            (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+        }
+        Err(err) => authz::role_removal_failed(&err, "role_revoke_failed"),
     }
 }
 

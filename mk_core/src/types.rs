@@ -485,14 +485,20 @@ pub struct MemoryScope {
 }
 
 /// The shared-layer write rights of a request's caller (beyond
-/// visibility): a role on the Team or Org unit the request resolves to, or
-/// tenant/platform administration. See [`crate::visibility::may_write`].
+/// visibility), decided by the server on the caller's stored roles: a
+/// writing role (Developer and up; not Viewer or Agent) on the unit the
+/// layer belongs to, or tenant/platform administration. See
+/// [`crate::visibility::may_write`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WriteGrant {
-    /// The caller holds a role on the request's team itself.
+    /// A writing role on the request's project, its team or its org.
+    pub project: bool,
+    /// A writing role on the request's team itself.
     pub team: bool,
-    /// The caller holds a role on the request's org itself.
+    /// A writing role on the request's org itself.
     pub org: bool,
+    /// A writing role on some unit of the tenant (Tenant-layer adds).
+    pub tenant: bool,
     /// The caller is a TenantAdmin of the tenant or a PlatformAdmin.
     pub admin: bool,
 }

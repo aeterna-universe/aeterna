@@ -146,17 +146,39 @@ impl std::fmt::Display for ResolverError {
 impl std::error::Error for ResolverError {}
 
 /// A cached service entry with a creation timestamp for TTL expiration.
+///
+/// The entry also records the fingerprint of the tenant config document it
+/// was built from: the document is shared by every replica, so a change
+/// made on another replica (a new key, a removed provider) shows as a
+/// different fingerprint and the entry is rebuilt instead of serving the
+/// old credentials until the TTL.
 #[derive(Clone)]
 struct CachedEntry<T> {
     service: T,
     created_at: Instant,
+    fingerprint: u64,
+}
+
+/// Fingerprint of a tenant config document (`None`: no document).
+fn config_fingerprint(config: Option<&mk_core::types::TenantConfigDocument>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&config)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 impl<T: Clone> CachedEntry<T> {
     fn new(service: T) -> Self {
+        Self::built_from(service, 0)
+    }
+
+    fn built_from(service: T, fingerprint: u64) -> Self {
         Self {
             service,
             created_at: Instant::now(),
+            fingerprint,
         }
     }
 
@@ -374,18 +396,6 @@ impl TenantProviderRegistry {
 
         // Check cache — remove if expired. A cache hit is always `Ok`:
         // if it was cached, it was built successfully at some point.
-        if let Some(entry) = self.tenant_llm_cache.get(&key) {
-            if !entry.is_expired(self.cache_ttl) {
-                return Ok(Some(entry.service.clone()));
-            }
-            drop(entry);
-            self.tenant_llm_cache.remove(&key);
-            tracing::debug!(
-                tenant = %tenant_id.as_str(),
-                "LLM cache entry expired, re-resolving"
-            );
-        }
-
         // Config lookup. `Err` here is a provider-side failure (DB down,
         // CRD unreachable), NOT a missing tenant — missing is `Ok(None)`.
         let config = match config_provider.get_config(tenant_id).await {
@@ -399,6 +409,19 @@ impl TenantProviderRegistry {
                 return Err(ResolverError::ConfigProviderFailed(format!("{e:?}")));
             }
         };
+        let fingerprint = config_fingerprint(config.as_ref());
+
+        if let Some(entry) = self.tenant_llm_cache.get(&key) {
+            if !entry.is_expired(self.cache_ttl) && entry.fingerprint == fingerprint {
+                return Ok(Some(entry.service.clone()));
+            }
+            drop(entry);
+            self.tenant_llm_cache.remove(&key);
+            tracing::debug!(
+                tenant = %tenant_id.as_str(),
+                "LLM cache entry expired or its config changed, re-resolving"
+            );
+        }
 
         // Try to build from tenant config.
         if let Some(config) = config
@@ -410,7 +433,7 @@ impl TenantProviderRegistry {
             {
                 Ok(Some(service)) => {
                     self.tenant_llm_cache
-                        .insert(key, CachedEntry::new(service.clone()));
+                        .insert(key, CachedEntry::built_from(service.clone(), fingerprint));
                     tracing::info!(
                         tenant = %tenant_id.as_str(),
                         provider = provider_str,
@@ -480,18 +503,6 @@ impl TenantProviderRegistry {
     ) -> Result<Option<BoxedEmbeddingService>, ResolverError> {
         let key = tenant_id.as_str().to_string();
 
-        if let Some(entry) = self.tenant_embedding_cache.get(&key) {
-            if !entry.is_expired(self.cache_ttl) {
-                return Ok(Some(entry.service.clone()));
-            }
-            drop(entry);
-            self.tenant_embedding_cache.remove(&key);
-            tracing::debug!(
-                tenant = %tenant_id.as_str(),
-                "Embedding cache entry expired, re-resolving"
-            );
-        }
-
         let config = match config_provider.get_config(tenant_id).await {
             Ok(c) => c,
             Err(e) => {
@@ -503,6 +514,19 @@ impl TenantProviderRegistry {
                 return Err(ResolverError::ConfigProviderFailed(format!("{e:?}")));
             }
         };
+        let fingerprint = config_fingerprint(config.as_ref());
+
+        if let Some(entry) = self.tenant_embedding_cache.get(&key) {
+            if !entry.is_expired(self.cache_ttl) && entry.fingerprint == fingerprint {
+                return Ok(Some(entry.service.clone()));
+            }
+            drop(entry);
+            self.tenant_embedding_cache.remove(&key);
+            tracing::debug!(
+                tenant = %tenant_id.as_str(),
+                "Embedding cache entry expired or its config changed, re-resolving"
+            );
+        }
 
         if let Some(config) = config
             && let Some(provider_str) = get_field_str(&config, config_keys::EMBEDDING_PROVIDER)
@@ -518,7 +542,7 @@ impl TenantProviderRegistry {
             {
                 Ok(Some(service)) => {
                     self.tenant_embedding_cache
-                        .insert(key, CachedEntry::new(service.clone()));
+                        .insert(key, CachedEntry::built_from(service.clone(), fingerprint));
                     tracing::info!(
                         tenant = %tenant_id.as_str(),
                         provider = provider_str,
@@ -897,6 +921,20 @@ impl mk_core::traits::TenantConfigProvider for RegistryConfigAdapter {
         let Some(tsr) = config.secret_references.get(logical_name) else {
             return Ok(None);
         };
+        // A tenant-owned reference names only a secret the tenant stored;
+        // references that read the server's own secrets (env, file, k8s,
+        // vault) are honoured only in platform-owned config. The write path
+        // refuses them too; this keeps a stored document from ever sending
+        // a platform secret to a tenant-chosen provider.
+        if tsr.ownership == mk_core::types::TenantConfigOwnership::Tenant
+            && !matches!(tsr.reference, mk_core::SecretReference::Postgres { .. })
+        {
+            return Err(RegistryAdapterError(format!(
+                "tenant-owned secret '{logical_name}' of tenant {tenant_id} is not a stored \
+                 secret of the tenant (kind {})",
+                tsr.reference.kind()
+            )));
+        }
 
         // 3. Dispatch through the typed registry by SecretReference
         //    variant. NotFound → Ok(None); other errors surface as
@@ -1258,6 +1296,7 @@ mod tests {
         let entry = CachedEntry {
             service: 42,
             created_at: Instant::now() - Duration::from_secs(1),
+            fingerprint: 0,
         };
         assert!(entry.is_expired(Duration::from_secs(0)));
     }

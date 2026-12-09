@@ -28,6 +28,10 @@ pub struct SyncNowparams {
 
 #[async_trait]
 impl Tool for SyncNowTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "sync_now"
     }
@@ -87,6 +91,10 @@ pub struct SyncStatusParams {
 
 #[async_trait]
 impl Tool for SyncStatusTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "sync_status"
     }
@@ -151,6 +159,10 @@ pub struct ResolveFederationConflictParams {
 
 #[async_trait]
 impl Tool for ResolveFederationConflictTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::TenantAdmin
+    }
+
     fn name(&self) -> &str {
         "knowledge_resolve_conflict"
     }

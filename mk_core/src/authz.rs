@@ -117,6 +117,11 @@ pub trait GrantStore: Send + Sync {
     async fn tenant_admin_count(&self, tenant_id: &str) -> Result<usize, AuthzError>;
 }
 
+/// Metadata key of a knowledge item naming the unit that owns it (the
+/// tenant id for Tenant-layer items); curation is decided on it
+/// ([`Caller::require_knowledge_curation`]). Set by the server only.
+pub const KNOWLEDGE_OWNER_UNIT_KEY: &str = "owner_unit";
+
 /// Privilege rank used for "nobody grants a role above their own".
 ///
 /// `Viewer`/`Agent` < `Developer` < `TechLead` < `Architect` < `Admin` <
@@ -210,9 +215,14 @@ impl Caller {
         platform_admin: bool,
         grants: Vec<(String, RoleIdentifier)>,
     ) -> Self {
+        // PlatformAdmin comes from `platform_admin` only, and TenantAdmin
+        // counts only on the tenant itself (where a grant can place it).
         let grants = grants
             .into_iter()
-            .filter(|(_, r)| !is_role(r, &Role::PlatformAdmin))
+            .filter(|(u, r)| {
+                !is_role(r, &Role::PlatformAdmin)
+                    && (u == tenant_id || !is_role(r, &Role::TenantAdmin))
+            })
             .collect();
         Self {
             user_id: user_id.to_string(),
@@ -238,6 +248,19 @@ impl Caller {
         self.platform_admin
     }
 
+    /// The roles the caller holds in the tenant as they count for
+    /// decisions (a TenantAdmin row on a sub-unit is not among them), plus
+    /// PlatformAdmin when held: for role floors that need a role list.
+    #[must_use]
+    pub fn effective_roles(&self) -> Vec<RoleIdentifier> {
+        let mut roles: Vec<RoleIdentifier> = self.grants.iter().map(|(_, r)| r.clone()).collect();
+        if self.platform_admin {
+            roles.push(Role::PlatformAdmin.into());
+        }
+        roles.dedup();
+        roles
+    }
+
     /// TenantAdmin of this tenant (or PlatformAdmin).
     #[must_use]
     pub fn is_tenant_admin(&self) -> bool {
@@ -245,7 +268,7 @@ impl Caller {
             || self
                 .grants
                 .iter()
-                .any(|(_, r)| is_role(r, &Role::TenantAdmin))
+                .any(|(u, r)| *u == self.tenant_id && is_role(r, &Role::TenantAdmin))
     }
 
     /// Highest rank the caller holds on any unit of `chain` (a unit and its
@@ -276,6 +299,48 @@ impl Caller {
     #[must_use]
     pub fn administers_anything(&self) -> bool {
         self.is_tenant_admin() || self.grants.iter().any(|(_, r)| rank(r) >= RANK_ADMIN)
+    }
+
+    /// Any role in the tenant (or PlatformAdmin).
+    #[must_use]
+    pub fn is_tenant_member(&self) -> bool {
+        self.platform_admin || !self.grants.is_empty()
+    }
+
+    /// Require [`Self::is_tenant_member`].
+    ///
+    /// # Errors
+    /// [`AuthzError::Forbidden`] for an identity without a role in the
+    /// tenant.
+    pub fn require_tenant_member(&self) -> Result<(), AuthzError> {
+        if self.is_tenant_member() {
+            Ok(())
+        } else {
+            Err(AuthzError::Forbidden(
+                "a role in this tenant is required".into(),
+            ))
+        }
+    }
+
+    /// Require a role on `unit_id` or one of its ancestors (TenantAdmin
+    /// accepted); returns the unit's chain.
+    ///
+    /// # Errors
+    /// [`AuthzError::NotFound`] when the unit is not in the tenant,
+    /// [`AuthzError::Forbidden`] when the caller holds no role on it.
+    pub async fn require_unit_member(
+        &self,
+        store: &dyn GrantStore,
+        unit_id: &str,
+    ) -> Result<Vec<String>, AuthzError> {
+        let chain = self.chain_of(store, unit_id).await?;
+        if self.is_member_of(&chain) {
+            Ok(chain)
+        } else {
+            Err(AuthzError::Forbidden(format!(
+                "a role on unit {unit_id} or an ancestor is required"
+            )))
+        }
     }
 
     /// Any role on a unit of `chain` (membership), or TenantAdmin.
@@ -321,6 +386,43 @@ impl Caller {
             }
         }
         Ok(false)
+    }
+
+    /// Require that the caller may curate the knowledge item of `layer`
+    /// owned by `unit_id` (create, change, delete or review it): a role
+    /// that curates the layer ([`curates`]) held on the unit or one of its
+    /// ancestors, or TenantAdmin. The unit must be of the layer's level
+    /// (the tenant itself for the Tenant layer, an organization for Org, a
+    /// team for Team, a project for Project).
+    ///
+    /// # Errors
+    /// [`AuthzError::NotFound`] when the unit is not in the tenant,
+    /// [`AuthzError::Invalid`] when it is not of the layer's level,
+    /// [`AuthzError::Forbidden`] when the caller holds no such role.
+    pub async fn require_knowledge_curation(
+        &self,
+        store: &dyn GrantStore,
+        layer: KnowledgeLayer,
+        unit_id: &str,
+    ) -> Result<(), AuthzError> {
+        let chain = self.chain_of(store, unit_id).await?;
+        if chain.len().saturating_sub(1) != layer_level(layer) {
+            return Err(AuthzError::Invalid(format!(
+                "unit {unit_id} is not a unit of the {layer:?} layer"
+            )));
+        }
+        if self.is_tenant_admin()
+            || self
+                .grants
+                .iter()
+                .any(|(u, r)| curates(r, layer) && chain.iter().any(|c| c == u))
+        {
+            Ok(())
+        } else {
+            Err(AuthzError::Forbidden(format!(
+                "no role on {unit_id} or an ancestor allows curating its {layer:?} knowledge"
+            )))
+        }
     }
 
     /// Require PlatformAdmin (instance scope).
@@ -503,6 +605,64 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    /// Curating a knowledge item needs the role on the item's own unit or
+    /// an ancestor: a Developer of p1 does not curate p3's items.
+    #[tokio::test]
+    async fn knowledge_curation_is_bound_to_the_owning_unit() {
+        let s = Mem::world();
+        s.grant("dev", "t1", "p1", Role::Developer);
+        s.grant("lead", "t1", "team1", Role::TechLead);
+        let dev = caller(&s, "dev").await;
+        let lead = caller(&s, "lead").await;
+        let p = KnowledgeLayer::Project;
+        assert!(dev.require_knowledge_curation(&s, p, "p1").await.is_ok());
+        assert!(matches!(
+            dev.require_knowledge_curation(&s, p, "p3").await,
+            Err(AuthzError::Forbidden(_))
+        ));
+        assert!(lead.require_knowledge_curation(&s, p, "p2").await.is_ok());
+        assert!(
+            lead.require_knowledge_curation(&s, KnowledgeLayer::Team, "team1")
+                .await
+                .is_ok()
+        );
+        assert!(
+            lead.require_knowledge_curation(&s, KnowledgeLayer::Team, "team2")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            dev.require_knowledge_curation(&s, p, "team1").await,
+            Err(AuthzError::Invalid(_))
+        ));
+        assert!(matches!(
+            dev.require_knowledge_curation(&s, p, "orgb").await,
+            Err(AuthzError::NotFound(_))
+        ));
+    }
+
+    /// TenantAdmin counts only where it can be granted: on the tenant
+    /// itself. A TenantAdmin row on a sub-unit (an archive or a direct
+    /// write) is not tenant-wide admin.
+    #[test]
+    fn tenant_admin_counts_only_on_the_tenant_unit() {
+        let on_tenant = Caller::from_parts(
+            "u",
+            "t1",
+            false,
+            vec![("t1".into(), Role::TenantAdmin.into())],
+        );
+        assert!(on_tenant.is_tenant_admin());
+        let on_project = Caller::from_parts(
+            "u",
+            "t1",
+            false,
+            vec![("p1".into(), Role::TenantAdmin.into())],
+        );
+        assert!(!on_project.is_tenant_admin());
+        assert!(!on_project.is_admin_on(&["p1".to_string(), "team1".to_string()]));
+    }
 
     /// tenant t1: org1 > team1 > {p1, p2}; org2 > team2 > p3. tenant t2: orgb.
     #[derive(Default)]

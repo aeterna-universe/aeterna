@@ -896,6 +896,19 @@ async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
         .unwrap();
     assert_eq!(roles, vec![RoleIdentifier::Known(Role::TenantAdmin)]);
 
+    // The last TenantAdmin cannot be removed; with a second one, it can.
+    assert!(
+        backend
+            .remove_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+            .await
+            .is_err(),
+        "the tenant's last TenantAdmin was removed"
+    );
+    let other = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    backend
+        .assign_role_scoped(&ctx, &other, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .expect("second tenant admin");
     backend
         .remove_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
         .await

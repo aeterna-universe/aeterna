@@ -35,14 +35,13 @@ use axum::routing::{delete, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{EncodingKey, Header, encode};
-use mk_core::types::{Role, RoleIdentifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::AppState;
 use super::plugin_auth::PluginTokenClaims;
-use super::{AppState, authenticated_platform_context};
 
 // ─── Constants ────────────────────────────────────────────────────────────
 
@@ -72,6 +71,8 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     // `router::SERVICE_TOKEN_ADMIN_ROUTES`.
     "tenants:read",
     "tenants:provision",
+    // With `tenants:provision`: a manifest may make someone TenantAdmin.
+    crate::server::tenant_api::ASSIGN_TENANT_ADMIN_CAPABILITY,
     "tenants:diff",
     "tenants:render",
     "tenants:watch",
@@ -156,16 +157,7 @@ async fn require_platform_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<mk_core::types::UserId, Response> {
-    let (user_id, roles) = authenticated_platform_context(state, headers).await?;
-    let pa: RoleIdentifier = Role::PlatformAdmin.into();
-    if !roles.iter().any(|r| r == &pa) {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden_scope",
-            "PlatformAdmin role required",
-        ));
-    }
-    Ok(user_id)
+    crate::server::authz::require_platform_admin(state, headers).await
 }
 
 pub fn validate_capabilities(caps: &[String]) -> Result<(), (StatusCode, &'static str, String)> {

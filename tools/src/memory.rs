@@ -71,6 +71,10 @@ pub struct MemoryCloseParams {
 
 #[async_trait]
 impl Tool for MemoryAddTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_add"
     }
@@ -144,6 +148,10 @@ impl MemorySearchTool {
 
 #[async_trait]
 impl Tool for MemorySearchTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_search"
     }
@@ -224,6 +232,10 @@ impl MemoryDeleteTool {
 
 #[async_trait]
 impl Tool for MemoryDeleteTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_delete"
     }
@@ -300,6 +312,10 @@ impl MemoryReasonTool {
 
 #[async_trait]
 impl Tool for MemoryReasonTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_reason"
     }
@@ -344,6 +360,10 @@ impl MemoryCloseTool {
 
 #[async_trait]
 impl Tool for MemoryCloseTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_close"
     }
@@ -410,6 +430,10 @@ impl MemoryFeedbackTool {
 
 #[async_trait]
 impl Tool for MemoryFeedbackTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_feedback"
     }
@@ -497,6 +521,10 @@ impl MemoryOptimizeTool {
 
 #[async_trait]
 impl Tool for MemoryOptimizeTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "memory_optimize"
     }
@@ -892,6 +920,10 @@ impl<G: PromotionGovernance> MemoryPromoteTool<G> {
 
 #[async_trait]
 impl<G: PromotionGovernance + 'static> Tool for MemoryPromoteTool<G> {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_memory_promote"
     }
@@ -1152,6 +1184,10 @@ impl MemoryAutoPromoteTool {
 
 #[async_trait]
 impl Tool for MemoryAutoPromoteTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_memory_auto_promote"
     }
@@ -1227,6 +1263,10 @@ impl GraphQueryTool {
 
 #[async_trait]
 impl Tool for GraphQueryTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_query"
     }
@@ -1326,6 +1366,10 @@ impl GraphNeighborsTool {
 
 #[async_trait]
 impl Tool for GraphNeighborsTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_neighbors"
     }
@@ -1406,6 +1450,10 @@ impl GraphPathTool {
 
 #[async_trait]
 impl Tool for GraphPathTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_path"
     }

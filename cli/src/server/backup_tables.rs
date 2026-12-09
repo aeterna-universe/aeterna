@@ -344,6 +344,9 @@ pub(crate) struct ImportTarget<'a> {
     /// The tenant a tenant-scope archive was exported from: tenant-level
     /// policies attached to it move to the importing tenant.
     pub archived_tenant: Option<&'a str>,
+    /// The subjects erased (GDPR) since: their records are not restored,
+    /// and their ids in other records become their pseudonyms.
+    pub tombstones: Option<&'a storage::gdpr::ErasureTombstones>,
 }
 
 impl ImportTarget<'_> {
@@ -380,6 +383,122 @@ async fn foreign_unit_stamp(
         }
     }
     Ok(None)
+}
+
+/// Conflicts reported per table (or for the vector memories); past it only
+/// the number of further conflicts is reported, so a crafted archive cannot
+/// grow the job record without bound.
+pub(crate) const MAX_REPORTED_CONFLICTS: usize = 1000;
+
+/// Conflicts of one table, capped at [`MAX_REPORTED_CONFLICTS`].
+struct ConflictList {
+    entity: String,
+    kept: Vec<ImportConflict>,
+    dropped: u64,
+}
+
+impl ConflictList {
+    fn new(entity: &str) -> Self {
+        Self {
+            entity: entity.to_string(),
+            kept: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, conflict: ImportConflict) {
+        if self.kept.len() < MAX_REPORTED_CONFLICTS {
+            self.kept.push(conflict);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.kept.len() as u64 + self.dropped
+    }
+
+    fn into_vec(mut self) -> Vec<ImportConflict> {
+        if self.dropped > 0 {
+            self.kept.push(ImportConflict {
+                entity_type: self.entity,
+                entity_id: String::new(),
+                reason: format!("{} further conflicts not listed", self.dropped),
+                resolution: "truncated".to_string(),
+            });
+        }
+        self.kept
+    }
+}
+
+/// What erased subjects mean for an archived record of `tenant`: `Err`
+/// with the reason when the record is the subject's own (dropped), else
+/// the record with every value naming an erased subject replaced by the
+/// subject's pseudonym.
+fn apply_tombstones(
+    tombstones: &storage::gdpr::ErasureTombstones,
+    tenant: &str,
+    owner: Option<&str>,
+    record: &mut Value,
+) -> Result<(), String> {
+    if tombstones.is_empty() {
+        return Ok(());
+    }
+    if owner.is_some_and(|o| tombstones.pseudonym_if_erased(tenant, o).is_some()) {
+        return Err("the record's subject was erased (data-subject request)".to_string());
+    }
+    fn walk(t: &storage::gdpr::ErasureTombstones, tenant: &str, v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                if let Some(p) = t.pseudonym_if_erased(tenant, s) {
+                    *s = p;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| walk(t, tenant, i)),
+            Value::Object(map) => map.values_mut().for_each(|i| walk(t, tenant, i)),
+            _ => {}
+        }
+    }
+    walk(tombstones, tenant, record);
+    Ok(())
+}
+
+/// Validate and normalise an archived role assignment of `tenant` through
+/// the same rules as a grant ([`mk_core::authz::Caller::authorize_grant`],
+/// with the importer acting as the tenant's TenantAdmin, or PlatformAdmin):
+/// a known role, TenantAdmin only on the tenant itself, PlatformAdmin only
+/// in the instance scope and only by a PlatformAdmin, a unit of the tenant.
+/// The stored role is the canonical lower-case name (what a grant writes).
+async fn normalise_role_row(
+    pool: &PgPool,
+    tenant: &str,
+    platform_admin: bool,
+    row: &mut Value,
+) -> Result<(), String> {
+    let role_text = row["role"].as_str().unwrap_or_default().to_string();
+    let unit = row["unit_id"].as_str().unwrap_or_default().to_string();
+    let role = mk_core::types::RoleIdentifier::from_str_flexible(&role_text);
+    if !matches!(role, mk_core::types::RoleIdentifier::Known(_)) {
+        return Err(format!("unknown role '{role_text}'"));
+    }
+    let importer = mk_core::authz::Caller::from_parts(
+        "system:archive-import",
+        tenant,
+        platform_admin,
+        vec![(tenant.to_string(), mk_core::types::Role::TenantAdmin.into())],
+    );
+    let store = storage::postgres::PostgresBackend::from_pool(pool.clone());
+    importer
+        .authorize_grant(&store, &unit, &role)
+        .await
+        .map_err(|e| format!("the role assignment is not valid here: {e}"))?;
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert(
+            "role".to_string(),
+            Value::String(role.to_string().to_lowercase()),
+        );
+    }
+    Ok(())
 }
 
 /// What importing one row did.
@@ -461,9 +580,9 @@ async fn import_row(
             Value::String(target.tenant.to_string()),
         );
     }
-    // A tenant-level policy of the archived tenant belongs to the importing
-    // tenant.
-    if spec.table == UNIT_POLICIES.table
+    // A tenant-level policy or role of the archived tenant belongs to the
+    // importing tenant.
+    if (spec.table == UNIT_POLICIES.table || spec.table == USER_ROLES.table)
         && !target.keep_archived_tenants
         && target.archived_tenant.is_some()
         && obj.get("unit_id").and_then(Value::as_str) == target.archived_tenant
@@ -528,6 +647,23 @@ async fn import_row(
             "only a PlatformAdmin may import a PlatformAdmin assignment",
             "skipped",
         );
+    }
+    if let Some(tombstones) = target.tombstones {
+        let owner = if spec.table == MEMORY_ENTRIES.table || spec.table == USER_ROLES.table {
+            row["user_id"].as_str().map(str::to_string)
+        } else {
+            None
+        };
+        if let Err(reason) = apply_tombstones(tombstones, &row_tenant, owner.as_deref(), &mut row) {
+            return conflict(spec, id, reason, "skipped");
+        }
+    }
+    if spec.table == USER_ROLES.table {
+        if let Err(reason) =
+            normalise_role_row(pool, &row_tenant, target.platform_admin, &mut row).await
+        {
+            return conflict(spec, id, reason, "skipped");
+        }
     }
     match write_row(pool, spec, columns, &row, &row_tenant, mode, dry_run).await {
         Ok(outcome) => match outcome {
@@ -767,7 +903,7 @@ async fn import_stream(
 ) -> anyhow::Result<(u64, Vec<ImportConflict>)> {
     let columns = writable_columns(pool, spec.table).await?;
     let mut written = 0u64;
-    let mut conflicts = Vec::new();
+    let mut conflicts = ConflictList::new(spec.entity);
     let mut line = 0usize;
     while let Some(row) = rows.recv().await {
         line += 1;
@@ -795,7 +931,7 @@ async fn import_stream(
         dry_run,
         "Imported table"
     );
-    Ok((written, conflicts))
+    Ok((written, conflicts.into_vec()))
 }
 
 /// Import the vector-store memories of the archive; returns how many were
@@ -816,7 +952,7 @@ pub(crate) async fn import_vector_memories(
         return Ok((0, Vec::new()));
     };
     let mut written = 0u64;
-    let mut conflicts = Vec::new();
+    let mut conflicts = ConflictList::new("vector_memory");
     let mut report = |id: String, reason: String, resolution: &str| {
         conflicts.push(ImportConflict {
             entity_type: "vector_memory".to_string(),
@@ -876,6 +1012,24 @@ pub(crate) async fn import_vector_memories(
         } else {
             target.tenant.to_string()
         };
+        let mut entry = entry;
+        if let Some(tombstones) = target.tombstones {
+            let owner = entry
+                .metadata
+                .get(mk_core::visibility::USER_KEY)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut metadata = Value::Object(entry.metadata.clone().into_iter().collect());
+            if let Err(reason) =
+                apply_tombstones(tombstones, &tenant, owner.as_deref(), &mut metadata)
+            {
+                report(entry.id.clone(), reason, "skipped");
+                continue;
+            }
+            if let Value::Object(map) = metadata {
+                entry.metadata = map.into_iter().collect();
+            }
+        }
         let Some(tenant) = TenantId::new(tenant) else {
             report(entry.id.clone(), "invalid tenant id".to_string(), "failed");
             continue;
@@ -907,13 +1061,14 @@ pub(crate) async fn import_vector_memories(
             Err(e) => report(id, e.to_string(), "failed"),
         }
     }
+    let reported = conflicts.len();
     tracing::info!(
         written,
-        conflicts = conflicts.len(),
+        conflicts = reported,
         dry_run,
         "Imported vector memories"
     );
-    Ok((written, conflicts))
+    Ok((written, conflicts.into_vec()))
 }
 
 #[cfg(test)]
@@ -963,6 +1118,7 @@ mod tests {
             platform_admin: false,
             signed: true,
             archived_tenant: None,
+            tombstones: None,
         }
     }
 
@@ -1261,6 +1417,132 @@ mod tests {
         .await
         .expect("signed import");
         assert_eq!(written, 1, "{conflicts:?}");
+    }
+
+    /// Archived role assignments pass the grant rules and are stored under
+    /// the canonical role name; erased subjects' records are not restored
+    /// and their ids elsewhere become pseudonyms; conflict lists are capped.
+    #[tokio::test]
+    async fn imported_roles_are_validated_and_erased_subjects_stay_erased() {
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = &pool;
+        sqlx::query(
+            "INSERT INTO organizational_units (id, name, type, tenant_id) VALUES \
+             ('proj-r', 'p', 'project', 't-r'), ('proj-o', 'o', 'project', 't-o')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed units");
+        let role = |user: &str, unit: &str, role: &str| {
+            Ok(
+                json!({"user_id": user, "tenant_id": "t-r", "unit_id": unit, "role": role,
+                      "created_at": "2026-01-01T00:00:00Z"}),
+            )
+        };
+        let (written, conflicts) = import_rows(
+            pool,
+            &USER_ROLES,
+            vec![
+                role("ru1", "proj-r", "Developer"),
+                role("ru2", "proj-r", "TenantAdmin"),
+                role("ru3", "proj-r", "overlord"),
+                role("ru4", "proj-o", "developer"),
+                role("ru5", "t-r", "TenantAdmin"),
+            ],
+            admin_of("t-r"),
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("roles");
+        assert_eq!(written, 2, "{conflicts:?}");
+        let stored: Vec<(String, String)> = sqlx::query_as(
+            "SELECT user_id, role FROM user_roles WHERE tenant_id = 't-r' ORDER BY user_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("stored roles");
+        assert_eq!(
+            stored,
+            vec![
+                ("ru1".to_string(), "developer".to_string()),
+                ("ru5".to_string(), "tenantadmin".to_string()),
+            ]
+        );
+
+        // Erase "gone" in t-r, then import records naming them.
+        let gdpr = storage::gdpr::PostgresGdprStorage::new(pool.clone());
+        gdpr.initialize().await.expect("gdpr tables");
+        let pseudonym = gdpr.pseudonym("t-r", "gone").await.expect("pseudonym");
+        sqlx::query("INSERT INTO gdpr_erasures (tenant_id, pseudonym) VALUES ('t-r', $1)")
+            .bind(&pseudonym)
+            .execute(pool)
+            .await
+            .expect("tombstone");
+        let tombstones = gdpr.tombstones().await.expect("tombstones");
+        let target = ImportTarget {
+            tombstones: Some(&tombstones),
+            ..admin_of("t-r")
+        };
+        let (written, conflicts) = import_rows(
+            pool,
+            &USER_ROLES,
+            vec![role("gone", "proj-r", "developer")],
+            target,
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("erased role");
+        assert_eq!(written, 0, "{conflicts:?}");
+        let (written, conflicts) = import_rows(
+            pool,
+            &MEMORY_ENTRIES,
+            vec![
+                Ok(json!({"id": "m-gone", "tenant_id": "t-r", "content": "x",
+                          "memory_layer": "project", "created_at": 1, "updated_at": 1,
+                          "user_id": "gone", "project_id": "proj-r"})),
+                Ok(json!({"id": "m-other", "tenant_id": "t-r", "content": "y",
+                          "memory_layer": "project", "created_at": 1, "updated_at": 1,
+                          "user_id": "kept", "project_id": "proj-r",
+                          "properties": {"reviewer": "gone"}})),
+            ],
+            target,
+            RestoreMode::Replace,
+            false,
+        )
+        .await
+        .expect("memories");
+        assert_eq!(written, 1, "{conflicts:?}");
+        let metadata: Value =
+            sqlx::query_scalar("SELECT properties FROM memory_entries WHERE id = 'm-other'")
+                .fetch_one(pool)
+                .await
+                .expect("kept row");
+        assert_eq!(metadata["reviewer"], json!(pseudonym));
+
+        let many = (0..MAX_REPORTED_CONFLICTS + 5)
+            .map(|i| role(&format!("x{i}"), "proj-r", "overlord"))
+            .collect();
+        let (_, conflicts) = import_rows(
+            pool,
+            &USER_ROLES,
+            many,
+            admin_of("t-r"),
+            RestoreMode::Replace,
+            true,
+        )
+        .await
+        .expect("many");
+        assert_eq!(conflicts.len(), MAX_REPORTED_CONFLICTS + 1);
+        assert!(
+            conflicts[MAX_REPORTED_CONFLICTS]
+                .reason
+                .contains("5 further")
+        );
     }
 
     /// Tenant-level policies (`unit_id` = the tenant id) are exported and
