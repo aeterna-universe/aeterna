@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use memory::decay::DecayConfig;
 use storage::dead_letter::DeadLetterQueue;
+use storage::graph_link_queue::{GraphLinkQueue, LlmJobBudget, PgGraphLinkQueue};
 use storage::remediation_store::RemediationStore;
 use tokio::sync::watch;
 
@@ -22,6 +23,14 @@ const REMEDIATION_EXPIRY_INTERVAL_SECS: u64 = 86400;
 const DLQ_CLEANUP_INTERVAL_SECS: u64 = 86400;
 const IMPORTANCE_DECAY_INTERVAL_SECS: u64 = 3600;
 const GRAPH_CONSISTENCY_INTERVAL_SECS: u64 = 3600;
+const GRAPH_LINK_JOBS_GC_INTERVAL_SECS: u64 = 86400;
+const GRAPH_LINKER_QUEUE_DEPTH_INTERVAL_SECS: u64 = 30;
+/// Finished (done/skipped/dead) link jobs are kept this long for inspection.
+const GRAPH_LINK_JOBS_RETENTION: Duration = Duration::from_hours(7 * 24);
+/// Budget windows are hourly; two days of history is plenty.
+const GRAPH_LINK_BUDGET_RETENTION: Duration = Duration::from_hours(48);
+/// Gauge sampled by `sample_graph_linker_queue_depth`.
+pub const GRAPH_LINKER_QUEUE_DEPTH_GAUGE: &str = "graph_linker_queue_depth";
 const RETENTION_AGE_7_DAYS_SECS: u64 = 7 * 86400;
 const RETENTION_AGE_30_DAYS_SECS: u64 = 30 * 86400;
 
@@ -155,7 +164,47 @@ impl LifecycleManager {
             },
         );
 
-        tracing::info!("Lifecycle manager started (6 tasks)");
+        let mut task_count = 6;
+
+        // Graph linker queue maintenance. Both tasks REQUIRE the distributed
+        // lock: without Redis they are not scheduled at all rather than
+        // running on every replica (the gauge would be sampled N times and
+        // the daily GC would race itself).
+        if state.config.providers.graph.linker.enabled {
+            let queue = Arc::new(PgGraphLinkQueue::new(state.postgres.pool().clone()));
+            let scheduled_gc = Self::spawn_task_with_required_lock(
+                "graph_link_jobs_gc",
+                Duration::from_secs(GRAPH_LINK_JOBS_GC_INTERVAL_SECS),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                {
+                    let queue = queue.clone();
+                    move || {
+                        let queue = queue.clone();
+                        async move {
+                            run_graph_link_jobs_gc(queue.as_ref()).await;
+                        }
+                    }
+                },
+            );
+            let scheduled_depth = Self::spawn_task_with_required_lock(
+                "graph_linker_queue_depth",
+                Duration::from_secs(GRAPH_LINKER_QUEUE_DEPTH_INTERVAL_SECS),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                move || {
+                    let queue = queue.clone();
+                    async move {
+                        if let Err(e) = sample_graph_linker_queue_depth(queue.as_ref()).await {
+                            tracing::warn!(error = %e, "graph linker queue depth sampling failed");
+                        }
+                    }
+                },
+            );
+            task_count += usize::from(scheduled_gc) + usize::from(scheduled_depth);
+        }
+
+        tracing::info!("Lifecycle manager started ({task_count} tasks)");
     }
 
     /// Signal all spawned tasks to shut down.
@@ -180,6 +229,37 @@ impl LifecycleManager {
         Fut: std::future::Future<Output = ()> + Send,
     {
         Self::spawn_task_with_lock(name, interval, shutdown_rx, None, task_fn);
+    }
+
+    /// Like [`Self::spawn_task_with_lock`], but the task is **never** run
+    /// without the distributed lock: when no Redis connection is available it
+    /// is not scheduled, a warning is logged, and `false` is returned.
+    ///
+    /// Use it for tasks that are not safe or not useful to run on every
+    /// replica (singleton samplers, non-idempotent maintenance). The plain
+    /// variant runs tasks unlocked on every replica when Redis is absent,
+    /// which is only acceptable for idempotent tasks.
+    fn spawn_task_with_required_lock<F, Fut>(
+        name: &'static str,
+        interval: Duration,
+        shutdown_rx: watch::Receiver<bool>,
+        redis_conn: Option<Arc<redis::aio::ConnectionManager>>,
+        task_fn: F,
+    ) -> bool
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        if redis_conn.is_none() {
+            tracing::warn!(
+                task = name,
+                "Lifecycle task not scheduled: it requires a Redis distributed lock and Redis is \
+                 unavailable"
+            );
+            return false;
+        }
+        Self::spawn_task_with_lock(name, interval, shutdown_rx, redis_conn, task_fn);
+        true
     }
 
     /// Spawn a periodic task with optional distributed locking via Redis.
@@ -246,6 +326,48 @@ impl Default for LifecycleManager {
     }
 }
 
+/// Delete finished link jobs and stale budget windows. Returns
+/// `(jobs_deleted, windows_deleted)`; failures are logged and counted as 0.
+async fn run_graph_link_jobs_gc<Q>(queue: &Q) -> (u64, u64)
+where
+    Q: GraphLinkQueue + LlmJobBudget + ?Sized,
+{
+    let jobs = match queue.gc(GRAPH_LINK_JOBS_RETENTION).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "graph link job GC failed");
+            0
+        }
+    };
+    let windows = match queue.gc_windows(GRAPH_LINK_BUDGET_RETENTION).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "graph link budget window GC failed");
+            0
+        }
+    };
+    if jobs > 0 || windows > 0 {
+        tracing::info!(jobs, windows, "Garbage-collected graph link jobs");
+    }
+    (jobs, windows)
+}
+
+/// Read the pending-job count and publish it as `graph_linker_queue_depth`.
+///
+/// # Errors
+/// The queue failure; the gauge keeps its previous value.
+async fn sample_graph_linker_queue_depth<Q>(
+    queue: &Q,
+) -> Result<u64, storage::graph_link_queue::QueueError>
+where
+    Q: GraphLinkQueue + ?Sized,
+{
+    let depth = queue.pending_count().await?;
+    #[allow(clippy::cast_precision_loss)]
+    metrics::gauge!(GRAPH_LINKER_QUEUE_DEPTH_GAUGE).set(depth as f64);
+    Ok(depth)
+}
+
 /// Run the daily retention purge cycle.
 ///
 /// Cleans up old remediation records and — when storage backends are
@@ -269,7 +391,7 @@ async fn run_retention_purge(state: &AppState) {
     if let Some(ref graph) = state.graph_store {
         let cutoff =
             chrono::Utc::now() - chrono::Duration::days(i64::from(config.soft_delete_days));
-        match graph.cleanup_deleted(cutoff) {
+        match graph.cleanup_deleted(cutoff).await {
             Ok(count) => {
                 if count > 0 {
                     tracing::info!(
@@ -792,6 +914,116 @@ mod tests {
             count >= 1,
             "Task should have run at least once, ran {count} times"
         );
+    }
+
+    fn counting_task(
+        counter: Arc<std::sync::atomic::AtomicU32>,
+    ) -> impl Fn() -> std::future::Ready<()> + Send + 'static {
+        move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(())
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_lock_variant_runs_unlocked_without_redis() {
+        // Documents the behaviour the required-lock variant exists to avoid.
+        let (_tx, rx) = watch::channel(false);
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        LifecycleManager::spawn_task_with_lock(
+            "plain_task",
+            Duration::from_millis(20),
+            rx,
+            None,
+            counting_task(counter.clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(counter.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn required_lock_variant_refuses_to_run_without_redis() {
+        let (_tx, rx) = watch::channel(false);
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let scheduled = LifecycleManager::spawn_task_with_required_lock(
+            "required_task",
+            Duration::from_millis(20),
+            rx,
+            None,
+            counting_task(counter.clone()),
+        );
+        assert!(!scheduled, "must report that nothing was scheduled");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a lock-required task must never run without a lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_link_gc_removes_old_finished_jobs_and_budget_windows() {
+        use storage::graph_link_queue::{InMemoryGraphLinkQueue, JobStatus};
+
+        let now = Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+        let clock_now = now.clone();
+        let queue =
+            InMemoryGraphLinkQueue::with_clock(Arc::new(move || *clock_now.lock().expect("clock")));
+        queue
+            .enqueue("t1", "m1", mk_core::types::MemoryLayer::User)
+            .await
+            .expect("enqueue");
+        let job = queue
+            .claim("w", Duration::from_mins(1), 1, 10, 5)
+            .await
+            .expect("claim")
+            .remove(0);
+        queue
+            .complete(job.id, "w", JobStatus::Done)
+            .await
+            .expect("complete");
+        queue.try_consume("t1", "link", 10).await.expect("budget");
+
+        // Fresh data survives.
+        assert_eq!(run_graph_link_jobs_gc(&queue).await, (0, 0));
+
+        *now.lock().expect("clock") += chrono::Duration::days(10);
+        assert_eq!(run_graph_link_jobs_gc(&queue).await, (1, 1));
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_depth_sampler_reports_pending_jobs() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use storage::graph_link_queue::InMemoryGraphLinkQueue;
+
+        let queue = InMemoryGraphLinkQueue::new();
+        for id in ["m1", "m2", "m3"] {
+            queue
+                .enqueue("t1", id, mk_core::types::MemoryLayer::User)
+                .await
+                .expect("enqueue");
+        }
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let depth = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            sample_graph_linker_queue_depth(&queue)
+                .await
+                .expect("sample")
+        };
+        assert_eq!(depth, 3);
+        let gauge = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, _, _, _)| key.key().name() == GRAPH_LINKER_QUEUE_DEPTH_GAUGE)
+            .map(|(_, _, _, value)| value)
+            .expect("gauge recorded");
+        match gauge {
+            DebugValue::Gauge(v) => assert_eq!(v.into_inner(), 3.0),
+            other => panic!("expected a gauge, got {other:?}"),
+        }
     }
 
     #[tokio::test]

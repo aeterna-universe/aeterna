@@ -11,12 +11,270 @@ use thiserror::Error;
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
-use crate::graph::{GraphEdge, GraphNode, GraphStore};
+use crate::graph::{
+    EdgeInvalidation, EdgeRelation, GraphEdge, GraphNode, GraphStore, MAX_INVALIDATION_IDS,
+    Subgraph, SubgraphBounds, SubgraphEdge, TemporalFilter, UnsupportedOperation, format_sql_ts,
+    now_micros, parse_sql_ts,
+};
+use crate::graph_projector::{
+    ApplyOutcome, EdgePayload, GraphEventPayload, NodePayload, apply_event,
+};
 use crate::observability::graph_metrics;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 3;
+
+/// DDL for `memory_nodes` (v3). Identity is `(tenant_id, id)` (design D19):
+/// two tenants can use the same node id independently. `change_seq` is the
+/// highest log seq of any event that changed the row (adds, invalidations,
+/// soft deletes); `seq` stays the last-writer-wins seq of `add_*` (D8).
+const MEMORY_NODES_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS {table} (
+        id VARCHAR NOT NULL,
+        label VARCHAR NOT NULL,
+        properties VARCHAR,
+        tenant_id VARCHAR NOT NULL,
+        memory_id VARCHAR,
+        created_at TIMESTAMP DEFAULT (now()),
+        updated_at TIMESTAMP DEFAULT (now()),
+        seq BIGINT DEFAULT 0,
+        change_seq BIGINT NOT NULL DEFAULT 0,
+        deleted_at TIMESTAMP,
+        PRIMARY KEY (tenant_id, id)
+    );
+"#;
+
+/// DDL for the `memory_edges` shape (design D3, re-keyed by tenant in v3).
+/// `{table}` is substituted so migrations can build the replacement table
+/// under another name.
+const MEMORY_EDGES_V2_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS {table} (
+        id VARCHAR NOT NULL,
+        source_id VARCHAR NOT NULL,
+        target_id VARCHAR NOT NULL,
+        relation VARCHAR NOT NULL,
+        properties VARCHAR,
+        tenant_id VARCHAR NOT NULL,
+        weight DOUBLE NOT NULL DEFAULT 1.0,
+        created_at TIMESTAMP NOT NULL DEFAULT (now()),
+        valid_from TIMESTAMP NOT NULL DEFAULT (now()),
+        invalid_at TIMESTAMP,
+        invalidated_by VARCHAR,
+        seq BIGINT NOT NULL DEFAULT 0,
+        change_seq BIGINT NOT NULL DEFAULT 0,
+        deleted_at TIMESTAMP,
+        PRIMARY KEY (tenant_id, id)
+    );
+"#;
+
+const ENTITIES_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS {table} (
+        id VARCHAR NOT NULL,
+        name VARCHAR NOT NULL,
+        entity_type VARCHAR NOT NULL,
+        properties VARCHAR,
+        tenant_id VARCHAR NOT NULL,
+        created_at TIMESTAMP DEFAULT (now()),
+        deleted_at TIMESTAMP,
+        PRIMARY KEY (tenant_id, id)
+    );
+"#;
+
+const ENTITY_EDGES_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS {table} (
+        id VARCHAR NOT NULL,
+        source_entity_id VARCHAR NOT NULL,
+        target_entity_id VARCHAR NOT NULL,
+        relation VARCHAR NOT NULL,
+        properties VARCHAR,
+        tenant_id VARCHAR NOT NULL,
+        created_at TIMESTAMP DEFAULT (now()),
+        deleted_at TIMESTAMP,
+        PRIMARY KEY (tenant_id, id)
+    );
+"#;
+
+/// Full index set on `memory_edges` (v2).
+const MEMORY_EDGES_INDEXES: &str = r#"
+    CREATE INDEX IF NOT EXISTS idx_edges_tenant_source ON memory_edges(tenant_id, source_id);
+    CREATE INDEX IF NOT EXISTS idx_edges_tenant_target ON memory_edges(tenant_id, target_id);
+    CREATE INDEX IF NOT EXISTS idx_edges_tenant_deleted ON memory_edges(tenant_id, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_edges_source_lookup ON memory_edges(source_id);
+    CREATE INDEX IF NOT EXISTS idx_edges_target_lookup ON memory_edges(target_id);
+    CREATE INDEX IF NOT EXISTS idx_edges_tenant_relation ON memory_edges(tenant_id, relation);
+    CREATE INDEX IF NOT EXISTS idx_edges_tenant_invalid ON memory_edges(tenant_id, invalid_at);
+"#;
+
+/// Indexes on `memory_nodes`, `entities` and `entity_edges`.
+const OTHER_GRAPH_INDEXES: &str = r#"
+    CREATE INDEX IF NOT EXISTS idx_nodes_tenant ON memory_nodes(tenant_id);
+    CREATE INDEX IF NOT EXISTS idx_nodes_tenant_deleted ON memory_nodes(tenant_id, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_nodes_tenant_label ON memory_nodes(tenant_id, label);
+    CREATE INDEX IF NOT EXISTS idx_nodes_memory ON memory_nodes(memory_id);
+    CREATE INDEX IF NOT EXISTS idx_nodes_label_lookup ON memory_nodes(label);
+    CREATE INDEX IF NOT EXISTS idx_entities_tenant ON entities(tenant_id);
+    CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(tenant_id, entity_type);
+    CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(tenant_id, name);
+    CREATE INDEX IF NOT EXISTS idx_entity_edges_tenant_source ON entity_edges(tenant_id, source_entity_id);
+    CREATE INDEX IF NOT EXISTS idx_entity_edges_tenant_target ON entity_edges(tenant_id, target_entity_id);
+"#;
+
+/// Edge columns selected by readers, in the order expected by [`edge_from_row`].
+const EDGE_SELECT_COLS: &str = "e.id, e.source_id, e.target_id, e.relation, e.properties, e.weight, \
+     CAST(e.created_at AS VARCHAR), CAST(e.valid_from AS VARCHAR), CAST(e.invalid_at AS VARCHAR), \
+     e.invalidated_by, CAST(e.deleted_at AS VARCHAR)";
+const EDGE_SELECT_LEN: usize = 11;
+
+/// Hard ceilings on [`SubgraphBounds`] (D12).
+pub const SUBGRAPH_MAX_HOPS: u8 = 4;
+pub const SUBGRAPH_MAX_NODES: usize = 20_000;
+pub const SUBGRAPH_MAX_EDGES: usize = 200_000;
+
+/// One candidate edge found while expanding a subgraph level.
+struct LoadedEdge {
+    id: String,
+    source_id: String,
+    target_id: String,
+    relation: EdgeRelation,
+    weight: f64,
+}
+
+/// Snapshot (Parquet) format written by this code (design D16).
+pub const SNAPSHOT_FORMAT_VERSION: i32 = 2;
+
+/// `memory_nodes` columns present since schema v1.
+const NODE_COLUMNS_V2: &str =
+    "id, label, properties, tenant_id, memory_id, created_at, updated_at, seq, deleted_at";
+/// `memory_edges` columns of schema v2.
+const EDGE_COLUMNS_V2: &str = "id, source_id, target_id, relation, properties, tenant_id, weight, \
+     created_at, valid_from, invalid_at, invalidated_by, seq, deleted_at";
+/// Explicit `memory_nodes` columns for Iceberg sync/load and staging (no `SELECT *`).
+const NODE_COLUMNS: &str = "id, label, properties, tenant_id, memory_id, created_at, updated_at, \
+     seq, deleted_at, change_seq";
+/// Explicit `memory_edges` columns for Iceberg sync/load and staging.
+const EDGE_COLUMNS: &str = "id, source_id, target_id, relation, properties, tenant_id, weight, \
+     created_at, valid_from, invalid_at, invalidated_by, seq, deleted_at, change_seq";
+/// Edge columns overwritten by a newer `add_edge` (last writer wins by `seq`).
+const EDGE_PAYLOAD_COLUMNS: [&str; 8] = [
+    "source_id",
+    "target_id",
+    "relation",
+    "properties",
+    "weight",
+    "created_at",
+    "valid_from",
+    "seq",
+];
+/// Node columns overwritten by a newer `add_node`.
+const NODE_PAYLOAD_COLUMNS: [&str; 6] = [
+    "label",
+    "properties",
+    "memory_id",
+    "created_at",
+    "updated_at",
+    "seq",
+];
+
+/// Named-column snapshot union (D16). `extra_filter` is a SQL fragment
+/// appended to `WHERE tenant_id = ?` (twice: nodes, then edges).
+///
+/// Soft-deleted rows are exported as tombstones (`deleted_at` set): a pod
+/// restored from a snapshot must keep them, otherwise a later replayed
+/// `add_*` for the same id would be live there and deleted everywhere else.
+/// `change_seq` lets delta snapshots carry invalidation- and delete-only
+/// changes.
+fn snapshot_select_sql(extra_filter: &str) -> String {
+    format!(
+        r#"
+        SELECT 'node' AS record_type, id, label, properties, memory_id,
+               created_at, updated_at,
+               CAST(NULL AS VARCHAR) AS source_id, CAST(NULL AS VARCHAR) AS target_id,
+               CAST(NULL AS VARCHAR) AS relation, CAST(NULL AS DOUBLE) AS weight,
+               CAST(NULL AS TIMESTAMP) AS valid_from, CAST(NULL AS TIMESTAMP) AS invalid_at,
+               CAST(NULL AS VARCHAR) AS invalidated_by,
+               CAST(seq AS BIGINT) AS seq, CAST(change_seq AS BIGINT) AS change_seq,
+               deleted_at, {SNAPSHOT_FORMAT_VERSION} AS format_version
+        FROM memory_nodes WHERE tenant_id = ?{extra_filter}
+        UNION ALL
+        SELECT 'edge' AS record_type, id, CAST(NULL AS VARCHAR) AS label, properties,
+               CAST(NULL AS VARCHAR) AS memory_id, created_at, CAST(NULL AS TIMESTAMP) AS updated_at,
+               source_id, target_id, relation, weight, valid_from, invalid_at, invalidated_by,
+               CAST(seq AS BIGINT) AS seq, CAST(change_seq AS BIGINT) AS change_seq,
+               deleted_at, {SNAPSHOT_FORMAT_VERSION} AS format_version
+        FROM memory_edges WHERE tenant_id = ?{extra_filter}
+        "#
+    )
+}
+
+/// Quote a SQL identifier for DuckDB (`"..."`, embedded quotes doubled).
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Iceberg table name for a tenant: `{kind}_t{hex}` where `hex` is the first
+/// 32 hex digits of SHA-256 of the tenant id. Tenant ids may contain `-` and
+/// differ only in case; catalogs differ in which identifiers they accept and
+/// whether they fold case, so the raw id is never used as an identifier.
+#[must_use]
+pub fn iceberg_table_name(kind: &str, tenant_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hex = hex::encode(Sha256::digest(tenant_id.as_bytes()));
+    format!("{kind}_t{}", &hex[..32])
+}
+
+/// Quoted `catalog.table` identifier for [`iceberg_table_name`].
+fn iceberg_table_ident(catalog: &str, kind: &str, tenant_id: &str) -> String {
+    format!(
+        "{}.{}",
+        quote_ident(catalog),
+        quote_ident(&iceberg_table_name(kind, tenant_id))
+    )
+}
+
+fn json_or_null(s: Option<String>) -> serde_json::Value {
+    s.and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn ts_or_epoch(s: Option<String>) -> DateTime<Utc> {
+    s.and_then(|v| parse_sql_ts(&v).ok())
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+}
+
+fn stored_relation(s: &str) -> EdgeRelation {
+    EdgeRelation::parse_or_lenient(s).0.relation
+}
+
+/// Map `EDGE_SELECT_COLS` starting at column `off`.
+fn edge_from_row(
+    row: &duckdb::Row<'_>,
+    off: usize,
+    tenant_id: &str,
+) -> Result<GraphEdgeExtended, duckdb::Error> {
+    let relation: String = row.get(off + 3)?;
+    Ok(GraphEdgeExtended {
+        id: row.get(off)?,
+        source_id: row.get(off + 1)?,
+        target_id: row.get(off + 2)?,
+        relation: stored_relation(&relation),
+        properties: json_or_null(row.get(off + 4)?),
+        tenant_id: tenant_id.to_string(),
+        weight: row.get::<_, Option<f64>>(off + 5)?.unwrap_or(1.0),
+        created_at: ts_or_epoch(row.get(off + 6)?),
+        valid_from: ts_or_epoch(row.get(off + 7)?),
+        invalid_at: row
+            .get::<_, Option<String>>(off + 8)?
+            .and_then(|v| parse_sql_ts(&v).ok()),
+        invalidated_by: row.get(off + 9)?,
+        deleted_at: row
+            .get::<_, Option<String>>(off + 10)?
+            .and_then(|v| parse_sql_ts(&v).ok()),
+    })
+}
 
 const MAX_PATH_DEPTH: usize = 5;
+
+/// Placeholders per `IN (...)` chunk.
+const SUBGRAPH_CHUNK: usize = 512;
 
 const DEFAULT_QUERY_TIMEOUT_SECS: i32 = 30;
 const DEFAULT_COLD_START_BUDGET_MS: u64 = 3000;
@@ -82,6 +340,15 @@ pub enum GraphError {
 
     #[error("Iceberg error: {0}")]
     Iceberg(String),
+
+    #[error("Invalid edge: {0}")]
+    InvalidEdge(String),
+
+    #[error("Invalid subgraph bounds: {0}")]
+    InvalidBounds(String),
+
+    #[error(transparent)]
+    Unsupported(#[from] UnsupportedOperation),
 }
 
 #[derive(Debug, Clone)]
@@ -363,12 +630,31 @@ pub struct GraphEdgeExtended {
     pub id: String,
     pub source_id: String,
     pub target_id: String,
-    pub relation: String,
+    pub relation: EdgeRelation,
     pub properties: serde_json::Value,
     pub tenant_id: String,
     pub weight: f64,
     pub created_at: DateTime<Utc>,
+    pub valid_from: DateTime<Utc>,
+    pub invalid_at: Option<DateTime<Utc>>,
+    pub invalidated_by: Option<String>,
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+impl From<GraphEdgeExtended> for GraphEdge {
+    fn from(e: GraphEdgeExtended) -> Self {
+        Self {
+            id: e.id,
+            source_id: e.source_id,
+            target_id: e.target_id,
+            relation: e.relation,
+            properties: e.properties,
+            tenant_id: e.tenant_id,
+            weight: e.weight,
+            valid_from: Some(e.valid_from),
+            invalid_at: e.invalid_at,
+        }
+    }
 }
 
 #[async_trait]
@@ -762,7 +1048,7 @@ pub struct DuckDbGraphStore {
     writer: Arc<Mutex<Connection>>,
     reader_pool: Option<Arc<ReaderPool>>,
     config: DuckDbGraphConfig,
-    event_log: Option<Arc<crate::graph_event_log::GraphEventLog>>,
+    event_log: Option<Arc<dyn crate::graph_event_log::GraphEventStore>>,
     projector: Option<Arc<crate::graph_projector::GraphProjector>>,
 }
 
@@ -811,6 +1097,13 @@ impl DuckDbGraphStore {
         store.initialize_schema()?;
         store.ensure_mutation_seq_schema()?;
         store.run_migrations()?;
+        store.writer_conn().execute_batch(MEMORY_EDGES_INDEXES)?;
+        store.writer_conn().execute_batch(OTHER_GRAPH_INDEXES)?;
+        if store.reader_pool.is_some() {
+            // Flush schema changes (e.g. the v2 table rebuild) out of the WAL so
+            // read-only pool connections never have to replay it.
+            store.writer_conn().execute_batch("CHECKPOINT")?;
+        }
 
         if store.config.iceberg.enabled {
             let conn = store.writer.lock();
@@ -841,11 +1134,17 @@ impl DuckDbGraphStore {
 
     pub fn enable_event_sourcing(
         &mut self,
-        event_log: Arc<crate::graph_event_log::GraphEventLog>,
+        event_log: Arc<dyn crate::graph_event_log::GraphEventStore>,
         projector: Arc<crate::graph_projector::GraphProjector>,
     ) {
         self.event_log = Some(event_log);
         self.projector = Some(projector);
+    }
+
+    /// `true` once [`Self::enable_event_sourcing`] has attached an event log.
+    #[must_use]
+    pub fn has_event_sourcing(&self) -> bool {
+        self.event_log.is_some() && self.projector.is_some()
     }
 
     /// Returns a handle to the underlying DuckDB connection for use by graph tools.
@@ -932,86 +1231,14 @@ impl DuckDbGraphStore {
             "#,
         )?;
 
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS memory_nodes (
-                id VARCHAR PRIMARY KEY,
-                label VARCHAR NOT NULL,
-                properties VARCHAR,
-                tenant_id VARCHAR NOT NULL,
-                memory_id VARCHAR,
-                created_at TIMESTAMP DEFAULT (now()),
-                updated_at TIMESTAMP DEFAULT (now()),
-                seq BIGINT DEFAULT 0,
-                deleted_at TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_nodes_tenant ON memory_nodes(tenant_id);
-            CREATE INDEX IF NOT EXISTS idx_nodes_tenant_deleted ON memory_nodes(tenant_id, deleted_at);
-            CREATE INDEX IF NOT EXISTS idx_nodes_tenant_label ON memory_nodes(tenant_id, label);
-            CREATE INDEX IF NOT EXISTS idx_nodes_memory ON memory_nodes(memory_id);
-            CREATE INDEX IF NOT EXISTS idx_nodes_label_lookup ON memory_nodes(label);
-            "#,
-        )?;
-
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS memory_edges (
-                id VARCHAR PRIMARY KEY,
-                source_id VARCHAR NOT NULL,
-                target_id VARCHAR NOT NULL,
-                relation VARCHAR NOT NULL,
-                properties VARCHAR,
-                tenant_id VARCHAR NOT NULL,
-                weight DOUBLE DEFAULT 1.0,
-                created_at TIMESTAMP DEFAULT (now()),
-                seq BIGINT DEFAULT 0,
-                deleted_at TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_edges_tenant_source ON memory_edges(tenant_id, source_id);
-            CREATE INDEX IF NOT EXISTS idx_edges_tenant_target ON memory_edges(tenant_id, target_id);
-            CREATE INDEX IF NOT EXISTS idx_edges_tenant_deleted ON memory_edges(tenant_id, deleted_at);
-            CREATE INDEX IF NOT EXISTS idx_edges_source_lookup ON memory_edges(source_id);
-            CREATE INDEX IF NOT EXISTS idx_edges_target_lookup ON memory_edges(target_id);
-            "#,
-        )?;
-
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS entities (
-                id VARCHAR PRIMARY KEY,
-                name VARCHAR NOT NULL,
-                entity_type VARCHAR NOT NULL,
-                properties VARCHAR,
-                tenant_id VARCHAR NOT NULL,
-                created_at TIMESTAMP DEFAULT (now()),
-                deleted_at TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_entities_tenant ON entities(tenant_id);
-            CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(tenant_id, entity_type);
-            CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(tenant_id, name);
-            "#,
-        )?;
-
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS entity_edges (
-                id VARCHAR PRIMARY KEY,
-                source_entity_id VARCHAR NOT NULL,
-                target_entity_id VARCHAR NOT NULL,
-                relation VARCHAR NOT NULL,
-                properties VARCHAR,
-                tenant_id VARCHAR NOT NULL,
-                created_at TIMESTAMP DEFAULT (now()),
-                deleted_at TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_entity_edges_tenant_source ON entity_edges(tenant_id, source_entity_id);
-            CREATE INDEX IF NOT EXISTS idx_entity_edges_tenant_target ON entity_edges(tenant_id, target_entity_id);
-            "#,
-        )?;
+        // Fresh databases get the current (v3) shapes directly; existing
+        // tables are left alone here and rebuilt by migrations v2/v3. Indexes
+        // are created after the migrations (`MEMORY_EDGES_INDEXES`,
+        // `OTHER_GRAPH_INDEXES`).
+        conn.execute_batch(&MEMORY_NODES_DDL.replace("{table}", "memory_nodes"))?;
+        conn.execute_batch(&MEMORY_EDGES_V2_DDL.replace("{table}", "memory_edges"))?;
+        conn.execute_batch(&ENTITIES_DDL.replace("{table}", "entities"))?;
+        conn.execute_batch(&ENTITY_EDGES_DDL.replace("{table}", "entity_edges"))?;
 
         conn.execute_batch(
             r#"
@@ -1033,6 +1260,10 @@ impl DuckDbGraphStore {
             CREATE TABLE IF NOT EXISTS graph_tenant_sequences (
                 tenant_id VARCHAR PRIMARY KEY,
                 last_seq BIGINT NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS graph_projector_state (
+                tenant_id VARCHAR PRIMARY KEY,
+                last_applied_seq BIGINT NOT NULL DEFAULT 0
             );
             "#,
         )?;
@@ -1063,9 +1294,6 @@ impl DuckDbGraphStore {
                 tenant_id VARCHAR PRIMARY KEY,
                 last_seq BIGINT NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_edges_source_lookup ON memory_edges(source_id);
-            CREATE INDEX IF NOT EXISTS idx_edges_target_lookup ON memory_edges(target_id);
-            CREATE INDEX IF NOT EXISTS idx_nodes_label_lookup ON memory_nodes(label);
             "#,
         )?;
 
@@ -1120,12 +1348,14 @@ impl DuckDbGraphStore {
 
     fn current_max_seq(&self, conn: &Connection, tenant_id: &str) -> Result<i64, GraphError> {
         let node_max: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM memory_nodes WHERE tenant_id = ?",
+            "SELECT COALESCE(MAX(GREATEST(seq, change_seq)), 0) FROM memory_nodes \
+             WHERE tenant_id = ?",
             params![tenant_id],
             |row| row.get(0),
         )?;
         let edge_max: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM memory_edges WHERE tenant_id = ?",
+            "SELECT COALESCE(MAX(GREATEST(seq, change_seq)), 0) FROM memory_edges \
+             WHERE tenant_id = ?",
             params![tenant_id],
             |row| row.get(0),
         )?;
@@ -1170,6 +1400,12 @@ impl DuckDbGraphStore {
                     for sql in &migration.up_sql {
                         conn.execute_batch(sql)?;
                     }
+                    if migration.version == 2 {
+                        Self::migrate_v2_bitemporal_edges(&conn)?;
+                    }
+                    if migration.version == 3 {
+                        Self::migrate_v3_tenant_scoped_identity(&conn)?;
+                    }
 
                     conn.execute(
                         "INSERT INTO schema_version (version, description) VALUES (?, ?)",
@@ -1206,12 +1442,242 @@ impl DuckDbGraphStore {
     }
 
     fn get_migrations() -> Vec<Migration> {
-        vec![Migration {
-            version: 1,
-            description: "Initial schema with soft-delete support".to_string(),
-            up_sql: vec![],
-            down_sql: vec![],
-        }]
+        vec![
+            Migration {
+                version: 1,
+                description: "Initial schema with soft-delete support".to_string(),
+                up_sql: vec![],
+                down_sql: vec![],
+            },
+            Migration {
+                version: 2,
+                description: "Bi-temporal memory_edges with typed relations".to_string(),
+                // Implemented in Rust (`migrate_v2_bitemporal_edges`): relation
+                // normalisation needs `EdgeRelation::parse_lenient`.
+                up_sql: vec![],
+                down_sql: vec![],
+            },
+            Migration {
+                version: 3,
+                description: "Tenant-scoped identity (tenant_id, id) and change_seq".to_string(),
+                // Implemented in Rust (`migrate_v3_tenant_scoped_identity`).
+                up_sql: vec![],
+                down_sql: vec![],
+            },
+        ]
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, GraphError> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+            params![table, column],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Migration v2 (design D3): rebuild `memory_edges` into the v2 shape.
+    ///
+    /// A rebuild is required because DuckDB cannot add `NOT NULL` columns or
+    /// set `NOT NULL` on a table with dependent indexes (verified against the
+    /// bundled DuckDB: `ADD COLUMN ... NOT NULL` is a parser error and
+    /// `ALTER COLUMN ... SET NOT NULL` is a dependency error). Runs inside the
+    /// caller's transaction. No-op when `valid_from` already exists.
+    fn migrate_v2_bitemporal_edges(conn: &Connection) -> Result<(), GraphError> {
+        if Self::column_exists(conn, "memory_edges", "valid_from")? {
+            return Ok(());
+        }
+        let weight_expr = if Self::column_exists(conn, "memory_edges", "weight")? {
+            "COALESCE(weight, 1.0)"
+        } else {
+            "1.0"
+        };
+        conn.execute_batch("DROP TABLE IF EXISTS memory_edges_v2")?;
+        conn.execute_batch(&MEMORY_EDGES_V2_DDL.replace("{table}", "memory_edges_v2"))?;
+        conn.execute_batch(&format!(
+            "INSERT INTO memory_edges_v2 (id, source_id, target_id, relation, properties, tenant_id, \
+             weight, created_at, valid_from, invalid_at, invalidated_by, seq, change_seq, \
+             deleted_at) \
+             SELECT id, source_id, target_id, relation, properties, tenant_id, {weight_expr}, \
+             COALESCE(created_at, now()), COALESCE(created_at, now()), NULL, NULL, \
+             COALESCE(seq, 0), COALESCE(seq, 0), deleted_at FROM memory_edges"
+        ))?;
+
+        Self::drop_indexes(conn, "memory_edges")?;
+        conn.execute_batch("DROP TABLE memory_edges")?;
+        conn.execute_batch("ALTER TABLE memory_edges_v2 RENAME TO memory_edges")?;
+
+        let normalised = Self::normalize_edge_relations_lenient(conn, "memory_edges", None)?;
+        conn.execute_batch(MEMORY_EDGES_INDEXES)?;
+        info!(normalised, "memory_edges rebuilt to schema v2");
+        Ok(())
+    }
+
+    /// Drop every index on `table` (DuckDB refuses to drop or rename a table
+    /// with dependent indexes).
+    fn drop_indexes(conn: &Connection, table: &str) -> Result<(), GraphError> {
+        let index_names: Vec<String> = {
+            let mut stmt =
+                conn.prepare("SELECT index_name FROM duckdb_indexes() WHERE table_name = ?")?;
+            stmt.query_map(params![table], |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for name in index_names {
+            conn.execute_batch(&format!(
+                "DROP INDEX IF EXISTS \"{}\"",
+                name.replace('"', "")
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Primary-key columns of `table`, rendered as DuckDB renders a list
+    /// (e.g. `[tenant_id, id]`); `None` when the table has no primary key.
+    fn primary_key_columns(conn: &Connection, table: &str) -> Result<Option<String>, GraphError> {
+        use duckdb::OptionalExt;
+        Ok(conn
+            .query_row(
+                "SELECT CAST(constraint_column_names AS VARCHAR) FROM duckdb_constraints() \
+                 WHERE table_name = ? AND constraint_type = 'PRIMARY KEY'",
+                params![table],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Migration v3 (design D19): re-key `memory_nodes`, `memory_edges`,
+    /// `entities` and `entity_edges` by `(tenant_id, id)` and add
+    /// `change_seq` (initialised to `seq`). Each table is rebuilt (DuckDB has
+    /// no `ALTER TABLE ... ADD PRIMARY KEY`). Ids are kept. Runs inside the
+    /// caller's transaction; tables already keyed by `(tenant_id, id)` are
+    /// left alone.
+    fn migrate_v3_tenant_scoped_identity(conn: &Connection) -> Result<(), GraphError> {
+        let node_cols = NODE_COLUMNS_V2;
+        let entity_cols = "id, name, entity_type, properties, tenant_id, created_at, deleted_at";
+        let entity_edge_cols = "id, source_entity_id, target_entity_id, relation, properties, \
+                                tenant_id, created_at, deleted_at";
+        let tables: [(&str, &str, String, String); 4] = [
+            (
+                "memory_nodes",
+                MEMORY_NODES_DDL,
+                format!("{node_cols}, change_seq"),
+                format!("{node_cols}, COALESCE(seq, 0)"),
+            ),
+            (
+                "memory_edges",
+                MEMORY_EDGES_V2_DDL,
+                format!("{EDGE_COLUMNS_V2}, change_seq"),
+                format!("{EDGE_COLUMNS_V2}, COALESCE(seq, 0)"),
+            ),
+            (
+                "entities",
+                ENTITIES_DDL,
+                entity_cols.to_string(),
+                entity_cols.to_string(),
+            ),
+            (
+                "entity_edges",
+                ENTITY_EDGES_DDL,
+                entity_edge_cols.to_string(),
+                entity_edge_cols.to_string(),
+            ),
+        ];
+        for (table, ddl, insert_cols, select_cols) in tables {
+            if Self::primary_key_columns(conn, table)?.as_deref() == Some("[tenant_id, id]") {
+                continue;
+            }
+            let next = format!("{table}_v3");
+            conn.execute_batch(&format!("DROP TABLE IF EXISTS {next}"))?;
+            conn.execute_batch(&ddl.replace("{table}", &next))?;
+            conn.execute_batch(&format!(
+                "INSERT INTO {next} ({insert_cols}) SELECT {select_cols} FROM {table}"
+            ))?;
+            Self::drop_indexes(conn, table)?;
+            conn.execute_batch(&format!("DROP TABLE {table}"))?;
+            conn.execute_batch(&format!("ALTER TABLE {next} RENAME TO {table}"))?;
+            info!(table, "rebuilt with (tenant_id, id) identity (schema v3)");
+        }
+        Ok(())
+    }
+
+    /// Normalise non-canonical relation values with `EdgeRelation::parse_lenient`
+    /// (v1 data only), swapping endpoints for directional aliases and keeping
+    /// fallback originals in `properties.legacy_relation`. Optionally scoped to
+    /// a tenant. Returns the number of rows changed.
+    fn normalize_edge_relations_lenient(
+        conn: &Connection,
+        table: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<usize, GraphError> {
+        let tenant_filter = if tenant_id.is_some() {
+            " AND tenant_id = ?"
+        } else {
+            ""
+        };
+        let with_tenant = |mut binds: Vec<String>| {
+            if let Some(t) = tenant_id {
+                binds.push(t.to_string());
+            }
+            binds
+        };
+        let distinct: Vec<String> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT DISTINCT relation FROM {table} WHERE 1 = 1{tenant_filter}"
+            ))?;
+            stmt.query_map(
+                duckdb::params_from_iter(with_tenant(vec![]).iter()),
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<_, _>>()?
+        };
+        let mut changed = 0usize;
+        for original in distinct {
+            let parsed = EdgeRelation::parse_lenient(&original);
+            if parsed.relation.as_str() == original.as_str() && !parsed.swap_endpoints {
+                continue;
+            }
+            if let Some(legacy) = &parsed.legacy {
+                let rows: Vec<(String, String, Option<String>)> = {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT tenant_id, id, properties FROM {table} \
+                         WHERE relation = ?{tenant_filter}"
+                    ))?;
+                    stmt.query_map(
+                        duckdb::params_from_iter(with_tenant(vec![original.clone()]).iter()),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?
+                    .collect::<Result<_, _>>()?
+                };
+                for (row_tenant, id, props) in rows {
+                    let mut value = json_or_null(props);
+                    if !value.is_object() {
+                        value = serde_json::json!({});
+                    }
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "legacy_relation".to_string(),
+                            serde_json::Value::String(legacy.clone()),
+                        );
+                    }
+                    conn.execute(
+                        &format!(
+                            "UPDATE {table} SET properties = ? WHERE tenant_id = ? AND id = ?"
+                        ),
+                        params![crate::graph::canonical_json(&value), row_tenant, id],
+                    )?;
+                }
+            }
+            let swap = if parsed.swap_endpoints {
+                ", source_id = target_id, target_id = source_id"
+            } else {
+                ""
+            };
+            let sql =
+                format!("UPDATE {table} SET relation = ?{swap} WHERE relation = ?{tenant_filter}");
+            let binds = with_tenant(vec![parsed.relation.as_str().to_string(), original.clone()]);
+            changed += conn.execute(&sql, duckdb::params_from_iter(binds.iter()))?;
+        }
+        Ok(changed)
     }
 
     pub fn get_current_schema_version(&self) -> Result<i32, GraphError> {
@@ -1321,6 +1787,195 @@ impl DuckDbGraphStore {
         );
     }
 
+    /// `(created_at, valid_from)` of an existing row owned by `tenant_id`, so a
+    /// re-add keeps the original transaction time (and, for edges without an
+    /// explicit `valid_from`, the original valid time).
+    fn existing_times(
+        conn: &Connection,
+        table: &str,
+        id: &str,
+        tenant_id: &str,
+    ) -> Result<Option<(DateTime<Utc>, Option<DateTime<Utc>>)>, GraphError> {
+        use duckdb::OptionalExt;
+        let valid_from = if table == "memory_edges" {
+            "CAST(valid_from AS VARCHAR)"
+        } else {
+            "NULL"
+        };
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                &format!(
+                    "SELECT CAST(created_at AS VARCHAR), {valid_from} FROM {table} \
+                     WHERE id = ? AND tenant_id = ?"
+                ),
+                params![id, tenant_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(c, v)| {
+            let created = c.and_then(|c| parse_sql_ts(&c).ok())?;
+            Some((created, v.and_then(|v| parse_sql_ts(&v).ok())))
+        }))
+    }
+
+    /// Validate a node for `tenant_id` and build its v2 payload.
+    fn node_payload(
+        conn: &Connection,
+        node: &GraphNode,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<GraphEventPayload, GraphError> {
+        if node.tenant_id != tenant_id {
+            return Err(GraphError::TenantViolation(
+                "Node tenant_id does not match context".to_string(),
+            ));
+        }
+        let created_at = Self::existing_times(conn, "memory_nodes", &node.id, tenant_id)?
+            .map_or(now, |(c, _)| c);
+        Ok(GraphEventPayload::AddNode(NodePayload {
+            id: node.id.clone(),
+            label: node.label.clone(),
+            properties: crate::graph::canonicalize_json(&node.properties),
+            tenant_id: tenant_id.to_string(),
+            memory_id: node.memory_id.clone(),
+            created_at,
+            updated_at: now,
+        }))
+    }
+
+    /// Validate an edge for `tenant_id` (shape, ownership, live endpoints) and
+    /// build its v2 payload.
+    fn edge_payload(
+        &self,
+        conn: &Connection,
+        edge: &GraphEdge,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<GraphEventPayload, GraphError> {
+        if edge.tenant_id != tenant_id {
+            return Err(GraphError::TenantViolation(
+                "Edge tenant_id does not match context".to_string(),
+            ));
+        }
+        edge.validate_for_add().map_err(GraphError::InvalidEdge)?;
+        for (role, node_id) in [("Source", &edge.source_id), ("Target", &edge.target_id)] {
+            if !self.node_exists(conn, node_id, tenant_id)? {
+                return Err(GraphError::ReferentialIntegrity(format!(
+                    "{role} node {node_id} does not exist"
+                )));
+            }
+        }
+        let existing = Self::existing_times(conn, "memory_edges", &edge.id, tenant_id)?;
+        let created_at = existing.map_or(now, |(c, _)| c);
+        let valid_from = edge
+            .valid_from
+            .map(crate::graph::truncate_ts)
+            .or_else(|| existing.and_then(|(_, v)| v))
+            .unwrap_or(now);
+        Ok(GraphEventPayload::AddEdge(EdgePayload {
+            id: edge.id.clone(),
+            source_id: edge.source_id.clone(),
+            target_id: edge.target_id.clone(),
+            relation: edge.relation.clone(),
+            properties: crate::graph::canonicalize_json(&edge.properties),
+            tenant_id: tenant_id.to_string(),
+            weight: edge.weight,
+            created_at,
+            valid_from,
+        }))
+    }
+
+    /// Apply a payload with a local seq (event sourcing off) on an
+    /// already-locked writer connection (D8).
+    fn apply_local(
+        &self,
+        conn: &Connection,
+        payload: &GraphEventPayload,
+    ) -> Result<ApplyOutcome, GraphError> {
+        let seq = self.next_mutation_seq(conn, payload.tenant_id())?;
+        apply_event(conn, seq, payload)
+    }
+
+    /// The write path (D8): with event sourcing on, append the payload to the
+    /// log and apply it locally with the log seq; otherwise apply it with the
+    /// local seq under one writer lock. A `purge_deleted` event is appended
+    /// but never applied ahead of the projector: purging is not commutative
+    /// with re-adds, so every pod applies it at its log position.
+    async fn write_event(&self, payload: GraphEventPayload) -> Result<ApplyOutcome, GraphError> {
+        match &self.event_log {
+            Some(log) => {
+                let seq = log
+                    .append(payload.tenant_id(), payload.kind(), payload.to_json())
+                    .await
+                    .map_err(|e| GraphError::S3(e.to_string()))?;
+                if matches!(payload, GraphEventPayload::PurgeDeleted { .. }) {
+                    return Ok(ApplyOutcome::Applied { rows: 0 });
+                }
+                let conn = self.writer_conn();
+                apply_event(&conn, seq, &payload)
+            }
+            None => {
+                let conn = self.writer_conn();
+                self.apply_local(&conn, &payload)
+            }
+        }
+    }
+
+    /// Append several payloads of one tenant atomically and apply them in
+    /// one local transaction (event sourcing on), or apply them with local
+    /// seqs in one transaction (event sourcing off).
+    async fn write_events(
+        &self,
+        tenant_id: &str,
+        payloads: Vec<GraphEventPayload>,
+    ) -> Result<(), GraphError> {
+        if payloads.is_empty() {
+            return Ok(());
+        }
+        let seqs: Option<Vec<i64>> = match &self.event_log {
+            Some(log) => Some(
+                log.append_batch(
+                    tenant_id,
+                    payloads
+                        .iter()
+                        .map(|p| (p.kind().to_string(), p.to_json()))
+                        .collect(),
+                )
+                .await
+                .map_err(|e| GraphError::S3(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let conn = self.writer_conn();
+        conn.execute_batch("BEGIN TRANSACTION")?;
+        let result = (|| -> Result<(), GraphError> {
+            for (i, payload) in payloads.iter().enumerate() {
+                match &seqs {
+                    Some(seqs) => {
+                        let seq = seqs.get(i).copied().ok_or_else(|| {
+                            GraphError::S3("event log returned too few seqs".to_string())
+                        })?;
+                        apply_event(&conn, seq, payload)?;
+                    }
+                    None => {
+                        self.apply_local(&conn, payload)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                conn.execute_batch("ROLLBACK")?;
+                Err(e)
+            }
+        }
+    }
+
     #[instrument(skip(self, conn))]
     fn node_exists(
         &self,
@@ -1337,122 +1992,425 @@ impl DuckDbGraphStore {
         Ok(count > 0)
     }
 
+    /// Soft-delete a node and cascade to its edges. Goes through the event
+    /// log when event sourcing is enabled (replicated), else applies locally.
     #[instrument(skip(self), fields(node_id = %node_id))]
-    pub fn soft_delete_node(&self, ctx: TenantContext, node_id: &str) -> Result<(), GraphError> {
+    pub async fn soft_delete_node(
+        &self,
+        ctx: TenantContext,
+        node_id: &str,
+    ) -> Result<(), GraphError> {
         let tenant_id = self.validate_tenant(&ctx)?;
-        let conn = self.writer_conn();
-        let now = Utc::now().to_rfc3339();
-        let seq = self.next_mutation_seq(&conn, &tenant_id)?;
-
-        let updated = conn.execute(
-            "UPDATE memory_nodes SET deleted_at = ?, seq = ? WHERE id = ? AND tenant_id = ? AND deleted_at \
-             IS NULL",
-            params![now, seq, node_id, tenant_id],
-        )?;
-
-        if updated == 0 {
-            return Err(GraphError::NodeNotFound(node_id.to_string()));
+        {
+            let conn = self.writer_conn();
+            if !self.node_exists(&conn, node_id, &tenant_id)? {
+                return Err(GraphError::NodeNotFound(node_id.to_string()));
+            }
         }
-
-        conn.execute(
-            "UPDATE memory_edges SET deleted_at = ?, seq = ? WHERE (source_id = ? OR target_id = ?) AND \
-             tenant_id = ? AND deleted_at IS NULL",
-            params![now, seq, node_id, node_id, tenant_id],
-        )?;
-
+        self.write_event(GraphEventPayload::SoftDeleteNode {
+            tenant_id,
+            node_id: node_id.to_string(),
+            deleted_at: now_micros(),
+        })
+        .await?;
         info!("Soft-deleted node {} and cascaded to edges", node_id);
         Ok(())
     }
 
+    /// Live node ids of `tenant_id` that represent `memory_id`: either
+    /// `memory_nodes.memory_id = memory_id` or `properties.source_memory_id =
+    /// memory_id`. The properties match is a `LIKE` prefilter confirmed by
+    /// parsing the JSON in Rust, so it does not depend on DuckDB's `json`
+    /// extension being installable at runtime.
+    pub(crate) fn node_ids_for_memory(
+        conn: &Connection,
+        tenant_id: &str,
+        memory_id: &str,
+    ) -> Result<Vec<String>, GraphError> {
+        let mut stmt = conn.prepare(
+            "SELECT id, memory_id, properties FROM memory_nodes \
+             WHERE tenant_id = ? AND deleted_at IS NULL \
+             AND (memory_id = ? OR properties LIKE '%source_memory_id%') ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![tenant_id, memory_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, mid, props) = row?;
+            let by_column = mid.as_deref() == Some(memory_id);
+            let by_property = json_or_null(props)
+                .get("source_memory_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(memory_id);
+            if by_column || by_property {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Soft-delete every live node of the tenant that represents
+    /// `source_memory_id` (column `memory_id` or `properties.source_memory_id`),
+    /// cascading to edges. All deletions share one timestamp and are written
+    /// atomically: through the event log when event sourcing is enabled,
+    /// otherwise locally.
     #[instrument(skip(self), fields(source_memory_id = %source_memory_id))]
-    pub fn soft_delete_nodes_by_source_memory_id(
+    pub async fn soft_delete_nodes_by_source_memory_id(
         &self,
         ctx: TenantContext,
         source_memory_id: &str,
     ) -> Result<usize, GraphError> {
         let tenant_id = self.validate_tenant(&ctx)?;
-        let conn = self.writer_conn();
-        let now = Utc::now().to_rfc3339();
-        let seq = self.next_mutation_seq(&conn, &tenant_id)?;
-
-        let mut stmt = conn.prepare(
-            "SELECT id FROM memory_nodes 
-             WHERE tenant_id = ? 
-             AND deleted_at IS NULL 
-             AND json_extract_string(properties, '$.source_memory_id') = ?",
-        )?;
-
-        let node_ids: Vec<String> = stmt
-            .query_map(params![tenant_id, source_memory_id], |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-
+        let node_ids = {
+            let conn = self.writer_conn();
+            Self::node_ids_for_memory(&conn, &tenant_id, source_memory_id)?
+        };
         if node_ids.is_empty() {
             debug!("No nodes found with source_memory_id: {}", source_memory_id);
             return Ok(0);
         }
-
-        let nodes_deleted = conn.execute(
-            "UPDATE memory_nodes SET deleted_at = ?, seq = ? 
-             WHERE tenant_id = ? 
-             AND deleted_at IS NULL 
-             AND json_extract_string(properties, '$.source_memory_id') = ?",
-            params![now, seq, tenant_id, source_memory_id],
-        )?;
-
-        for node_id in &node_ids {
-            conn.execute(
-                "UPDATE memory_edges SET deleted_at = ?, seq = ? 
-                 WHERE (source_id = ? OR target_id = ?) 
-                 AND tenant_id = ? 
-                 AND deleted_at IS NULL",
-                params![now, seq, node_id, node_id, tenant_id],
-            )?;
-        }
-
+        let deleted_at = now_micros();
+        let payloads = node_ids
+            .iter()
+            .map(|node_id| GraphEventPayload::SoftDeleteNode {
+                tenant_id: tenant_id.clone(),
+                node_id: node_id.clone(),
+                deleted_at,
+            })
+            .collect();
+        self.write_events(&tenant_id, payloads).await?;
         info!(
             "Soft-deleted {} nodes with source_memory_id {} and cascaded to edges",
-            nodes_deleted, source_memory_id
+            node_ids.len(),
+            source_memory_id
         );
-        Ok(nodes_deleted)
+        Ok(node_ids.len())
     }
 
+    /// Min-merge `invalid_at` (ties broken on `invalidated_by`) for the given
+    /// edge ids of one tenant. Commutative and idempotent. Returns the number of
+    /// known edges matched; unknown ids are ignored.
+    pub(crate) fn apply_invalidation(
+        conn: &Connection,
+        tenant_id: &str,
+        inv: &EdgeInvalidation,
+        seq: i64,
+    ) -> Result<usize, GraphError> {
+        let given_at = crate::graph::truncate_ts(inv.invalid_at);
+        let mut matched = 0usize;
+        for chunk in inv.edge_ids.chunks(SUBGRAPH_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, CAST(invalid_at AS VARCHAR), invalidated_by FROM memory_edges \
+                 WHERE tenant_id = ? AND id IN ({placeholders}) ORDER BY id"
+            );
+            let mut binds = vec![tenant_id.to_string()];
+            binds.extend(chunk.iter().cloned());
+            let rows: Vec<(String, Option<String>, Option<String>)> = {
+                let mut stmt = conn.prepare(&sql)?;
+                stmt.query_map(duckdb::params_from_iter(binds.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?
+            };
+            for (id, existing_at, existing_by) in rows {
+                matched += 1;
+                let given = (given_at, inv.invalidated_by.clone());
+                let merged = match existing_at.and_then(|v| parse_sql_ts(&v).ok()) {
+                    Some(at) => std::cmp::min((at, existing_by.clone()), given.clone()),
+                    None => given.clone(),
+                };
+                conn.execute(
+                    "UPDATE memory_edges SET invalid_at = CAST(? AS TIMESTAMP), invalidated_by = ?, \
+                     change_seq = GREATEST(change_seq, ?) WHERE tenant_id = ? AND id = ?",
+                    params![format_sql_ts(merged.0), merged.1, seq, tenant_id, id],
+                )?;
+            }
+        }
+        let unknown = inv.edge_ids.len().saturating_sub(matched);
+        if unknown > 0 {
+            debug!(unknown, "invalidate_edges ignored unknown edge ids");
+        }
+        Ok(matched)
+    }
+
+    /// Bounded, tenant-scoped, temporally filtered subgraph around `seeds`
+    /// (D12). Level-wise BFS: each hop issues one indexed query per direction
+    /// for the frontier (placeholders in chunks of 512). New nodes are admitted
+    /// in order of (max incident edge weight desc, id asc) until
+    /// `max_nodes`; edges whose endpoints are both admitted are added in
+    /// (weight desc, id asc) order until `max_edges`. Hitting either bound
+    /// sets `truncated`. Edges with `weight <= 0` and edges to deleted nodes are
+    /// skipped. Seeds that are not live nodes of the tenant are ignored.
+    ///
+    /// # Errors
+    /// [`GraphError::InvalidBounds`] beyond the D12 ceilings; DuckDB errors.
+    pub fn load_subgraph_sync(
+        &self,
+        ctx: &TenantContext,
+        seeds: &[String],
+        bounds: SubgraphBounds,
+        at: TemporalFilter,
+    ) -> Result<Subgraph, GraphError> {
+        let tenant_id = self.validate_tenant(ctx)?;
+        if bounds.max_hops > SUBGRAPH_MAX_HOPS
+            || bounds.max_nodes > SUBGRAPH_MAX_NODES
+            || bounds.max_edges > SUBGRAPH_MAX_EDGES
+        {
+            return Err(GraphError::InvalidBounds(format!(
+                "{bounds:?} exceeds max_hops {SUBGRAPH_MAX_HOPS}, max_nodes \
+                 {SUBGRAPH_MAX_NODES}, max_edges {SUBGRAPH_MAX_EDGES}"
+            )));
+        }
+        let started = std::time::Instant::now();
+        let sub = self
+            .read_with_conn(|conn| Self::load_subgraph_on(conn, &tenant_id, seeds, bounds, &at))?;
+        graph_metrics::record_ppr_latency_ms("load", started.elapsed().as_secs_f64() * 1e3);
+        graph_metrics::record_ppr_subgraph_size(sub.node_ids.len(), sub.edges.len());
+        if sub.truncated {
+            graph_metrics::record_ppr_truncated();
+        }
+        Ok(sub)
+    }
+
+    /// Separator for list binds (`string_split(?, chr(31))`). Ids containing
+    /// it are never sent to or admitted from SQL lists.
+    const LIST_SEP: char = '\u{1f}';
+
+    /// Live node ids of the tenant among `ids`, sorted. One query with the ids
+    /// bound as a single `0x1F`-separated list.
+    fn live_nodes(
+        conn: &Connection,
+        tenant_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<String>, GraphError> {
+        let ids: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.contains(Self::LIST_SEP))
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memory_nodes WHERE tenant_id = ? AND deleted_at IS NULL \
+             AND id IN (SELECT unnest(string_split(?, chr(31))))",
+        )?;
+        let mut out: Vec<String> = stmt
+            .query_map(params![tenant_id, ids.join("\u{1f}")], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<_, _>>()?;
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Live edges of the tenant incident to `frontier` (either direction), one
+    /// query with the frontier bound as a single list.
+    fn frontier_edges(
+        conn: &Connection,
+        tenant_id: &str,
+        frontier: &[String],
+        at: &TemporalFilter,
+    ) -> Result<Vec<LoadedEdge>, GraphError> {
+        let pred = at.sql_predicate_inline("e");
+        let joined = frontier.join(&Self::LIST_SEP.to_string());
+        let sql = format!(
+            "WITH f AS (SELECT unnest(string_split(?, chr(31))) AS id) \
+             SELECT e.id, e.source_id, e.target_id, e.relation, e.weight FROM memory_edges e \
+             WHERE e.tenant_id = ? AND e.weight > 0 AND {pred} \
+               AND (e.source_id IN (SELECT id FROM f) OR e.target_id IN (SELECT id FROM f))"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![joined, tenant_id], |r| {
+            Ok(LoadedEdge {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                target_id: r.get(2)?,
+                relation: stored_relation(&r.get::<_, String>(3)?),
+                weight: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn load_subgraph_on(
+        conn: &Connection,
+        tenant_id: &str,
+        seeds: &[String],
+        bounds: SubgraphBounds,
+        at: &TemporalFilter,
+    ) -> Result<Subgraph, GraphError> {
+        use std::collections::{HashMap, HashSet};
+
+        let mut truncated = false;
+        let mut seed_ids = Self::live_nodes(conn, tenant_id, seeds)?;
+        if seed_ids.len() > bounds.max_nodes {
+            seed_ids.truncate(bounds.max_nodes);
+            truncated = true;
+        }
+        let mut admitted: HashSet<String> = seed_ids.iter().cloned().collect();
+        let mut edge_ids: HashSet<String> = HashSet::new();
+        let mut edges: Vec<LoadedEdge> = Vec::new();
+        let mut frontier = seed_ids;
+
+        for _hop in 0..bounds.max_hops {
+            if frontier.is_empty() {
+                break;
+            }
+            let found = Self::frontier_edges(conn, tenant_id, &frontier, at)?;
+
+            // Candidate new nodes with their max incident weight.
+            let mut candidates: HashMap<&str, f64> = HashMap::new();
+            for e in &found {
+                for id in [e.source_id.as_str(), e.target_id.as_str()] {
+                    if !admitted.contains(id) {
+                        let best = candidates.entry(id).or_insert(e.weight);
+                        if e.weight > *best {
+                            *best = e.weight;
+                        }
+                    }
+                }
+            }
+            // Only live nodes of this tenant are admitted (defence in depth:
+            // the write path already refuses cross-tenant or dangling edges).
+            let candidate_ids: Vec<String> = candidates.keys().map(|k| (*k).to_string()).collect();
+            let live = Self::live_nodes(conn, tenant_id, &candidate_ids)?;
+            let mut ordered: Vec<(f64, String)> = live
+                .into_iter()
+                .filter_map(|id| candidates.get(id.as_str()).map(|w| (*w, id)))
+                .collect();
+            ordered.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let room = bounds.max_nodes.saturating_sub(admitted.len());
+            if ordered.len() > room {
+                ordered.truncate(room);
+                truncated = true;
+            }
+            let mut next: Vec<String> = ordered.into_iter().map(|(_, id)| id).collect();
+            admitted.extend(next.iter().cloned());
+
+            // Edges with both endpoints admitted, deduplicated by id. Only when
+            // the edge bound would be exceeded are they ranked by
+            // (weight desc, id asc) and cut.
+            let mut level: Vec<LoadedEdge> = Vec::new();
+            for e in found {
+                if admitted.contains(&e.source_id)
+                    && admitted.contains(&e.target_id)
+                    && !edge_ids.contains(&e.id)
+                {
+                    edge_ids.insert(e.id.clone());
+                    level.push(e);
+                }
+            }
+            let room = bounds.max_edges.saturating_sub(edges.len());
+            if level.len() > room {
+                level.sort_by(|a, b| b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
+                level.truncate(room);
+                truncated = true;
+            }
+            edges.extend(level);
+            next.sort();
+            frontier = next;
+        }
+
+        let mut node_ids: Vec<String> = admitted.into_iter().collect();
+        node_ids.sort();
+        let index: HashMap<&str, u32> = node_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| u32::try_from(i).ok().map(|i| (id.as_str(), i)))
+            .collect();
+        let lookup = |id: &str| -> Result<u32, GraphError> {
+            index
+                .get(id)
+                .copied()
+                .ok_or_else(|| GraphError::InvalidBounds(format!("node {id} not admitted")))
+        };
+        let mut out_edges = Vec::with_capacity(edges.len());
+        for e in edges {
+            out_edges.push(SubgraphEdge {
+                src: lookup(&e.source_id)?,
+                dst: lookup(&e.target_id)?,
+                relation: e.relation,
+                weight: e.weight,
+            });
+        }
+        out_edges.sort_by(|a, b| {
+            (a.src, a.dst)
+                .cmp(&(b.src, b.dst))
+                .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+                .then_with(|| a.weight.total_cmp(&b.weight))
+        });
+        Ok(Subgraph {
+            node_ids,
+            edges: out_edges,
+            truncated,
+        })
+    }
+
+    /// Retention purge: hard-delete soft-deleted rows whose `deleted_at` is
+    /// older than `older_than`, tenant by tenant, as one `purge_deleted`
+    /// event per tenant (design D19, "Tombstones and purge").
+    ///
+    /// With event sourcing on, the event is appended to the log and applied
+    /// by every pod's projector at its log position (never ahead of it), so
+    /// all replicas purge the same rows and a later re-add of a purged id
+    /// gives the same result everywhere. With event sourcing off it is
+    /// applied locally. Tenants are taken from this pod's local view; a
+    /// tenant this pod has not caught up with is purged by a later run.
+    ///
+    /// Returns the number of rows hard-deleted locally (0 when the purge is
+    /// left to the projector).
     #[instrument(skip(self))]
-    pub fn cleanup_deleted(&self, older_than: DateTime<Utc>) -> Result<usize, GraphError> {
-        let conn = self.writer_conn();
-        let cutoff = older_than.to_rfc3339();
-
-        let edges_deleted = conn.execute(
-            "DELETE FROM memory_edges WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            params![cutoff],
-        )?;
-
-        let nodes_deleted = conn.execute(
-            "DELETE FROM memory_nodes WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            params![cutoff],
-        )?;
-
-        let entity_edges_deleted = conn.execute(
-            "DELETE FROM entity_edges WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            params![cutoff],
-        )?;
-
-        let entities_deleted = conn.execute(
-            "DELETE FROM entities WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-            params![cutoff],
-        )?;
-
-        let total = edges_deleted + nodes_deleted + entity_edges_deleted + entities_deleted;
-        info!("Cleanup completed: {} records permanently deleted", total);
+    pub async fn cleanup_deleted(&self, older_than: DateTime<Utc>) -> Result<usize, GraphError> {
+        let before = crate::graph::truncate_ts(crate::graph::clamp_graph_ts(older_than));
+        let tenants: Vec<String> = {
+            let conn = self.writer_conn();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT tenant_id FROM ( \
+                   SELECT tenant_id, deleted_at FROM memory_edges \
+                   UNION ALL SELECT tenant_id, deleted_at FROM memory_nodes \
+                   UNION ALL SELECT tenant_id, deleted_at FROM entity_edges \
+                   UNION ALL SELECT tenant_id, deleted_at FROM entities) \
+                 WHERE deleted_at IS NOT NULL AND deleted_at < CAST(? AS TIMESTAMP) \
+                 ORDER BY tenant_id",
+            )?;
+            stmt.query_map(params![format_sql_ts(before)], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut total = 0usize;
+        for tenant_id in tenants {
+            let outcome = self
+                .write_event(GraphEventPayload::PurgeDeleted { tenant_id, before })
+                .await?;
+            if let ApplyOutcome::Applied { rows } = outcome {
+                total += rows;
+            }
+        }
+        info!(
+            "Cleanup completed: {} records permanently deleted locally",
+            total
+        );
         Ok(total)
     }
 
-    #[instrument(skip(self), fields(node_id = %node_id, max_hops = %max_hops))]
+    #[instrument(skip(self, at), fields(node_id = %node_id, max_hops = %max_hops))]
     pub fn find_related(
         &self,
         ctx: TenantContext,
         node_id: &str,
         max_hops: usize,
+        at: TemporalFilter,
     ) -> Result<Vec<(GraphEdgeExtended, GraphNodeExtended)>, GraphError> {
         let tenant_id = self.validate_tenant(&ctx)?;
         let effective_max_hops = max_hops.min(self.config.max_path_depth);
@@ -1464,18 +2422,13 @@ impl DuckDbGraphStore {
             );
         }
 
+        let (pred, pred_binds) = at.sql_predicate("e");
         let query = format!(
             r#"
             WITH RECURSIVE related AS (
                 -- Base case: direct neighbors
                 SELECT 
-                    e.id as edge_id,
-                    e.source_id,
-                    e.target_id,
-                    e.relation,
-                    e.properties as edge_properties,
-                    e.weight,
-                    CAST(e.created_at AS VARCHAR) as edge_created_at,
+                    {EDGE_SELECT_COLS},
                     n.id as node_id,
                     n.label,
                     n.properties as node_properties,
@@ -1489,7 +2442,7 @@ impl DuckDbGraphStore {
                 )
                 WHERE (e.source_id = ? OR e.target_id = ?)
                     AND e.tenant_id = ?
-                    AND e.deleted_at IS NULL
+                    AND {pred}
                     AND n.tenant_id = ?
                     AND n.deleted_at IS NULL
                 
@@ -1497,13 +2450,7 @@ impl DuckDbGraphStore {
                 
                 -- Recursive case: neighbors of neighbors
                 SELECT 
-                    e.id as edge_id,
-                    e.source_id,
-                    e.target_id,
-                    e.relation,
-                    e.properties as edge_properties,
-                    e.weight,
-                    CAST(e.created_at AS VARCHAR) as edge_created_at,
+                    {EDGE_SELECT_COLS},
                     n.id as node_id,
                     n.label,
                     n.properties as node_properties,
@@ -1517,71 +2464,48 @@ impl DuckDbGraphStore {
                     CASE WHEN e.source_id = r.node_id THEN e.target_id ELSE e.source_id END = n.id
                 )
                 WHERE e.tenant_id = ?
-                    AND e.deleted_at IS NULL
+                    AND {pred}
                     AND n.tenant_id = ?
                     AND n.deleted_at IS NULL
                     AND n.id != ?  -- Don't revisit start node
-                    AND r.depth < {}
+                    AND r.depth < {effective_max_hops}
             )
             SELECT DISTINCT * FROM related
-            ORDER BY depth, edge_created_at
+            ORDER BY depth, 7
             "#,
-            effective_max_hops
         );
+
+        let mut binds: Vec<String> = vec![
+            node_id.to_string(),
+            node_id.to_string(),
+            node_id.to_string(),
+            tenant_id.clone(),
+        ];
+        binds.extend(pred_binds.iter().cloned());
+        binds.push(tenant_id.clone());
+        binds.push(tenant_id.clone());
+        binds.extend(pred_binds.iter().cloned());
+        binds.push(tenant_id.clone());
+        binds.push(node_id.to_string());
 
         let results = self.read_with_conn(|conn| {
             let mut stmt = conn.prepare(&query)?;
-            let rows = stmt.query_map(
-                params![
-                    node_id, node_id, node_id, tenant_id, tenant_id, tenant_id, tenant_id, node_id
-                ],
-                |row| {
-                    Ok((
-                        GraphEdgeExtended {
-                            id: row.get(0)?,
-                            source_id: row.get(1)?,
-                            target_id: row.get(2)?,
-                            relation: row.get(3)?,
-                            properties: row
-                                .get::<_, Option<String>>(4)?
-                                .map(|value| {
-                                    serde_json::from_str::<serde_json::Value>(value.as_str())
-                                        .unwrap_or(serde_json::Value::Null)
-                                })
-                                .unwrap_or(serde_json::Value::Null),
-                            tenant_id: tenant_id.clone(),
-                            weight: row.get(5)?,
-                            created_at: row
-                                .get::<_, Option<String>>(6)?
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or_else(Utc::now),
-                            deleted_at: None,
-                        },
-                        GraphNodeExtended {
-                            id: row.get(7)?,
-                            label: row.get(8)?,
-                            properties: row
-                                .get::<_, Option<String>>(9)?
-                                .map(|value| {
-                                    serde_json::from_str::<serde_json::Value>(value.as_str())
-                                        .unwrap_or(serde_json::Value::Null)
-                                })
-                                .unwrap_or(serde_json::Value::Null),
-                            tenant_id: tenant_id.clone(),
-                            memory_id: row.get(10)?,
-                            created_at: row
-                                .get::<_, Option<String>>(11)?
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or_else(Utc::now),
-                            updated_at: row
-                                .get::<_, Option<String>>(12)?
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or_else(Utc::now),
-                            deleted_at: None,
-                        },
-                    ))
-                },
-            )?;
+            let rows = stmt.query_map(duckdb::params_from_iter(binds.iter()), |row| {
+                let n = EDGE_SELECT_LEN;
+                Ok((
+                    edge_from_row(row, 0, &tenant_id)?,
+                    GraphNodeExtended {
+                        id: row.get(n)?,
+                        label: row.get(n + 1)?,
+                        properties: json_or_null(row.get(n + 2)?),
+                        tenant_id: tenant_id.clone(),
+                        memory_id: row.get(n + 3)?,
+                        created_at: ts_or_epoch(row.get(n + 4)?),
+                        updated_at: ts_or_epoch(row.get(n + 5)?),
+                        deleted_at: None,
+                    },
+                ))
+            })?;
 
             let mut results = Vec::new();
             for row in rows {
@@ -1599,13 +2523,14 @@ impl DuckDbGraphStore {
         Ok(results)
     }
 
-    #[instrument(skip(self), fields(start_id = %start_id, end_id = %end_id))]
+    #[instrument(skip(self, at), fields(start_id = %start_id, end_id = %end_id))]
     pub fn shortest_path(
         &self,
         ctx: TenantContext,
         start_id: &str,
         end_id: &str,
         max_depth: Option<usize>,
+        at: TemporalFilter,
     ) -> Result<Vec<GraphEdgeExtended>, GraphError> {
         let tenant_id = self.validate_tenant(&ctx)?;
         if let Some(depth) = max_depth
@@ -1615,46 +2540,37 @@ impl DuckDbGraphStore {
         }
         let effective_max_depth = max_depth.unwrap_or(self.config.max_path_depth);
 
+        let (pred, pred_binds) = at.sql_predicate("e");
         let query = format!(
             r#"
             WITH RECURSIVE paths AS (
                 -- Base case: edges from start node
                 SELECT 
                     e.id,
-                    e.source_id,
                     e.target_id,
-                    e.relation,
-                    e.properties,
-                    e.weight,
-                    e.created_at,
                     e.id as path_str,
                     1 as depth,
                     CASE WHEN e.target_id = ? THEN true ELSE false END as found
                 FROM memory_edges e
                 WHERE e.source_id = ?
                     AND e.tenant_id = ?
-                    AND e.deleted_at IS NULL
+                    AND {pred}
                 
                 UNION ALL
                 
                 SELECT 
                     e.id,
-                    e.source_id,
                     e.target_id,
-                    e.relation,
-                    e.properties,
-                    e.weight,
-                    e.created_at,
                     p.path_str || ',' || e.id,
                     p.depth + 1,
                     CASE WHEN e.target_id = ? THEN true ELSE false END
                 FROM memory_edges e
                 JOIN paths p ON e.source_id = p.target_id
                 WHERE e.tenant_id = ?
-                    AND e.deleted_at IS NULL
+                    AND {pred}
                     AND p.path_str NOT LIKE '%' || e.id || '%'
                     AND NOT p.found
-                    AND p.depth < {}
+                    AND p.depth < {effective_max_depth}
             )
             SELECT path_str, depth
             FROM paths
@@ -1662,26 +2578,26 @@ impl DuckDbGraphStore {
             ORDER BY depth ASC
             LIMIT 1
             "#,
-            effective_max_depth
         );
 
+        let mut binds: Vec<String> =
+            vec![end_id.to_string(), start_id.to_string(), tenant_id.clone()];
+        binds.extend(pred_binds.iter().cloned());
+        binds.push(end_id.to_string());
+        binds.push(tenant_id.clone());
+        binds.extend(pred_binds.iter().cloned());
+
         self.read_with_conn(|conn| {
-            let result = conn.query_row(
-                &query,
-                params![end_id, start_id, tenant_id, end_id, tenant_id],
-                |row| {
-                    let path_str: String = row.get(0)?;
-                    Ok(path_str)
-                },
-            );
+            let result = conn.query_row(&query, duckdb::params_from_iter(binds.iter()), |row| {
+                let path_str: String = row.get(0)?;
+                Ok(path_str)
+            });
 
             match result {
                 Ok(path_str) => {
-                    let path_ids: Vec<&str> = path_str.split(',').collect();
                     let mut edges = Vec::new();
-                    for edge_id in path_ids {
-                        let edge = self.get_edge_by_id(conn, edge_id, &tenant_id)?;
-                        edges.push(edge);
+                    for edge_id in path_str.split(',') {
+                        edges.push(self.get_edge_by_id(conn, edge_id, &tenant_id, &at)?);
                     }
                     debug!("Found path with {} edges", edges.len());
                     Ok(edges)
@@ -1700,41 +2616,17 @@ impl DuckDbGraphStore {
         conn: &Connection,
         edge_id: &str,
         tenant_id: &str,
+        at: &TemporalFilter,
     ) -> Result<GraphEdgeExtended, GraphError> {
-        conn.query_row(
-            r#"
-            SELECT id, source_id, target_id, relation, properties, weight, 
-                   CAST(created_at AS VARCHAR) as created_at_str, 
-                   CAST(deleted_at AS VARCHAR) as deleted_at_str
-            FROM memory_edges
-            WHERE id = ? AND tenant_id = ?
-            "#,
-            params![edge_id, tenant_id],
-            |row| {
-                Ok(GraphEdgeExtended {
-                    id: row.get(0)?,
-                    source_id: row.get(1)?,
-                    target_id: row.get(2)?,
-                    relation: row.get(3)?,
-                    properties: row
-                        .get::<_, Option<String>>(4)?
-                        .map(|value| {
-                            serde_json::from_str::<serde_json::Value>(value.as_str())
-                                .unwrap_or(serde_json::Value::Null)
-                        })
-                        .unwrap_or(serde_json::Value::Null),
-                    tenant_id: tenant_id.to_string(),
-                    weight: row.get(5)?,
-                    created_at: row
-                        .get::<_, Option<String>>(6)?
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(Utc::now),
-                    deleted_at: row
-                        .get::<_, Option<String>>(7)?
-                        .and_then(|s| s.parse().ok()),
-                })
-            },
-        )
+        let (pred, pred_binds) = at.sql_predicate("e");
+        let sql = format!(
+            "SELECT {EDGE_SELECT_COLS} FROM memory_edges e WHERE e.id = ? AND e.tenant_id = ? AND {pred}"
+        );
+        let mut binds = vec![edge_id.to_string(), tenant_id.to_string()];
+        binds.extend(pred_binds);
+        conn.query_row(&sql, duckdb::params_from_iter(binds.iter()), |row| {
+            edge_from_row(row, 0, tenant_id)
+        })
         .map_err(|e| match e {
             duckdb::Error::QueryReturnedNoRows => GraphError::EdgeNotFound(edge_id.to_string()),
             _ => GraphError::DuckDb(e),
@@ -1836,8 +2728,14 @@ impl DuckDbGraphStore {
         Ok(edge_id)
     }
 
-    pub fn get_stats(&self, ctx: TenantContext) -> Result<GraphStats, GraphError> {
+    /// Node/entity counts plus the number of edges visible under `at`.
+    pub fn get_stats(
+        &self,
+        ctx: TenantContext,
+        at: TemporalFilter,
+    ) -> Result<GraphStats, GraphError> {
         let tenant_id = self.validate_tenant(&ctx)?;
+        let (pred, pred_binds) = at.sql_predicate("e");
         self.read_with_conn(|conn| {
             let node_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM memory_nodes WHERE tenant_id = ? AND deleted_at IS NULL",
@@ -1845,9 +2743,11 @@ impl DuckDbGraphStore {
                 |row| row.get(0),
             )?;
 
+            let mut binds = vec![tenant_id.clone()];
+            binds.extend(pred_binds.iter().cloned());
             let edge_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM memory_edges WHERE tenant_id = ? AND deleted_at IS NULL",
-                params![tenant_id],
+                &format!("SELECT COUNT(*) FROM memory_edges e WHERE e.tenant_id = ? AND {pred}"),
+                duckdb::params_from_iter(binds.iter()),
                 |row| row.get(0),
             )?;
 
@@ -1885,8 +2785,9 @@ impl DuckDbGraphStore {
         if self.config.iceberg.enabled {
             self.sync_to_iceberg(tenant_id)?;
             return Ok(format!(
-                "iceberg://{}/memory_nodes_{}",
-                self.config.iceberg.catalog_name, tenant_id
+                "iceberg://{}/{}",
+                self.config.iceberg.catalog_name,
+                iceberg_table_name("memory_nodes", tenant_id)
             ));
         }
 
@@ -1906,18 +2807,8 @@ impl DuckDbGraphStore {
         let snapshot_key = format!("{}/{}/full_{}.parquet", prefix, tenant_id, timestamp);
         let staging_key = format!("{}/.staging/{}", snapshot_key, Uuid::new_v4());
 
-        let parquet_data = self.export_to_parquet(tenant_id)?;
+        let (parquet_data, snapshot_seq) = self.export_snapshot(tenant_id)?;
         graph_metrics::record_snapshot_bytes(parquet_data.len() as u64);
-
-        let snapshot_seq = {
-            let conn = self.writer_conn();
-            conn.query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM memory_nodes WHERE tenant_id = ?",
-                params![tenant_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-        };
 
         let mut hasher = Sha256::new();
         hasher.update(&parquet_data);
@@ -2077,32 +2968,63 @@ impl DuckDbGraphStore {
     }
 
     pub fn export_to_parquet(&self, tenant_id: &str) -> Result<Vec<u8>, GraphError> {
+        self.export_snapshot(tenant_id).map(|(data, _)| data)
+    }
+
+    /// Log position that a full snapshot of `tenant_id` taken now on `conn`
+    /// corresponds to (the caller holds the writer lock for both the export
+    /// and this read, so no event can be applied in between).
+    ///
+    /// With event sourcing on it is the projector's persisted *contiguous*
+    /// position: every event up to it is in the snapshot. Rows written by the
+    /// local write path may carry higher seqs while lower seqs from other
+    /// pods are still missing, so `MAX(seq)` over the rows is not a safe
+    /// replay start (#1). Replaying from the contiguous position re-applies
+    /// those early rows, which is idempotent (D8). With event sourcing off
+    /// there is no log to replay and the local sequence is returned.
+    ///
+    /// # Errors
+    /// DuckDB errors.
+    pub fn snapshot_seq_locked(
+        &self,
+        conn: &Connection,
+        tenant_id: &str,
+    ) -> Result<i64, GraphError> {
+        use duckdb::OptionalExt;
+        if self.event_log.is_some() {
+            crate::graph_projector::GraphProjector::persisted_last_applied_seq(conn, tenant_id)
+        } else {
+            Ok(conn
+                .query_row(
+                    "SELECT last_seq FROM graph_tenant_sequences WHERE tenant_id = ?",
+                    params![tenant_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0))
+        }
+    }
+
+    /// Full snapshot of a tenant as Parquet bytes plus its log position
+    /// ([`Self::snapshot_seq_locked`]), both read under one writer lock.
+    ///
+    /// # Errors
+    /// DuckDB (including a missing `parquet` extension) and I/O errors.
+    pub fn export_snapshot(&self, tenant_id: &str) -> Result<(Vec<u8>, i64), GraphError> {
         Self::validate_tenant_id_format(tenant_id)?;
 
         let conn = self.writer_conn();
         Self::enable_parquet_support(&conn)?;
-
-        let export_sql = r#"
-            COPY (
-                SELECT 'node' as record_type, id, label, properties, memory_id, 
-                       CAST(created_at AS VARCHAR) as created_at, 
-                       CAST(updated_at AS VARCHAR) as updated_at,
-                       NULL as source_id, NULL as target_id, NULL as relation, NULL as weight,
-                       CAST(seq AS VARCHAR) as seq
-                FROM memory_nodes WHERE tenant_id = ? AND deleted_at IS NULL
-                UNION ALL
-                SELECT 'edge' as record_type, id, NULL as label, properties, NULL as memory_id,
-                       CAST(created_at AS VARCHAR) as created_at, NULL as updated_at,
-                       source_id, target_id, relation, CAST(weight AS VARCHAR), CAST(seq AS VARCHAR)
-                FROM memory_edges WHERE tenant_id = ? AND deleted_at IS NULL
-            ) TO '/dev/stdout' (FORMAT PARQUET)
-            "#
-        .to_string();
+        let snapshot_seq = self.snapshot_seq_locked(&conn, tenant_id)?;
 
         let temp_path = format!("/tmp/graph_export_{}.parquet", Uuid::new_v4());
-        let export_sql = export_sql.replace("/dev/stdout", &temp_path);
+        let export_sql = format!(
+            "COPY ({}) TO '{temp_path}' (FORMAT PARQUET)",
+            snapshot_select_sql("")
+        );
         conn.prepare(&export_sql)?
             .execute(params![tenant_id, tenant_id])?;
+        drop(conn);
 
         if tenant_id == "TRIGGER_IO_ERROR" {
             return Err(GraphError::Io(std::io::Error::other("Induced IO error")));
@@ -2111,109 +3033,55 @@ impl DuckDbGraphStore {
         let data = std::fs::read(&temp_path)?;
         std::fs::remove_file(&temp_path).ok();
 
-        Ok(data)
+        Ok((data, snapshot_seq))
     }
 
+    /// Replace the tenant's graph with a snapshot. Reads columns by name: v2
+    /// files carry `format_version = 2`; v1 files (no `format_version`) get
+    /// `valid_from = created_at`, `invalid_at = NULL` and lenient relation
+    /// normalisation (D16). Every row is written under `tenant_id`, whatever
+    /// the file says. The delete and the insert run in one transaction: a
+    /// failing import leaves the tenant's previous graph intact (#2).
     pub fn import_from_parquet(&self, tenant_id: &str, data: &[u8]) -> Result<(), GraphError> {
-        Self::validate_tenant_id_format(tenant_id)?;
-
-        let conn = self.writer_conn();
-        Self::enable_parquet_support(&conn)?;
-
-        let temp_path = format!("/tmp/graph_import_{}.parquet", Uuid::new_v4());
-        std::fs::write(&temp_path, data)?;
-
-        conn.execute(
-            "DELETE FROM memory_edges WHERE tenant_id = ?",
-            params![tenant_id],
-        )?;
-        conn.execute(
-            "DELETE FROM memory_nodes WHERE tenant_id = ?",
-            params![tenant_id],
-        )?;
-
-        let import_nodes_sql = format!(
-            r#"
-            INSERT INTO memory_nodes (id, label, properties, memory_id, tenant_id, created_at, updated_at, seq)
-            SELECT id, label, properties, memory_id, '{tenant_id}', 
-                   TRY_CAST(created_at AS TIMESTAMP), TRY_CAST(updated_at AS TIMESTAMP), TRY_CAST(seq AS BIGINT)
-            FROM read_parquet('{path}')
-            WHERE record_type = 'node'
-            "#,
-            tenant_id = tenant_id,
-            path = temp_path
-        );
-        conn.execute_batch(&import_nodes_sql)?;
-
-        let import_edges_sql = format!(
-            r#"
-            INSERT INTO memory_edges (id, source_id, target_id, relation, properties, tenant_id, weight, created_at, seq)
-            SELECT id, source_id, target_id, relation, properties, '{tenant_id}', 
-                   TRY_CAST(weight AS DOUBLE), TRY_CAST(created_at AS TIMESTAMP), TRY_CAST(seq AS BIGINT)
-            FROM read_parquet('{path}')
-            WHERE record_type = 'edge'
-            "#,
-            tenant_id = tenant_id,
-            path = temp_path
-        );
-        conn.execute_batch(&import_edges_sql)?;
-
-        let max_seq = self.current_max_seq(&conn, tenant_id)?;
-        conn.execute(
-            r#"
-            INSERT INTO graph_tenant_sequences (tenant_id, last_seq)
-            VALUES (?, ?)
-            ON CONFLICT (tenant_id) DO UPDATE SET last_seq = excluded.last_seq
-            "#,
-            params![tenant_id, max_seq],
-        )?;
-
-        std::fs::remove_file(&temp_path).ok();
-
-        debug!("Imported graph data from parquet for tenant {}", tenant_id);
-        Ok(())
+        self.import_parquet(tenant_id, data, false)
     }
 
-    /// Additively import delta parquet data. Uses INSERT OR IGNORE to avoid
-    /// conflicts with rows already present from the full snapshot.
+    /// Merge a delta snapshot under `tenant_id` with the same semantics as
+    /// event apply (D8): a row's payload is replaced only when the incoming
+    /// `seq` is newer, `deleted_at` and `(invalid_at, invalidated_by)` are
+    /// min-merged, `change_seq` is max-merged. One transaction.
     pub fn import_delta_from_parquet(
         &self,
         tenant_id: &str,
         data: &[u8],
     ) -> Result<(), GraphError> {
+        self.import_parquet(tenant_id, data, true)
+    }
+
+    /// Column names of a Parquet file.
+    fn parquet_columns(
+        conn: &Connection,
+        path: &str,
+    ) -> Result<std::collections::HashSet<String>, GraphError> {
+        let mut stmt = conn.prepare(&format!("DESCRIBE SELECT * FROM read_parquet('{path}')"))?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(cols)
+    }
+
+    fn import_parquet(&self, tenant_id: &str, data: &[u8], delta: bool) -> Result<(), GraphError> {
         Self::validate_tenant_id_format(tenant_id)?;
 
         let conn = self.writer_conn();
         Self::enable_parquet_support(&conn)?;
 
-        let temp_path = format!("/tmp/graph_delta_import_{}.parquet", Uuid::new_v4());
+        let id = Uuid::new_v4().simple().to_string();
+        let temp_path = format!("/tmp/graph_import_{id}.parquet");
         std::fs::write(&temp_path, data)?;
-
-        let import_nodes_sql = format!(
-            r#"
-            INSERT OR IGNORE INTO memory_nodes (id, label, properties, memory_id, tenant_id, created_at, updated_at, seq)
-            SELECT id, label, properties, memory_id, '{tenant_id}',
-                   TRY_CAST(created_at AS TIMESTAMP), TRY_CAST(updated_at AS TIMESTAMP), TRY_CAST(seq AS BIGINT)
-            FROM read_parquet('{path}')
-            WHERE record_type = 'node'
-            "#,
-            tenant_id = tenant_id,
-            path = temp_path
-        );
-        conn.execute_batch(&import_nodes_sql)?;
-
-        let import_edges_sql = format!(
-            r#"
-            INSERT OR IGNORE INTO memory_edges (id, source_id, target_id, relation, properties, tenant_id, weight, created_at, seq)
-            SELECT id, source_id, target_id, relation, properties, '{tenant_id}',
-                   TRY_CAST(weight AS DOUBLE), TRY_CAST(created_at AS TIMESTAMP), TRY_CAST(seq AS BIGINT)
-            FROM read_parquet('{path}')
-            WHERE record_type = 'edge'
-            "#,
-            tenant_id = tenant_id,
-            path = temp_path
-        );
-        conn.execute_batch(&import_edges_sql)?;
+        let result = Self::import_parquet_file(&conn, tenant_id, &temp_path, &id, delta);
+        std::fs::remove_file(&temp_path).ok();
+        result?;
 
         let max_seq = self.current_max_seq(&conn, tenant_id)?;
         conn.execute(
@@ -2228,10 +3096,243 @@ impl DuckDbGraphStore {
             params![tenant_id, max_seq],
         )?;
 
-        std::fs::remove_file(&temp_path).ok();
-
-        debug!("Imported delta parquet for tenant {}", tenant_id);
+        debug!(delta, "Imported graph parquet for tenant {}", tenant_id);
         Ok(())
+    }
+
+    fn import_parquet_file(
+        conn: &Connection,
+        tenant_id: &str,
+        path: &str,
+        id: &str,
+        delta: bool,
+    ) -> Result<(), GraphError> {
+        let cols = Self::parquet_columns(conn, path)?;
+        let col = |name: &str, cast: &str| -> String {
+            if cols.contains(name) {
+                format!("TRY_CAST({name} AS {cast})")
+            } else {
+                format!("CAST(NULL AS {cast})")
+            }
+        };
+        let is_v1 = !cols.contains("format_version");
+        let created = format!(
+            "COALESCE({}, TIMESTAMP '1970-01-01')",
+            col("created_at", "TIMESTAMP")
+        );
+        let src = format!("read_parquet('{path}')");
+        let nodes_stage = format!("graph_import_nodes_{id}");
+        let edges_stage = format!("graph_import_edges_{id}");
+        let seq = col("seq", "BIGINT");
+
+        // `tenant_id` was validated (alphanumerics, '-', '_'), so it is safe
+        // as a literal; every staged row is forced to it.
+        conn.execute_batch(&format!(
+            r#"
+            CREATE TEMP TABLE {nodes_stage} AS
+            SELECT id, label, properties, '{tenant_id}' AS tenant_id, {memory_id} AS memory_id,
+                   {created} AS created_at,
+                   COALESCE({updated}, {created}) AS updated_at,
+                   COALESCE({seq}, 0) AS seq, {deleted_at} AS deleted_at,
+                   COALESCE({change_seq}, {seq}, 0) AS change_seq
+            FROM {src} WHERE record_type = 'node';
+            CREATE TEMP TABLE {edges_stage} AS
+            SELECT id, source_id, target_id, relation, properties, '{tenant_id}' AS tenant_id,
+                   COALESCE({weight}, 1.0) AS weight,
+                   {created} AS created_at,
+                   COALESCE({valid_from}, {created}) AS valid_from,
+                   {invalid_at} AS invalid_at, {invalidated_by} AS invalidated_by,
+                   COALESCE({seq}, 0) AS seq, {deleted_at} AS deleted_at,
+                   COALESCE({change_seq}, {seq}, 0) AS change_seq
+            FROM {src} WHERE record_type = 'edge';
+            "#,
+            memory_id = col("memory_id", "VARCHAR"),
+            updated = col("updated_at", "TIMESTAMP"),
+            weight = col("weight", "DOUBLE"),
+            valid_from = col("valid_from", "TIMESTAMP"),
+            invalid_at = col("invalid_at", "TIMESTAMP"),
+            invalidated_by = col("invalidated_by", "VARCHAR"),
+            deleted_at = col("deleted_at", "TIMESTAMP"),
+            change_seq = col("change_seq", "BIGINT"),
+        ))?;
+
+        let result = (|| -> Result<(), GraphError> {
+            if is_v1 {
+                Self::normalize_edge_relations_lenient(conn, &edges_stage, None)?;
+            }
+            if delta {
+                Self::merge_staged_delta(conn, tenant_id, &nodes_stage, &edges_stage)
+            } else {
+                Self::replace_tenant_graph(conn, tenant_id, |c| {
+                    Self::insert_staged(c, &nodes_stage, &edges_stage)
+                })
+            }
+        })();
+        conn.execute_batch(&format!(
+            "DROP TABLE IF EXISTS {nodes_stage}; DROP TABLE IF EXISTS {edges_stage};"
+        ))?;
+        result
+    }
+
+    /// Copy staged rows (already forced to the target tenant) into the graph.
+    fn insert_staged(
+        conn: &Connection,
+        nodes_stage: &str,
+        edges_stage: &str,
+    ) -> Result<(), GraphError> {
+        conn.execute_batch(&format!(
+            "INSERT INTO memory_nodes ({NODE_COLUMNS}) SELECT {NODE_COLUMNS} FROM {nodes_stage};
+             INSERT INTO memory_edges ({EDGE_COLUMNS}) SELECT {EDGE_COLUMNS} FROM {edges_stage};"
+        ))?;
+        Ok(())
+    }
+
+    /// Replace every `memory_nodes`/`memory_edges` row of `tenant_id` with the
+    /// rows `insert` writes, in one transaction. If `insert` fails (duplicate
+    /// ids, NULL labels, I/O, ...), or writes a row of another tenant, the
+    /// transaction is rolled back and the tenant's previous graph is intact.
+    fn replace_tenant_graph<F>(
+        conn: &Connection,
+        tenant_id: &str,
+        insert: F,
+    ) -> Result<(), GraphError>
+    where
+        F: FnOnce(&Connection) -> Result<(), GraphError>,
+    {
+        conn.execute_batch("BEGIN TRANSACTION")?;
+        let result = (|| -> Result<(), GraphError> {
+            conn.execute(
+                "DELETE FROM memory_edges WHERE tenant_id = ?",
+                params![tenant_id],
+            )?;
+            conn.execute(
+                "DELETE FROM memory_nodes WHERE tenant_id = ?",
+                params![tenant_id],
+            )?;
+            let before: i64 = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM memory_nodes WHERE tenant_id <> ?) + \
+                        (SELECT COUNT(*) FROM memory_edges WHERE tenant_id <> ?)",
+                params![tenant_id, tenant_id],
+                |r| r.get(0),
+            )?;
+            insert(conn)?;
+            let after: i64 = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM memory_nodes WHERE tenant_id <> ?) + \
+                        (SELECT COUNT(*) FROM memory_edges WHERE tenant_id <> ?)",
+                params![tenant_id, tenant_id],
+                |r| r.get(0),
+            )?;
+            if after != before {
+                return Err(GraphError::TenantViolation(format!(
+                    "import for tenant {tenant_id} wrote rows of another tenant"
+                )));
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                conn.execute_batch("ROLLBACK")?;
+                warn!(tenant_id, error = %e, "graph import rolled back; previous data kept");
+                Err(e)
+            }
+        }
+    }
+
+    /// Merge staged delta rows of `tenant_id` (see
+    /// [`Self::import_delta_from_parquet`]) in one transaction.
+    fn merge_staged_delta(
+        conn: &Connection,
+        tenant_id: &str,
+        nodes_stage: &str,
+        edges_stage: &str,
+    ) -> Result<(), GraphError> {
+        conn.execute_batch("BEGIN TRANSACTION")?;
+        let result = (|| -> Result<(), GraphError> {
+            for (table, stage, cols, payload_cols) in [
+                (
+                    "memory_nodes",
+                    nodes_stage,
+                    NODE_COLUMNS,
+                    &NODE_PAYLOAD_COLUMNS[..],
+                ),
+                (
+                    "memory_edges",
+                    edges_stage,
+                    EDGE_COLUMNS,
+                    &EDGE_PAYLOAD_COLUMNS[..],
+                ),
+            ] {
+                let matched = format!(
+                    "{table}.tenant_id = s.tenant_id AND {table}.id = s.id AND s.tenant_id = ?"
+                );
+                // Last writer wins on the payload.
+                let set = payload_cols
+                    .iter()
+                    .map(|c| format!("{c} = s.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET {set} FROM {stage} s \
+                         WHERE {matched} AND s.seq > {table}.seq"
+                    ),
+                    params![tenant_id],
+                )?;
+                // Min-merge of deleted_at, max-merge of change_seq.
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET \
+                           deleted_at = CASE WHEN {table}.deleted_at IS NULL THEN s.deleted_at \
+                                             WHEN s.deleted_at IS NULL THEN {table}.deleted_at \
+                                             ELSE LEAST({table}.deleted_at, s.deleted_at) END, \
+                           change_seq = GREATEST({table}.change_seq, s.change_seq) \
+                         FROM {stage} s WHERE {matched}"
+                    ),
+                    params![tenant_id],
+                )?;
+                // New rows.
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} ({cols}) SELECT {cols} FROM {stage} s \
+                         WHERE s.tenant_id = ? AND NOT EXISTS (SELECT 1 FROM {table} t \
+                           WHERE t.tenant_id = s.tenant_id AND t.id = s.id)"
+                    ),
+                    params![tenant_id],
+                )?;
+            }
+            // Min-merge of the pair (invalid_at, invalidated_by), NULL first,
+            // as in `apply_invalidation`.
+            conn.execute(
+                &format!(
+                    "UPDATE memory_edges SET invalid_at = s.invalid_at, \
+                       invalidated_by = CASE \
+                         WHEN memory_edges.invalid_at IS NULL OR s.invalid_at < memory_edges.invalid_at \
+                           THEN s.invalidated_by \
+                         WHEN s.invalidated_by IS NULL OR memory_edges.invalidated_by IS NULL THEN NULL \
+                         ELSE LEAST(s.invalidated_by, memory_edges.invalidated_by) END \
+                     FROM {edges_stage} s \
+                     WHERE memory_edges.tenant_id = s.tenant_id AND memory_edges.id = s.id \
+                       AND s.tenant_id = ? AND s.invalid_at IS NOT NULL \
+                       AND (memory_edges.invalid_at IS NULL OR s.invalid_at <= memory_edges.invalid_at)"
+                ),
+                params![tenant_id],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                conn.execute_batch("ROLLBACK")?;
+                Err(e)
+            }
+        }
     }
 
     /// Discover the latest full snapshot in S3, load it, then apply all
@@ -2337,7 +3438,7 @@ impl DuckDbGraphStore {
             delta_keys.len()
         );
 
-        if let Some(ref event_log) = self.event_log {
+        if self.event_log.is_some() {
             let full_response = s3_client
                 .head_object()
                 .bucket(bucket)
@@ -2352,37 +3453,67 @@ impl DuckDbGraphStore {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
 
-            info!(
-                "Replaying event log from seq {} for tenant {}",
-                snapshot_seq, tenant_id
-            );
-
-            let mut from_seq = snapshot_seq;
-            loop {
-                let events = event_log
-                    .tail(tenant_id, from_seq, 1000)
-                    .await
-                    .map_err(|e| GraphError::S3(format!("Event log tail failed: {}", e)))?;
-
-                if events.is_empty() {
-                    break;
-                }
-
-                let conn = self.writer_conn();
-                for event in &events {
-                    crate::graph_projector::GraphProjector::apply_event(&conn, event)
-                        .map_err(|e| GraphError::DuckDb(e))?;
-                    from_seq = event.seq;
-                }
-            }
-
-            info!(
-                "Event log replay complete for tenant {}, caught up to seq {}",
-                tenant_id, from_seq
-            );
+            // The imported rows reflect the log up to `snapshot_seq`; the
+            // projector position from before the restore no longer applies.
+            self.writer_conn().execute(
+                "INSERT INTO graph_projector_state (tenant_id, last_applied_seq) VALUES (?, ?) \
+                 ON CONFLICT (tenant_id) DO UPDATE SET last_applied_seq = excluded.last_applied_seq",
+                params![tenant_id, snapshot_seq],
+            )?;
+            self.replay_event_log_from(tenant_id, snapshot_seq).await?;
         }
 
         Ok(())
+    }
+
+    /// Replay the tenant's event log after `from_seq` onto this store (after a
+    /// snapshot import), with the projector's batch semantics: permanent
+    /// errors are skipped and counted, transient ones abort the replay. The
+    /// replayed position is persisted as the projector position. Returns the
+    /// last replayed seq.
+    ///
+    /// # Errors
+    /// Event-log errors, transient apply errors, DuckDB errors.
+    pub async fn replay_event_log_from(
+        &self,
+        tenant_id: &str,
+        from_seq: i64,
+    ) -> Result<i64, GraphError> {
+        let event_log = self
+            .event_log
+            .as_ref()
+            .ok_or_else(|| GraphError::S3("Event sourcing not enabled".to_string()))?;
+        info!(
+            "Replaying event log from seq {} for tenant {}",
+            from_seq, tenant_id
+        );
+        let mut from_seq = from_seq;
+        loop {
+            let events = event_log
+                .tail(tenant_id, from_seq, 1000)
+                .await
+                .map_err(|e| GraphError::S3(format!("Event log tail failed: {}", e)))?;
+            if events.is_empty() {
+                break;
+            }
+            let conn = self.writer_conn();
+            let batch = crate::graph_projector::GraphProjector::apply_batch(
+                &conn,
+                tenant_id,
+                from_seq,
+                &events,
+                crate::graph_projector::GraphProjector::apply_event,
+            )?;
+            if let Some(e) = batch.transient_error {
+                return Err(GraphError::S3(format!("Event log replay stopped: {e}")));
+            }
+            from_seq = batch.last_applied_seq;
+        }
+        info!(
+            "Event log replay complete for tenant {}, caught up to seq {}",
+            tenant_id, from_seq
+        );
+        Ok(from_seq)
     }
 
     fn extract_snapshot_timestamp(key: &str) -> &str {
@@ -2401,6 +3532,11 @@ impl DuckDbGraphStore {
         }
     }
 
+    /// Delta snapshot: rows (including tombstones) whose `change_seq` is
+    /// above `since_seq`. `to_seq` is the next `since_seq`; like a full
+    /// snapshot's seq it is the contiguous log position
+    /// ([`Self::snapshot_seq_locked`]), so rows changed later by events below
+    /// an early-applied local seq are not skipped by the next delta.
     pub fn export_delta_to_parquet(
         &self,
         tenant_id: &str,
@@ -2414,36 +3550,21 @@ impl DuckDbGraphStore {
         let rows_exported: i64 = conn.query_row(
             r#"
             SELECT (
-                SELECT COUNT(*) FROM memory_nodes WHERE tenant_id = ? AND seq > ?
+                SELECT COUNT(*) FROM memory_nodes WHERE tenant_id = ? AND change_seq > ?
             ) + (
-                SELECT COUNT(*) FROM memory_edges WHERE tenant_id = ? AND seq > ?
+                SELECT COUNT(*) FROM memory_edges WHERE tenant_id = ? AND change_seq > ?
             )
             "#,
             params![tenant_id, since_seq, tenant_id, since_seq],
             |row| row.get(0),
         )?;
 
-        let to_seq = self.current_max_seq(&conn, tenant_id)?;
+        let to_seq = self.snapshot_seq_locked(&conn, tenant_id)?;
         let temp_path = format!("/tmp/graph_delta_export_{}.parquet", Uuid::new_v4());
 
         let export_sql = format!(
-            r#"
-            COPY (
-                SELECT 'node' as record_type, id, label, properties, memory_id,
-                       CAST(created_at AS VARCHAR) as created_at,
-                       CAST(updated_at AS VARCHAR) as updated_at,
-                       NULL as source_id, NULL as target_id, NULL as relation, NULL as weight,
-                       CAST(seq AS VARCHAR) as seq
-                FROM memory_nodes
-                WHERE tenant_id = ? AND seq > ?
-                UNION ALL
-                SELECT 'edge' as record_type, id, NULL as label, properties, NULL as memory_id,
-                       CAST(created_at AS VARCHAR) as created_at, NULL as updated_at,
-                       source_id, target_id, relation, CAST(weight AS VARCHAR), CAST(seq AS VARCHAR)
-                FROM memory_edges
-                WHERE tenant_id = ? AND seq > ?
-            ) TO '{temp_path}' (FORMAT PARQUET)
-            "#,
+            "COPY ({}) TO '{temp_path}' (FORMAT PARQUET)",
+            snapshot_select_sql(" AND change_seq > ?")
         );
 
         conn.prepare(&export_sql)?
@@ -2769,112 +3890,66 @@ impl DuckDbGraphStore {
         Ok(conn)
     }
 
-    #[instrument(skip(self, nodes, edges), fields(tenant_id = %tenant_id, nodes = nodes.len(), edges = edges.len()))]
-    pub fn add_nodes_and_edges_atomic(
+    /// Add nodes and edges of one tenant atomically: either every row is
+    /// written or none.
+    ///
+    /// Validation (tenant, shape, live endpoints, including nodes of the same
+    /// batch) runs as a dry run inside a local transaction that is rolled
+    /// back. The payloads are then written with [`Self::write_events`]: with
+    /// event sourcing on they are appended to the log in one transaction
+    /// (contiguous seqs, replicated) and applied locally in one transaction;
+    /// with it off they are applied locally in one transaction.
+    #[instrument(skip(self, ctx, nodes, edges), fields(tenant_id = %tenant_id, nodes = nodes.len(), edges = edges.len()))]
+    pub async fn add_nodes_and_edges_atomic(
         &self,
         ctx: &TenantContext,
         tenant_id: &str,
         nodes: Vec<GraphNode>,
         edges: Vec<GraphEdge>,
     ) -> Result<(), GraphError> {
-        let _ = ctx;
         Self::validate_tenant_id_format(tenant_id)?;
-
-        let conn = self.writer_conn();
-
-        conn.execute_batch("BEGIN TRANSACTION")?;
-
-        let result = (|| -> Result<(), GraphError> {
-            for node in &nodes {
-                if node.tenant_id != tenant_id {
-                    return Err(GraphError::TenantViolation(
-                        "Node tenant_id does not match context".to_string(),
-                    ));
-                }
-
-                let properties_json = serde_json::to_string(&node.properties)
-                    .map_err(|e| GraphError::Serialization(e.to_string()))?;
-
-                let seq = self.next_mutation_seq(&conn, tenant_id)?;
-                conn.execute(
-                    r#"
-                    INSERT INTO memory_nodes (id, label, properties, tenant_id, seq)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT (id) DO UPDATE SET
-                        label = EXCLUDED.label,
-                        properties = EXCLUDED.properties,
-                        seq = EXCLUDED.seq,
-                        updated_at = now()
-                    "#,
-                    params![node.id, node.label, properties_json, tenant_id, seq],
-                )?;
-            }
-
-            for edge in &edges {
-                if edge.tenant_id != tenant_id {
-                    return Err(GraphError::TenantViolation(
-                        "Edge tenant_id does not match context".to_string(),
-                    ));
-                }
-
-                if !self.node_exists(&conn, &edge.source_id, tenant_id)? {
-                    return Err(GraphError::ReferentialIntegrity(format!(
-                        "Source node {} does not exist",
-                        edge.source_id
-                    )));
-                }
-
-                if !self.node_exists(&conn, &edge.target_id, tenant_id)? {
-                    return Err(GraphError::ReferentialIntegrity(format!(
-                        "Target node {} does not exist",
-                        edge.target_id
-                    )));
-                }
-
-                let properties_json = serde_json::to_string(&edge.properties)
-                    .map_err(|e| GraphError::Serialization(e.to_string()))?;
-
-                let seq = self.next_mutation_seq(&conn, tenant_id)?;
-                conn.execute(
-                    r#"
-                    INSERT INTO memory_edges (id, source_id, target_id, relation, properties, tenant_id, seq)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (id) DO UPDATE SET
-                        relation = EXCLUDED.relation,
-                        properties = EXCLUDED.properties,
-                        seq = EXCLUDED.seq
-                    "#,
-                    params![
-                        edge.id,
-                        edge.source_id,
-                        edge.target_id,
-                        edge.relation,
-                        properties_json,
-                        tenant_id,
-                        seq
-                    ],
-                )?;
-            }
-
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => {
-                conn.execute_batch("COMMIT")?;
-                info!(
-                    nodes_added = nodes.len(),
-                    edges_added = edges.len(),
-                    "Atomic batch insert committed"
-                );
-                Ok(())
-            }
-            Err(e) => {
-                conn.execute_batch("ROLLBACK")?;
-                warn!(error = %e, "Atomic batch insert rolled back");
-                Err(e)
-            }
+        if ctx.tenant_id.as_str() != tenant_id {
+            return Err(GraphError::TenantViolation(
+                "batch tenant_id does not match context".to_string(),
+            ));
         }
+
+        let payloads = {
+            let conn = self.writer_conn();
+            conn.execute_batch("BEGIN TRANSACTION")?;
+            let result = (|| -> Result<Vec<GraphEventPayload>, GraphError> {
+                let now = now_micros();
+                let mut payloads = Vec::with_capacity(nodes.len() + edges.len());
+                for node in &nodes {
+                    let payload = Self::node_payload(&conn, node, tenant_id, now)?;
+                    self.apply_local(&conn, &payload)?;
+                    payloads.push(payload);
+                }
+                for edge in &edges {
+                    let payload = self.edge_payload(&conn, edge, tenant_id, now)?;
+                    self.apply_local(&conn, &payload)?;
+                    payloads.push(payload);
+                }
+                Ok(payloads)
+            })();
+            // Dry run only: the real write follows.
+            conn.execute_batch("ROLLBACK")?;
+            match result {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(error = %e, "Atomic batch insert rejected");
+                    return Err(e);
+                }
+            }
+        };
+
+        self.write_events(tenant_id, payloads).await?;
+        info!(
+            nodes_added = nodes.len(),
+            edges_added = edges.len(),
+            "Atomic batch insert committed"
+        );
+        Ok(())
     }
 
     #[instrument(skip(self, entities, entity_edges), fields(tenant_id = %tenant_id))]
@@ -2911,7 +3986,7 @@ impl DuckDbGraphStore {
                     r#"
                     INSERT INTO entities (id, name, entity_type, properties, tenant_id)
                     VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT (id) DO UPDATE SET
+                    ON CONFLICT (tenant_id, id) DO UPDATE SET
                         name = EXCLUDED.name,
                         entity_type = EXCLUDED.entity_type,
                         properties = EXCLUDED.properties
@@ -2932,6 +4007,22 @@ impl DuckDbGraphStore {
                         "EntityEdge tenant_id does not match context".to_string(),
                     ));
                 }
+                for (role, entity_id) in [
+                    ("Source", &edge.source_entity_id),
+                    ("Target", &edge.target_entity_id),
+                ] {
+                    let live: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM entities WHERE tenant_id = ? AND id = ? \
+                         AND deleted_at IS NULL",
+                        params![tenant_id, entity_id],
+                        |r| r.get(0),
+                    )?;
+                    if live == 0 {
+                        return Err(GraphError::ReferentialIntegrity(format!(
+                            "{role} entity {entity_id} does not exist in this tenant"
+                        )));
+                    }
+                }
 
                 let properties_json = serde_json::to_string(&edge.properties)
                     .map_err(|e| GraphError::Serialization(e.to_string()))?;
@@ -2940,7 +4031,9 @@ impl DuckDbGraphStore {
                     r#"
                     INSERT INTO entity_edges (id, source_entity_id, target_entity_id, relation, properties, tenant_id)
                     VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (id) DO UPDATE SET
+                    ON CONFLICT (tenant_id, id) DO UPDATE SET
+                        source_entity_id = EXCLUDED.source_entity_id,
+                        target_entity_id = EXCLUDED.target_entity_id,
                         relation = EXCLUDED.relation,
                         properties = EXCLUDED.properties
                     "#,
@@ -3437,7 +4530,8 @@ impl DuckDbGraphStore {
 
         let catalog_sql = format!(
             "ATTACH '' AS {} (TYPE ICEBERG, CATALOG_TYPE '{}');",
-            iceberg_config.catalog_name, iceberg_config.catalog_type
+            quote_ident(&iceberg_config.catalog_name),
+            iceberg_config.catalog_type.replace('\'', "''")
         );
         conn.execute_batch(&catalog_sql)
             .map_err(|e| GraphError::Iceberg(format!("Failed to attach iceberg catalog: {}", e)))?;
@@ -3457,8 +4551,8 @@ impl DuckDbGraphStore {
         let catalog = &iceberg_cfg.catalog_name;
         let conn = self.writer_conn();
 
-        let nodes_table = format!("{catalog}.memory_nodes_{tenant_id}");
-        let edges_table = format!("{catalog}.memory_edges_{tenant_id}");
+        let nodes_table = iceberg_table_ident(catalog, "memory_nodes", tenant_id);
+        let edges_table = iceberg_table_ident(catalog, "memory_edges", tenant_id);
 
         let mut last_err = None;
         let mut backoff = iceberg_cfg.base_backoff_ms;
@@ -3473,14 +4567,14 @@ impl DuckDbGraphStore {
             let result = (|| -> Result<(), GraphError> {
                 let create_nodes_sql = format!(
                     r#"CREATE TABLE IF NOT EXISTS {nodes_table} AS
-                       SELECT * FROM memory_nodes WHERE 1=0"#
+                       SELECT {NODE_COLUMNS} FROM memory_nodes WHERE 1=0"#
                 );
                 conn.execute_batch(&create_nodes_sql)
                     .map_err(|e| GraphError::Iceberg(format!("Create nodes table: {}", e)))?;
 
                 let create_edges_sql = format!(
                     r#"CREATE TABLE IF NOT EXISTS {edges_table} AS
-                       SELECT * FROM memory_edges WHERE 1=0"#
+                       SELECT {EDGE_COLUMNS} FROM memory_edges WHERE 1=0"#
                 );
                 conn.execute_batch(&create_edges_sql)
                     .map_err(|e| GraphError::Iceberg(format!("Create edges table: {}", e)))?;
@@ -3493,14 +4587,18 @@ impl DuckDbGraphStore {
                 conn.execute_batch(&delete_edges_sql)
                     .map_err(|e| GraphError::Iceberg(format!("Clear edges table: {}", e)))?;
 
+                // Tombstones (soft-deleted rows) are synced too; see
+                // `snapshot_select_sql`.
                 let insert_nodes_sql = format!(
-                    "INSERT INTO {nodes_table} SELECT * FROM memory_nodes WHERE tenant_id = '{tenant_id}' AND deleted_at IS NULL"
+                    "INSERT INTO {nodes_table} ({NODE_COLUMNS}) SELECT {NODE_COLUMNS} FROM memory_nodes \
+                     WHERE tenant_id = '{tenant_id}'"
                 );
                 conn.execute_batch(&insert_nodes_sql)
                     .map_err(|e| GraphError::Iceberg(format!("Insert nodes: {}", e)))?;
 
                 let insert_edges_sql = format!(
-                    "INSERT INTO {edges_table} SELECT * FROM memory_edges WHERE tenant_id = '{tenant_id}' AND deleted_at IS NULL"
+                    "INSERT INTO {edges_table} ({EDGE_COLUMNS}) SELECT {EDGE_COLUMNS} FROM memory_edges \
+                     WHERE tenant_id = '{tenant_id}'"
                 );
                 conn.execute_batch(&insert_edges_sql)
                     .map_err(|e| GraphError::Iceberg(format!("Insert edges: {}", e)))?;
@@ -3536,6 +4634,9 @@ impl DuckDbGraphStore {
         }))
     }
 
+    /// Replace the tenant's graph with its Iceberg tables, in one transaction
+    /// (a failing load keeps the previous graph) and with every row forced to
+    /// `tenant_id`.
     fn load_from_iceberg(&self, tenant_id: &str) -> Result<(), GraphError> {
         Self::validate_tenant_id_format(tenant_id)?;
 
@@ -3543,37 +4644,51 @@ impl DuckDbGraphStore {
         let catalog = &iceberg_cfg.catalog_name;
         let conn = self.writer_conn();
 
-        let nodes_table = format!("{catalog}.memory_nodes_{tenant_id}");
-        let edges_table = format!("{catalog}.memory_edges_{tenant_id}");
+        let nodes_table = iceberg_table_ident(catalog, "memory_nodes", tenant_id);
+        let edges_table = iceberg_table_ident(catalog, "memory_edges", tenant_id);
+        let forced = |cols: &str| -> String {
+            cols.split(',')
+                .map(str::trim)
+                .map(|c| {
+                    if c == "tenant_id" {
+                        format!("'{tenant_id}' AS tenant_id")
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
 
-        conn.execute(
-            "DELETE FROM memory_edges WHERE tenant_id = ?",
-            params![tenant_id],
-        )?;
-        conn.execute(
-            "DELETE FROM memory_nodes WHERE tenant_id = ?",
-            params![tenant_id],
-        )?;
-
-        let insert_nodes_sql = format!("INSERT INTO memory_nodes SELECT * FROM {nodes_table}");
-        conn.execute_batch(&insert_nodes_sql)
+        Self::replace_tenant_graph(&conn, tenant_id, |c| {
+            c.execute_batch(&format!(
+                "INSERT INTO memory_nodes ({NODE_COLUMNS}) SELECT {} FROM {nodes_table}",
+                forced(NODE_COLUMNS)
+            ))
             .map_err(|e| GraphError::Iceberg(format!("Load nodes from iceberg: {}", e)))?;
-
-        let insert_edges_sql = format!("INSERT INTO memory_edges SELECT * FROM {edges_table}");
-        conn.execute_batch(&insert_edges_sql)
+            c.execute_batch(&format!(
+                "INSERT INTO memory_edges ({EDGE_COLUMNS}) SELECT {} FROM {edges_table}",
+                forced(EDGE_COLUMNS)
+            ))
             .map_err(|e| GraphError::Iceberg(format!("Load edges from iceberg: {}", e)))?;
+            Ok(())
+        })?;
 
         info!(tenant_id = tenant_id, "Loaded graph data from iceberg");
         Ok(())
     }
 
-    #[instrument(skip(self), fields(min_size = %min_community_size))]
+    #[instrument(skip(self, at), fields(min_size = %min_community_size))]
     pub fn detect_communities(
         &self,
         ctx: TenantContext,
         min_community_size: usize,
+        at: TemporalFilter,
     ) -> Result<Vec<Community>, GraphError> {
         let tenant_id = self.validate_tenant(&ctx)?;
+        let (pred, pred_binds) = at.sql_predicate("e");
+        let mut edge_binds = vec![tenant_id.clone()];
+        edge_binds.extend(pred_binds);
         self.read_with_conn(|conn| {
             let mut stmt = conn.prepare(
                 r#"
@@ -3591,15 +4706,14 @@ impl DuckDbGraphStore {
                 return Ok(vec![]);
             }
 
-            let mut edge_stmt = conn.prepare(
-                r#"
-                SELECT source_id, target_id FROM memory_edges
-                WHERE tenant_id = ? AND deleted_at IS NULL
-                "#,
-            )?;
+            let mut edge_stmt = conn.prepare(&format!(
+                "SELECT e.source_id, e.target_id FROM memory_edges e WHERE e.tenant_id = ? AND {pred}"
+            ))?;
 
             let edges: Vec<(String, String)> = edge_stmt
-                .query_map(params![tenant_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map(duckdb::params_from_iter(edge_binds.iter()), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
                 .filter_map(|r| r.ok())
                 .collect();
 
@@ -3879,53 +4993,19 @@ impl GraphStore for DuckDbGraphStore {
         let tenant_id = self
             .validate_tenant(&ctx)
             .map_err(|e| Box::new(e) as Self::Error)?;
-
-        if node.tenant_id != tenant_id {
-            return Err(Box::new(GraphError::TenantViolation(
-                "Node tenant_id does not match context".to_string(),
-            )) as Self::Error);
-        }
-
-        if let Some(ref event_log) = self.event_log {
-            let payload = serde_json::json!({
-                "id": node.id,
-                "label": node.label,
-                "properties": node.properties,
-                "tenant_id": tenant_id,
-            });
-            event_log
-                .append(&tenant_id, "add_node", payload)
-                .await
-                .map_err(|e| Box::new(GraphError::S3(e.to_string())) as Self::Error)?;
-        }
-
-        let conn = self.writer_conn();
-        let seq = self.next_mutation_seq(&conn, &tenant_id)?;
-        let properties_json = if node.id == "TRIGGER_SERIALIZATION_ERROR"
-            || node.label == "TRIGGER_SERIALIZATION_ERROR"
-        {
+        if node.id == "TRIGGER_SERIALIZATION_ERROR" || node.label == "TRIGGER_SERIALIZATION_ERROR" {
             return Err(
                 Box::new(GraphError::Serialization("Induced failure".to_string())) as Self::Error,
             );
-        } else {
-            serde_json::to_string(&node.properties)
-                .map_err(|e| Box::new(GraphError::Serialization(e.to_string())) as Self::Error)?
+        }
+        let payload = {
+            let conn = self.writer_conn();
+            Self::node_payload(&conn, &node, &tenant_id, now_micros())
+                .map_err(|e| Box::new(e) as Self::Error)?
         };
-
-        conn.execute(
-            r#"
-            INSERT INTO memory_nodes (id, label, properties, tenant_id, seq)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (id) DO UPDATE SET
-                label = EXCLUDED.label,
-                properties = EXCLUDED.properties,
-                seq = EXCLUDED.seq,
-                updated_at = now()
-            "#,
-            params![node.id, node.label, properties_json, tenant_id, seq],
-        )
-        .map_err(|e| Box::new(GraphError::DuckDb(e)) as Self::Error)?;
-
+        self.write_event(payload)
+            .await
+            .map_err(|e| Box::new(e) as Self::Error)?;
         debug!("Added/updated node {}", node.id);
         Ok(())
     }
@@ -3935,79 +5015,14 @@ impl GraphStore for DuckDbGraphStore {
         let tenant_id = self
             .validate_tenant(&ctx)
             .map_err(|e| Box::new(e) as Self::Error)?;
-
-        if edge.tenant_id != tenant_id {
-            return Err(Box::new(GraphError::TenantViolation(
-                "Edge tenant_id does not match context".to_string(),
-            )) as Self::Error);
-        }
-
-        let seq = {
+        let payload = {
             let conn = self.writer_conn();
-            let seq = self.next_mutation_seq(&conn, &tenant_id)?;
-
-            if !self
-                .node_exists(&conn, &edge.source_id, &tenant_id)
+            self.edge_payload(&conn, &edge, &tenant_id, now_micros())
                 .map_err(|e| Box::new(e) as Self::Error)?
-            {
-                return Err(Box::new(GraphError::ReferentialIntegrity(format!(
-                    "Source node {} does not exist",
-                    edge.source_id
-                ))) as Self::Error);
-            }
-
-            if !self
-                .node_exists(&conn, &edge.target_id, &tenant_id)
-                .map_err(|e| Box::new(e) as Self::Error)?
-            {
-                return Err(Box::new(GraphError::ReferentialIntegrity(format!(
-                    "Target node {} does not exist",
-                    edge.target_id
-                ))) as Self::Error);
-            }
-            seq
         };
-
-        if let Some(ref event_log) = self.event_log {
-            let payload = serde_json::json!({
-                "id": edge.id,
-                "source_id": edge.source_id,
-                "target_id": edge.target_id,
-                "relation": edge.relation,
-                "properties": edge.properties,
-                "tenant_id": tenant_id,
-            });
-            event_log
-                .append(&tenant_id, "add_edge", payload)
-                .await
-                .map_err(|e| Box::new(GraphError::S3(e.to_string())) as Self::Error)?;
-        }
-
-        let conn = self.writer_conn();
-        let properties_json = serde_json::to_string(&edge.properties)
-            .map_err(|e| Box::new(GraphError::Serialization(e.to_string())) as Self::Error)?;
-
-        conn.execute(
-            r#"
-            INSERT INTO memory_edges (id, source_id, target_id, relation, properties, tenant_id, seq)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (id) DO UPDATE SET
-                relation = EXCLUDED.relation,
-                properties = EXCLUDED.properties,
-                seq = EXCLUDED.seq
-            "#,
-            params![
-                edge.id,
-                edge.source_id,
-                edge.target_id,
-                edge.relation,
-                properties_json,
-                tenant_id,
-                seq
-            ],
-        )
-        .map_err(|e| Box::new(GraphError::DuckDb(e)) as Self::Error)?;
-
+        self.write_event(payload)
+            .await
+            .map_err(|e| Box::new(e) as Self::Error)?;
         debug!(
             "Added/updated edge {} ({} -> {})",
             edge.id, edge.source_id, edge.target_id
@@ -4015,70 +5030,59 @@ impl GraphStore for DuckDbGraphStore {
         Ok(())
     }
 
-    #[instrument(skip(self), fields(node_id = %node_id))]
+    #[instrument(skip(self, at), fields(node_id = %node_id))]
     async fn get_neighbors(
         &self,
         ctx: TenantContext,
         node_id: &str,
+        at: TemporalFilter,
     ) -> Result<Vec<(GraphEdge, GraphNode)>, Self::Error> {
         let tenant_id = self
             .validate_tenant(&ctx)
             .map_err(|e| Box::new(e) as Self::Error)?;
+        let (pred, pred_binds) = at.sql_predicate("e");
+        let sql = format!(
+            r#"
+            WITH candidate_edges AS (
+                SELECT * FROM memory_edges e
+                WHERE e.source_id = ? AND e.tenant_id = ? AND {pred}
+                UNION ALL
+                SELECT * FROM memory_edges e
+                WHERE e.target_id = ? AND e.tenant_id = ? AND {pred}
+            )
+            SELECT {EDGE_SELECT_COLS}, n.id, n.label, n.properties, n.memory_id
+            FROM candidate_edges e
+            JOIN memory_nodes n ON (
+                CASE WHEN e.source_id = ? THEN e.target_id ELSE e.source_id END = n.id
+            )
+            WHERE n.tenant_id = ?
+                AND n.deleted_at IS NULL
+            ORDER BY e.id
+            "#
+        );
+        let mut binds = vec![node_id.to_string(), tenant_id.clone()];
+        binds.extend(pred_binds.iter().cloned());
+        binds.push(node_id.to_string());
+        binds.push(tenant_id.clone());
+        binds.extend(pred_binds.iter().cloned());
+        binds.push(node_id.to_string());
+        binds.push(tenant_id.clone());
+
         let results = self
             .read_with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    r#"
-                WITH candidate_edges AS (
-                    SELECT id, source_id, target_id, relation, properties
-                    FROM memory_edges
-                    WHERE source_id = ?
-                        AND tenant_id = ?
-                        AND deleted_at IS NULL
-                    UNION ALL
-                    SELECT id, source_id, target_id, relation, properties
-                    FROM memory_edges
-                    WHERE target_id = ?
-                        AND tenant_id = ?
-                        AND deleted_at IS NULL
-                )
-                SELECT 
-                    e.id as edge_id, e.source_id, e.target_id, e.relation, e.properties as edge_props,
-                    n.id as node_id, n.label, n.properties as node_props
-                FROM candidate_edges e
-                JOIN memory_nodes n ON (
-                    CASE WHEN e.source_id = ? THEN e.target_id ELSE e.source_id END = n.id
-                )
-                WHERE n.tenant_id = ?
-                    AND n.deleted_at IS NULL
-                "#,
-                )?;
-
-                let rows = stmt.query_map(
-                    params![node_id, tenant_id, node_id, tenant_id, node_id, tenant_id],
-                    |row| {
-                        let edge = GraphEdge {
-                            id: row.get(0)?,
-                            source_id: row.get(1)?,
-                            target_id: row.get(2)?,
-                            relation: row.get(3)?,
-                            properties: row
-                                .get::<_, Option<String>>(4)?
-                                .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
-                                .unwrap_or(serde_json::Value::Null),
-                            tenant_id: tenant_id.clone(),
-                        };
-                        let node = GraphNode {
-                            id: row.get(5)?,
-                            label: row.get(6)?,
-                            properties: row
-                                .get::<_, Option<String>>(7)?
-                                .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
-                                .unwrap_or(serde_json::Value::Null),
-                            tenant_id: tenant_id.clone(),
-                        };
-                        Ok((edge, node))
-                    },
-                )?;
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(duckdb::params_from_iter(binds.iter()), |row| {
+                    let n = EDGE_SELECT_LEN;
+                    let edge: GraphEdge = edge_from_row(row, 0, &tenant_id)?.into();
+                    let node = GraphNode {
+                        id: row.get(n)?,
+                        label: row.get(n + 1)?,
+                        properties: json_or_null(row.get(n + 2)?),
+                        tenant_id: tenant_id.clone(),
+                        memory_id: row.get(n + 3)?,
+                    };
+                    Ok((edge, node))
+                })?;
 
                 let mut results = Vec::new();
                 for row in rows {
@@ -4092,31 +5096,67 @@ impl GraphStore for DuckDbGraphStore {
         Ok(results)
     }
 
-    #[instrument(skip(self), fields(start = %start_id, end = %end_id))]
+    #[instrument(skip(self, at), fields(start = %start_id, end = %end_id))]
     async fn find_path(
         &self,
         ctx: TenantContext,
         start_id: &str,
         end_id: &str,
         max_depth: usize,
+        at: TemporalFilter,
     ) -> Result<Vec<GraphEdge>, Self::Error> {
         let extended_edges = self
-            .shortest_path(ctx, start_id, end_id, Some(max_depth))
+            .shortest_path(ctx, start_id, end_id, Some(max_depth), at)
             .map_err(|e| Box::new(e) as Self::Error)?;
 
         graph_metrics::record_traversal_depth(max_depth);
 
-        Ok(extended_edges
-            .into_iter()
-            .map(|e| GraphEdge {
-                id: e.id,
-                source_id: e.source_id,
-                target_id: e.target_id,
-                relation: e.relation,
-                properties: e.properties,
-                tenant_id: e.tenant_id,
-            })
-            .collect())
+        Ok(extended_edges.into_iter().map(GraphEdge::from).collect())
+    }
+
+    #[instrument(skip(self, inv), fields(count = inv.edge_ids.len()))]
+    async fn invalidate_edges(
+        &self,
+        ctx: TenantContext,
+        inv: EdgeInvalidation,
+    ) -> Result<usize, Self::Error> {
+        let tenant_id = self
+            .validate_tenant(&ctx)
+            .map_err(|e| Box::new(e) as Self::Error)?;
+        if inv.edge_ids.is_empty() || inv.edge_ids.len() > MAX_INVALIDATION_IDS {
+            return Err(Box::new(GraphError::InvalidEdge(format!(
+                "invalidate_edges takes 1..={MAX_INVALIDATION_IDS} ids, got {}",
+                inv.edge_ids.len()
+            ))) as Self::Error);
+        }
+        crate::graph::validate_graph_ts("invalid_at", inv.invalid_at)
+            .map_err(|e| Box::new(GraphError::InvalidEdge(e)) as Self::Error)?;
+        let payload = GraphEventPayload::InvalidateEdges {
+            tenant_id,
+            invalidation: EdgeInvalidation {
+                invalid_at: crate::graph::truncate_ts(inv.invalid_at),
+                ..inv
+            },
+        };
+        match self
+            .write_event(payload)
+            .await
+            .map_err(|e| Box::new(e) as Self::Error)?
+        {
+            ApplyOutcome::Applied { rows } => Ok(rows),
+            ApplyOutcome::Skipped(_) => Ok(0),
+        }
+    }
+
+    async fn load_subgraph(
+        &self,
+        ctx: TenantContext,
+        seeds: &[String],
+        bounds: SubgraphBounds,
+        at: TemporalFilter,
+    ) -> Result<Subgraph, Self::Error> {
+        self.load_subgraph_sync(&ctx, seeds, bounds, at)
+            .map_err(|e| Box::new(e) as Self::Error)
     }
 
     #[instrument(skip(self), fields(query = %query, limit = %limit))]
@@ -4134,7 +5174,7 @@ impl GraphStore for DuckDbGraphStore {
             .read_with_conn(|conn| {
                 let mut stmt = conn.prepare(
                     r#"
-                    SELECT id, label, properties
+                    SELECT id, label, properties, memory_id
                     FROM memory_nodes
                     WHERE tenant_id = ?
                         AND deleted_at IS NULL
@@ -4158,6 +5198,7 @@ impl GraphStore for DuckDbGraphStore {
                                 })
                                 .unwrap_or(serde_json::Value::Null),
                             tenant_id: tenant_id.clone(),
+                            memory_id: row.get(3)?,
                         })
                     },
                 )?;
@@ -4178,37 +5219,8 @@ impl GraphStore for DuckDbGraphStore {
         ctx: TenantContext,
         source_memory_id: &str,
     ) -> Result<usize, Self::Error> {
-        if let Some(ref event_log) = self.event_log {
-            let tenant_id = self
-                .validate_tenant(&ctx)
-                .map_err(|e| Box::new(e) as Self::Error)?;
-
-            let node_ids: Vec<String> = {
-                let conn = self.writer_conn();
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id FROM memory_nodes WHERE tenant_id = ? AND deleted_at IS NULL AND json_extract_string(properties, '$.source_memory_id') = ?",
-                    )
-                    .map_err(|e| Box::new(GraphError::DuckDb(e)) as Self::Error)?;
-                stmt.query_map(params![tenant_id, source_memory_id], |row| row.get(0))
-                    .map_err(|e| Box::new(GraphError::DuckDb(e)) as Self::Error)?
-                    .filter_map(|r| r.ok())
-                    .collect()
-            };
-
-            for node_id in &node_ids {
-                let payload = serde_json::json!({
-                    "node_id": node_id,
-                    "tenant_id": tenant_id,
-                });
-                event_log
-                    .append(&tenant_id, "soft_delete_node", payload)
-                    .await
-                    .map_err(|e| Box::new(GraphError::S3(e.to_string())) as Self::Error)?;
-            }
-        }
-
         DuckDbGraphStore::soft_delete_nodes_by_source_memory_id(self, ctx, source_memory_id)
+            .await
             .map_err(|e| Box::new(e) as Self::Error)
     }
 
@@ -4341,11 +5353,15 @@ mod tests {
             label: "TestNode".to_string(),
             properties: serde_json::json!({"key": "value"}),
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
 
         store.add_node(ctx.clone(), node.clone()).await.unwrap();
 
-        let neighbors = store.get_neighbors(ctx, "node-1").await.unwrap();
+        let neighbors = store
+            .get_neighbors(ctx, "node-1", TemporalFilter::current())
+            .await
+            .unwrap();
         assert!(neighbors.is_empty());
     }
 
@@ -4356,12 +5372,14 @@ mod tests {
         let tenant_id = ctx.tenant_id.as_str().to_string();
 
         let edge = GraphEdge {
-            id: "edge-1".to_string(),
-            source_id: "node-1".to_string(),
-            target_id: "node-2".to_string(),
-            relation: "RELATES_TO".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-1".to_string(),
+                "node-1".to_string(),
+                "node-2".to_string(),
+                "relates_to".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
 
         let result = store.add_edge(ctx.clone(), edge).await;
@@ -4383,29 +5401,36 @@ mod tests {
             label: "Node1".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         let node2 = GraphNode {
             id: "node-2".to_string(),
             label: "Node2".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
 
         store.add_node(ctx.clone(), node1).await.unwrap();
         store.add_node(ctx.clone(), node2).await.unwrap();
 
         let edge = GraphEdge {
-            id: "edge-1".to_string(),
-            source_id: "node-1".to_string(),
-            target_id: "node-2".to_string(),
-            relation: "RELATES_TO".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-1".to_string(),
+                "node-1".to_string(),
+                "node-2".to_string(),
+                "relates_to".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
 
         store.add_edge(ctx.clone(), edge).await.unwrap();
 
-        let neighbors = store.get_neighbors(ctx, "node-1").await.unwrap();
+        let neighbors = store
+            .get_neighbors(ctx, "node-1", TemporalFilter::current())
+            .await
+            .unwrap();
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].1.id, "node-2");
     }
@@ -4421,29 +5446,36 @@ mod tests {
             label: "Node1".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         let node2 = GraphNode {
             id: "node-2".to_string(),
             label: "Node2".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         let edge = GraphEdge {
-            id: "edge-1".to_string(),
-            source_id: "node-1".to_string(),
-            target_id: "node-2".to_string(),
-            relation: "RELATES_TO".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-1".to_string(),
+                "node-1".to_string(),
+                "node-2".to_string(),
+                "relates_to".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
 
         store.add_node(ctx.clone(), node1).await.unwrap();
         store.add_node(ctx.clone(), node2).await.unwrap();
         store.add_edge(ctx.clone(), edge).await.unwrap();
 
-        store.soft_delete_node(ctx.clone(), "node-1").unwrap();
+        store.soft_delete_node(ctx.clone(), "node-1").await.unwrap();
 
-        let neighbors = store.get_neighbors(ctx, "node-2").await.unwrap();
+        let neighbors = store
+            .get_neighbors(ctx, "node-2", TemporalFilter::current())
+            .await
+            .unwrap();
         assert!(neighbors.is_empty());
     }
 
@@ -4464,6 +5496,7 @@ mod tests {
             label: "TenantNode".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: ctx1.tenant_id.as_str().to_string(),
+            memory_id: None,
         };
 
         store.add_node(ctx1.clone(), node).await.unwrap();
@@ -4484,6 +5517,7 @@ mod tests {
                 label: format!("TestNode-{}", i),
                 properties: serde_json::json!({"index": i}),
                 tenant_id: tenant_id.clone(),
+                memory_id: None,
             };
             store.add_node(ctx.clone(), node).await.unwrap();
         }
@@ -4504,23 +5538,29 @@ mod tests {
                 label: format!("Node{}", i),
                 properties: serde_json::Value::Null,
                 tenant_id: tenant_id.clone(),
+                memory_id: None,
             };
             store.add_node(ctx.clone(), node).await.unwrap();
         }
 
         for i in 1..=2 {
             let edge = GraphEdge {
-                id: format!("edge-{}", i),
-                source_id: format!("node-{}", i),
-                target_id: format!("node-{}", i + 1),
-                relation: "NEXT".to_string(),
                 properties: serde_json::Value::Null,
-                tenant_id: tenant_id.clone(),
+                ..GraphEdge::new(
+                    format!("edge-{}", i),
+                    format!("node-{}", i),
+                    format!("node-{}", i + 1),
+                    "next".parse().unwrap(),
+                    tenant_id.clone(),
+                )
             };
             store.add_edge(ctx.clone(), edge).await.unwrap();
         }
 
-        let path = store.find_path(ctx, "node-1", "node-3", 5).await.unwrap();
+        let path = store
+            .find_path(ctx, "node-1", "node-3", 5, TemporalFilter::current())
+            .await
+            .unwrap();
         assert_eq!(path.len(), 2);
     }
 
@@ -4536,21 +5576,24 @@ mod tests {
                 label: format!("Node{}", i),
                 properties: serde_json::Value::Null,
                 tenant_id: tenant_id.clone(),
+                memory_id: None,
             };
             store.add_node(ctx.clone(), node).await.unwrap();
         }
 
         let edge = GraphEdge {
-            id: "edge-1".to_string(),
-            source_id: "node-1".to_string(),
-            target_id: "node-2".to_string(),
-            relation: "RELATES".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-1".to_string(),
+                "node-1".to_string(),
+                "node-2".to_string(),
+                "relates".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         store.add_edge(ctx.clone(), edge).await.unwrap();
 
-        let stats = store.get_stats(ctx).unwrap();
+        let stats = store.get_stats(ctx, TemporalFilter::current()).unwrap();
         assert_eq!(stats.node_count, 3);
         assert_eq!(stats.edge_count, 1);
     }
@@ -4567,6 +5610,7 @@ mod tests {
                 label: format!("Node{}", i),
                 properties: serde_json::Value::Null,
                 tenant_id: tenant_id.clone(),
+                memory_id: None,
             };
             store.add_node(ctx.clone(), node).await.unwrap();
         }
@@ -4579,17 +5623,21 @@ mod tests {
         ];
         for (i, (src, tgt)) in edges.iter().enumerate() {
             let edge = GraphEdge {
-                id: format!("edge-{}", i),
-                source_id: src.to_string(),
-                target_id: tgt.to_string(),
-                relation: "CONNECTS".to_string(),
                 properties: serde_json::Value::Null,
-                tenant_id: tenant_id.clone(),
+                ..GraphEdge::new(
+                    format!("edge-{}", i),
+                    src.to_string(),
+                    tgt.to_string(),
+                    "connects".parse().unwrap(),
+                    tenant_id.clone(),
+                )
             };
             store.add_edge(ctx.clone(), edge).await.unwrap();
         }
 
-        let communities = store.detect_communities(ctx, 2).unwrap();
+        let communities = store
+            .detect_communities(ctx, 2, TemporalFilter::current())
+            .unwrap();
         assert_eq!(communities.len(), 1);
         assert_eq!(communities[0].member_node_ids.len(), 4);
         assert!(communities[0].density > 0.0);
@@ -4607,31 +5655,38 @@ mod tests {
                 label: format!("Node{}", i),
                 properties: serde_json::Value::Null,
                 tenant_id: tenant_id.clone(),
+                memory_id: None,
             };
             store.add_node(ctx.clone(), node).await.unwrap();
         }
 
         let edge1 = GraphEdge {
-            id: "edge-1".to_string(),
-            source_id: "node-1".to_string(),
-            target_id: "node-2".to_string(),
-            relation: "CONNECTS".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-1".to_string(),
+                "node-1".to_string(),
+                "node-2".to_string(),
+                "connects".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         store.add_edge(ctx.clone(), edge1).await.unwrap();
 
         let edge2 = GraphEdge {
-            id: "edge-2".to_string(),
-            source_id: "node-4".to_string(),
-            target_id: "node-5".to_string(),
-            relation: "CONNECTS".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-2".to_string(),
+                "node-4".to_string(),
+                "node-5".to_string(),
+                "connects".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         store.add_edge(ctx.clone(), edge2).await.unwrap();
 
-        let communities = store.detect_communities(ctx, 2).unwrap();
+        let communities = store
+            .detect_communities(ctx, 2, TemporalFilter::current())
+            .unwrap();
         assert_eq!(communities.len(), 2);
     }
 
@@ -4647,21 +5702,26 @@ mod tests {
                 label: format!("Node{}", i),
                 properties: serde_json::Value::Null,
                 tenant_id: tenant_id.clone(),
+                memory_id: None,
             };
             store.add_node(ctx.clone(), node).await.unwrap();
         }
 
         let edge = GraphEdge {
-            id: "edge-1".to_string(),
-            source_id: "node-1".to_string(),
-            target_id: "node-2".to_string(),
-            relation: "CONNECTS".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-1".to_string(),
+                "node-1".to_string(),
+                "node-2".to_string(),
+                "connects".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         store.add_edge(ctx.clone(), edge).await.unwrap();
 
-        let communities = store.detect_communities(ctx, 3).unwrap();
+        let communities = store
+            .detect_communities(ctx, 3, TemporalFilter::current())
+            .unwrap();
         assert_eq!(communities.len(), 0);
     }
 
@@ -4676,18 +5736,21 @@ mod tests {
             label: "Person".to_string(),
             properties: serde_json::json!({"source_memory_id": "memory-123", "name": "Alice"}),
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         let node2 = GraphNode {
             id: "entity-place".to_string(),
             label: "Place".to_string(),
             properties: serde_json::json!({"source_memory_id": "memory-123", "name": "Office"}),
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         let node3 = GraphNode {
             id: "entity-other".to_string(),
             label: "Other".to_string(),
             properties: serde_json::json!({"source_memory_id": "memory-456", "name": "Unrelated"}),
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
 
         store.add_node(ctx.clone(), node1).await.unwrap();
@@ -4695,17 +5758,20 @@ mod tests {
         store.add_node(ctx.clone(), node3).await.unwrap();
 
         let edge = GraphEdge {
-            id: "edge-person-place".to_string(),
-            source_id: "entity-person".to_string(),
-            target_id: "entity-place".to_string(),
-            relation: "WORKS_AT".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                "edge-person-place".to_string(),
+                "entity-person".to_string(),
+                "entity-place".to_string(),
+                "works_at".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         store.add_edge(ctx.clone(), edge).await.unwrap();
 
         let deleted = store
             .soft_delete_nodes_by_source_memory_id(ctx.clone(), "memory-123")
+            .await
             .unwrap();
         assert_eq!(deleted, 2);
 
@@ -4714,13 +5780,36 @@ mod tests {
         assert_eq!(results[0].id, "entity-other");
 
         let neighbors = store
-            .get_neighbors(ctx.clone(), "entity-other")
+            .get_neighbors(ctx.clone(), "entity-other", TemporalFilter::current())
             .await
             .unwrap();
         assert!(neighbors.is_empty());
     }
 
     // ── Iceberg config & branching tests ────────────────────────────────
+
+    /// Task 2.6: the explicit Iceberg column lists cover the v2 tables exactly.
+    #[test]
+    fn test_iceberg_column_lists_match_v2_tables() {
+        let store = create_test_store();
+        let conn = store.writer_conn();
+        for (table, list) in [
+            ("memory_nodes", NODE_COLUMNS),
+            ("memory_edges", EDGE_COLUMNS),
+        ] {
+            let mut actual: Vec<String> = conn
+                .prepare("SELECT column_name FROM information_schema.columns WHERE table_name = ?")
+                .unwrap()
+                .query_map([table], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut listed: Vec<String> = list.split(',').map(|c| c.trim().to_string()).collect();
+            actual.sort();
+            listed.sort();
+            assert_eq!(actual, listed, "{table}");
+        }
+    }
 
     #[test]
     fn test_iceberg_config_default() {
@@ -4859,5 +5948,510 @@ mod tests {
             "Iceberg error should contain message, got: {}",
             display
         );
+    }
+
+    // ----- Review fixes: replication, snapshots, imports, identifiers -----
+
+    fn ctx_for(tenant: &str) -> TenantContext {
+        TenantContext::new(
+            TenantId::new(tenant.to_string()).unwrap(),
+            UserId::new("u".to_string()).unwrap(),
+        )
+    }
+
+    fn gnode(tenant: &str, id: &str, memory: Option<&str>) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            label: "L".to_string(),
+            properties: serde_json::json!({}),
+            tenant_id: tenant.to_string(),
+            memory_id: memory.map(str::to_string),
+        }
+    }
+
+    fn event_sourced_store() -> (
+        DuckDbGraphStore,
+        Arc<crate::graph_event_log::InMemoryGraphEventLog>,
+    ) {
+        let mut store = create_test_store();
+        let log = Arc::new(crate::graph_event_log::InMemoryGraphEventLog::new());
+        let projector = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                store.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        store.enable_event_sourcing(log.clone(), projector);
+        (store, log)
+    }
+
+    #[test]
+    fn has_event_sourcing_reflects_enable_event_sourcing() {
+        assert!(!create_test_store().has_event_sourcing());
+        let (store, _log) = event_sourced_store();
+        assert!(store.has_event_sourcing());
+    }
+
+    fn kinds(log: &crate::graph_event_log::InMemoryGraphEventLog, tenant: &str) -> Vec<String> {
+        log.events(tenant).into_iter().map(|e| e.kind).collect()
+    }
+
+    fn count(store: &DuckDbGraphStore, sql: &str) -> i64 {
+        store
+            .writer_conn()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deletes_and_atomic_batches_are_replicated_through_the_log() {
+        let (store, log) = event_sourced_store();
+        let ctx = ctx_for("t1");
+        store
+            .add_node(ctx.clone(), gnode("t1", "a", None))
+            .await
+            .unwrap();
+        store
+            .add_nodes_and_edges_atomic(
+                &ctx,
+                "t1",
+                vec![gnode("t1", "b", Some("m1")), gnode("t1", "c", Some("m1"))],
+                vec![GraphEdge::new(
+                    "e1",
+                    "a",
+                    "b",
+                    "related_to".parse().unwrap(),
+                    "t1",
+                )],
+            )
+            .await
+            .unwrap();
+        store.soft_delete_node(ctx.clone(), "a").await.unwrap();
+        assert_eq!(
+            store
+                .soft_delete_nodes_by_source_memory_id(ctx.clone(), "m1")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            kinds(&log, "t1"),
+            [
+                "add_node",
+                "add_node",
+                "add_node",
+                "add_edge",
+                "soft_delete_node",
+                "soft_delete_node",
+                "soft_delete_node"
+            ]
+        );
+
+        // A replica that only replays the log ends with the same graph.
+        let replica = create_test_store();
+        {
+            let conn = replica.writer_conn();
+            crate::graph_projector::GraphProjector::apply_batch(
+                &conn,
+                "t1",
+                0,
+                &log.events("t1"),
+                crate::graph_projector::GraphProjector::apply_event,
+            )
+            .unwrap();
+        }
+        let digest = |s: &DuckDbGraphStore| {
+            crate::graph_verify::compute_digest_hex(&s.writer_conn(), "t1").unwrap()
+        };
+        assert_eq!(digest(&store), digest(&replica));
+        assert_eq!(
+            count(
+                &replica,
+                "SELECT COUNT(*) FROM memory_nodes WHERE deleted_at IS NOT NULL"
+            ),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_atomic_batch_appends_nothing() {
+        let (store, log) = event_sourced_store();
+        let err = store
+            .add_nodes_and_edges_atomic(
+                &ctx_for("t1"),
+                "t1",
+                vec![gnode("t1", "a", None)],
+                vec![GraphEdge::new(
+                    "e1",
+                    "a",
+                    "missing",
+                    "related_to".parse().unwrap(),
+                    "t1",
+                )],
+            )
+            .await;
+        assert!(err.is_err());
+        assert!(log.events("t1").is_empty());
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM memory_nodes"), 0);
+        // Context tenant must match the batch tenant.
+        let err = store
+            .add_nodes_and_edges_atomic(&ctx_for("t2"), "t1", vec![gnode("t1", "x", None)], vec![])
+            .await;
+        assert!(matches!(err, Err(GraphError::TenantViolation(_))));
+    }
+
+    #[tokio::test]
+    async fn purge_is_appended_and_left_to_the_projector() {
+        let (store, log) = event_sourced_store();
+        let ctx = ctx_for("t1");
+        store
+            .add_node(ctx.clone(), gnode("t1", "a", None))
+            .await
+            .unwrap();
+        store.soft_delete_node(ctx.clone(), "a").await.unwrap();
+        let purged = store
+            .cleanup_deleted(Utc::now() + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(purged, 0, "not purged ahead of the log");
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM memory_nodes"), 1);
+        assert_eq!(
+            kinds(&log, "t1").last().map(String::as_str),
+            Some("purge_deleted")
+        );
+        // The projector applies it at its log position.
+        store.replay_event_log_from("t1", 0).await.unwrap();
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM memory_nodes"), 0);
+    }
+
+    #[tokio::test]
+    async fn purge_without_event_log_is_tenant_scoped() {
+        let store = create_test_store();
+        for t in ["t1", "t2"] {
+            store
+                .add_node(ctx_for(t), gnode(t, "a", None))
+                .await
+                .unwrap();
+            store.soft_delete_node(ctx_for(t), "a").await.unwrap();
+        }
+        let purged = store
+            .cleanup_deleted(Utc::now() + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(purged, 2);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM memory_nodes"), 0);
+    }
+
+    /// #1: the snapshot seq is the projector's contiguous position, not the
+    /// highest seq among rows (which may include early local writes while
+    /// lower seqs from other pods are still missing).
+    #[tokio::test]
+    async fn snapshot_seq_is_the_contiguous_projector_position() {
+        let (pod_a, log) = event_sourced_store();
+        let mut pod_b = create_test_store();
+        let projector_b = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                pod_b.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        pod_b.enable_event_sourcing(log.clone(), projector_b);
+
+        // seq 1 written on pod B (pod A lags), seq 2 written on pod A.
+        pod_b
+            .add_node(ctx_for("t1"), gnode("t1", "from-b", None))
+            .await
+            .unwrap();
+        pod_a
+            .add_node(ctx_for("t1"), gnode("t1", "from-a", None))
+            .await
+            .unwrap();
+        assert_eq!(count(&pod_a, "SELECT MAX(seq) FROM memory_nodes"), 2);
+        {
+            let conn = pod_a.writer_conn();
+            assert_eq!(pod_a.snapshot_seq_locked(&conn, "t1").unwrap(), 0);
+        }
+        // Restore = snapshot rows + replay from the snapshot seq: nothing lost.
+        let last = pod_a.replay_event_log_from("t1", 0).await.unwrap();
+        assert_eq!(last, 2);
+        assert_eq!(count(&pod_a, "SELECT COUNT(*) FROM memory_nodes"), 2);
+        let conn = pod_a.writer_conn();
+        assert_eq!(pod_a.snapshot_seq_locked(&conn, "t1").unwrap(), 2);
+    }
+
+    /// #1 end to end: export while lagging, restore elsewhere, replay.
+    #[tokio::test]
+    #[ignore = "requires the DuckDB parquet extension"]
+    async fn restore_after_lag_does_not_lose_lower_seqs() {
+        let (pod_a, log) = event_sourced_store();
+        let other = create_test_store();
+        // seq 1 only in the log (written by another pod), seq 2 local on A.
+        let payload = DuckDbGraphStore::node_payload(
+            &other.writer_conn(),
+            &gnode("t1", "from-b", None),
+            "t1",
+            now_micros(),
+        )
+        .unwrap();
+        crate::graph_event_log::GraphEventStore::append(
+            log.as_ref(),
+            "t1",
+            payload.kind(),
+            payload.to_json(),
+        )
+        .await
+        .unwrap();
+        pod_a
+            .add_node(ctx_for("t1"), gnode("t1", "from-a", None))
+            .await
+            .unwrap();
+        let (bytes, seq) = pod_a.export_snapshot("t1").unwrap();
+        assert_eq!(seq, 0);
+        let mut restored = create_test_store();
+        let projector = Arc::new(
+            crate::graph_projector::GraphProjector::new(
+                log.clone(),
+                restored.db_handle(),
+                crate::graph_projector::ProjectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        restored.enable_event_sourcing(log.clone(), projector);
+        restored.import_from_parquet("t1", &bytes).unwrap();
+        restored.replay_event_log_from("t1", seq).await.unwrap();
+        assert_eq!(count(&restored, "SELECT COUNT(*) FROM memory_nodes"), 2);
+    }
+
+    /// #2: a failing full import keeps the tenant's previous graph.
+    #[tokio::test]
+    async fn failing_full_import_keeps_previous_data() {
+        let store = create_test_store();
+        store
+            .add_node(ctx_for("t1"), gnode("t1", "keep", None))
+            .await
+            .unwrap();
+        store
+            .add_node(ctx_for("t2"), gnode("t2", "other", None))
+            .await
+            .unwrap();
+        let conn = store.writer_conn();
+        let err = DuckDbGraphStore::replace_tenant_graph(&conn, "t1", |c| {
+            c.execute_batch(
+                "INSERT INTO memory_nodes (id, label, tenant_id) VALUES ('new', 'L', 't1')",
+            )?;
+            // Duplicate (tenant_id, id): the insert fails half way.
+            c.execute_batch(
+                "INSERT INTO memory_nodes (id, label, tenant_id) VALUES ('new', 'L', 't1')",
+            )?;
+            Ok(())
+        });
+        assert!(err.is_err());
+        let ids: Vec<String> = conn
+            .prepare("SELECT tenant_id || '/' || id FROM memory_nodes ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, ["t1/keep", "t2/other"]);
+
+        // Writing another tenant's rows is refused and rolled back too.
+        let err = DuckDbGraphStore::replace_tenant_graph(&conn, "t1", |c| {
+            c.execute_batch(
+                "INSERT INTO memory_nodes (id, label, tenant_id) VALUES ('x', 'L', 't2')",
+            )?;
+            Ok(())
+        });
+        assert!(matches!(err, Err(GraphError::TenantViolation(_))));
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_nodes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    /// #5: a delta carries invalidations and deletes of rows that already
+    /// exist (their `change_seq` moved), and merges them.
+    #[tokio::test]
+    async fn delta_merge_carries_invalidations_and_deletes() {
+        let src = create_test_store();
+        let dst = create_test_store();
+        for s in [&src, &dst] {
+            for id in ["a", "b"] {
+                s.add_node(ctx_for("t1"), gnode("t1", id, None))
+                    .await
+                    .unwrap();
+            }
+            s.add_edge(
+                ctx_for("t1"),
+                GraphEdge::new("e", "a", "b", "related_to".parse().unwrap(), "t1"),
+            )
+            .await
+            .unwrap();
+        }
+        let since = count(&src, "SELECT MAX(change_seq) FROM memory_edges");
+        src.invalidate_edges(
+            ctx_for("t1"),
+            EdgeInvalidation {
+                edge_ids: vec!["e".into()],
+                invalid_at: Utc::now(),
+                invalidated_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        src.soft_delete_node(ctx_for("t1"), "b").await.unwrap();
+        assert!(
+            count(
+                &src,
+                &format!("SELECT COUNT(*) FROM memory_edges WHERE change_seq > {since}")
+            ) == 1,
+            "invalidated/deleted edge is in the delta"
+        );
+        // Stage the delta rows (what a delta Parquet file holds) and merge.
+        {
+            let s = src.writer_conn();
+            let d = dst.writer_conn();
+            for (table, stage, cols) in [
+                ("memory_nodes", "stage_nodes", NODE_COLUMNS),
+                ("memory_edges", "stage_edges", EDGE_COLUMNS),
+            ] {
+                d.execute_batch(&format!(
+                    "CREATE TEMP TABLE {stage} AS SELECT {cols} FROM {table} WHERE false"
+                ))
+                .unwrap();
+                let mut stmt = s
+                    .prepare(&format!(
+                        "SELECT {cols} FROM {table} WHERE tenant_id = 't1' AND change_seq > ?"
+                    ))
+                    .unwrap();
+                let n = cols.split(',').count();
+                let mut rows = stmt.query(params![since]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let vals: Vec<duckdb::types::Value> =
+                        (0..n).map(|i| row.get(i).unwrap()).collect();
+                    let ph = vec!["?"; n].join(", ");
+                    d.execute(
+                        &format!("INSERT INTO {stage} VALUES ({ph})"),
+                        duckdb::params_from_iter(vals),
+                    )
+                    .unwrap();
+                }
+            }
+            DuckDbGraphStore::merge_staged_delta(&d, "t1", "stage_nodes", "stage_edges").unwrap();
+        }
+        assert_eq!(
+            count(
+                &dst,
+                "SELECT COUNT(*) FROM memory_edges WHERE id = 'e' AND invalid_at IS NOT NULL \
+                 AND deleted_at IS NOT NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &dst,
+                "SELECT COUNT(*) FROM memory_nodes WHERE id = 'b' AND deleted_at IS NOT NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn iceberg_table_names_are_safe_and_distinct() {
+        let names = [
+            iceberg_table_name("nodes", "Tenant-A"),
+            iceberg_table_name("nodes", "tenant-a"),
+            iceberg_table_name("nodes", "tenant_a"),
+            iceberg_table_name("edges", "tenant-a"),
+        ];
+        for n in &names {
+            assert!(
+                n.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{n}"
+            );
+        }
+        let unique: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+    }
+
+    /// #9: properties are stored canonically, so the writer's key order and
+    /// number form do not leak into stored text or digests.
+    #[tokio::test]
+    async fn properties_are_stored_canonically() {
+        let store = create_test_store();
+        let mut n = gnode("t1", "n", None);
+        n.properties =
+            serde_json::from_str(r#"{"zeta": 1, "alpha": 2.0, "m": {"y": 1, "x": 2}}"#).unwrap();
+        store.add_node(ctx_for("t1"), n).await.unwrap();
+        let stored: String = store
+            .writer_conn()
+            .query_row("SELECT properties FROM memory_nodes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, r#"{"alpha":2,"m":{"x":2,"y":1},"zeta":1}"#);
+    }
+
+    /// #10: out-of-range timestamps are rejected on write; far-future as-of
+    /// reads are clamped instead of failing.
+    #[tokio::test]
+    async fn out_of_range_timestamps_rejected_on_write_clamped_on_read() {
+        use chrono::TimeZone;
+        let store = create_test_store();
+        for id in ["a", "b"] {
+            store
+                .add_node(ctx_for("t1"), gnode("t1", id, None))
+                .await
+                .unwrap();
+        }
+        store
+            .add_edge(
+                ctx_for("t1"),
+                GraphEdge::new("e", "a", "b", "related_to".parse().unwrap(), "t1"),
+            )
+            .await
+            .unwrap();
+        let far = Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap();
+        let sub = store
+            .load_subgraph_sync(
+                &ctx_for("t1"),
+                &["a".to_string()],
+                crate::graph::SubgraphBounds {
+                    max_hops: 2,
+                    max_nodes: 10,
+                    max_edges: 10,
+                },
+                crate::graph::TemporalFilter {
+                    valid_at: far,
+                    known_at: far,
+                },
+            )
+            .unwrap();
+        assert_eq!(sub.edges.len(), 1);
+        let w = store
+            .add_edge(
+                ctx_for("t1"),
+                GraphEdge {
+                    valid_from: Some(far),
+                    ..GraphEdge::new("e2", "a", "b", "depends_on".parse().unwrap(), "t1")
+                },
+            )
+            .await;
+        assert!(w.is_err(), "far-future valid_from accepted");
+        let inv = store
+            .invalidate_edges(
+                ctx_for("t1"),
+                EdgeInvalidation {
+                    edge_ids: vec!["e".into()],
+                    invalid_at: far,
+                    invalidated_by: None,
+                },
+            )
+            .await;
+        assert!(inv.is_err(), "far-future invalid_at accepted");
     }
 }

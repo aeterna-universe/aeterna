@@ -1216,11 +1216,49 @@ impl Tool for GraphQueryTool {
     }
 }
 
+/// Parse the optional `asOf` tool parameter. `None` means "currently valid".
+fn parse_as_of(
+    as_of: Option<&str>,
+) -> Result<storage::graph::TemporalFilter, Box<dyn std::error::Error + Send + Sync>> {
+    match as_of {
+        None => Ok(storage::graph::TemporalFilter::current()),
+        Some(raw) => {
+            let at = chrono::DateTime::parse_from_rfc3339(raw)
+                .map_err(|e| format!("Invalid asOf '{raw}': expected an RFC3339 timestamp ({e})"))?
+                .with_timezone(&chrono::Utc);
+            storage::graph::validate_graph_ts("asOf", at)
+                .map_err(|e| format!("Invalid asOf '{raw}': {e}"))?;
+            Ok(storage::graph::TemporalFilter::as_of(at))
+        }
+    }
+}
+
+/// Edge as returned by the graph tools: the stored fields plus the
+/// camelCase `validFrom`, `invalidAt` and `weight` (valid-time axis).
+fn edge_to_json(edge: &storage::graph::GraphEdge) -> Value {
+    let mut value = serde_json::to_value(edge).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "validFrom".to_string(),
+            json!(edge.valid_from.map(|t| t.to_rfc3339())),
+        );
+        obj.insert(
+            "invalidAt".to_string(),
+            json!(edge.invalid_at.map(|t| t.to_rfc3339())),
+        );
+        obj.insert("weight".to_string(), json!(edge.weight));
+    }
+    value
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Validate)]
 pub struct GraphNeighborsParams {
     #[serde(rename = "nodeId")]
     pub node_id: String,
     pub depth: Option<usize>,
+    /// RFC3339 instant for a historical (valid-time) view; default: now.
+    #[serde(rename = "asOf", default)]
+    pub as_of: Option<String>,
     #[serde(rename = "tenantContext")]
     pub tenant_context: Option<TenantContext>,
 }
@@ -1251,6 +1289,7 @@ impl Tool for GraphNeighborsTool {
             "properties": {
                 "nodeId": { "type": "string", "description": "ID of the node to find neighbors for" },
                 "depth": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1, "description": "Traversal depth (hops)" },
+                "asOf": { "type": "string", "format": "date-time", "description": "RFC3339 instant; only edges valid at that time are returned (default: currently valid)" },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["nodeId"]
@@ -1263,14 +1302,15 @@ impl Tool for GraphNeighborsTool {
 
         let ctx = p.tenant_context.ok_or("Missing tenant context")?;
         let _depth = p.depth.unwrap_or(1);
+        let at = parse_as_of(p.as_of.as_deref())?;
 
-        let neighbors = self.graph_store.get_neighbors(ctx, &p.node_id).await?;
+        let neighbors = self.graph_store.get_neighbors(ctx, &p.node_id, at).await?;
 
         let results: Vec<Value> = neighbors
             .into_iter()
             .map(|(edge, node)| {
                 json!({
-                    "edge": edge,
+                    "edge": edge_to_json(&edge),
                     "node": node
                 })
             })
@@ -1293,6 +1333,9 @@ pub struct GraphPathParams {
     pub target_id: String,
     #[serde(rename = "maxHops")]
     pub max_hops: Option<usize>,
+    /// RFC3339 instant for a historical (valid-time) view; default: now.
+    #[serde(rename = "asOf", default)]
+    pub as_of: Option<String>,
     #[serde(rename = "tenantContext")]
     pub tenant_context: Option<TenantContext>,
 }
@@ -1324,6 +1367,7 @@ impl Tool for GraphPathTool {
                 "sourceId": { "type": "string", "description": "ID of the starting node" },
                 "targetId": { "type": "string", "description": "ID of the target node" },
                 "maxHops": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5, "description": "Maximum path length" },
+                "asOf": { "type": "string", "format": "date-time", "description": "RFC3339 instant; only edges valid at that time are used (default: currently valid)" },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["sourceId", "targetId"]
@@ -1336,13 +1380,15 @@ impl Tool for GraphPathTool {
 
         let ctx = p.tenant_context.ok_or("Missing tenant context")?;
         let max_hops = p.max_hops.unwrap_or(5);
+        let at = parse_as_of(p.as_of.as_deref())?;
 
         let path = self
             .graph_store
-            .find_path(ctx, &p.source_id, &p.target_id, max_hops)
+            .find_path(ctx, &p.source_id, &p.target_id, max_hops, at)
             .await?;
 
         let found = !path.is_empty();
+        let path: Vec<Value> = path.iter().map(edge_to_json).collect();
 
         Ok(json!({
             "success": true,
@@ -2588,5 +2634,177 @@ mod tests {
         assert!((json["thresholdUsed"].as_f64().unwrap() - 0.7).abs() < 0.01);
         assert_eq!(json["dryRun"], false);
         assert!(json["promotedMemories"].is_array());
+    }
+
+    // ---- graph_neighbors / graph_path temporal parameters ---------------
+
+    mod graph_tools {
+        use super::*;
+        use storage::graph::{EdgeInvalidation, EdgeRelation, GraphEdge, GraphNode, GraphStore};
+        use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
+
+        async fn seeded() -> Arc<DuckDbGraphStore> {
+            let store = Arc::new(DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap());
+            let ctx = test_ctx();
+            for id in ["a", "b", "c"] {
+                store
+                    .add_node(
+                        ctx.clone(),
+                        GraphNode {
+                            id: id.to_string(),
+                            label: "memory".to_string(),
+                            properties: json!({}),
+                            tenant_id: "test-tenant".to_string(),
+                            memory_id: Some(id.to_string()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut ab = GraphEdge::new("e-ab", "a", "b", EdgeRelation::DependsOn, "test-tenant");
+            ab.weight = 0.75;
+            ab.valid_from = chrono::DateTime::from_timestamp(1_000_000_000, 0);
+            store.add_edge(ctx.clone(), ab).await.unwrap();
+            let mut bc = GraphEdge::new("e-bc", "b", "c", EdgeRelation::References, "test-tenant");
+            bc.valid_from = chrono::DateTime::from_timestamp(1_000_000_000, 0);
+            store.add_edge(ctx.clone(), bc).await.unwrap();
+            // e-ab stopped being true at 1_500_000_000.
+            store
+                .invalidate_edges(
+                    ctx,
+                    EdgeInvalidation {
+                        edge_ids: vec!["e-ab".to_string()],
+                        invalid_at: chrono::DateTime::from_timestamp(1_500_000_000, 0).unwrap(),
+                        invalidated_by: None,
+                    },
+                )
+                .await
+                .unwrap();
+            store
+        }
+
+        fn params(extra: Value) -> Value {
+            let mut v = json!({ "tenantContext": serde_json::to_value(test_ctx()).unwrap() });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        }
+
+        #[tokio::test]
+        async fn neighbors_default_is_current_and_edges_carry_valid_time() {
+            let tool = GraphNeighborsTool::new(seeded().await);
+            let out = tool.call(params(json!({"nodeId": "b"}))).await.unwrap();
+            // e-ab is invalidated now; only e-bc remains.
+            assert_eq!(out["count"], 1);
+            let edge = &out["neighbors"][0]["edge"];
+            assert_eq!(edge["id"], "e-bc");
+            assert!(
+                edge["validFrom"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("2001-09-09")
+            );
+            assert!(edge["invalidAt"].is_null());
+            assert_eq!(edge["weight"], 1.0);
+        }
+
+        #[tokio::test]
+        async fn neighbors_as_of_shows_history() {
+            let tool = GraphNeighborsTool::new(seeded().await);
+            let out = tool
+                .call(params(
+                    json!({"nodeId": "b", "asOf": "2010-01-01T00:00:00Z"}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(out["count"], 2);
+            let ab = out["neighbors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["edge"]["id"] == "e-ab")
+                .unwrap();
+            assert_eq!(ab["edge"]["weight"], 0.75);
+            assert!(
+                ab["edge"]["invalidAt"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("2017-07-14")
+            );
+
+            // After the invalidation the edge is gone again.
+            let later = tool
+                .call(params(
+                    json!({"nodeId": "b", "asOf": "2020-01-01T00:00:00Z"}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(later["count"], 1);
+        }
+
+        #[tokio::test]
+        async fn invalid_as_of_is_a_tool_error() {
+            let store = seeded().await;
+            let neighbors = GraphNeighborsTool::new(store.clone());
+            let err = neighbors
+                .call(params(json!({"nodeId": "b", "asOf": "yesterday"})))
+                .await
+                .expect_err("invalid asOf");
+            assert!(err.to_string().contains("asOf"), "{err}");
+
+            let path = GraphPathTool::new(store);
+            let err = path
+                .call(params(
+                    json!({"sourceId": "a", "targetId": "c", "asOf": "2020-13-45"}),
+                ))
+                .await
+                .expect_err("invalid asOf");
+            assert!(err.to_string().contains("asOf"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn out_of_range_as_of_is_a_tool_error() {
+            let store = seeded().await;
+            let neighbors = GraphNeighborsTool::new(store);
+            let err = neighbors
+                .call(params(
+                    json!({"nodeId": "b", "asOf": "0000-01-01T00:00:00Z"}),
+                ))
+                .await
+                .expect_err("year 0 asOf");
+            assert!(err.to_string().contains("supported range"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn path_respects_as_of() {
+            let tool = GraphPathTool::new(seeded().await);
+            let now = tool
+                .call(params(json!({"sourceId": "a", "targetId": "c"})))
+                .await
+                .unwrap();
+            assert_eq!(now["found"], false, "a-b is no longer valid");
+
+            let then = tool
+                .call(params(json!({
+                    "sourceId": "a", "targetId": "c", "asOf": "2010-01-01T00:00:00Z"
+                })))
+                .await
+                .unwrap();
+            assert_eq!(then["found"], true);
+            assert_eq!(then["hops"], 2);
+            assert!(then["path"][0]["validFrom"].is_string());
+            assert!(then["path"][0]["weight"].is_number());
+        }
+
+        #[tokio::test]
+        async fn schemas_declare_as_of() {
+            let declares = |schema: Value| schema["properties"]["asOf"]["type"] == "string";
+            let store = seeded().await;
+            assert!(declares(
+                GraphNeighborsTool::new(store.clone()).input_schema()
+            ));
+            assert!(declares(GraphPathTool::new(store).input_schema()));
+        }
     }
 }

@@ -50,6 +50,8 @@ rustls = { version = "0.23", features = ["aws_lc_rs"] }
 
 [features]
 default = []
+# Test doubles (MockLinkProposer, MockNeighbourSource) for downstream crates and eval harnesses.
+test-support = []
 llm-integration = ["dep:async-openai", "dep:aisdk"]
 embedding-integration = ["dep:async-openai"]
 postgres-graph = ["storage/postgres-graph"]

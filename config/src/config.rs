@@ -810,6 +810,291 @@ pub struct GraphConfig {
     /// Alerting thresholds for write contention
     #[serde(default)]
     pub contention_alerts: ContentionAlertConfig,
+
+    /// Graph-assisted retrieval mode selection.
+    #[serde(default)]
+    #[validate(nested)]
+    pub retrieval: GraphRetrievalConfig,
+
+    /// Personalized-PageRank retrieval parameters.
+    #[serde(default)]
+    #[validate(nested)]
+    pub ppr: PprConfig,
+
+    /// Asynchronous write-time linker parameters.
+    #[serde(default)]
+    #[validate(nested)]
+    pub linker: LinkerConfig,
+}
+
+/// Default graph retrieval mode for searches that do not specify one.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphRetrievalDefaultMode {
+    /// Vector-only retrieval.
+    Off,
+    /// Rank graph nodes by how many vector anchors reach them (default).
+    #[default]
+    AnchorIntersection,
+    /// Personalized-PageRank re-ranking over the memory graph (opt-in).
+    Ppr,
+}
+
+/// Error for an unrecognised [`GraphRetrievalDefaultMode`] string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseGraphRetrievalModeError(pub String);
+
+impl std::fmt::Display for ParseGraphRetrievalModeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid graph retrieval mode '{}' (expected 'off', 'anchor_intersection' or 'ppr')",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseGraphRetrievalModeError {}
+
+impl std::str::FromStr for GraphRetrievalDefaultMode {
+    type Err = ParseGraphRetrievalModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "anchor_intersection" | "anchor-intersection" => Ok(Self::AnchorIntersection),
+            "ppr" => Ok(Self::Ppr),
+            _ => Err(ParseGraphRetrievalModeError(s.to_string())),
+        }
+    }
+}
+
+/// `providers.graph.retrieval` (env prefix `GR_RETRIEVAL_`).
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, PartialEq, Default)]
+pub struct GraphRetrievalConfig {
+    /// Mode used when a request does not specify one.
+    #[serde(default)]
+    pub default_mode: GraphRetrievalDefaultMode,
+}
+
+/// Canonical relation multipliers for PPR transitions (design D12).
+fn default_ppr_relation_weights() -> std::collections::BTreeMap<String, f64> {
+    [
+        ("related_to", 1.0),
+        ("references", 0.8),
+        ("depends_on", 1.0),
+        ("caused_by", 1.0),
+        ("specializes", 0.8),
+        ("promotes_to", 0.6),
+        ("supersedes", 0.5),
+        ("conflicts_with", 0.0),
+        ("custom", 0.5),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+fn validate_relation_weights(
+    weights: &std::collections::BTreeMap<String, f64>,
+) -> Result<(), validator::ValidationError> {
+    if weights
+        .iter()
+        .any(|(k, v)| k.is_empty() || !v.is_finite() || *v < 0.0 || *v > 10.0)
+    {
+        return Err(validator::ValidationError::new("relation_weight_range"));
+    }
+    Ok(())
+}
+
+/// `providers.graph.ppr` (env prefix `GR_PPR_`). Ranges follow the hard
+/// ceilings in design D12/D14.
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, PartialEq)]
+pub struct PprConfig {
+    /// Vector hits used as PPR seeds.
+    #[serde(default = "default_ppr_anchors")]
+    #[validate(range(min = 1, max = 50))]
+    pub anchors: u32,
+    #[serde(default = "default_ppr_max_hops")]
+    #[validate(range(min = 1, max = 4))]
+    pub max_hops: u32,
+    #[serde(default = "default_ppr_max_nodes")]
+    #[validate(range(min = 1, max = 20000))]
+    pub max_nodes: u32,
+    #[serde(default = "default_ppr_max_edges")]
+    #[validate(range(min = 1, max = 200000))]
+    pub max_edges: u32,
+    #[serde(default = "default_ppr_damping")]
+    #[validate(range(min = 0.05, max = 0.95))]
+    pub damping: f64,
+    #[serde(default = "default_ppr_max_iterations")]
+    #[validate(range(min = 1, max = 100))]
+    pub max_iterations: u32,
+    #[serde(default = "default_ppr_tolerance")]
+    #[validate(range(min = 0.000000000001, max = 0.01))]
+    pub tolerance: f64,
+    #[serde(default = "default_ppr_timeout_ms")]
+    #[validate(range(min = 1, max = 10000))]
+    pub timeout_ms: u64,
+    #[serde(default = "default_ppr_fusion_lambda")]
+    #[validate(range(min = 0.0, max = 1.0))]
+    pub fusion_lambda: f64,
+    #[serde(default = "default_ppr_superseded_penalty")]
+    #[validate(range(min = 0.0, max = 1.0))]
+    pub superseded_penalty: f64,
+    /// Canonical relation -> transition multiplier (config file only).
+    #[serde(default = "default_ppr_relation_weights")]
+    #[validate(custom(function = "validate_relation_weights"))]
+    pub relation_weights: std::collections::BTreeMap<String, f64>,
+}
+
+fn default_ppr_anchors() -> u32 {
+    10
+}
+fn default_ppr_max_hops() -> u32 {
+    3
+}
+fn default_ppr_max_nodes() -> u32 {
+    5000
+}
+fn default_ppr_max_edges() -> u32 {
+    50000
+}
+fn default_ppr_damping() -> f64 {
+    0.5
+}
+fn default_ppr_max_iterations() -> u32 {
+    30
+}
+fn default_ppr_tolerance() -> f64 {
+    1e-6
+}
+fn default_ppr_timeout_ms() -> u64 {
+    80
+}
+fn default_ppr_fusion_lambda() -> f64 {
+    0.5
+}
+fn default_ppr_superseded_penalty() -> f64 {
+    0.3
+}
+
+impl Default for PprConfig {
+    fn default() -> Self {
+        Self {
+            anchors: default_ppr_anchors(),
+            max_hops: default_ppr_max_hops(),
+            max_nodes: default_ppr_max_nodes(),
+            max_edges: default_ppr_max_edges(),
+            damping: default_ppr_damping(),
+            max_iterations: default_ppr_max_iterations(),
+            tolerance: default_ppr_tolerance(),
+            timeout_ms: default_ppr_timeout_ms(),
+            fusion_lambda: default_ppr_fusion_lambda(),
+            superseded_penalty: default_ppr_superseded_penalty(),
+            relation_weights: default_ppr_relation_weights(),
+        }
+    }
+}
+
+/// `providers.graph.linker` (env prefix `GR_LINKER_`). Off by default.
+#[derive(Debug, Clone, Serialize, Deserialize, Validate, PartialEq)]
+pub struct LinkerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Refuse to start the worker unless graph event sourcing is on (D10).
+    #[serde(default = "default_linker_require_event_sourcing")]
+    pub require_event_sourcing: bool,
+    #[serde(default = "default_linker_top_k")]
+    #[validate(range(min = 1, max = 50))]
+    pub top_k: u32,
+    #[serde(default = "default_linker_min_similarity")]
+    #[validate(range(min = 0.0, max = 1.0))]
+    pub min_similarity: f32,
+    #[serde(default = "default_linker_min_confidence")]
+    #[validate(range(min = 0.0, max = 1.0))]
+    pub min_confidence: f32,
+    #[serde(default = "default_linker_max_edges_per_memory")]
+    #[validate(range(min = 1, max = 50))]
+    pub max_edges_per_memory: u32,
+    #[serde(default = "default_linker_llm_calls_per_tenant_per_hour")]
+    #[validate(range(min = 1, max = 100000))]
+    pub llm_calls_per_tenant_per_hour: u32,
+    #[serde(default = "default_linker_max_attempts")]
+    #[validate(range(min = 1, max = 20))]
+    pub max_attempts: u32,
+    #[serde(default = "default_linker_lease_secs")]
+    #[validate(range(min = 10, max = 3600))]
+    pub lease_secs: u64,
+    #[serde(default = "default_linker_poll_interval_ms")]
+    #[validate(range(min = 50, max = 60000))]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_linker_concurrency_per_pod")]
+    #[validate(range(min = 1, max = 32))]
+    pub concurrency_per_pod: u32,
+    #[serde(default = "default_linker_max_inflight_per_tenant")]
+    #[validate(range(min = 1, max = 32))]
+    pub max_inflight_per_tenant: u32,
+    #[serde(default = "default_linker_barrier_timeout_ms")]
+    #[validate(range(min = 100, max = 60000))]
+    pub barrier_timeout_ms: u64,
+}
+
+fn default_linker_require_event_sourcing() -> bool {
+    true
+}
+fn default_linker_top_k() -> u32 {
+    8
+}
+fn default_linker_min_similarity() -> f32 {
+    0.55
+}
+fn default_linker_min_confidence() -> f32 {
+    0.6
+}
+fn default_linker_max_edges_per_memory() -> u32 {
+    5
+}
+fn default_linker_llm_calls_per_tenant_per_hour() -> u32 {
+    120
+}
+fn default_linker_max_attempts() -> u32 {
+    5
+}
+fn default_linker_lease_secs() -> u64 {
+    120
+}
+fn default_linker_poll_interval_ms() -> u64 {
+    1000
+}
+fn default_linker_concurrency_per_pod() -> u32 {
+    2
+}
+fn default_linker_max_inflight_per_tenant() -> u32 {
+    2
+}
+fn default_linker_barrier_timeout_ms() -> u64 {
+    2000
+}
+
+impl Default for LinkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            require_event_sourcing: default_linker_require_event_sourcing(),
+            top_k: default_linker_top_k(),
+            min_similarity: default_linker_min_similarity(),
+            min_confidence: default_linker_min_confidence(),
+            max_edges_per_memory: default_linker_max_edges_per_memory(),
+            llm_calls_per_tenant_per_hour: default_linker_llm_calls_per_tenant_per_hour(),
+            max_attempts: default_linker_max_attempts(),
+            lease_secs: default_linker_lease_secs(),
+            poll_interval_ms: default_linker_poll_interval_ms(),
+            concurrency_per_pod: default_linker_concurrency_per_pod(),
+            max_inflight_per_tenant: default_linker_max_inflight_per_tenant(),
+            barrier_timeout_ms: default_linker_barrier_timeout_ms(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate, PartialEq)]
@@ -905,6 +1190,9 @@ impl Default for GraphConfig {
             snapshot_delta_interval_secs: default_graph_snapshot_delta_interval_secs(),
             event_sourcing_enabled: false,
             contention_alerts: ContentionAlertConfig::default(),
+            retrieval: GraphRetrievalConfig::default(),
+            ppr: PprConfig::default(),
+            linker: LinkerConfig::default(),
         }
     }
 }
@@ -1729,6 +2017,99 @@ mod tests {
 
         config.database_path = "/path/to/graph.duckdb".to_string();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn graph_retrieval_defaults_match_design_d14() {
+        let g = GraphConfig::default();
+        assert_eq!(
+            g.retrieval.default_mode,
+            GraphRetrievalDefaultMode::AnchorIntersection
+        );
+        assert_eq!(g.ppr.anchors, 10);
+        assert_eq!(g.ppr.max_hops, 3);
+        assert_eq!(g.ppr.max_nodes, 5000);
+        assert_eq!(g.ppr.max_edges, 50000);
+        assert_eq!(g.ppr.damping, 0.5);
+        assert_eq!(g.ppr.max_iterations, 30);
+        assert_eq!(g.ppr.tolerance, 1e-6);
+        assert_eq!(g.ppr.timeout_ms, 80);
+        assert_eq!(g.ppr.fusion_lambda, 0.5);
+        assert_eq!(g.ppr.superseded_penalty, 0.3);
+        assert_eq!(g.ppr.relation_weights.get("conflicts_with"), Some(&0.0));
+        assert_eq!(g.ppr.relation_weights.get("supersedes"), Some(&0.5));
+        assert_eq!(g.ppr.relation_weights.len(), 9);
+        let l = &g.linker;
+        assert!(!l.enabled);
+        assert!(l.require_event_sourcing);
+        assert_eq!((l.top_k, l.max_edges_per_memory, l.max_attempts), (8, 5, 5));
+        assert_eq!(l.min_similarity, 0.55);
+        assert_eq!(l.min_confidence, 0.6);
+        assert_eq!(l.llm_calls_per_tenant_per_hour, 120);
+        assert_eq!((l.lease_secs, l.poll_interval_ms), (120, 1000));
+        assert_eq!((l.concurrency_per_pod, l.max_inflight_per_tenant), (2, 2));
+        assert_eq!(l.barrier_timeout_ms, 2000);
+        assert!(g.validate().is_ok());
+    }
+
+    #[test]
+    fn graph_retrieval_out_of_range_values_are_rejected() {
+        let mutations: Vec<(&str, Box<dyn Fn(&mut GraphConfig)>)> = vec![
+            ("damping low", Box::new(|g| g.ppr.damping = 0.01)),
+            ("damping high", Box::new(|g| g.ppr.damping = 0.99)),
+            ("anchors", Box::new(|g| g.ppr.anchors = 51)),
+            ("anchors zero", Box::new(|g| g.ppr.anchors = 0)),
+            ("max_hops", Box::new(|g| g.ppr.max_hops = 5)),
+            ("max_nodes", Box::new(|g| g.ppr.max_nodes = 20001)),
+            ("max_edges", Box::new(|g| g.ppr.max_edges = 200001)),
+            ("max_iterations", Box::new(|g| g.ppr.max_iterations = 101)),
+            ("tolerance", Box::new(|g| g.ppr.tolerance = 0.0)),
+            ("fusion_lambda", Box::new(|g| g.ppr.fusion_lambda = 1.5)),
+            ("penalty", Box::new(|g| g.ppr.superseded_penalty = -0.1)),
+            (
+                "relation weight",
+                Box::new(|g| {
+                    g.ppr.relation_weights.insert("related_to".into(), f64::NAN);
+                }),
+            ),
+            ("linker top_k", Box::new(|g| g.linker.top_k = 0)),
+            (
+                "linker similarity",
+                Box::new(|g| g.linker.min_similarity = 1.1),
+            ),
+            (
+                "linker confidence",
+                Box::new(|g| g.linker.min_confidence = -0.5),
+            ),
+            (
+                "linker concurrency",
+                Box::new(|g| g.linker.concurrency_per_pod = 0),
+            ),
+            ("linker lease", Box::new(|g| g.linker.lease_secs = 1)),
+            ("linker attempts", Box::new(|g| g.linker.max_attempts = 0)),
+        ];
+        for (name, mutate) in mutations {
+            let mut g = GraphConfig::default();
+            mutate(&mut g);
+            assert!(g.validate().is_err(), "{name} should be rejected");
+        }
+    }
+
+    #[test]
+    fn graph_retrieval_mode_parses() {
+        assert_eq!("off".parse(), Ok(GraphRetrievalDefaultMode::Off));
+        assert_eq!("PPR".parse(), Ok(GraphRetrievalDefaultMode::Ppr));
+        assert_eq!(
+            "anchor_intersection".parse(),
+            Ok(GraphRetrievalDefaultMode::AnchorIntersection)
+        );
+        assert!("auto".parse::<GraphRetrievalDefaultMode>().is_err());
+    }
+
+    #[test]
+    fn graph_config_without_new_sections_deserializes_to_defaults() {
+        let g: GraphConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(g, GraphConfig::default());
     }
 
     #[test]

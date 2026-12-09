@@ -315,7 +315,8 @@ pub struct KnowledgeRelateArgs {
     #[arg(long)]
     pub target_id: String,
 
-    /// Relation type (promotes_to, supersedes, specializes, references, related_to, conflicts_with, depends_on)
+    /// Relation type (related_to, references, depends_on, promotes_to, supersedes,
+    /// specializes, conflicts_with, caused_by)
     #[arg(long)]
     pub relation_type: String,
 
@@ -1363,32 +1364,44 @@ async fn run_retarget(args: KnowledgeRetargetArgs) -> anyhow::Result<()> {
     )
 }
 
+/// Comma-separated canonical relation names (single source of truth:
+/// [`storage::graph::EdgeRelation::CANONICAL`], which includes `caused_by`).
+fn relation_type_help() -> String {
+    storage::graph::EdgeRelation::CANONICAL.join(", ")
+}
+
+/// Lower-case `input` and check it against the canonical relation names.
+///
+/// # Errors
+/// A message listing the valid relation names.
+fn normalize_relation_type(input: &str) -> Result<String, String> {
+    let normalized = input.to_lowercase();
+    if storage::graph::EdgeRelation::CANONICAL.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(format!(
+            "Valid relation types are: {}",
+            relation_type_help()
+        ))
+    }
+}
+
 /// task 4.7 — create a semantic relation between two knowledge items
 async fn run_relate(args: KnowledgeRelateArgs) -> anyhow::Result<()> {
-    let valid_relation_types = [
-        "promotes_to",
-        "supersedes",
-        "specializes",
-        "references",
-        "related_to",
-        "conflicts_with",
-        "depends_on",
-    ];
-    let relation_type = args.relation_type.to_lowercase();
-    if !valid_relation_types.contains(&relation_type.as_str()) {
-        ux_error::UxError::new(format!("Invalid relation type: '{relation_type}'"))
-            .why(format!(
-                "Valid relation types are: {}",
-                valid_relation_types.join(", ")
-            ))
-            .fix("Use one of the valid relation type names")
-            .suggest(format!(
-                "aeterna knowledge relate {} --target-id <id> --relation-type related_to",
-                args.id
-            ))
-            .display();
-        return Err(anyhow::anyhow!("Invalid relation type"));
-    }
+    let relation_type = match normalize_relation_type(&args.relation_type) {
+        Ok(relation_type) => relation_type,
+        Err(valid_list) => {
+            ux_error::UxError::new(format!("Invalid relation type: '{}'", args.relation_type))
+                .why(valid_list)
+                .fix("Use one of the valid relation type names")
+                .suggest(format!(
+                    "aeterna knowledge relate {} --target-id <id> --relation-type related_to",
+                    args.id
+                ))
+                .display();
+            return Err(anyhow::anyhow!("Invalid relation type"));
+        }
+    };
 
     if !args.yes {
         eprintln!(
@@ -1792,19 +1805,37 @@ mod tests {
 
     #[test]
     fn test_valid_relation_types() {
-        let valid = [
-            "promotes_to",
-            "supersedes",
-            "specializes",
-            "references",
-            "related_to",
-            "conflicts_with",
-            "depends_on",
-        ];
-        for rt in valid {
-            assert!(valid.contains(&rt), "expected valid relation type: {rt}");
+        // Every canonical graph relation is accepted, including caused_by.
+        for rt in storage::graph::EdgeRelation::CANONICAL {
+            assert_eq!(
+                normalize_relation_type(rt).as_deref(),
+                Ok(rt),
+                "expected valid relation type: {rt}"
+            );
         }
-        assert!(!valid.contains(&"invalid_type"));
+        assert_eq!(
+            normalize_relation_type("Caused_By").as_deref(),
+            Ok("caused_by")
+        );
+        assert!(normalize_relation_type("invalid_type").is_err());
+        // Aliases and custom names are graph-level; the CLI stays canonical-only.
+        assert!(normalize_relation_type("contradicts").is_err());
+    }
+
+    #[test]
+    fn test_invalid_relation_type_error_lists_canonical_names() {
+        let err = normalize_relation_type("nope").unwrap_err();
+        for rt in storage::graph::EdgeRelation::CANONICAL {
+            assert!(err.contains(rt), "error text should list {rt}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_relation_type_help_lists_canonical_names() {
+        let help = relation_type_help();
+        for rt in storage::graph::EdgeRelation::CANONICAL {
+            assert!(help.contains(rt), "help text should list {rt}: {help}");
+        }
     }
 
     #[test]
