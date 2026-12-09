@@ -4363,3 +4363,81 @@ async fn r4_r6_a_refresh_token_logout_ends_the_session_everywhere() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
     w.teardown().await;
 }
+
+/// R7: a captured, correctly signed GitHub delivery is accepted once,
+/// whatever delivery id or event type it is replayed with, and org syncs are
+/// coalesced per organisation across replicas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_r7_a_signed_webhook_body_is_accepted_once() {
+    let secret = "e2e-webhook-secret";
+    let opts = ServerOpts {
+        extra_env: vec![
+            ("AETERNA_WEBHOOK_SECRET".into(), secret.into()),
+            ("AETERNA_WEBHOOK_SYNC_DEBOUNCE_SECS".into(), "30".into()),
+        ],
+        ..ServerOpts::default()
+    };
+    let w = World::build_with("r4_r7", &opts).await;
+    let replica = w.env.server("replica-b", &opts).await;
+    let http = reqwest::Client::new();
+    let send = |base: String, event: &'static str, delivery: &'static str, body: String| {
+        let http = http.clone();
+        async move {
+            let resp = http
+                .post(format!("{base}/api/v1/webhooks/github"))
+                .header("X-GitHub-Event", event)
+                .header("X-GitHub-Delivery", delivery)
+                .header(
+                    "X-Hub-Signature-256",
+                    github_signature(secret, body.as_bytes()),
+                )
+                .body(body)
+                .send()
+                .await
+                .expect("webhook");
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+    let membership = |login: &str| {
+        json!({"action": "added", "organization": {"login": "e2e-org"},
+               "membership": {"user": {"login": login}, "role": "member",
+                              "team": {"slug": "t", "name": "T"}}})
+        .to_string()
+    };
+    let a = w.server.base.clone();
+    let b = replica.base.clone();
+
+    let (s, body) = send(a.clone(), "membership", "d-1", membership("m1")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["sync"], "triggered", "{body}");
+    let (s, _) = send(a.clone(), "membership", "d-1", membership("m1")).await;
+    assert_eq!(s, StatusCode::CONFLICT, "replayed delivery id");
+    // The same signed body under a fresh delivery id, on another replica,
+    // or as another event type: a replay.
+    let (s, body) = send(b.clone(), "membership", "d-2", membership("m1")).await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "replayed body, new delivery id: {body}"
+    );
+    let (s, body) = send(a.clone(), "team", "d-3", membership("m1")).await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "replayed body as another event: {body}"
+    );
+
+    // A new event for the same organisation while a sync is pending is
+    // covered by it, on any replica.
+    let (s, body) = send(b.clone(), "membership", "d-4", membership("m2")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["sync"], "coalesced", "{body}");
+    let (s, body) = send(a.clone(), "membership", "d-5", membership("m3")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["sync"], "coalesced", "{body}");
+    drop(replica);
+    w.teardown().await;
+}
