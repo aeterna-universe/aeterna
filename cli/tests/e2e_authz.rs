@@ -5041,3 +5041,88 @@ async fn r4_github_sync_locks_are_shared_between_replicas() {
     drop(holder);
     w.teardown().await;
 }
+
+/// Left-over: remediation requests and dead-letter items live in Redis,
+/// shared by every replica: what one stores, another lists and approves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_lifecycle_stores_are_shared_between_replicas() {
+    let w = World::build("r4_lifecycle_stores").await;
+    let replica = w.env.server("replica-b", &ServerOpts::default()).await;
+    let port = w.env.backends.as_ref().expect("backends").redis_port;
+    let client = redis::Client::open(format!("redis://127.0.0.1:{port}")).expect("redis");
+    let conn = std::sync::Arc::new(
+        redis::aio::ConnectionManager::new(client)
+            .await
+            .expect("redis connection"),
+    );
+    // What a lifecycle task on some replica recorded.
+    let remediations = storage::remediation_store::RedisRemediationStore::new(conn.clone());
+    let id = remediations
+        .create(mk_core::types::RemediationRequest {
+            id: String::new(),
+            request_type: "orphan_cleanup".into(),
+            risk_tier: mk_core::types::RemediationRiskTier::RequireApproval,
+            entity_type: "memory".into(),
+            entity_ids: vec!["m1".into()],
+            tenant_id: Some(w.acme.clone()),
+            description: "d".into(),
+            proposed_action: "delete".into(),
+            detected_by: "e2e".into(),
+            status: mk_core::types::RemediationStatus::Pending,
+            created_at: chrono::Utc::now().timestamp(),
+            reviewed_by: None,
+            reviewed_at: None,
+            resolution_notes: None,
+            executed_at: None,
+        })
+        .await
+        .expect("create");
+    let dlq = storage::dead_letter::RedisDeadLetterQueue::new(conn.clone());
+    let dead = dlq
+        .add("sync_entry", "k1", &w.acme, "boom", 3, 3)
+        .await
+        .expect("dead letter");
+
+    for base in [&w.server, &replica] {
+        let admin = Api::new(base, ADMIN_LOGIN);
+        let (s, b) = admin
+            .send(Method::GET, "/admin/lifecycle/remediations", None, None)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(
+            b.to_string().contains(&id),
+            "replica does not list {id}: {b}"
+        );
+        let (s, b) = admin
+            .send(Method::GET, "/admin/lifecycle/dead-letter", None, None)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(
+            b.to_string().contains(&dead),
+            "replica does not list {dead}: {b}"
+        );
+    }
+    // Approved on replica b, seen approved on a.
+    let (s, b) = Api::new(&replica, ADMIN_LOGIN)
+        .post(
+            &format!("/admin/lifecycle/remediations/{id}/approve"),
+            None,
+            json!({}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = w
+        .admin
+        .send(
+            Method::GET,
+            &format!("/admin/lifecycle/remediations/{id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "approved", "{b}");
+    drop(replica);
+    w.teardown().await;
+}

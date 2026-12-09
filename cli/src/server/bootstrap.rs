@@ -679,6 +679,14 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         }
     }
 
+    // Remediation requests and dead-letter items are shared by every
+    // replica when Redis is there (without Redis the server is a single
+    // instance and keeps them in memory).
+    if let Some(conn) = &redis_conn {
+        storage::remediation_store::install_shared_redis(conn.clone());
+        storage::dead_letter::install_shared_redis(conn.clone());
+    }
+
     let refresh_store = match &redis_conn {
         Some(conn) => {
             let store = storage::RedisStore::new(conn.clone(), "aeterna:refresh_tokens");

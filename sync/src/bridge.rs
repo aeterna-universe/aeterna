@@ -13,7 +13,6 @@ use mk_core::types::{KnowledgeEntry, KnowledgeLayer, MemoryEntry, TenantContext}
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use storage::dead_letter::DeadLetterQueue;
 use tokio::sync::RwLock;
 
 /// Maximum number of sync retries before an item is moved to the dead-letter
@@ -1296,7 +1295,7 @@ impl SyncManager {
                 );
                 metrics::counter!("sync.dead_letter.items_added", "tenant" => tenant_id.to_string())
                     .increment(1);
-                DeadLetterQueue::global()
+                if let Err(err) = storage::dead_letter::shared()
                     .add(
                         "sync_entry",
                         &failure.knowledge_id,
@@ -1305,7 +1304,10 @@ impl SyncManager {
                         failure.retry_count,
                         MAX_SYNC_RETRIES,
                     )
-                    .await;
+                    .await
+                {
+                    tracing::error!(error = %err, "recording a dead-letter item failed");
+                }
             } else {
                 state.failed_items.push(failure);
             }
