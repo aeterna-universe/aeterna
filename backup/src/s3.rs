@@ -88,6 +88,33 @@ pub async fn upload_archive(
     Ok(())
 }
 
+/// Read an archive from S3 into memory.
+///
+/// # Arguments
+///
+/// * `client` - Configured S3 client.
+/// * `bucket` - Source bucket name.
+/// * `key` - Object key to read.
+///
+/// # Errors
+///
+/// Returns an error if the object cannot be fetched or its body read.
+pub async fn read_archive(client: &S3Client, bucket: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .context("Failed to download archive from S3")?;
+    let body = resp
+        .body
+        .collect()
+        .await
+        .context("Failed to read S3 response body")?;
+    Ok(body.into_bytes().to_vec())
+}
+
 /// Download an archive from S3 to a local file.
 ///
 /// Creates parent directories if they do not exist.
@@ -203,6 +230,63 @@ pub async fn delete_archive(client: &S3Client, bucket: &str, key: &str) -> anyho
     Ok(())
 }
 
+/// Whether the object `key`, last modified at `modified_secs` (Unix
+/// seconds), is an export or import archive older than `cutoff_secs`.
+/// Only `…/exports/*.tar.gz` and `…/imports/*.tar.gz` objects are archives;
+/// anything else in the bucket is never a candidate.
+#[must_use]
+pub fn is_expired_archive(key: &str, modified_secs: i64, cutoff_secs: i64) -> bool {
+    let in_archive_dir = key.contains("/exports/")
+        || key.contains("/imports/")
+        || key.starts_with("exports/")
+        || key.starts_with("imports/");
+    in_archive_dir && key.ends_with(".tar.gz") && modified_secs < cutoff_secs
+}
+
+/// Delete the export and import archives under `key_prefix` (e.g.
+/// `"{prefix}/{tenant_id}/"`) last modified before `cutoff_secs` (Unix
+/// seconds). Returns the number deleted.
+///
+/// # Errors
+///
+/// Returns an error if listing fails; a failed deletion is logged and the
+/// sweep goes on.
+pub async fn delete_expired_archives(
+    client: &S3Client,
+    bucket: &str,
+    key_prefix: &str,
+    cutoff_secs: i64,
+) -> anyhow::Result<u64> {
+    let mut deleted = 0u64;
+    let mut token: Option<String> = None;
+    loop {
+        let mut req = client.list_objects_v2().bucket(bucket).prefix(key_prefix);
+        if let Some(t) = &token {
+            req = req.continuation_token(t);
+        }
+        let resp = req.send().await.context("Failed to list archives in S3")?;
+        for obj in resp.contents() {
+            let (Some(key), Some(modified)) = (obj.key(), obj.last_modified()) else {
+                continue;
+            };
+            if !is_expired_archive(key, modified.secs(), cutoff_secs) {
+                continue;
+            }
+            match delete_archive(client, bucket, key).await {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    tracing::warn!(bucket, key, error = %format!("{e:#}"), "deleting an expired archive failed")
+                }
+            }
+        }
+        match resp.next_continuation_token() {
+            Some(t) if resp.is_truncated() == Some(true) => token = Some(t.to_string()),
+            _ => break,
+        }
+    }
+    Ok(deleted)
+}
+
 /// Metadata for an archive object stored in S3.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveEntry {
@@ -217,6 +301,16 @@ pub struct ArchiveEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_export_and_import_archives_expire() {
+        let cutoff = 1_000;
+        assert!(is_expired_archive("p/t1/exports/a.tar.gz", 999, cutoff));
+        assert!(is_expired_archive("t1/imports/j.tar.gz", 10, cutoff));
+        assert!(!is_expired_archive("p/t1/exports/a.tar.gz", 1_000, cutoff));
+        assert!(!is_expired_archive("p/t1/other/a.tar.gz", 10, cutoff));
+        assert!(!is_expired_archive("p/t1/exports/notes.txt", 10, cutoff));
+    }
 
     #[test]
     fn archive_entry_serde_round_trip() {

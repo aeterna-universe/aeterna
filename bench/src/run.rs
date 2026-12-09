@@ -663,7 +663,13 @@ async fn ingest_and_search(
             "question_id": q.question_id,
         });
         ctx.server
-            .add(slug, &ctx.config.layer, &c.content, metadata)
+            .add(
+                slug,
+                &ctx.config.layer,
+                &c.content,
+                metadata,
+                c.timestamp.as_deref(),
+            )
             .await?;
         out.memories += 1;
     }

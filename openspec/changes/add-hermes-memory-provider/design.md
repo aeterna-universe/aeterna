@@ -104,7 +104,7 @@ Publishing to PyPI is optional and deferred to the release task (tasks §5.4). T
 The plug-in calls `/api/v1/memory/*` and `/api/v1/sessions/*` with `httpx.Client`, which gives keep-alive and per-request timeouts. The dependency is declared with an upper bound in `plugin.yaml` and `pyproject.toml`.
 
 Rejected alternatives:
-- **MCP transport.** The payload asserts user and agent, and only the tenant is checked (`mcp_transport.rs:51-70`). Scoped identity (D5) would have to be duplicated there. JSON-RPC over SSE also adds a round trip, which hurts the prefetch budget.
+- **MCP transport.** Until the owner-scope fix the payload asserted user, roles and agent, and only the tenant was checked. The transport now resolves the caller like HTTP, but it still has no project or session input of its own. JSON-RPC over SSE also adds a round trip, which hurts the prefetch budget.
 - **stdlib `urllib`.** It has no keep-alive, so every prefetch pays a TLS handshake.
 
 ### D3. Identity mapping onto the existing hierarchy (no banks)
@@ -152,6 +152,31 @@ Today a service token can be confined to one tenant and a capability list, but i
 4. **Principal endpoint:** `GET /api/v1/auth/principal` returns the caller's tenant, user, agent (id and name), bound projects, capabilities and expiry. No endpoint returns this today.
 5. **Lifetime:** `MAX_EXPIRES_IN_SECONDS` becomes `AETERNA_SERVICE_TOKEN_MAX_TTL_SECS`. The default stays 24 h. The operator raises it, for example to 90 days, for headless memory clients. Revocation (60 s Redis cache) is unchanged.
 
+**Implementation status (unbound service tokens).** Steps 1 and 2 are in
+place for tokens without a binding, ahead of step 3. Before, the global auth
+layer resolved every bearer's subject as a GitHub login, so a service token
+(subject: an agent id) was refused on the memory routes, or, without a user
+store, became a user named after its agent id. Now:
+
+- The global auth layer refuses service tokens (`403
+  service_token_not_accepted`) except on routes mounted with
+  `accepting_service_tokens` (the memory API and the MCP transport), and
+  `resolve_identity` refuses them too, so no route resolves an agent id as a
+  login.
+- On those routes the principal is the token's agent in the token's tenant:
+  user `agent:<agent id>`, agent `<agent id>`, no roles, and
+  `MemoryScope::service_principal`, which closes every layer but Agent (its
+  own memories) and Tenant. `projectId`, `projectName` and `sessionId` are
+  refused (`403 service_scope_not_supported`), as is an `X-Tenant-ID`
+  naming another tenant (`403 forbidden_tenant`).
+- Capabilities are checked per route (`memory:read`: search, list,
+  link-status; `memory:write`: add, feedback, uncompact; `memory:delete`:
+  delete) and per MCP tool (`memory_search` and the graph tools: read;
+  `memory_add`, `memory_feedback`: write; `memory_delete`: delete; every
+  other tool is refused).
+
+The bindings (step 3) will let a bound token act for its user instead.
+
 The plug-in reads the token with `get_secret("AETERNA_TOKEN")` (catalogue rule 11). It never refreshes or writes it.
 
 Rejected alternatives:
@@ -175,9 +200,66 @@ Rejected alternatives:
   | Tenant | tenant only |
 
   A layer whose identifier is missing is skipped, not searched tenant-wide.
-- **Rollout.** Existing points lack the new keys, so the flag `AETERNA_SCOPED_SEARCH` (default `false` in this change, `true` in the next release) gates the filter. While it is `false`, the plug-in's `doctor` reports "server is not scope-filtering; profiles in this tenant can see each other's memories".
+- **Rollout.** The filter is always on; there is no rollout flag. Points written before the owner keys existed lack them and are visible only in the Tenant layer (see "Implementation status" below).
 
 Rejected alternative: **a filter only in the plug-in.** Clients cannot enforce isolation.
+
+**Implementation status (owner-scope fix).** The isolation part of D5 is in
+place, ahead of the rest of this change, because without it memories leaked
+between users and projects of one tenant:
+
+- `TenantContext.scope` (`MemoryScope`) carries session, project, team and org.
+  It is never deserialised from a payload. `projectId`/`sessionId` are read
+  from the HTTP body (query for uncompact); the project resolves only among
+  the projects the caller may act in (any other, known or not, is `404
+  project_not_found`) and team/org are derived from the unit hierarchy per
+  request (no cache yet). Team and org give read access; writing to them
+  needs a role on that unit (`mk_core::visibility::may_write`, `403
+  forbidden_layer`).
+- Writes stamp the owner keys (`memory/src/scope.rs`); `project_id`,
+  `team_id` and `org_id` are reserved metadata keys. Qdrant keeps them as
+  top-level keyword-indexed payload fields.
+- The owner condition applies to search, list, get, update, delete and patch
+  in the Qdrant and mock providers, and to graph retrieval (which starts from
+  filtered hits), the linker, compaction, zoom-in/uncompact and hindsight
+  replay. Writing to a layer without its identifier is refused
+  (`missing_identifier`), and searching it returns nothing.
+- **No rollout flag.** `AETERNA_SCOPED_SEARCH` was not added: the filter is
+  always on. Points written before it lack the owner keys and are visible
+  only in the Tenant layer.
+- The MCP transport resolves the caller with the HTTP code path
+  (`authenticated_tenant_context`): tenant membership is checked and roles
+  come from the role store. A payload `user_id` or tenant other than the
+  caller's is refused (`-32003`), payload `roles` are ignored, and a payload
+  `agent_id` is only an agent namespace under the caller's user: it selects
+  Agent-layer memories but is never the principal of an authorisation check.
+- The memory graph applies the same rule. The linker copies a memory's
+  layer and owner ids onto its node (`properties.layer`,
+  `properties.owner`), so the ids travel in the event log and every replica
+  filters identically. `storage::graph::node_visible` is checked in
+  `search_nodes`, `get_neighbors`, `find_path` and `load_subgraph`: hidden
+  nodes are dropped, edges need both ends visible, and path search only
+  walks visible nodes (a hidden end answers like an unknown node). This
+  covers the MCP graph tools, the RLM drill-down and graph re-ranking. A
+  post-filter by visible memory ids was rejected: it cannot stop a path or a
+  PPR walk from crossing a hidden node without loading every node anyway.
+- Changes are checked on top of visibility (`mk_core::visibility::may_write`):
+  Team and Org need a role on that unit, changes to a Tenant-layer memory
+  need its author or an admin, and a service token writes only its own
+  Agent layer. Delete, feedback and uncompact of an unseen memory are "not
+  found" on every transport and touch nothing (no graph cascade, no
+  compaction cleanup). A Qdrant `add` never replaces a point of another
+  tenant or owner. Sync push and pull apply the same rule to
+  `memory_entries`, and `GET /memory/link-status` counts only jobs of
+  visible memories.
+- Background jobs: each linker prompt holds only pairwise linkable
+  memories and the model's rationale is not stored; hindsight replay keys
+  episodes by principal and writes to the principal's own User (service
+  principal: Agent) layer. User text in background prompts is inside
+  escaped data blocks, a mitigation against prompt injection that
+  isolation does not depend on.
+- Not yet done: the agent from the credential (HTTP has no agent identity),
+  the D6 Session provider and the team/org cache.
 
 ### D6. Session layer: Redis provider with TTL
 
@@ -200,7 +282,7 @@ Raw turns stored here (D7) expire with the session. Hindsight replay reads episo
 
 ```json
 { "sessionId": "...", "projectId": "...", "idempotencyKey": "<64 hex>",
-  "occurredAt": "RFC 3339", "turn": { "user": "...", "assistant": "..." },
+  "timestamp": "RFC 3339", "turn": { "user": "...", "assistant": "..." },
   "source": "hermes", "mode": "extract" }
 ```
 
@@ -209,7 +291,7 @@ It returns `202 { "ingestId": "...", "status": "accepted" | "duplicate" }`. The 
 1. Inserts `(tenant, idempotency_key)` into a new `memory_ingest_ledger` table (Postgres, RLS, `UNIQUE (tenant_id, idempotency_key)`). On a conflict it returns `duplicate` and does nothing else.
 2. Writes the raw turn to the Session layer as one entry, `id = "turn:" + key[..32]`, `kind = "turn"`. It also records a trajectory `Add` on episode `session:<sessionId>`.
 3. Leaves the ledger row `pending`. Extraction runs in a worker on every replica, claiming rows with `SELECT … FOR UPDATE SKIP LOCKED` and a lease. Replicas therefore share the work without a singleton lock, and a crash releases the lease.
-4. The extractor (a new `FactExtractor` next to `EntityExtractor`, with the tenant LLM from `TenantProviderRegistry`) returns at most 8 facts. Each has `text`, `kind` (`preference|fact|decision|procedure|event`), a target layer (`user|project|agent`) and an optional `occurredAt`. Facts aimed at a layer whose identifier is absent are dropped.
+4. The extractor (a new `FactExtractor` next to `EntityExtractor`, with the tenant LLM from `TenantProviderRegistry`) returns at most 8 facts. Each has `text`, `kind` (`preference|fact|decision|procedure|event`), a target layer (`user|project|agent`) and an optional `timestamp`. Facts aimed at a layer whose identifier is absent are dropped.
 5. For each fact:
    - `id = "fact:" + hex(sha256(tenant ‖ key ‖ index))[..32]`, so a re-run after a crash overwrites instead of duplicating.
    - A near-duplicate in the same scope (cosine ≥ `AETERNA_INGEST_DEDUP_SIMILARITY`, default 0.92) is not written. A `Helpful` reward of +0.2 on the existing memory is recorded instead.
@@ -230,7 +312,7 @@ Contradiction handling (superseding an old fact) is not in this change. It is li
 
 `MemoryAddRequest` gains two optional fields:
 
-- `occurredAt` (RFC 3339). It sets `created_at` and the graph `valid_from`; `updated_at` stays now. It is rejected if more than 300 s in the future.
+- `timestamp` (RFC 3339). It sets `created_at` and the graph `valid_from`; `updated_at` stays now. It is rejected if more than 300 s in the future or before 1970-01-01 UTC (`400 invalid_timestamp`). The server keeps the time it stored the memory in the reserved `ingested_at` metadata key; compaction's minimum age counts from it. **Implemented** on HTTP add and the MCP `memory_add` tool (`MemoryManager::add_at`, `MAX_FUTURE_SKEW_SECS`); the benchmark passes LongMemEval session dates through it.
 - `idempotencyKey` (`[A-Za-z0-9:_-]{8,128}`). The id becomes `"k:" + hex(sha256(tenant ‖ user ‖ key))[..32]`, and the provider upsert makes a retry a no-op. Without a key the behaviour is unchanged (random UUID).
 
 The plug-in uses the key for `aeterna_remember` and for mirrored built-in notes (D11).
@@ -261,10 +343,10 @@ Rejected alternative: **prefetch without a deadline.** A slow or RLM-routed sear
 ### D10. Session outcome and feedback attribution
 
 - `POST /api/v1/sessions/{id}/end` accepts `{ outcome: "success"|"failure"|"abandoned"|"unknown", score?: [-1,1], reason?: string }`.
-  - `failure` records a trajectory event on episode `session:<id>` with `RewardType::Inaccurate` and score `score ?? -1.0`. With the existing rule (sum ≤ −0.5), hindsight replay then treats the episode as failed.
+  - `failure` records a trajectory event on the caller's episode of the session (`session:<user>:<id>`) with `RewardType::Inaccurate` and score `score ?? -1.0`. With the existing rule (sum ≤ −0.5), hindsight replay then treats the episode as failed.
   - `success` records `+score ?? +0.5`. `unknown` and `abandoned` record nothing.
   - The event's `memory_id` is `session:<id>`.
-- `POST /memory/feedback` accepts an optional `sessionId`. When present, the reward event's episode is `session:<sessionId>` (the session in which the memory was used) instead of the memory's creation episode (`manager.rs:1242`).
+- `POST /memory/feedback` accepts an optional `sessionId`. When present, the reward event's episode is `session:<user>:<sessionId>` (the session in which the memory was used) instead of the memory's creation episode (`manager.rs:1242`).
 
 **Where the outcome comes from.** Hermes does not report success or failure in `on_session_end(messages)`. The plug-in therefore sends an outcome only from explicit signals:
 - the agent's `aeterna_feedback` tool with `session_outcome`;
@@ -350,7 +432,7 @@ The tool names are declared in `plugin.yaml` (catalogue rule 6).
 | `get_config_schema()` / `save_config()` | local files only | — |
 | `hermes aeterna status` | `GET /memory` + `GET /memory/link-status` | prints the error |
 | `hermes aeterna whoami` | `GET /api/v1/auth/principal`: tenant, user, agent, bound projects, capabilities, expiry | prints the error |
-| `hermes aeterna doctor` | whoami + scope check + a search with `deadlineMs` (latency) + checks of `AETERNA_SCOPED_SEARCH`, `checkpoint_required` and Hermes version | non-zero exit on a failed check |
+| `hermes aeterna doctor` | whoami + scope check + a search with `deadlineMs` (latency) + checks of `checkpoint_required` and Hermes version | non-zero exit on a failed check |
 
 `get_config_schema()` prompts only for `server_url` and `AETERNA_TOKEN` (secret, env var). Everything else lives in `$HERMES_HOME/aeterna.json`: `projects`, `default_project`, `graph_mode`, `recall_max_tokens`, `limit` and `threshold`.
 
@@ -397,8 +479,8 @@ Server side, the extraction prompt instructs the model to drop credentials and c
 ## Risks / Trade-offs
 
 - **The benchmark may say no.** That is a valid outcome; §0 stops the work.
-- **Scoped search is breaking.** Existing memories lack `project_id`/`session_id`, so with `AETERNA_SCOPED_SEARCH=true` they disappear from scoped results. A backfill is out of scope. The flag defaults off for one release.
-- **Imported dates and age-based jobs.** `occurredAt` sets `created_at`, which compaction uses for age. Imported history becomes compaction-eligible at once. Ingested facts carry no importance, and compaction never runs on memories without importance with default settings (`docs/benchmarks/memory-value.md`, "Known product gaps"), so in practice nothing changes until per-scope policy lands.
+- **Scoped search is breaking.** Existing memories lack `project_id`/`session_id`, so they disappear from scoped results and remain visible only in the Tenant layer. A backfill is out of scope; there is no flag to turn the filter off.
+- **Imported dates and age-based jobs.** `timestamp` sets `created_at`, which compaction uses for age. Imported history becomes compaction-eligible at once. Ingested facts carry no importance, and compaction never runs on memories without importance with default settings (`docs/benchmarks/memory-value.md`, "Known product gaps"), so in practice nothing changes until per-scope policy lands.
 - **No contradiction handling.** A changed preference adds a new fact next to the old one. Recall shows both, and the dated lines let the model prefer the newer.
 - **Extraction cost.** One LLM call per turn per tenant, bounded by `llm_job_budget`. Over budget, raw turns are kept for the session TTL only, so un-extracted turns are lost after the TTL. This is accepted and counted.
 - **Long-lived tokens on gateway hosts.** The 90-day option widens exposure. Mitigations: bindings, 60 s revocation, and `whoami` showing the expiry.

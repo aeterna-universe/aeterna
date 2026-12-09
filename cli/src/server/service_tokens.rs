@@ -65,6 +65,15 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "org:read",
     "agent:register",
     "agent:delegate",
+    // Tenant lifecycle (docs/security/tenant-provisioning-security.md §2):
+    // accepted only on the admin routes of
+    // `router::SERVICE_TOKEN_ADMIN_ROUTES`.
+    "tenants:read",
+    "tenants:provision",
+    "tenants:diff",
+    "tenants:render",
+    "tenants:watch",
+    "connections:manage",
 ];
 
 // ─── Request / response types ───────────────────────────────────────────────

@@ -1,11 +1,13 @@
 pub mod admin_sync;
 pub mod auth_middleware;
 pub mod backup_api;
+pub(crate) mod backup_tables;
 pub mod bootstrap;
 pub mod bootstrap_api;
 pub mod bootstrap_tracker;
 pub mod consolidation_jobs;
 pub mod context;
+pub mod gdpr_api;
 pub mod govern_api;
 pub mod graph_digest_api;
 pub mod graph_linker_worker;
@@ -209,8 +211,8 @@ pub(crate) async fn lookup_roles_for_idp(
 /// Returns `(user_id, instance_scope_roles, known_tenant_ids)` where the
 /// roles are evaluated at `INSTANCE_SCOPE_TENANT_ID` (so PlatformAdmin is
 /// visible) and `known_tenant_ids` is the distinct set of tenants the user
-/// has any role in. For dev-header auth mode, `known_tenant_ids` is empty
-/// and the caller must resolve tenant via configured defaults.
+/// has any role in. For dev-header auth mode, `known_tenant_ids` is the
+/// tenant `X-Tenant-ID` names (dev headers trust the request).
 ///
 /// Added for OpenSpec change `refactor-platform-admin-impersonation` (#44)
 /// to support the new `context::request_context` resolver without
@@ -256,6 +258,16 @@ pub(crate) async fn resolve_identity(
                     )
                 })?;
             if let Some(identity) = plugin_auth::validate_plugin_bearer(headers, secret) {
+                // A service token's subject is an agent id, not a login:
+                // never resolve it as a user. Routes that accept service
+                // tokens check them before calling this.
+                if identity.token_type == plugin_auth::PluginTokenClaims::TOKEN_TYPE_SERVICE {
+                    return Err(error_json(
+                        StatusCode::FORBIDDEN,
+                        "service_token_not_accepted",
+                        "This route does not accept service tokens",
+                    ));
+                }
                 Resolution::Provider {
                     provider: PROVIDER_GITHUB,
                     subject: identity.github_login,
@@ -355,7 +367,29 @@ pub(crate) async fn resolve_identity(
 
             (uid, root_roles, tenant_ids)
         }
-        Resolution::DevHeaders { user_id, roles } => (user_id, roles, Vec::new()),
+        Resolution::DevHeaders { user_id, roles } => {
+            // Dev headers trust the request (no auth provider is
+            // configured): the caller acts in the tenant `X-Tenant-ID`
+            // names, which is the configured default when the request
+            // names none (see `authenticated_tenant_context`).
+            let named = headers
+                .get("x-tenant-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tenant_ids = match named {
+                Some(hint) => state
+                    .tenant_store
+                    .get_tenant(hint)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|t| vec![t.id.as_str().to_string()])
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            (user_id, roles, tenant_ids)
+        }
     };
 
     let user_id = UserId::new(user_id_str).ok_or_else(|| {
@@ -471,6 +505,7 @@ pub async fn authenticated_tenant_context(
         agent_id: None,
         roles,
         target_tenant_id,
+        scope: Default::default(),
     })
 }
 

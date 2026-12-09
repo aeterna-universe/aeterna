@@ -154,11 +154,17 @@ pub struct LinkJob {
 pub trait GraphLinkQueue: Send + Sync {
     /// Enqueue a link job. `Ok(true)` = newly enqueued, `Ok(false)` = a job
     /// for `(tenant_id, memory_id, linker_version)` already exists.
+    ///
+    /// `owner` holds the memory's stamped owner identifiers, keyed by the
+    /// owner keys of `mk_core::visibility` (`user_id`, `agent_id`,
+    /// `session_id`, `project_id`, `team_id`, `org_id`; others are
+    /// ignored), so job counts can apply the memory visibility rule.
     async fn enqueue(
         &self,
         tenant_id: &str,
         memory_id: &str,
         layer: MemoryLayer,
+        owner: &std::collections::BTreeMap<String, String>,
     ) -> Result<bool, QueueError>;
 
     /// Lease up to `max` runnable jobs (pending and due, or leased with an
@@ -204,12 +210,17 @@ pub trait GraphLinkQueue: Send + Sync {
     /// `graph_linker_queue_depth` gauge.
     async fn pending_count(&self) -> Result<u64, QueueError>;
 
-    /// Job counts per status for one tenant (every linker version). Done,
+    /// Job counts per status of the memories in `ctx`'s tenant that `ctx`
+    /// can see (the owner given to [`Self::enqueue`] under the memory
+    /// visibility rule, `mk_core::visibility`), every linker version. Done,
     /// skipped and dead jobs are counted until `gc` removes them.
-    async fn tenant_status_counts(&self, tenant_id: &str) -> Result<LinkStatusCounts, QueueError> {
-        let _ = tenant_id;
+    async fn visible_status_counts(
+        &self,
+        ctx: &mk_core::types::TenantContext,
+    ) -> Result<LinkStatusCounts, QueueError> {
+        let _ = ctx;
         Err(QueueError::InvalidArgument(
-            "tenant_status_counts is not supported by this queue".to_string(),
+            "visible_status_counts is not supported by this queue".to_string(),
         ))
     }
 }
@@ -274,6 +285,8 @@ struct InMemoryState {
     next_id: i64,
     jobs: Vec<LinkJob>,
     updated_at: HashMap<i64, DateTime<Utc>>,
+    /// Owner identifiers given to `enqueue`, per job id.
+    owners: HashMap<i64, std::collections::BTreeMap<String, String>>,
     budget: HashMap<(String, String, DateTime<Utc>), u32>,
 }
 
@@ -334,6 +347,7 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
         tenant_id: &str,
         memory_id: &str,
         layer: MemoryLayer,
+        owner: &std::collections::BTreeMap<String, String>,
     ) -> Result<bool, QueueError> {
         let now = (self.clock)();
         let mut st = self.state.lock();
@@ -360,6 +374,7 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
             last_error: None,
         });
         st.updated_at.insert(id, now);
+        st.owners.insert(id, owner.clone());
         Ok(true)
     }
 
@@ -548,11 +563,25 @@ impl GraphLinkQueue for InMemoryGraphLinkQueue {
             .count() as u64)
     }
 
-    async fn tenant_status_counts(&self, tenant_id: &str) -> Result<LinkStatusCounts, QueueError> {
+    async fn visible_status_counts(
+        &self,
+        ctx: &mk_core::types::TenantContext,
+    ) -> Result<LinkStatusCounts, QueueError> {
         let st = self.state.lock();
         let mut counts = LinkStatusCounts::default();
-        for job in st.jobs.iter().filter(|j| j.tenant_id == tenant_id) {
-            counts.add(job.status, 1);
+        let none = std::collections::BTreeMap::new();
+        for job in st
+            .jobs
+            .iter()
+            .filter(|j| j.tenant_id == ctx.tenant_id.as_str())
+        {
+            let owner = st.owners.get(&job.id).unwrap_or(&none);
+            let visible = mk_core::visibility::owner_visible(job.memory_layer, ctx, |k| {
+                owner.get(k).map(String::as_str).filter(|v| !v.is_empty())
+            });
+            if visible {
+                counts.add(job.status, 1);
+            }
         }
         Ok(counts)
     }
@@ -728,10 +757,13 @@ impl GraphLinkQueue for PgGraphLinkQueue {
         tenant_id: &str,
         memory_id: &str,
         layer: MemoryLayer,
+        owner: &std::collections::BTreeMap<String, String>,
     ) -> Result<bool, QueueError> {
+        let id = |key: &str| owner.get(key).filter(|v| !v.is_empty()).cloned();
         let row = sqlx::query(
-            "INSERT INTO graph_link_jobs (tenant_id, memory_id, memory_layer, linker_version) \
-             VALUES ($1, $2, $3, $4) \
+            "INSERT INTO graph_link_jobs (tenant_id, memory_id, memory_layer, linker_version, \
+                 user_id, agent_id, session_id, project_id, team_id, org_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (tenant_id, memory_id, linker_version) DO NOTHING \
              RETURNING id",
         )
@@ -739,6 +771,12 @@ impl GraphLinkQueue for PgGraphLinkQueue {
         .bind(memory_id)
         .bind(layer.to_string())
         .bind(DEFAULT_LINKER_VERSION)
+        .bind(id("user_id"))
+        .bind(id("agent_id"))
+        .bind(id("session_id"))
+        .bind(id("project_id"))
+        .bind(id("team_id"))
+        .bind(id("org_id"))
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())
@@ -856,13 +894,17 @@ impl GraphLinkQueue for PgGraphLinkQueue {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    async fn tenant_status_counts(&self, tenant_id: &str) -> Result<LinkStatusCounts, QueueError> {
-        let rows = sqlx::query(
-            "SELECT status, count(*) AS n FROM graph_link_jobs WHERE tenant_id = $1 GROUP BY status",
-        )
-        .bind(tenant_id)
-        .fetch_all(&self.pool)
-        .await?;
+    async fn visible_status_counts(
+        &self,
+        ctx: &mk_core::types::TenantContext,
+    ) -> Result<LinkStatusCounts, QueueError> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT status, count(*) AS n FROM graph_link_jobs WHERE tenant_id = ",
+        );
+        query.push_bind(ctx.tenant_id.as_str()).push(" AND ");
+        crate::owner_sql::push_visible(&mut query, ctx, &mk_core::visibility::ALL_LAYERS);
+        query.push(" GROUP BY status");
+        let rows = query.build().fetch_all(&self.pool).await?;
         let mut counts = LinkStatusCounts::default();
         for row in rows {
             let status: String = row.try_get("status")?;
@@ -931,17 +973,35 @@ mod tests {
     const LEASE: Duration = Duration::from_mins(1);
 
     #[tokio::test]
-    async fn tenant_status_counts_are_per_tenant_and_per_status() {
+    async fn status_counts_are_per_tenant_status_and_visibility() {
+        use mk_core::types::{TenantContext, TenantId, UserId};
         let (_c, q) = TestClock::new();
+        let px: std::collections::BTreeMap<String, String> =
+            [("project_id".to_string(), "px".to_string())].into();
+        let py: std::collections::BTreeMap<String, String> =
+            [("project_id".to_string(), "py".to_string())].into();
         for m in ["m1", "m2", "m3"] {
-            q.enqueue("t1", m, MemoryLayer::Project).await.unwrap();
+            q.enqueue("t1", m, MemoryLayer::Project, &px).await.unwrap();
         }
-        q.enqueue("t2", "m1", MemoryLayer::Project).await.unwrap();
+        q.enqueue("t1", "m4", MemoryLayer::Project, &py)
+            .await
+            .unwrap();
+        q.enqueue("t2", "m1", MemoryLayer::Project, &px)
+            .await
+            .unwrap();
         let leased = q.claim("w1", LEASE, 2, 10, 5).await.unwrap();
         q.complete(leased[0].id, "w1", JobStatus::Done)
             .await
             .unwrap();
-        let t1 = q.tenant_status_counts("t1").await.unwrap();
+        let member = |tenant: &str, project: &str| {
+            let mut ctx = TenantContext::new(
+                TenantId::new(tenant.to_string()).unwrap(),
+                UserId::new("u".to_string()).unwrap(),
+            );
+            ctx.scope.project_id = Some(project.to_string());
+            ctx
+        };
+        let t1 = q.visible_status_counts(&member("t1", "px")).await.unwrap();
         assert_eq!(
             t1,
             LinkStatusCounts {
@@ -954,9 +1014,25 @@ mod tests {
         );
         assert_eq!(t1.open(), 2);
         assert_eq!(t1.total(), 3);
-        assert_eq!(q.tenant_status_counts("t2").await.unwrap().total(), 1);
         assert_eq!(
-            q.tenant_status_counts("nobody").await.unwrap(),
+            q.visible_status_counts(&member("t1", "py"))
+                .await
+                .unwrap()
+                .total(),
+            1
+        );
+        assert_eq!(
+            q.visible_status_counts(&member("t2", "px"))
+                .await
+                .unwrap()
+                .total(),
+            1
+        );
+        // No project in scope: no Project-layer job is visible.
+        let mut bare = member("t1", "px");
+        bare.scope.project_id = None;
+        assert_eq!(
+            q.visible_status_counts(&bare).await.unwrap(),
             LinkStatusCounts::default()
         );
     }
@@ -964,9 +1040,36 @@ mod tests {
     #[tokio::test]
     async fn enqueue_is_idempotent() {
         let (_c, q) = TestClock::new();
-        assert!(q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap());
-        assert!(!q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap());
-        assert!(q.enqueue("t2", "m1", MemoryLayer::User).await.unwrap());
+        assert!(
+            q.enqueue(
+                "t1",
+                "m1",
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new()
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !q.enqueue(
+                "t1",
+                "m1",
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new()
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            q.enqueue(
+                "t2",
+                "m1",
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new()
+            )
+            .await
+            .unwrap()
+        );
         assert_eq!(q.len(), 2);
     }
 
@@ -974,9 +1077,14 @@ mod tests {
     async fn claim_respects_leases_and_order() {
         let (_c, q) = TestClock::new();
         for i in 0..3 {
-            q.enqueue("t1", &format!("m{i}"), MemoryLayer::Project)
-                .await
-                .unwrap();
+            q.enqueue(
+                "t1",
+                &format!("m{i}"),
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         }
         let a = q.claim("w1", LEASE, 2, 10, 5).await.unwrap();
         assert_eq!(
@@ -993,7 +1101,14 @@ mod tests {
     #[tokio::test]
     async fn expired_lease_is_reclaimed_and_stale_owner_is_noop() {
         let (c, q) = TestClock::new();
-        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "m1",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let first = q.claim("w1", LEASE, 1, 10, 5).await.unwrap();
         let id = first[0].id;
         c.advance(61);
@@ -1015,11 +1130,23 @@ mod tests {
     async fn per_tenant_inflight_cap_applies() {
         let (_c, q) = TestClock::new();
         for i in 0..4 {
-            q.enqueue("t1", &format!("m{i}"), MemoryLayer::User)
-                .await
-                .unwrap();
+            q.enqueue(
+                "t1",
+                &format!("m{i}"),
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         }
-        q.enqueue("t2", "x", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t2",
+            "x",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(q.claim("w", LEASE, 1, 2, 5).await.unwrap().len(), 1);
         assert_eq!(q.claim("w", LEASE, 1, 2, 5).await.unwrap().len(), 1);
         // t1 now has 2 live leases: the next claim must skip t1 and take t2.
@@ -1032,14 +1159,24 @@ mod tests {
     async fn single_claim_never_exceeds_per_tenant_cap() {
         let (_c, q) = TestClock::new();
         for i in 0..5 {
-            q.enqueue("t1", &format!("m{i}"), MemoryLayer::User)
-                .await
-                .unwrap();
+            q.enqueue(
+                "t1",
+                &format!("m{i}"),
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         }
         for i in 0..3 {
-            q.enqueue("t2", &format!("x{i}"), MemoryLayer::User)
-                .await
-                .unwrap();
+            q.enqueue(
+                "t2",
+                &format!("x{i}"),
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         }
         let got = q.claim("w", LEASE, 10, 2, 5).await.unwrap();
         let per = |t: &str| got.iter().filter(|j| j.tenant_id == t).count();
@@ -1055,9 +1192,14 @@ mod tests {
     async fn successive_claimers_share_the_per_tenant_cap() {
         let (_c, q) = TestClock::new();
         for i in 0..6 {
-            q.enqueue("t1", &format!("m{i}"), MemoryLayer::User)
-                .await
-                .unwrap();
+            q.enqueue(
+                "t1",
+                &format!("m{i}"),
+                MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         }
         let a = q.claim("pod-a", LEASE, 1, 2, 5).await.unwrap();
         let b = q.claim("pod-b", LEASE, 5, 2, 5).await.unwrap();
@@ -1071,7 +1213,14 @@ mod tests {
     #[tokio::test]
     async fn reclaimed_lease_counts_an_attempt_and_poison_job_dies() {
         let (c, q) = TestClock::new();
-        q.enqueue("t1", "poison", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "poison",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let mut leases = 0;
         loop {
             let got = q.claim("w", LEASE, 1, 2, 3).await.unwrap();
@@ -1111,7 +1260,14 @@ mod tests {
     #[tokio::test]
     async fn backoff_schedule_then_dead() {
         let (c, q) = TestClock::new();
-        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "m1",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let mut expected_wait = [20, 40, 80, 160];
         for wait in expected_wait.iter_mut() {
             let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
@@ -1144,7 +1300,14 @@ mod tests {
     #[tokio::test]
     async fn fail_truncates_error() {
         let (_c, q) = TestClock::new();
-        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "m1",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         q.fail(job.id, "w", &"x".repeat(5_000), 5).await.unwrap();
         assert_eq!(
@@ -1156,7 +1319,14 @@ mod tests {
     #[tokio::test]
     async fn defer_does_not_count_an_attempt() {
         let (c, q) = TestClock::new();
-        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "m1",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         let until = q.window_end((q.clock)());
         q.defer(job.id, "w", until).await.unwrap();
@@ -1179,8 +1349,22 @@ mod tests {
     #[tokio::test]
     async fn gc_removes_only_old_finished_jobs() {
         let (c, q) = TestClock::new();
-        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
-        q.enqueue("t1", "m2", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "m1",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        q.enqueue(
+            "t1",
+            "m2",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         q.complete(job.id, "w", JobStatus::Done).await.unwrap();
         c.advance(8 * 24 * 3600);
@@ -1192,8 +1376,22 @@ mod tests {
     async fn pending_count_counts_only_pending_jobs() {
         let (_c, q) = TestClock::new();
         assert_eq!(q.pending_count().await.unwrap(), 0);
-        q.enqueue("t1", "m1", MemoryLayer::User).await.unwrap();
-        q.enqueue("t1", "m2", MemoryLayer::User).await.unwrap();
+        q.enqueue(
+            "t1",
+            "m1",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        q.enqueue(
+            "t1",
+            "m2",
+            MemoryLayer::User,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(q.pending_count().await.unwrap(), 2);
         let job = q.claim("w", LEASE, 1, 10, 5).await.unwrap().remove(0);
         assert_eq!(q.pending_count().await.unwrap(), 1, "leased is not pending");

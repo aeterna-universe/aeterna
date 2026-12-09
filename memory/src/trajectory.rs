@@ -24,14 +24,20 @@ pub const SESSION_ID_KEY: &str = "session_id";
 
 /// Episode id of an event at epoch second `ts`.
 ///
-/// Rules, first match wins:
-/// 1. `entry_metadata["session_id"]` is a non-empty string `s`:
-///    `"session:" + s`.
-/// 2. `ctx.agent_id` is `Some(a)` (non-empty): `"agent:" + a + ":" + bucket`.
-/// 3. Otherwise: `"user:" + user_id + ":" + bucket`.
+/// Every id names the acting principal (`ctx.user_id`; a service token's
+/// principal is its `agent:<id>` user), so the events of two principals
+/// never share an episode: one principal can neither add events to another's
+/// episode nor make it look replayed. Rules, first match wins:
+/// 1. a session: `ctx.scope.session_id`, else `entry_metadata["session_id"]`
+///    (a non-empty string) `s`: `"session:" + user + ":" + s`.
+/// 2. `ctx.agent_id` is `Some(a)` (non-empty):
+///    `"agent:" + user + ":" + a + ":" + bucket`.
+/// 3. Otherwise: `"user:" + user + ":" + bucket`.
 ///
 /// `bucket = floor(ts / window)`; a `window` below 1 is treated as 1. The
-/// function is pure: the same inputs always give the same id.
+/// user, agent and session are escaped (`%` as `%25`, `:` as `%3A`) so the
+/// parts cannot run into each other. The function is pure: the same inputs
+/// always give the same id.
 ///
 /// ```
 /// use std::collections::HashMap;
@@ -40,7 +46,10 @@ pub const SESSION_ID_KEY: &str = "session_id";
 ///
 /// let ctx = TenantContext::default();
 /// let meta = HashMap::from([("session_id".to_string(), serde_json::json!("s1"))]);
-/// assert_eq!(episode_id_for(&ctx, &meta, 7_200, 3_600), "session:s1");
+/// assert_eq!(
+///     episode_id_for(&ctx, &meta, 7_200, 3_600),
+///     format!("session:{}:s1", ctx.user_id.as_str())
+/// );
 /// ```
 #[must_use]
 pub fn episode_id_for<S: std::hash::BuildHasher>(
@@ -49,18 +58,31 @@ pub fn episode_id_for<S: std::hash::BuildHasher>(
     ts: i64,
     window: i64,
 ) -> String {
-    if let Some(session) = entry_metadata
-        .get(SESSION_ID_KEY)
-        .and_then(serde_json::Value::as_str)
+    let user = escape_part(ctx.user_id.as_str());
+    let session = ctx
+        .scope
+        .session_id
+        .as_deref()
         .filter(|s| !s.is_empty())
-    {
-        return format!("session:{session}");
+        .or_else(|| {
+            entry_metadata
+                .get(SESSION_ID_KEY)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(session) = session {
+        return format!("session:{user}:{}", escape_part(session));
     }
     let bucket = ts.div_euclid(window.max(1));
     match ctx.agent_id.as_deref().filter(|a| !a.is_empty()) {
-        Some(agent) => format!("agent:{agent}:{bucket}"),
-        None => format!("user:{}:{bucket}", ctx.user_id.as_str()),
+        Some(agent) => format!("agent:{user}:{}:{bucket}", escape_part(agent)),
+        None => format!("user:{user}:{bucket}"),
     }
+}
+
+/// One part of an episode id, with `%` and `:` escaped.
+fn escape_part(s: &str) -> String {
+    s.replace('%', "%25").replace(':', "%3A")
 }
 
 #[cfg(test)]
@@ -86,7 +108,36 @@ mod tests {
     #[test]
     fn session_id_takes_precedence_over_agent() {
         let id = episode_id_for(&ctx("u1", Some("a1")), &session_meta("s1"), 10, 3_600);
-        assert_eq!(id, "session:s1");
+        assert_eq!(id, "session:u1:s1");
+    }
+
+    /// Review F2: two principals never share an episode, whatever session
+    /// or agent they name.
+    #[test]
+    fn every_episode_names_its_principal() {
+        let none = HashMap::new();
+        for (meta, agent) in [
+            (session_meta("s1"), None),
+            (none.clone(), Some("a1")),
+            (none.clone(), None),
+        ] {
+            assert_ne!(
+                episode_id_for(&ctx("u1", agent), &meta, 0, 3_600),
+                episode_id_for(&ctx("u2", agent), &meta, 0, 3_600)
+            );
+        }
+        // The request's session wins over the rated memory's.
+        let mut c = ctx("u1", None);
+        c.scope.session_id = Some("mine".to_string());
+        assert_eq!(
+            episode_id_for(&c, &session_meta("theirs"), 0, 3_600),
+            "session:u1:mine"
+        );
+        // Separators in a part cannot forge another principal's id.
+        assert_ne!(
+            episode_id_for(&ctx("a:b", None), &session_meta("c"), 0, 1),
+            episode_id_for(&ctx("a", None), &session_meta("b:c"), 0, 1)
+        );
     }
 
     #[test]
@@ -94,7 +145,7 @@ mod tests {
         let none = HashMap::new();
         assert_eq!(
             episode_id_for(&ctx("u1", Some("a1")), &none, 7_199, 3_600),
-            "agent:a1:1"
+            "agent:u1:a1:1"
         );
         assert_eq!(
             episode_id_for(&ctx("u1", None), &none, 7_200, 3_600),
@@ -142,8 +193,8 @@ mod tests {
 
             let bucket = ts.div_euclid(window);
             let expected = match (&session, &agent) {
-                (Some(s), _) => format!("session:{s}"),
-                (None, Some(ag)) => format!("agent:{ag}:{bucket}"),
+                (Some(s), _) => format!("session:{user}:{s}"),
+                (None, Some(ag)) => format!("agent:{user}:{ag}:{bucket}"),
                 (None, None) => format!("user:{user}:{bucket}"),
             };
             prop_assert_eq!(&a, &expected);

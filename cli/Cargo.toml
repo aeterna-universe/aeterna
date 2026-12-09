@@ -89,7 +89,9 @@ testcontainers-modules = { version = "0.15", features = ["postgres", "redis"] }
 wiremock.workspace = true
 serde_json.workspace = true
 # #44.d §5.6 — deprecation log capture for ?tenant=all compat-warning test.
-tracing-test = "0.2"
+# The server logs under the `aeterna` crate and `compat` target; without
+# no-env-filter, `logs_contain` only sees events from the test crate.
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
 # B2 5.6 followup — in-process metrics recorder for emission-value assertions
 # (the production metric path uses `metrics::with_local_recorder` so tests can
 # scope a DebuggingRecorder without racing other tests' global recorder).

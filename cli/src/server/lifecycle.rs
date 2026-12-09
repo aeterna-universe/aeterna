@@ -80,10 +80,13 @@ impl LifecycleManager {
             self.shutdown_rx.clone(),
             rc.clone(),
             {
-                move || async move {
-                    backup_api::cleanup_expired_export_jobs().await;
-                    backup_api::cleanup_expired_import_jobs().await;
-                    backup_api::cleanup_temp_files().await;
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    async move {
+                        backup_api::cleanup_expired_jobs(state.postgres.pool()).await;
+                        backup_api::cleanup_temp_files().await;
+                    }
                 }
             },
         );
@@ -166,6 +169,28 @@ impl LifecycleManager {
         );
 
         let mut task_count = 6;
+
+        // Backup archive retention — daily, on one replica: deletes export
+        // and import archives older than AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS
+        // (default 30; 0 keeps them).
+        if backup_api::archive_retention().is_some() {
+            let scheduled = Self::spawn_task_with_required_lock(
+                "backup_archive_retention",
+                backup_api::archive_sweep_interval(),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                {
+                    let state = state.clone();
+                    move || {
+                        let state = state.clone();
+                        async move {
+                            backup_api::sweep_expired_archives(&state).await;
+                        }
+                    }
+                },
+            );
+            task_count += usize::from(scheduled);
+        }
 
         // Graph linker queue maintenance. Both tasks REQUIRE the distributed
         // lock: without Redis they are not scheduled at all rather than
@@ -1259,7 +1284,12 @@ mod tests {
         let queue =
             InMemoryGraphLinkQueue::with_clock(Arc::new(move || *clock_now.lock().expect("clock")));
         queue
-            .enqueue("t1", "m1", mk_core::types::MemoryLayer::User)
+            .enqueue(
+                "t1",
+                "m1",
+                mk_core::types::MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let job = queue
@@ -1289,7 +1319,12 @@ mod tests {
         let queue = InMemoryGraphLinkQueue::new();
         for id in ["m1", "m2", "m3"] {
             queue
-                .enqueue("t1", id, mk_core::types::MemoryLayer::User)
+                .enqueue(
+                    "t1",
+                    id,
+                    mk_core::types::MemoryLayer::User,
+                    &std::collections::BTreeMap::new(),
+                )
                 .await
                 .expect("enqueue");
         }

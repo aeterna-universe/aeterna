@@ -685,8 +685,6 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     });
     let k8s_auth_config = config.k8s_auth.clone();
 
-    // Initialize backup job stores (export/import) with Redis when available.
-    super::backup_api::init_job_stores(redis_conn.as_ref());
     bootstrap_tracker.complete("redis_and_auth_stores");
 
     bootstrap_tracker.begin("assemble_state");

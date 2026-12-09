@@ -466,6 +466,7 @@ mod tests {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: Default::default(),
         }
     }
 

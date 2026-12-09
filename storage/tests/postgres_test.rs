@@ -870,3 +870,135 @@ async fn test_postgres_backend_event_publisher_subscribe() {
     let events = backend.get_governance_events(ctx, 0, 10).await.unwrap();
     assert!(!events.is_empty());
 }
+
+/// A tenant-scope role is stored on the tenant itself (`unit_id` = the
+/// tenant id), the way `POST /admin/roles/grant` with `resource_type`
+/// `tenant` and tenant manifests without a unit record it. No hierarchy
+/// unit has that id, so the grant must not depend on one.
+#[tokio::test]
+async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let user_id = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), user_id.clone());
+
+    backend
+        .assign_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .expect("tenant-scope grant");
+
+    let roles = backend
+        .get_user_roles_for_auth_bootstrap(user_id.as_str(), tenant_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(roles, vec![RoleIdentifier::Known(Role::TenantAdmin)]);
+
+    backend
+        .remove_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .unwrap();
+    let roles = backend
+        .get_user_roles_for_auth_bootstrap(user_id.as_str(), tenant_id.as_str())
+        .await
+        .unwrap();
+    assert!(roles.is_empty(), "{roles:?}");
+}
+
+/// Re-creating a unit that already exists (same tenant, parent and name)
+/// keeps the stored unit and returns its id, so a manifest re-apply can
+/// attach children to it.
+#[tokio::test]
+async fn create_unit_scoped_returns_the_existing_unit_id_on_reapply() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+
+    let tenant_id = TenantId::new(unique_tenant_id()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), UserId::new("u1".to_string()).unwrap());
+    let unit = |id: String| OrganizationalUnit {
+        id,
+        name: "Engineering".to_string(),
+        unit_type: UnitType::Organization,
+        tenant_id: tenant_id.clone(),
+        parent_id: None,
+        metadata: std::collections::HashMap::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        source_owner: RecordSource::Admin,
+    };
+
+    let first_id = unique_id("org");
+    let stored = backend
+        .create_unit_scoped(&ctx, &unit(first_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(stored, first_id);
+
+    let again = backend
+        .create_unit_scoped(&ctx, &unit(unique_id("org")))
+        .await
+        .unwrap();
+    assert_eq!(again, first_id, "re-apply resolves to the stored unit");
+    assert!(
+        backend
+            .get_unit_scoped(&ctx, &again)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// A tenant-level policy is stored on the tenant itself (`unit_id` = the
+/// tenant id), as `POST /api/v1/govern/policies` with `layer: tenant` writes
+/// it, and only that tenant reads it back.
+#[tokio::test]
+async fn tenant_level_policy_is_stored_on_the_tenant_and_isolated() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), UserId::default());
+    let policy = mk_core::types::Policy {
+        id: unique_id("tenant-policy"),
+        name: "Tenant Policy".to_string(),
+        description: None,
+        layer: mk_core::types::KnowledgeLayer::Tenant,
+        rules: vec![],
+        metadata: std::collections::HashMap::new(),
+        mode: mk_core::types::PolicyMode::Optional,
+        merge_strategy: mk_core::types::RuleMergeStrategy::Merge,
+    };
+
+    backend
+        .add_unit_policy_scoped(&ctx, tenant_id.as_str(), &policy)
+        .await
+        .expect("tenant-level policy");
+    let policies = backend
+        .get_unit_policies_scoped(&ctx, tenant_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].id, policy.id);
+
+    // Another tenant can neither read nor write on this tenant's id.
+    let other = TenantContext::new(
+        TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        UserId::default(),
+    );
+    let foreign = backend
+        .get_unit_policies_scoped(&other, tenant_id.as_str())
+        .await
+        .unwrap();
+    assert!(foreign.is_empty(), "{foreign:?}");
+    assert!(matches!(
+        backend
+            .add_unit_policy_scoped(&other, tenant_id.as_str(), &policy)
+            .await,
+        Err(PostgresError::NotFound(_))
+    ));
+}

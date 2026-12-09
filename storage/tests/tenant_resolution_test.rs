@@ -20,6 +20,9 @@ async fn setup_pool() -> Option<sqlx::PgPool> {
     Some(pool)
 }
 
+/// A verified domain maps to one tenant only: the unique index on
+/// `lower(domain)` (migration 031) refuses a second tenant's claim, so the
+/// email-based resolution can never be ambiguous and keeps the first owner.
 #[tokio::test]
 async fn resolve_verified_tenant_fails_closed_when_domain_mapping_is_ambiguous() {
     let Some(pool) = setup_pool().await else {
@@ -32,27 +35,22 @@ async fn resolve_verified_tenant_fails_closed_when_domain_mapping_is_ambiguous()
     let slug_b = unique_id("tenant-ambig-b");
     store.create_tenant(&slug_a, &slug_a).await.unwrap();
     store.create_tenant(&slug_b, &slug_b).await.unwrap();
+    let domain = format!("{}.example.com", unique_id("shared"));
 
     store
-        .add_verified_domain_mapping(&slug_a, "shared.example.com")
+        .add_verified_domain_mapping(&slug_a, &domain)
         .await
         .unwrap();
     store
-        .add_verified_domain_mapping(&slug_b, "shared.example.com")
+        .add_verified_domain_mapping(&slug_b, &domain.to_uppercase())
         .await
-        .unwrap();
+        .expect_err("a second tenant must not claim a verified domain");
 
-    let err = store
-        .resolve_verified_tenant(None, Some("user@shared.example.com"))
+    let resolved = store
+        .resolve_verified_tenant(None, Some(&format!("user@{domain}")))
         .await
-        .expect_err("ambiguous verified mappings must fail closed");
-
-    match err {
-        TenantResolutionError::AmbiguousVerifiedMapping(tenant_ids) => {
-            assert_eq!(tenant_ids.len(), 2);
-        }
-        other => panic!("expected AmbiguousVerifiedMapping, got {other:?}"),
-    }
+        .expect("the domain still resolves to its first owner");
+    assert_eq!(resolved.tenant.slug, slug_a);
 }
 
 #[tokio::test]

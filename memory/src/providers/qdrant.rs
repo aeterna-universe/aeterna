@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch, RestoreMode, RestoreOutcome};
 use qdrant_client::{
     Qdrant,
     qdrant::{
@@ -105,6 +105,81 @@ pub(crate) fn search_filter(
     Filter::all(must)
 }
 
+/// Owner conditions ([`crate::scope::layer_conditions`]) of `ctx` over
+/// `layers`, as one condition to add to a filter's `must`: a memory must be
+/// in one of `layers` and meet that layer's conditions. `Ok(None)`: no
+/// memory of `layers` is visible to `ctx`. An all-owners context adds no
+/// condition.
+pub(crate) fn owner_condition(
+    ctx: &mk_core::types::TenantContext,
+    layers: &[MemoryLayer],
+) -> Result<Option<Vec<qdrant_client::qdrant::Condition>>, serde_json::Error> {
+    use crate::scope::{OwnerCondition, layer_conditions};
+    use qdrant_client::qdrant::{Condition, Filter};
+    if ctx.scope.all_owners {
+        return Ok(Some(Vec::new()));
+    }
+    let mut per_layer = Vec::new();
+    for &layer in layers {
+        let Some(conditions) = layer_conditions(layer, ctx) else {
+            continue;
+        };
+        let mut must = vec![Condition::matches("layer", serde_json::to_string(&layer)?)];
+        must.extend(conditions.into_iter().map(|c| match c {
+            OwnerCondition::Equals(key, value) => Condition::matches(key, value),
+            OwnerCondition::Absent(key) => Condition::is_empty(key),
+        }));
+        per_layer.push(Condition::from(Filter::all(must)));
+    }
+    // Qdrant treats an empty `should` as "no constraint": nothing visible
+    // must be reported, not turned into "everything".
+    if per_layer.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(vec![Condition::from(Filter::any(per_layer))]))
+}
+
+/// [`search_filter`] restricted to what `ctx` may see in any layer;
+/// `Ok(None)` when it may see nothing.
+pub(crate) fn scoped_search_filter(
+    ctx: &mk_core::types::TenantContext,
+    filters: &HashMap<String, Value>,
+) -> Result<Option<qdrant_client::qdrant::Filter>, serde_json::Error> {
+    let Some(owner) = owner_condition(ctx, &crate::scope::ALL_LAYERS)? else {
+        return Ok(None);
+    };
+    let mut filter = search_filter(ctx.tenant_id.as_str(), filters);
+    filter.must.extend(owner);
+    Ok(Some(filter))
+}
+
+/// [`list_filter`] restricted to what `ctx` may see of `layer`; `Ok(None)`
+/// when it may see nothing of it.
+pub(crate) fn scoped_list_filter(
+    ctx: &mk_core::types::TenantContext,
+    layer: MemoryLayer,
+) -> Result<Option<qdrant_client::qdrant::Filter>, serde_json::Error> {
+    let Some(owner) = owner_condition(ctx, &[layer])? else {
+        return Ok(None);
+    };
+    let mut filter = list_filter(ctx.tenant_id.as_str(), layer)?;
+    filter.must.extend(owner);
+    Ok(Some(filter))
+}
+
+/// Payload fields filtered on, created as keyword indexes with the
+/// collection: the tenant, the layer and the owner identifiers.
+const INDEXED_KEYWORD_FIELDS: [&str; 8] = [
+    crate::scope::TENANT_KEY,
+    "layer",
+    crate::scope::USER_KEY,
+    crate::scope::AGENT_KEY,
+    crate::scope::SESSION_KEY,
+    crate::scope::PROJECT_KEY,
+    crate::scope::TEAM_KEY,
+    crate::scope::ORG_KEY,
+];
+
 pub struct QdrantProvider {
     client: Arc<Qdrant>,
     collection_name: String,
@@ -176,9 +251,77 @@ impl QdrantProvider {
                 }
                 return Err(e.into());
             }
+            self.create_payload_indexes().await?;
         }
 
         Ok(())
+    }
+
+    /// Keyword indexes on the fields every read filters on
+    /// ([`INDEXED_KEYWORD_FIELDS`]). Creating an index that exists is a
+    /// no-op in Qdrant, so a replica that lost the creation race may repeat
+    /// it.
+    async fn create_payload_indexes(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use qdrant_client::qdrant::{CreateFieldIndexCollectionBuilder, FieldType};
+        for field in INDEXED_KEYWORD_FIELDS {
+            self.client
+                .create_field_index(
+                    CreateFieldIndexCollectionBuilder::new(
+                        self.collection_name.clone(),
+                        field,
+                        FieldType::Keyword,
+                    )
+                    .wait(true),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Write `entry` as it is (already stamped).
+    async fn upsert(
+        &self,
+        entry: &MemoryEntry,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let point = self.entry_to_point(entry)?;
+        use qdrant_client::qdrant::UpsertPointsBuilder;
+        // `wait`: without it Qdrant only acknowledges the request and applies
+        // it later, so a rejected write (e.g. a vector of the wrong
+        // dimension) still returns Ok and the memory is silently lost, and a
+        // read right after the add may not see it.
+        let request =
+            UpsertPointsBuilder::new(self.collection_name.clone(), vec![point]).wait(true);
+        self.client.upsert_points(request).await?;
+        Ok(())
+    }
+
+    /// The memory stored at `id`'s point, whoever owns it. Callers apply
+    /// the visibility rule.
+    async fn stored_entry(
+        &self,
+        id: &str,
+    ) -> Result<Option<MemoryEntry>, Box<dyn std::error::Error + Send + Sync>> {
+        use qdrant_client::qdrant::GetPointsBuilder;
+        let request = GetPointsBuilder::new(self.collection_name.clone(), vec![point_id_for(id)])
+            .with_payload(true)
+            .with_vectors(true);
+        let result = self.client.get_points(request).await?;
+        result
+            .result
+            .into_iter()
+            .next()
+            .map(|point| {
+                self.point_to_entry(ScoredPoint {
+                    id: point.id,
+                    version: 0,
+                    score: 1.0,
+                    payload: point.payload,
+                    vectors: point.vectors,
+                    order_value: None,
+                    shard_key: None,
+                })
+            })
+            .transpose()
     }
 
     fn entry_to_point(
@@ -202,6 +345,18 @@ impl QdrantProvider {
             && let Some(tid) = tenant_id.as_str()
         {
             payload.insert("tenant_id".to_string(), tid.to_string().into());
+        }
+        // Owner identifiers (`crate::scope`) are top-level, indexed fields:
+        // every read filters on them. They are authoritative on read.
+        for key in crate::scope::OWNER_KEYS {
+            if let Some(v) = entry
+                .metadata
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                payload.insert(key.to_string(), v.to_string().into());
+            }
         }
 
         // Patchable keys live as top-level fields, which are authoritative on
@@ -259,6 +414,17 @@ impl QdrantProvider {
             if let Some(v) = payload.get(key) {
                 let v: Value = v.clone().into();
                 if !v.is_null() {
+                    metadata.insert(key.to_string(), v);
+                }
+            }
+        }
+        // The top-level owner fields are what reads are filtered on; the
+        // copy in the serialised metadata is not trusted.
+        for key in crate::scope::OWNER_KEYS {
+            metadata.remove(key);
+            if let Some(v) = payload.get(key) {
+                let v: Value = v.clone().into();
+                if v.as_str().is_some_and(|s| !s.is_empty()) {
                     metadata.insert(key.to_string(), v);
                 }
             }
@@ -339,6 +505,47 @@ impl QdrantProvider {
     }
 }
 
+/// `true` when `stored` and `incoming` are the same memory id of the same
+/// tenant and owner (`crate::scope::owner_key`).
+fn same_owner(stored: &MemoryEntry, incoming: &MemoryEntry) -> bool {
+    let tenant = |e: &MemoryEntry| {
+        e.metadata
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    stored.id == incoming.id
+        && tenant(stored).is_some()
+        && tenant(stored) == tenant(incoming)
+        && crate::scope::owner_key(stored) == crate::scope::owner_key(incoming)
+}
+
+/// What restoring `incoming` for `tenant` does when `stored` is the point
+/// its id maps to: another tenant's point (or another id mapping to the
+/// same point) is never overwritten; a copy of the same tenant is kept or
+/// replaced according to `mode`.
+pub(crate) fn restore_decision(
+    stored: Option<&MemoryEntry>,
+    incoming: &MemoryEntry,
+    tenant: &str,
+    mode: RestoreMode,
+) -> RestoreOutcome {
+    let Some(stored) = stored else {
+        return RestoreOutcome::Written { replaced: false };
+    };
+    let stored_tenant = stored.metadata.get("tenant_id").and_then(Value::as_str);
+    if stored.id != incoming.id || stored_tenant != Some(tenant) {
+        return RestoreOutcome::ForeignTenant;
+    }
+    match mode {
+        RestoreMode::SkipExisting => RestoreOutcome::KeptExisting,
+        RestoreMode::Merge if stored.updated_at >= incoming.updated_at => {
+            RestoreOutcome::KeptExisting
+        }
+        RestoreMode::Merge | RestoreMode::Replace => RestoreOutcome::Written { replaced: true },
+    }
+}
+
 /// Importance stored in a point payload: a finite number, else `None`
 /// (entries written before the field existed have none).
 fn importance_from_payload(value: Option<Value>) -> Option<f32> {
@@ -355,31 +562,22 @@ impl MemoryProviderAdapter for QdrantProvider {
         ctx: mk_core::types::TenantContext,
         entry: MemoryEntry,
     ) -> Result<String, Self::Error> {
+        if ctx.scope.all_owners {
+            return Err("a context reading every owner's memories cannot write".into());
+        }
         self.ensure_collection().await?;
         let mut entry = entry;
-
-        entry
-            .metadata
-            .insert("tenant_id".to_string(), json!(ctx.tenant_id.as_str()));
-        entry
-            .metadata
-            .insert("user_id".to_string(), json!(ctx.user_id.as_str()));
-
-        if let Some(agent_id) = &ctx.agent_id {
-            entry
-                .metadata
-                .insert("agent_id".to_string(), json!(agent_id));
+        crate::scope::stamp(&mut entry, &ctx);
+        // Collections are shared by every tenant and the point id is
+        // derived from the memory id: an add must not replace a point that
+        // belongs to another tenant or owner (or to another id that maps to
+        // the same point). The owner's own re-add still replaces it.
+        if let Some(existing) = self.stored_entry(&entry.id).await?
+            && !same_owner(&existing, &entry)
+        {
+            return Err(format!("memory id {} is already taken", entry.id).into());
         }
-
-        let point = self.entry_to_point(&entry)?;
-        use qdrant_client::qdrant::UpsertPointsBuilder;
-        // `wait`: without it Qdrant only acknowledges the request and applies
-        // it later, so a rejected write (e.g. a vector of the wrong
-        // dimension) still returns Ok and the memory is silently lost, and a
-        // read right after the add may not see it.
-        let request =
-            UpsertPointsBuilder::new(self.collection_name.clone(), vec![point]).wait(true);
-        self.client.upsert_points(request).await?;
+        self.upsert(&entry).await?;
         Ok(entry.id)
     }
 
@@ -393,7 +591,9 @@ impl MemoryProviderAdapter for QdrantProvider {
         self.ensure_collection().await?;
         use qdrant_client::qdrant::SearchPointsBuilder;
 
-        let filter = search_filter(ctx.tenant_id.as_str(), &filters);
+        let Some(filter) = scoped_search_filter(&ctx, &filters)? else {
+            return Ok(Vec::new());
+        };
 
         let request =
             SearchPointsBuilder::new(self.collection_name.clone(), query_vector, limit as u64)
@@ -415,46 +615,26 @@ impl MemoryProviderAdapter for QdrantProvider {
         id: &str,
     ) -> Result<Option<MemoryEntry>, Self::Error> {
         self.ensure_collection().await?;
-        use qdrant_client::qdrant::GetPointsBuilder;
-
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant get point");
 
-        let request = GetPointsBuilder::new(self.collection_name.clone(), vec![point_id_for(id)])
-            .with_payload(true)
-            .with_vectors(true);
-
-        let result = self.client.get_points(request).await?;
-        if let Some(point) = result.result.into_iter().next() {
-            let entry = self.point_to_entry(ScoredPoint {
-                id: point.id,
-                version: 0,
-                score: 1.0,
-                payload: point.payload,
-                vectors: point.vectors,
-                order_value: None,
-                shard_key: None,
-            })?;
-
-            if entry.metadata.get("tenant_id").and_then(|t| t.as_str())
-                != Some(ctx.tenant_id.as_str())
-                || entry.id != id
-            {
-                return Ok(None);
-            }
-
-            Ok(Some(entry))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .stored_entry(id)
+            .await?
+            .filter(|entry| crate::scope::is_visible(entry, &ctx) && entry.id == id))
     }
 
+    /// Replaces a memory visible to `ctx`, keeping its tenant and owner.
     async fn update(
         &self,
         ctx: mk_core::types::TenantContext,
         entry: MemoryEntry,
     ) -> Result<(), Self::Error> {
-        self.add(ctx, entry).await?;
-        Ok(())
+        let Some(existing) = self.get(ctx, &entry.id).await? else {
+            return Err("Entry not found or access denied".into());
+        };
+        let mut entry = entry;
+        crate::scope::copy_owner(&existing, &mut entry);
+        self.upsert(&entry).await
     }
 
     async fn delete(
@@ -489,7 +669,9 @@ impl MemoryProviderAdapter for QdrantProvider {
 
         tracing::debug!(tenant_id = %ctx.tenant_id, "Qdrant list points");
 
-        let filter = list_filter(ctx.tenant_id.as_str(), layer)?;
+        let Some(filter) = scoped_list_filter(&ctx, layer)? else {
+            return Ok((Vec::new(), None));
+        };
 
         let scroll_request = qdrant_client::qdrant::ScrollPoints {
             collection_name: self.collection_name.clone(),
@@ -526,6 +708,33 @@ impl MemoryProviderAdapter for QdrantProvider {
         Ok((entries?, next_cursor))
     }
 
+    /// Writes the archived `entry` for `tenant_id` with the owner stamps it
+    /// carries (see [`restore_decision`]).
+    async fn restore(
+        &self,
+        tenant_id: &mk_core::types::TenantId,
+        entry: MemoryEntry,
+        mode: RestoreMode,
+        dry_run: bool,
+    ) -> Result<RestoreOutcome, Self::Error> {
+        self.ensure_collection().await?;
+        let mut entry = entry;
+        entry
+            .metadata
+            .insert("tenant_id".to_string(), json!(tenant_id.as_str()));
+        // Read-side scores are not part of the memory.
+        entry.metadata.remove("score");
+        if entry.embedding.is_none() {
+            return Err(format!("archived memory {} has no embedding", entry.id).into());
+        }
+        let stored = self.stored_entry(&entry.id).await?;
+        let outcome = restore_decision(stored.as_ref(), &entry, tenant_id.as_str(), mode);
+        if matches!(outcome, RestoreOutcome::Written { .. }) && !dry_run {
+            self.upsert(&entry).await?;
+        }
+        Ok(outcome)
+    }
+
     /// In-place payload update (`set_payload` / `delete_payload`), each
     /// atomic per point and leaving every other field untouched. Only
     /// [`super::PATCHABLE_METADATA_KEYS`] and the importance score can be
@@ -549,7 +758,11 @@ impl MemoryProviderAdapter for QdrantProvider {
                 .chain(patch.condition.iter().map(|(k, _)| k)),
         )?;
         self.ensure_collection().await?;
-        let filter = patch_filter(ctx.tenant_id.as_str(), id, patch.condition.as_ref())?;
+        let Some(owner) = owner_condition(&ctx, &crate::scope::ALL_LAYERS)? else {
+            return Ok(());
+        };
+        let mut filter = patch_filter(ctx.tenant_id.as_str(), id, patch.condition.as_ref())?;
+        filter.must.extend(owner);
 
         if !patch.remove_metadata.is_empty() {
             use qdrant_client::qdrant::DeletePayloadPointsBuilder;
@@ -708,6 +921,136 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn user_ctx(user: &str) -> mk_core::types::TenantContext {
+        mk_core::types::TenantContext::new(
+            mk_core::types::TenantId::new("t1".to_string()).unwrap(),
+            mk_core::types::UserId::new(user.to_string()).unwrap(),
+        )
+    }
+
+    /// The `(layer, owner conditions)` of the owner clause of `filter`.
+    fn owner_clause(filter: &qdrant_client::qdrant::Filter) -> Vec<(String, Vec<String>)> {
+        use qdrant_client::qdrant::condition::ConditionOneOf;
+        use qdrant_client::qdrant::r#match::MatchValue;
+        let any = filter
+            .must
+            .iter()
+            .find_map(|c| match &c.condition_one_of {
+                Some(ConditionOneOf::Filter(f)) => Some(f.clone()),
+                _ => None,
+            })
+            .expect("owner clause");
+        any.should
+            .iter()
+            .map(|c| match &c.condition_one_of {
+                Some(ConditionOneOf::Filter(f)) => {
+                    let mut layer = String::new();
+                    let mut conds = Vec::new();
+                    for m in &f.must {
+                        match &m.condition_one_of {
+                            Some(ConditionOneOf::Field(fc)) => {
+                                let v = match fc.r#match.clone().and_then(|m| m.match_value) {
+                                    Some(MatchValue::Keyword(k)) => k,
+                                    other => format!("{other:?}"),
+                                };
+                                if fc.key == "layer" {
+                                    layer = v;
+                                } else {
+                                    conds.push(format!("{}={v}", fc.key));
+                                }
+                            }
+                            Some(ConditionOneOf::IsEmpty(e)) => conds.push(format!("{}=∅", e.key)),
+                            other => panic!("unexpected {other:?}"),
+                        }
+                    }
+                    (layer, conds)
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_filter_restricts_each_layer_to_the_callers_scope() {
+        let mut c = user_ctx("user-a");
+        c.scope.project_id = Some("px".to_string());
+        let filter = scoped_search_filter(&c, &HashMap::new()).unwrap().unwrap();
+        assert_eq!(
+            owner_clause(&filter),
+            vec![
+                (
+                    "\"Agent\"".to_string(),
+                    vec!["user_id=user-a".to_string(), "agent_id=∅".to_string()]
+                ),
+                ("\"User\"".to_string(), vec!["user_id=user-a".to_string()]),
+                ("\"Project\"".to_string(), vec!["project_id=px".to_string()]),
+                ("\"Tenant\"".to_string(), vec![]),
+            ],
+            "no session, team or org: those layers are not searched"
+        );
+        assert_eq!(tenant_keys(&filter), vec!["tenant_id".to_string()]);
+    }
+
+    #[test]
+    fn list_filter_of_an_invisible_layer_is_none() {
+        let c = user_ctx("user-a");
+        assert!(
+            scoped_list_filter(&c, MemoryLayer::Project)
+                .unwrap()
+                .is_none()
+        );
+        assert!(scoped_list_filter(&c, MemoryLayer::User).unwrap().is_some());
+        let mut system = user_ctx("system");
+        system.scope = mk_core::types::MemoryScope::all_owners();
+        let f = scoped_list_filter(&system, MemoryLayer::Project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.must.len(), 2, "tenant and layer only");
+    }
+
+    #[test]
+    fn owner_fields_are_top_level_and_authoritative_on_read() {
+        let provider = setup_provider();
+        let mut entry = MemoryEntry {
+            id: "u1".to_string(),
+            layer: MemoryLayer::User,
+            embedding: Some(vec![0.1, 0.2, 0.3]),
+            ..MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut entry, &user_ctx("user-a"));
+        let point = provider.entry_to_point(&entry).unwrap();
+        let v: Value = point.payload["user_id"].clone().into();
+        assert_eq!(v, json!("user-a"));
+        // A forged copy inside the serialised metadata is ignored.
+        let mut payload = point.payload.clone();
+        payload.insert(
+            "metadata".to_string(),
+            r#"{"user_id":"user-b","project_id":"px"}"#.to_string().into(),
+        );
+        let read = provider
+            .point_to_entry(ScoredPoint {
+                id: point.id.clone(),
+                version: 0,
+                score: 1.0,
+                payload,
+                vectors: Some(VectorsOutput {
+                    vectors_options: Some(VectorsOptions::Vector(VectorOutput {
+                        vector: Some(qdrant_client::qdrant::vector_output::Vector::Dense(
+                            qdrant_client::qdrant::DenseVector {
+                                data: vec![0.1, 0.2, 0.3],
+                            },
+                        )),
+                        ..Default::default()
+                    })),
+                }),
+                order_value: None,
+                shard_key: None,
+            })
+            .unwrap();
+        assert_eq!(read.metadata["user_id"], json!("user-a"));
+        assert!(!read.metadata.contains_key("project_id"));
     }
 
     #[test]
@@ -1142,5 +1485,64 @@ mod tests {
         let result = provider.point_to_entry(point);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().to_string(), "Point missing vector");
+    }
+
+    fn restorable(id: &str, tenant: &str, updated_at: i64) -> MemoryEntry {
+        let mut e = MemoryEntry {
+            id: id.to_string(),
+            updated_at,
+            ..Default::default()
+        };
+        e.metadata.insert("tenant_id".to_string(), json!(tenant));
+        e
+    }
+
+    #[test]
+    fn restore_never_overwrites_another_tenants_point() {
+        let stored = restorable("m1", "tenant-a", 1);
+        let incoming = restorable("m1", "tenant-b", 5);
+        for mode in [
+            RestoreMode::Merge,
+            RestoreMode::Replace,
+            RestoreMode::SkipExisting,
+        ] {
+            assert_eq!(
+                restore_decision(Some(&stored), &incoming, "tenant-b", mode),
+                RestoreOutcome::ForeignTenant
+            );
+        }
+        // Another id mapping to the same point is not this memory either.
+        let other_id = restorable("m2", "tenant-b", 1);
+        assert_eq!(
+            restore_decision(Some(&other_id), &incoming, "tenant-b", RestoreMode::Replace),
+            RestoreOutcome::ForeignTenant
+        );
+    }
+
+    #[test]
+    fn restore_modes_decide_over_the_same_tenants_copy() {
+        let stored = restorable("m1", "t", 10);
+        let older = restorable("m1", "t", 5);
+        let newer = restorable("m1", "t", 20);
+        assert_eq!(
+            restore_decision(None, &older, "t", RestoreMode::SkipExisting),
+            RestoreOutcome::Written { replaced: false }
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &newer, "t", RestoreMode::SkipExisting),
+            RestoreOutcome::KeptExisting
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &older, "t", RestoreMode::Merge),
+            RestoreOutcome::KeptExisting
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &newer, "t", RestoreMode::Merge),
+            RestoreOutcome::Written { replaced: true }
+        );
+        assert_eq!(
+            restore_decision(Some(&stored), &older, "t", RestoreMode::Replace),
+            RestoreOutcome::Written { replaced: true }
+        );
     }
 }

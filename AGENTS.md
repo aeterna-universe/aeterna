@@ -280,7 +280,7 @@ Aeterna runs as a Kubernetes ReplicaSet. Agents connecting via MCP or A2A must a
 - **Request routing is non-sticky** -- consecutive requests from the same agent may hit different replicas. Do not assume in-process state persists between requests.
 - **Memory operations are immediately consistent** -- writes to PostgreSQL/Qdrant are visible to all replicas immediately.
 - **Cache staleness window** -- provider registry and quota caches have TTL (1h and 5min respectively). A config change may take up to TTL to propagate to all replicas.
-- **Export/import jobs** -- job state is stored in Redis, so polling from any replica works. Download requests are served from S3, not local filesystem.
+- **Export/import jobs** -- job state is stored in the Postgres `backup_jobs` table, so polling from any replica works. Archives (exports and uploaded imports) live in the S3 backup bucket, never on a replica's disk; downloads are served from S3.
 - **WebSocket connections are per-replica** -- if a replica restarts, WebSocket clients must reconnect (potentially to a different replica).
 
 ---
@@ -500,7 +500,6 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE` | `2` | Negative rewards that mark an episode failed |
 | `AETERNA_HINDSIGHT_REPLAY_MAX_REWARD_SUM` | `-0.5` | Reward sum at or below which an episode counts as failed |
 | `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR` | `20` | Replay LLM budget per tenant per hour |
-| `AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER` | `project` | Layer for corrective memories |
 | `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` | `3600` | Window for agent and user episode ids |
 | `AETERNA_TRAJECTORY_RETENTION_DAYS` | `90` | Trajectory event retention |
 | `AETERNA_COMPACTION_ENABLED` | `true` | Enable `memory_compaction` |

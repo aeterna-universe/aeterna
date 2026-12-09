@@ -148,7 +148,11 @@ async fn test_full_integration_mcp_to_adapters() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let memory_manager = Arc::new(MemoryManager::new());
+    // memory_add embeds the content, as the server's manager does.
+    let memory_manager = Arc::new(
+        MemoryManager::new()
+            .with_embedding_service(Arc::new(memory::embedding::MockEmbeddingService::new(1536))),
+    );
     let provider: Arc<
         dyn MemoryProviderAdapter<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync,
     > = Arc::new(MockProvider::new());

@@ -57,6 +57,57 @@ fn importance_rank(e: &MemoryEntry) -> f32 {
 /// the provider) is at least `threshold`. A `threshold` of 0 or less keeps
 /// everything; a hit that carries no similarity score is kept, since it
 /// cannot be compared.
+/// Prefix of the error of a write to a layer whose scope identifier the
+/// context lacks (`crate::scope::missing_identifier`). The HTTP API maps it
+/// to `400 missing_identifier`.
+pub const MISSING_IDENTIFIER_ERROR: &str = "missing identifier";
+
+/// `Err` when `ctx` lacks the identifier a write to `layer` needs.
+fn check_layer_identifier(
+    layer: MemoryLayer,
+    ctx: &TenantContext,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match crate::scope::missing_identifier(layer, ctx) {
+        None => Ok(()),
+        Some(key) => {
+            Err(format!("{MISSING_IDENTIFIER_ERROR}: the {layer} layer needs a {key}").into())
+        }
+    }
+}
+
+/// Prefix of the error of a change the caller may not make in a layer it
+/// can read (`mk_core::visibility::may_write`). The HTTP API maps it to
+/// `403 forbidden_layer`, MCP to "unauthorized".
+pub const WRITE_DENIED_ERROR: &str = "write denied";
+
+/// `Err` when `ctx` may not make `op` in `layer`.
+fn check_write(
+    layer: MemoryLayer,
+    ctx: &TenantContext,
+    op: mk_core::visibility::WriteOp<'_>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if mk_core::visibility::may_write(layer, ctx, op) {
+        return Ok(());
+    }
+    let why = match (layer, op) {
+        (_, _) if ctx.scope.service_principal => {
+            "a service token writes only its own Agent-layer memories"
+        }
+        (MemoryLayer::Team, _) => "the Team layer needs a role on the team itself",
+        (MemoryLayer::Org, _) => "the Org layer needs a role on the org itself",
+        _ => "only the author or a tenant admin may change this memory",
+    };
+    Err(format!("{WRITE_DENIED_ERROR}: {why}").into())
+}
+
+/// The author (stamped `user_id`) of `entry`.
+fn author_of(entry: &MemoryEntry) -> Option<&str> {
+    entry
+        .metadata
+        .get(mk_core::visibility::USER_KEY)
+        .and_then(serde_json::Value::as_str)
+}
+
 fn meets_threshold(e: &MemoryEntry, threshold: f32) -> bool {
     if threshold.is_nan() || threshold <= 0.0 {
         return true;
@@ -103,6 +154,40 @@ impl mk_core::traits::LlmService for AnyhowLlmWrapper {
             .map_err(|e| anyhow::anyhow!("{}", e))
     }
 }
+/// How far in the future an add's `timestamp` may lie (clock skew between
+/// client and server).
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
+
+/// Parse an add's `timestamp` (RFC 3339) and check it against `now`.
+///
+/// # Errors
+/// Not RFC 3339, or later than `now` plus [`MAX_FUTURE_SKEW_SECS`].
+pub fn parse_occurred_at(
+    raw: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let at = chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|e| format!("timestamp is not RFC 3339: {e}"))?
+        .with_timezone(&chrono::Utc);
+    check_occurred_at(at, now)?;
+    Ok(at)
+}
+
+fn check_occurred_at(
+    at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    if at.timestamp() < 0 {
+        return Err("timestamp is before 1970-01-01T00:00:00Z".to_string());
+    }
+    if at > now + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS) {
+        return Err(format!(
+            "timestamp is in the future (more than {MAX_FUTURE_SKEW_SECS}s ahead of the server)"
+        ));
+    }
+    Ok(())
+}
+
 pub struct MemoryManager {
     providers: Arc<RwLock<ProviderMap>>,
     embedding_service: Option<
@@ -456,7 +541,6 @@ impl MemoryManager {
     /// A key of [`crate::providers::RESERVED_METADATA_KEYS`] in `metadata`
     /// ("reserved metadata key"), a denied `memory:add` permission, or an
     /// embedding or provider failure.
-    #[tracing::instrument(skip_all, fields(layer = ?layer))]
     pub async fn add_with_metadata(
         &self,
         ctx: TenantContext,
@@ -464,10 +548,38 @@ impl MemoryManager {
         layer: MemoryLayer,
         metadata: HashMap<String, serde_json::Value>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.add_at(ctx, content, layer, metadata, None).await
+    }
+
+    /// [`MemoryManager::add_with_metadata`] of something that happened at
+    /// `occurred_at` (default: now). The memory's `created_at`, and so the
+    /// valid-from of the graph edges the linker draws for it, is
+    /// `occurred_at`; `updated_at` is the time of the request.
+    ///
+    /// # Errors
+    /// As [`MemoryManager::add_with_metadata`], and `occurred_at` before
+    /// 1970-01-01 UTC or later than now plus [`MAX_FUTURE_SKEW_SECS`]
+    /// ("timestamp is in the future"). The time of the request is kept in
+    /// the [`crate::providers::INGESTED_AT_KEY`] metadata key.
+    #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    pub async fn add_at(
+        &self,
+        ctx: TenantContext,
+        content: &str,
+        layer: MemoryLayer,
+        metadata: HashMap<String, serde_json::Value>,
+        occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let now = chrono::Utc::now();
+        if let Some(at) = occurred_at {
+            check_occurred_at(at, now)?;
+        }
         let reserved = crate::providers::reserved_metadata_keys(metadata.keys());
         if !reserved.is_empty() {
             return Err(format!("reserved metadata key(s): {}", reserved.join(", ")).into());
         }
+        check_layer_identifier(layer, &ctx)?;
+        check_write(layer, &ctx, mk_core::visibility::WriteOp::Add)?;
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(&ctx, "memory:add", layer.to_string().as_str())
@@ -483,13 +595,18 @@ impl MemoryManager {
             .ok_or("Embedding service not configured")?;
         let vector = embedding_service.embed(content).await?;
 
+        let mut metadata = metadata;
+        metadata.insert(
+            crate::providers::INGESTED_AT_KEY.to_string(),
+            serde_json::json!(now.timestamp()),
+        );
         let entry = MemoryEntry {
             id: uuid::Uuid::new_v4().to_string(),
             content: content.to_string(),
             embedding: Some(vector),
             layer,
-            created_at: chrono::Utc::now().timestamp(),
-            updated_at: chrono::Utc::now().timestamp(),
+            created_at: occurred_at.unwrap_or(now).timestamp(),
+            updated_at: now.timestamp(),
             metadata,
             ..Default::default()
         };
@@ -553,10 +670,17 @@ impl MemoryManager {
         };
         let tenant = ctx.tenant_id.to_string();
         let memory_id = memory_id.to_string();
+        // The owner the provider stamped on the memory (`crate::scope`).
+        let mut stamped = MemoryEntry {
+            layer,
+            ..MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut stamped, ctx);
+        let owner = crate::scope::owner_ids(&stamped);
         tokio::spawn(async move {
             let result = tokio::time::timeout(
                 LINK_ENQUEUE_TIMEOUT,
-                queue.enqueue(&tenant, &memory_id, layer),
+                queue.enqueue(&tenant, &memory_id, layer, &owner),
             )
             .await;
             let error = match result {
@@ -1182,13 +1306,26 @@ impl MemoryManager {
 
     /// The most recent trajectory events (at most 1000) of `memory_id`,
     /// oldest first, read from the shared trajectory store. A store error is
-    /// logged and yields an empty list.
+    /// logged and yields an empty list, as does a memory that `ctx` cannot
+    /// see in any layer (the store itself is only tenant-scoped, and the
+    /// events carry other users' feedback reasoning).
     #[tracing::instrument(skip_all, fields(memory_id))]
     pub async fn get_trajectories(
         &self,
         ctx: &TenantContext,
         memory_id: &str,
     ) -> Vec<mk_core::types::MemoryTrajectoryEvent> {
+        let layers: Vec<MemoryLayer> = self.providers.read().await.keys().copied().collect();
+        let mut visible = false;
+        for layer in layers {
+            if let Ok(Some(_)) = self.get_from_layer(ctx.clone(), layer, memory_id).await {
+                visible = true;
+                break;
+            }
+        }
+        if !visible {
+            return Vec::new();
+        }
         match self.trajectory_store.for_memory(ctx, memory_id, 1000).await {
             Ok(records) => records
                 .into_iter()
@@ -1239,6 +1376,13 @@ impl MemoryManager {
             .get_from_layer(ctx.clone(), layer, memory_id)
             .await?
             .ok_or_else(|| format!("Memory {} not found in layer {:?}", memory_id, layer))?;
+        check_write(
+            layer,
+            &ctx,
+            mk_core::visibility::WriteOp::Change {
+                author: author_of(&entry),
+            },
+        )?;
         let episode_metadata = entry.metadata.clone();
 
         let current_score = entry.importance_score.unwrap_or(0.5);
@@ -1285,9 +1429,12 @@ impl MemoryManager {
     }
 
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
+    /// Promotes the caller's important memories of `layer` to the next layer
+    /// up (Agent to User, Session to Project) and returns the new ids.
+    /// Other layers have no target and promote nothing.
     pub async fn promote_important_memories(
         &self,
-        _ctx: TenantContext,
+        ctx: TenantContext,
         layer: MemoryLayer,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         use crate::promotion::PromotionService;
@@ -1297,11 +1444,14 @@ impl MemoryManager {
             self.knowledge_manager
                 .clone()
                 .ok_or("Knowledge manager not configured")?,
-        );
+        )
+        .with_config(self.config.clone());
 
-        promotion_service.optimize_layer(layer).await?;
+        let promoted = promotion_service
+            .promote_layer_memories(ctx, layer, &mk_core::types::LayerIdentifiers::default())
+            .await?;
 
-        Ok(vec![])
+        Ok(promoted)
     }
 
     #[tracing::instrument(skip_all, fields(limit))]
@@ -1451,6 +1601,8 @@ impl MemoryManager {
         layer: MemoryLayer,
         entry: MemoryEntry,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        check_layer_identifier(layer, &ctx)?;
+        check_write(layer, &ctx, mk_core::visibility::WriteOp::Add)?;
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1474,34 +1626,35 @@ impl MemoryManager {
         provider.get(ctx, id).await
     }
 
-    #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
-    /// Delete `id` from `layer` if it exists in the caller's tenant, as
-    /// [`MemoryManager::delete_from_layer`] does. Returns `false`, deleting
-    /// nothing, when the tenant has no such memory, including when the id
-    /// belongs to another tenant.
+    /// Delete memory `id` from `layer`, with its graph node and any
+    /// compaction summary derived from it.
+    ///
+    /// Returns `false`, changing nothing at all, when `id` is not a memory
+    /// of `layer` visible to `ctx` (unknown, another tenant's, or another
+    /// owner's): the provider read, the graph cascade and the compaction
+    /// cleanup are all skipped, so a caller cannot reach state derived from
+    /// a memory it cannot see.
     ///
     /// # Errors
     /// No provider for `layer`, or a provider, graph-cascade or compaction
     /// cleanup failure.
-    pub async fn delete_existing_from_layer(
-        &self,
-        ctx: mk_core::types::TenantContext,
-        layer: MemoryLayer,
-        id: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if self.get_from_layer(ctx.clone(), layer, id).await?.is_none() {
-            return Ok(false);
-        }
-        self.delete_from_layer(ctx, layer, id).await?;
-        Ok(true)
-    }
-
+    #[tracing::instrument(skip_all, fields(layer = ?layer, id))]
     pub async fn delete_from_layer(
         &self,
         ctx: mk_core::types::TenantContext,
         layer: MemoryLayer,
         id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(entry) = self.get_from_layer(ctx.clone(), layer, id).await? else {
+            return Ok(false);
+        };
+        check_write(
+            layer,
+            &ctx,
+            mk_core::visibility::WriteOp::Change {
+                author: author_of(&entry),
+            },
+        )?;
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1529,7 +1682,7 @@ impl MemoryManager {
         // after a failure here converges, because membership is removed last.
         self.on_source_deleted(&ctx, id).await?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Replace `entry` in `layer` (provider `update`).
@@ -1595,9 +1748,25 @@ impl MemoryManager {
         let Some((_, summary_layer)) = members.first().cloned() else {
             return Ok(false);
         };
+        // The membership table is per tenant; only a caller who can see the
+        // summary (its owner, `crate::scope`) may revert it. Anyone else
+        // gets the same answer as for an unknown summary, before any
+        // permission check could tell the two apart.
+        let Some(summary) = self
+            .get_from_layer(ctx.clone(), summary_layer, summary_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        check_write(
+            summary_layer,
+            ctx,
+            mk_core::visibility::WriteOp::Change {
+                author: author_of(&summary),
+            },
+        )?;
         // Reverting recreates the sources, so it needs the same permission as
-        // adding to the layer. Checked after the membership lookup so an
-        // unknown summary stays a plain "not found".
+        // adding to the layer.
         if let Some(auth) = &self.auth_service
             && !auth
                 .check_permission(ctx, "memory:add", summary_layer.to_string().as_str())
@@ -1663,8 +1832,9 @@ impl MemoryManager {
     /// source, the summary derived from it is deleted and the remaining
     /// sources are un-hidden; if `id` was itself a summary, its sources are
     /// un-hidden. Membership rows are removed last. No-op without
-    /// compaction support.
-    pub async fn on_source_deleted(
+    /// compaction support. Only for a memory the caller was just found to
+    /// see (see [`Self::delete_from_layer`]).
+    pub(crate) async fn on_source_deleted(
         &self,
         ctx: &TenantContext,
         id: &str,
@@ -1736,6 +1906,28 @@ impl MemoryManager {
         provider.list(ctx, layer, limit, cursor).await
     }
 
+    /// Restore an archived memory into its layer for `tenant_id`
+    /// (provider `restore`): the owner stamps it carries are kept, its
+    /// tenant is `tenant_id`, and another tenant's memory is never
+    /// overwritten.
+    ///
+    /// # Errors
+    /// No provider for the entry's layer, or a provider failure.
+    #[tracing::instrument(skip_all, fields(layer = ?entry.layer, id = %entry.id))]
+    pub async fn restore_to_layer(
+        &self,
+        tenant_id: &mk_core::types::TenantId,
+        entry: MemoryEntry,
+        mode: mk_core::types::RestoreMode,
+        dry_run: bool,
+    ) -> Result<mk_core::types::RestoreOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let providers = self.providers.read().await;
+        let provider = providers
+            .get(&entry.layer)
+            .ok_or_else(|| format!("No provider for layer {:?}", entry.layer))?;
+        provider.restore(tenant_id, entry, mode, dry_run).await
+    }
+
     #[tracing::instrument(skip_all, fields(layer = ?layer))]
     pub async fn list_all_from_layer(
         &self,
@@ -1764,12 +1956,280 @@ pub mod tests {
         GraphLinkQueue, InMemoryGraphLinkQueue, JobStatus, LinkJob, QueueError,
     };
 
+    /// A user of project `p1` (team `t1`, org `o1`): every layer but
+    /// Session is writable and visible (`crate::scope`).
     pub fn test_ctx() -> TenantContext {
         use std::str::FromStr;
-        TenantContext::new(
+        let mut ctx = TenantContext::new(
             TenantId::from_str("test-tenant").unwrap(),
             UserId::from_str("test-user").unwrap(),
-        )
+        );
+        ctx.scope = mk_core::types::MemoryScope {
+            project_id: Some("p1".to_string()),
+            team_id: Some("t1".to_string()),
+            org_id: Some("o1".to_string()),
+            ..Default::default()
+        };
+        ctx
+    }
+
+    /// Promoting a layer copies its important memories to the next layer
+    /// up, as the caller, and returns the new ids; unimportant ones stay.
+    #[tokio::test]
+    async fn promote_important_memories_promotes_session_to_project() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(knowledge::repository::GitRepository::new(temp_dir.path()).unwrap());
+        let km = Arc::new(knowledge::manager::KnowledgeManager::new(
+            repo,
+            Arc::new(knowledge::governance::GovernanceEngine::new()),
+        ));
+        let memory = manager_with_provider().await.with_knowledge_manager(km);
+        memory
+            .register_provider(
+                MemoryLayer::Session,
+                Arc::new(crate::providers::MockProvider::new()),
+            )
+            .await;
+        let mut ctx = test_ctx();
+        ctx.scope.session_id = Some("s1".to_string());
+
+        let mut important = MemoryEntry {
+            id: "important".to_string(),
+            content: "payment API requires an idempotency key".to_string(),
+            layer: MemoryLayer::Session,
+            ..Default::default()
+        };
+        important
+            .metadata
+            .insert("score".to_string(), serde_json::json!(1.0));
+        important
+            .metadata
+            .insert("access_count".to_string(), serde_json::json!(10));
+        let trivial = MemoryEntry {
+            id: "trivial".to_string(),
+            content: "said hello".to_string(),
+            layer: MemoryLayer::Session,
+            ..Default::default()
+        };
+        memory
+            .add_to_layer(ctx.clone(), MemoryLayer::Session, important)
+            .await
+            .unwrap();
+        memory
+            .add_to_layer(ctx.clone(), MemoryLayer::Session, trivial)
+            .await
+            .unwrap();
+
+        let promoted = memory
+            .promote_important_memories(ctx.clone(), MemoryLayer::Session)
+            .await
+            .unwrap();
+
+        assert_eq!(promoted.len(), 1);
+        let copy = memory
+            .get_from_layer(ctx, MemoryLayer::Project, &promoted[0])
+            .await
+            .unwrap()
+            .expect("promoted memory is in the Project layer");
+        assert_eq!(copy.content, "payment API requires an idempotency key");
+        assert_eq!(
+            copy.metadata.get("original_memory_id"),
+            Some(&serde_json::json!("important"))
+        );
+    }
+
+    /// A write to a layer whose identifier the caller lacks is refused
+    /// (spec: MISSING_IDENTIFIER); nothing is stored.
+    #[tokio::test]
+    async fn add_without_the_layer_identifier_is_refused() {
+        let memory = manager_with_provider().await;
+        let mut no_project = test_ctx();
+        no_project.scope = mk_core::types::MemoryScope::default();
+        let err = memory
+            .add(no_project.clone(), "x", MemoryLayer::Project)
+            .await
+            .expect_err("refused");
+        assert!(
+            err.to_string().starts_with(MISSING_IDENTIFIER_ERROR),
+            "{err}"
+        );
+        let (listed, _) = memory
+            .list_page_from_layer(test_ctx(), MemoryLayer::Project, 10, None)
+            .await
+            .unwrap();
+        assert!(listed.is_empty());
+    }
+
+    /// Another user of the tenant cannot read, list, rate or delete a
+    /// User-layer memory through the manager.
+    #[tokio::test]
+    async fn another_user_cannot_reach_a_user_layer_memory() {
+        let memory = MemoryManager::new().with_embedding_service(Arc::new(
+            crate::embedding::mock::MockEmbeddingService::new(3),
+        ));
+        memory
+            .register_provider(
+                MemoryLayer::User,
+                Arc::new(crate::providers::MockProvider::new()),
+            )
+            .await;
+        let a = test_ctx();
+        let mut b = test_ctx();
+        b.user_id = UserId::new("other-user".to_string()).unwrap();
+        let id = memory
+            .add(a.clone(), "private", MemoryLayer::User)
+            .await
+            .unwrap();
+
+        let hits = memory
+            .search(b.clone(), "private", 10, 0.0, HashMap::new())
+            .await
+            .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        assert!(
+            memory
+                .list_all_from_layer(b.clone(), MemoryLayer::User)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            memory
+                .record_reward(
+                    b.clone(),
+                    MemoryLayer::User,
+                    &id,
+                    mk_core::types::RewardSignal {
+                        reward_type: mk_core::types::RewardType::Irrelevant,
+                        score: -1.0,
+                        reasoning: None,
+                        agent_id: None,
+                        timestamp: 0,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            !memory
+                .delete_from_layer(b, MemoryLayer::User, &id)
+                .await
+                .unwrap()
+        );
+        let own = memory
+            .search(a, "private", 10, 0.0, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].importance_score, None);
+    }
+
+    #[tokio::test]
+    async fn add_at_records_when_the_memory_happened() {
+        let m = manager_with_provider().await;
+        let at = chrono::DateTime::parse_from_rfc3339("2023-04-10T23:07:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let before = chrono::Utc::now().timestamp();
+        let id = m
+            .add_at(
+                test_ctx(),
+                "moved office",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(at),
+            )
+            .await
+            .expect("add");
+        let entry = m
+            .get_from_layer(test_ctx(), MemoryLayer::Project, &id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(entry.created_at, at.timestamp());
+        assert!(entry.updated_at >= before, "updated_at is the request time");
+
+        let future = chrono::Utc::now() + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS + 60);
+        let err = m
+            .add_at(
+                test_ctx(),
+                "x",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(future),
+            )
+            .await
+            .expect_err("future refused");
+        assert!(err.to_string().contains("future"), "{err}");
+        let skewed = chrono::Utc::now() + chrono::Duration::seconds(MAX_FUTURE_SKEW_SECS / 2);
+        assert!(
+            m.add_at(
+                test_ctx(),
+                "y",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(skewed)
+            )
+            .await
+            .is_ok(),
+            "small clock skew is tolerated"
+        );
+    }
+
+    #[test]
+    fn occurred_at_is_rfc3339_and_not_in_the_future() {
+        let now = chrono::Utc::now();
+        let at = parse_occurred_at("2023-04-11T08:00:00+02:00", now).expect("parsed");
+        assert_eq!(at.timestamp(), 1_681_192_800);
+        assert!(parse_occurred_at("last tuesday", now).is_err());
+        let ahead = (now + chrono::Duration::hours(1)).to_rfc3339();
+        assert!(parse_occurred_at(&ahead, now).is_err());
+        // Nothing before the Unix epoch.
+        assert!(parse_occurred_at("1970-01-01T00:00:00Z", now).is_ok());
+        assert!(parse_occurred_at("1969-12-31T23:59:59Z", now).is_err());
+        assert!(parse_occurred_at("0001-01-01T00:00:00Z", now).is_err());
+    }
+
+    #[tokio::test]
+    async fn add_records_the_ingestion_time_apart_from_the_event_time() {
+        let m = manager_with_provider().await;
+        let mut ctx = TenantContext::new(
+            mk_core::types::TenantId::new("t".to_string()).unwrap(),
+            mk_core::types::UserId::new("u".to_string()).unwrap(),
+        );
+        ctx.scope.project_id = Some("p".to_string());
+        let long_ago = chrono::DateTime::from_timestamp(1_000_000_000, 0).unwrap();
+        let before = chrono::Utc::now().timestamp();
+        let id = m
+            .add_at(
+                ctx.clone(),
+                "an old event",
+                MemoryLayer::Project,
+                HashMap::new(),
+                Some(long_ago),
+            )
+            .await
+            .expect("add");
+        let stored = m
+            .get_from_layer(ctx.clone(), MemoryLayer::Project, &id)
+            .await
+            .unwrap()
+            .expect("stored");
+        assert_eq!(stored.created_at, 1_000_000_000);
+        let ingested = stored.metadata[crate::providers::INGESTED_AT_KEY]
+            .as_i64()
+            .expect("ingested_at");
+        assert!(ingested >= before, "{ingested} < {before}");
+        // A client cannot set it.
+        let forged = HashMap::from([(
+            crate::providers::INGESTED_AT_KEY.to_string(),
+            serde_json::json!(0),
+        )]);
+        assert!(
+            m.add_at(ctx, "x", MemoryLayer::Project, forged, None)
+                .await
+                .is_err()
+        );
     }
 
     async fn manager_with_provider() -> MemoryManager {
@@ -1791,7 +2251,13 @@ pub mod tests {
 
     #[async_trait]
     impl GraphLinkQueue for StubQueue {
-        async fn enqueue(&self, _: &str, _: &str, _: MemoryLayer) -> Result<bool, QueueError> {
+        async fn enqueue(
+            &self,
+            _: &str,
+            _: &str,
+            _: MemoryLayer,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<bool, QueueError> {
             if self.hang {
                 std::future::pending::<()>().await;
             }
@@ -1916,7 +2382,7 @@ pub mod tests {
             UserId::from_str("test-user").expect("user"),
         );
         assert!(
-            !m.delete_existing_from_layer(other, MemoryLayer::Project, &id)
+            !m.delete_from_layer(other, MemoryLayer::Project, &id)
                 .await
                 .expect("foreign delete")
         );
@@ -1928,12 +2394,12 @@ pub mod tests {
             "the foreign delete removed the memory"
         );
         assert!(
-            !m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, "nope")
+            !m.delete_from_layer(test_ctx(), MemoryLayer::Project, "nope")
                 .await
                 .expect("unknown delete")
         );
         assert!(
-            m.delete_existing_from_layer(test_ctx(), MemoryLayer::Project, &id)
+            m.delete_from_layer(test_ctx(), MemoryLayer::Project, &id)
                 .await
                 .expect("own delete")
         );
@@ -1943,6 +2409,25 @@ pub mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    /// Review F1: deleting a memory the caller cannot see is a no-op also
+    /// for the derived state: the graph node and its edges survive.
+    #[tokio::test]
+    async fn delete_of_an_unseen_memory_leaves_its_graph_node() {
+        let m = graph_manager_with_owners(config::GraphRetrievalDefaultMode::Off, "p1").await;
+        let mut outsider = test_ctx();
+        outsider.scope.project_id = Some("p2".to_string());
+        assert!(
+            !m.delete_from_layer(outsider, MemoryLayer::Project, "a")
+                .await
+                .expect("delete")
+        );
+        let neighbours = m
+            .get_graph_neighbors(test_ctx(), "a")
+            .await
+            .expect("neighbours");
+        assert_eq!(neighbours.len(), 1, "the edge of 'a' was removed");
     }
 
     /// G4: `threshold` drops vector hits whose similarity is below it.
@@ -2008,16 +2493,29 @@ pub mod tests {
     async fn graph_manager_with_default(
         default_mode: config::GraphRetrievalDefaultMode,
     ) -> MemoryManager {
+        graph_manager_with_owners(default_mode, "p1").await
+    }
+
+    /// [`graph_manager_with_default`] with the graph node of `b` owned by
+    /// project `b_project` (the memories themselves are all in `p1`).
+    async fn graph_manager_with_owners(
+        default_mode: config::GraphRetrievalDefaultMode,
+        b_project: &str,
+    ) -> MemoryManager {
         let ctx = test_ctx();
         let graph = Arc::new(DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap());
         for id in ["a", "b", "gold"] {
+            let project = if id == "b" { b_project } else { "p1" };
             graph
                 .add_node(
                     ctx.clone(),
                     GraphNode {
                         id: id.to_string(),
                         label: "memory".to_string(),
-                        properties: serde_json::json!({"layer": "Project"}),
+                        properties: serde_json::json!({
+                            "layer": "Project",
+                            "owner": {"project_id": project},
+                        }),
                         tenant_id: "test-tenant".to_string(),
                         memory_id: Some(id.to_string()),
                     },
@@ -2157,6 +2655,35 @@ pub mod tests {
         assert_eq!(gold.metadata["graph"]["viaGraph"], true);
         assert_eq!(gold.metadata["graph"]["mode"], "ppr");
         assert_eq!(results[0].metadata["graph"]["viaGraph"], false);
+    }
+
+    /// Design D5 on graph retrieval: a node the caller may not see is not
+    /// walked through, so `gold` (reached only via `b`, a node of another
+    /// project) is not surfaced and nothing names `b`.
+    #[tokio::test]
+    async fn graph_rerank_does_not_walk_through_a_hidden_node() {
+        let m = graph_manager_with_owners(config::GraphRetrievalDefaultMode::default(), "p2").await;
+        for mode in [
+            GraphRetrievalMode::FixedDepth,
+            GraphRetrievalMode::AnchorIntersection,
+            GraphRetrievalMode::Ppr,
+        ] {
+            let (results, _) = m
+                .search_text_with_graph(
+                    test_ctx(),
+                    "query words here",
+                    3,
+                    0.0,
+                    hit_filter(),
+                    None,
+                    Some(mode),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ids: Vec<&str> = results.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, vec!["a"], "{mode:?}");
+        }
     }
 
     #[tokio::test]
@@ -2341,7 +2868,7 @@ pub mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].reasoning.as_deref(), Some("great"));
         let records = store.for_memory(&test_ctx(), "m1", 10).await.unwrap();
-        assert_eq!(records[0].episode_id, "session:s1");
+        assert_eq!(records[0].episode_id, "session:test-user:s1");
         assert_eq!(records[0].layer, MemoryLayer::Project);
     }
 
@@ -2507,7 +3034,7 @@ pub mod tests {
             .for_memory(&test_ctx(), &id, 10)
             .await
             .expect("trajectory");
-        assert_eq!(records[0].episode_id, "session:s-42");
+        assert_eq!(records[0].episode_id, "session:test-user:s-42");
 
         for key in crate::providers::RESERVED_METADATA_KEYS {
             let meta = HashMap::from([(key.to_string(), serde_json::json!("x"))]);
@@ -2545,6 +3072,11 @@ pub mod tests {
         let events = m.get_trajectories(&test_ctx(), &id).await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].operation, mk_core::types::MemoryOperation::Add);
+        // Review F1 audit: the events of a memory another owner cannot see
+        // are not served to that owner.
+        let mut outsider = test_ctx();
+        outsider.scope.project_id = Some("p2".to_string());
+        assert!(m.get_trajectories(&outsider, &id).await.is_empty());
         assert_eq!(
             m.trajectory_store()
                 .operation_count(&test_ctx())

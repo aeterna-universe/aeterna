@@ -98,16 +98,23 @@ async fn test_sync_tools() -> Result<(), Box<dyn std::error::Error + Send + Sync
         author: None,
         updated_at: chrono::Utc::now().timestamp(),
     };
-    knowledge_repo.store(ctx, entry, "commit").await?;
+    knowledge_repo.store(ctx.clone(), entry, "commit").await?;
 
+    // The server runs tools as the authenticated caller, whose resolved
+    // scope names the project the Project-layer pointer is written for.
+    let mut caller = ctx;
+    caller.scope.project_id = Some("p1".to_string());
     let sync_resp = sync_now_tool
-        .call(json!({
-            "force": false,
-            "tenantContext": {
-                "tenant_id": "t1",
-                "user_id": "u1"
-            }
-        }))
+        .call_as(
+            &caller,
+            json!({
+                "force": false,
+                "tenantContext": {
+                    "tenant_id": "t1",
+                    "user_id": "u1"
+                }
+            }),
+        )
         .await?;
     assert!(sync_resp["success"].as_bool().unwrap());
 

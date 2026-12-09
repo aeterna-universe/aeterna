@@ -733,6 +733,50 @@ impl Server {
 }
 
 // ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+/// Output of one `aeterna` CLI run.
+#[derive(Debug)]
+pub struct CliRun {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CliRun {
+    /// The JSON document the command printed on stdout (`--json`).
+    pub fn json(&self) -> Value {
+        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "CLI printed no JSON ({e}): stdout={} stderr={}",
+                self.stdout, self.stderr
+            )
+        })
+    }
+}
+
+/// Run the `aeterna` CLI against `server` as `login` (a minted bearer
+/// token in `AETERNA_API_TOKEN`), with `home` as its home directory.
+pub async fn run_cli(server: &Server, login: &str, home: &Path, args: &[&str]) -> CliRun {
+    std::fs::create_dir_all(home).expect("cli home");
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_aeterna"));
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("AETERNA_SERVER_URL", &server.base)
+        .env("AETERNA_API_TOKEN", mint_token(login))
+        .current_dir(home);
+    let out = cmd.output().await.expect("run aeterna cli");
+    CliRun {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // API client
 // ---------------------------------------------------------------------------
 
@@ -764,6 +808,10 @@ pub struct Api {
     pub http: reqwest::Client,
     pub base: String,
     pub token: String,
+    /// Per tenant, the project `/memory/*` requests act in when they name
+    /// none (Project, Team and Org memories need one, design D5). `None`:
+    /// requests are sent as written.
+    default_projects: Option<Arc<tokio::sync::Mutex<HashMap<String, String>>>>,
 }
 
 impl Api {
@@ -772,10 +820,132 @@ impl Api {
             http: reqwest::Client::new(),
             base: server.base.clone(),
             token: mint_token(login),
+            default_projects: Some(Arc::new(tokio::sync::Mutex::new(HashMap::new()))),
         }
     }
 
+    /// A client with a raw bearer `token` (e.g. a service token).
+    #[must_use]
+    pub fn with_token(server: &Server, token: &str) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base: server.base.clone(),
+            token: token.to_string(),
+            default_projects: None,
+        }
+    }
+
+    /// Mint a service token for `tenant` (slug or id) with `capabilities`
+    /// (`POST /auth/tokens`, platform admin only); returns the token.
+    pub async fn mint_service_token(&self, tenant: &str, capabilities: &[&str]) -> String {
+        let (status, body) = self
+            .send(
+                reqwest::Method::POST,
+                "/auth/tokens",
+                Some("default"),
+                Some(json!({
+                    "name": format!("svc-{}", uuid::Uuid::new_v4().simple()),
+                    "tenantId": tenant,
+                    "capabilities": capabilities,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "mint service token: {body}");
+        body["token"].as_str().expect("token").to_string()
+    }
+
+    /// Send `/memory/*` requests exactly as written, without a default
+    /// `projectId`.
+    #[must_use]
+    pub fn without_default_project(mut self) -> Self {
+        self.default_projects = None;
+        self
+    }
+
+    /// The tenant's default project (`<tenant>-default-project`), created
+    /// with its team and org on first use. Looked up by name, so every
+    /// replica's `Api` of one tenant agrees on it.
+    async fn default_project(&self, tenant: &str) -> Option<String> {
+        let cache = self.default_projects.as_ref()?;
+        let mut cache = cache.lock().await;
+        if let Some(p) = cache.get(tenant) {
+            return Some(p.clone());
+        }
+        let name = format!("{tenant}-default-project");
+        let (status, listed) = self
+            .send(reqwest::Method::GET, "/project", Some(tenant), None)
+            .await;
+        if status != StatusCode::OK {
+            // A caller who may not list projects (e.g. an unprovisioned
+            // identity) sends its request as written, to be refused.
+            return None;
+        }
+        let existing = listed.as_array().and_then(|units| {
+            units
+                .iter()
+                .find(|u| u["name"] == name.as_str())
+                .and_then(|u| u["id"].as_str())
+                .map(str::to_string)
+        });
+        let project = match existing {
+            Some(p) => p,
+            None => {
+                let mut parent = None;
+                for (path, unit, parent_key) in [
+                    ("/org", format!("{tenant}-default-org"), None),
+                    ("/team", format!("{tenant}-default-team"), Some("orgId")),
+                    ("/project", name.clone(), Some("teamId")),
+                ] {
+                    let mut body = json!({"name": unit});
+                    if let (Some(key), Some(id)) = (parent_key, &parent) {
+                        body[key] = json!(id);
+                    }
+                    let (status, resp) = self
+                        .send(reqwest::Method::POST, path, Some(tenant), Some(body))
+                        .await;
+                    assert_eq!(status, StatusCode::CREATED, "create {path}: {resp}");
+                    parent = resp["id"].as_str().map(str::to_string);
+                }
+                parent.expect("project id")
+            }
+        };
+        cache.insert(tenant.to_string(), project.clone());
+        Some(project)
+    }
+
+    /// Like [`Self::send`], but a `/memory/*` request that names no
+    /// `projectId` acts in the tenant's default project (unless
+    /// [`Self::without_default_project`]).
     pub async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        tenant: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let scoped = path.starts_with("/memory/") && !path.starts_with("/memory/link-status");
+        let project = match tenant {
+            Some(t) if scoped => self.default_project(t).await,
+            _ => None,
+        };
+        let Some(project) = project else {
+            return self.send(method, path, tenant, body).await;
+        };
+        if path.ends_with("/uncompact") && !path.contains('?') {
+            let path = format!("{path}?projectId={project}");
+            return self.send(method, &path, tenant, body).await;
+        }
+        let body = body.map(|mut b| {
+            if let Some(obj) = b.as_object_mut() {
+                obj.entry("projectId").or_insert_with(|| json!(project));
+            }
+            b
+        });
+        self.send(method, path, tenant, body).await
+    }
+
+    /// One request, sent as written.
+    pub async fn send(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -836,6 +1006,77 @@ impl Api {
         resp["items"].as_array().cloned().unwrap_or_default()
     }
 
+    /// Create an organizational unit (`/org`, `/team` or `/project`) in
+    /// `tenant`; returns its id.
+    pub async fn create_unit(&self, tenant: &str, path: &str, body: Value) -> String {
+        let (status, resp) = self.post(path, Some(tenant), body).await;
+        assert_eq!(status, StatusCode::CREATED, "create {path}: {resp}");
+        resp["id"].as_str().expect("unit id").to_string()
+    }
+
+    /// Create an org, a team in it and `n` projects in that team; returns
+    /// `(org_id, team_id, project_ids)`.
+    pub async fn create_hierarchy(&self, tenant: &str, n: usize) -> (String, String, Vec<String>) {
+        let org = self
+            .create_unit(tenant, "/org", json!({"name": format!("{tenant}-org")}))
+            .await;
+        let team = self
+            .create_unit(
+                tenant,
+                "/team",
+                json!({"name": format!("{tenant}-team"), "orgId": org}),
+            )
+            .await;
+        let mut projects = Vec::new();
+        for i in 0..n {
+            projects.push(
+                self.create_unit(
+                    tenant,
+                    "/project",
+                    json!({"name": format!("{tenant}-project-{i}"), "teamId": team}),
+                )
+                .await,
+            );
+        }
+        (org, team, projects)
+    }
+
+    /// Make `user_id` a `developer` of `project` in `tenant`.
+    pub async fn add_project_member(&self, tenant: &str, project: &str, user_id: &str) {
+        let (status, body) = self
+            .post(
+                &format!("/project/{project}/members"),
+                Some(tenant),
+                json!({"userId": user_id, "role": "developer"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "add project member: {body}");
+    }
+
+    /// `POST /mcp/message` `tools/call` of `tool` with `tenant_context` and
+    /// `arguments`; returns the JSON-RPC response.
+    pub async fn mcp_call(&self, tool: &str, tenant_context: Value, arguments: Value) -> Value {
+        let resp = self
+            .http
+            .post(format!("{}/mcp/message", self.base))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "tenantContext": tenant_context,
+                    "arguments": arguments,
+                }
+            }))
+            .send()
+            .await
+            .expect("mcp request");
+        let text = resp.text().await.unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
+    }
+
     pub async fn feedback(&self, tenant: &str, id: &str, layer: &str, kind: &str, score: f32) {
         let (status, body) = self
             .post(
@@ -873,6 +1114,23 @@ where
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Provision a GitHub identity `login` as an Aeterna user (the IdP-sync
+/// service does this in production; the public API has no such route).
+/// Returns the user id. The user belongs to no tenant until a role is
+/// granted.
+pub async fn provision_user(pool: &PgPool, login: &str) -> String {
+    sqlx::query_scalar(
+        "INSERT INTO users (email, name, idp_provider, idp_subject, status, created_at, updated_at)
+         VALUES ($1, $2, 'github', $2, 'active', NOW(), NOW())
+         RETURNING id::text",
+    )
+    .bind(format!("{login}@example.com"))
+    .bind(login)
+    .fetch_one(pool)
+    .await
+    .expect("provision user")
 }
 
 /// Link-job status counts for a tenant.
@@ -968,5 +1226,62 @@ impl Env {
         if let Some(b) = self.backends.take() {
             b.remove().await;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object storage (backup archives)
+// ---------------------------------------------------------------------------
+
+pub const S3_BUCKET: &str = "aeterna-backups";
+pub const S3_ACCESS_KEY: &str = "e2eaccess";
+pub const S3_SECRET_KEY: &str = "e2esecret123";
+
+/// An S3-compatible store (MinIO) with the bucket [`S3_BUCKET`].
+pub struct ObjectStore {
+    pub container: ContainerAsync<GenericImage>,
+    pub endpoint: String,
+}
+
+impl ObjectStore {
+    pub async fn start() -> Self {
+        let container = GenericImage::new("bitnamilegacy/minio", "2025.7.23")
+            .with_exposed_port(ContainerPort::Tcp(9000))
+            .with_wait_for(WaitFor::message_on_either_std("API:"))
+            .with_env_var("MINIO_ROOT_USER", S3_ACCESS_KEY)
+            .with_env_var("MINIO_ROOT_PASSWORD", S3_SECRET_KEY)
+            .with_env_var("MINIO_DEFAULT_BUCKETS", S3_BUCKET)
+            .with_startup_timeout(Duration::from_secs(90))
+            .start()
+            .await
+            .expect("start minio container");
+        let port = container
+            .get_host_port_ipv4(9000)
+            .await
+            .expect("minio port");
+        Self {
+            container,
+            endpoint: format!("http://127.0.0.1:{port}"),
+        }
+    }
+
+    /// Server environment that makes this store the platform's backup
+    /// destination.
+    pub fn server_env(&self) -> Vec<(String, String)> {
+        [
+            ("AETERNA_BACKUP_S3_BUCKET", S3_BUCKET),
+            ("AETERNA_BACKUP_S3_ENDPOINT", self.endpoint.as_str()),
+            ("AETERNA_BACKUP_S3_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", S3_ACCESS_KEY),
+            ("AWS_SECRET_ACCESS_KEY", S3_SECRET_KEY),
+            ("AWS_REGION", "us-east-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    pub async fn remove(self) {
+        let _ = self.container.rm().await;
     }
 }

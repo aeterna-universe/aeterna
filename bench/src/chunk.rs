@@ -7,9 +7,12 @@
 //! memory within the linker's per-memory prompt cap more often than whole
 //! sessions would.
 //!
-//! The memory content starts with the session date because the add API takes
-//! no timestamp (every memory is stamped with the ingestion time); without it
-//! no arm could answer temporal questions. The same text goes to every arm.
+//! Each memory is added with its session's time as `timestamp`, so its
+//! creation time and its graph edges' valid-from are when the session
+//! happened, not when the benchmark ingested it. The content also starts with
+//! the session date, because the answer prompt reads memory content only;
+//! without it no arm could answer temporal questions. The same text goes to
+//! every arm.
 
 use serde::Serialize;
 
@@ -20,6 +23,9 @@ use crate::dataset::Question;
 pub struct Chunk {
     pub session_id: String,
     pub session_date: String,
+    /// The session date as RFC 3339 (UTC), the add's `timestamp`; `None`
+    /// when the dataset's date does not parse.
+    pub timestamp: Option<String>,
     /// Index of the session in the haystack.
     pub session_index: usize,
     /// Index of the round within its session.
@@ -40,6 +46,7 @@ pub fn rounds(question: &Question) -> Vec<Chunk> {
         .zip(&question.haystack_sessions)
         .enumerate()
     {
+        let timestamp = session_timestamp(date);
         let mut current: Vec<String> = Vec::new();
         let mut has_answer = false;
         let mut round = 0;
@@ -50,6 +57,7 @@ pub fn rounds(question: &Question) -> Vec<Chunk> {
             out.push(Chunk {
                 session_id: session_id.clone(),
                 session_date: date.clone(),
+                timestamp: timestamp.clone(),
                 session_index: si,
                 round: *round,
                 content: format!("Session date: {date}\n{}", current.join("\n")),
@@ -72,6 +80,23 @@ pub fn rounds(question: &Question) -> Vec<Chunk> {
         flush(&mut current, &mut has_answer, &mut round);
     }
     out
+}
+
+/// A LongMemEval session date (`2023/04/10 (Mon) 23:07`, or the date
+/// alone) as RFC 3339 in UTC; the dataset gives no time zone.
+#[must_use]
+pub fn session_timestamp(date: &str) -> Option<String> {
+    let mut parts = date.split_whitespace();
+    let day = chrono::NaiveDate::parse_from_str(parts.next()?, "%Y/%m/%d").ok()?;
+    let time = parts
+        .find(|p| p.contains(':'))
+        .and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok())
+        .unwrap_or(chrono::NaiveTime::MIN);
+    Some(
+        day.and_time(time)
+            .and_utc()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
 }
 
 #[cfg(test)]
@@ -141,6 +166,25 @@ mod tests {
             chunks[3].content,
             "Session date: 2024/01/02 (X) 09:00\nuser: hi"
         );
+    }
+
+    #[test]
+    fn rounds_carry_the_session_time() {
+        let chunks = rounds(&question(vec![vec![turn("user", "hi")]]));
+        assert_eq!(chunks[0].timestamp.as_deref(), Some("2024-01-01T09:00:00Z"));
+    }
+
+    #[test]
+    fn session_dates_become_rfc3339() {
+        assert_eq!(
+            session_timestamp("2023/04/10 (Mon) 23:07").as_deref(),
+            Some("2023-04-10T23:07:00Z")
+        );
+        assert_eq!(
+            session_timestamp("2023/05/20").as_deref(),
+            Some("2023-05-20T00:00:00Z")
+        );
+        assert_eq!(session_timestamp("someday"), None);
     }
 
     #[test]

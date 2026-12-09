@@ -24,6 +24,7 @@ async fn test_recursive_hierarchy_queries() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let org_id = unique_id("org");
@@ -97,6 +98,7 @@ async fn test_recursive_hierarchy_queries() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let ancestors_t2 = storage.get_ancestors(ctx2.clone(), &proj_id).await.unwrap();

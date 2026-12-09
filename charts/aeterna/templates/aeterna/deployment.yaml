@@ -153,6 +153,10 @@ spec:
               value: {{ include "aeterna.vectorStore.host" . | quote }}
             - name: QD_PORT
               value: {{ include "aeterna.vectorStore.port" . | quote }}
+            {{- if eq (include "aeterna.vectorStore.type" .) "qdrant" }}
+            - name: QD_GRPC_PORT
+              value: {{ include "aeterna.vectorStore.grpcPort" . | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.vectorStore.existingSecret }}
             - name: AETERNA_VECTOR_STORE_API_KEY

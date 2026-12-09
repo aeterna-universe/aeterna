@@ -195,7 +195,10 @@ These are set via the ConfigMap and Helm values — no secrets involved:
 | `AETERNA_REDIS_HOST` | Auto-resolved | — | Redis/Dragonfly host |
 | `AETERNA_REDIS_PORT` | Auto-resolved | `6379` | Redis/Dragonfly port |
 | `AETERNA_QDRANT_HOST` | Auto-resolved | — | Qdrant host |
-| `AETERNA_QDRANT_PORT` | Auto-resolved | `6334` | Qdrant gRPC port |
+| `AETERNA_QDRANT_PORT` | `vectorStore.port` | `6333` | Qdrant REST port (informational) |
+| `QD_HOST` | `vectorStore.host` | — | Qdrant host the server connects to |
+| `QD_PORT` | `vectorStore.port` | `6333` | Qdrant REST port |
+| `QD_GRPC_PORT` | `vectorStore.grpcPort` | `6334` | Qdrant gRPC port: the port the server's Qdrant client connects to |
 | `AETERNA_OPAL_ENABLED` | `opal.enabled` | `true` | Enable OPAL authorization |
 | `AETERNA_CEDAR_AGENT_HOST` | Auto-resolved | — | Cedar Agent service host |
 | `AETERNA_CEDAR_AGENT_PORT` | — | `8180` | Cedar Agent service port |

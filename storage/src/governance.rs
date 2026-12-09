@@ -646,10 +646,13 @@ impl GovernanceStorage {
     ) -> Result<GovernanceConfig, sqlx::Error> {
         let row: ConfigRow =
             // The function's id column is `config_id`; `ConfigRow` reads `id`.
+            // Its default row (no config anywhere in the chain) leaves the
+            // escalation timeout unset: read it as the library default.
             sqlx::query_as(
                 "SELECT config_id AS id, scope_level, approval_mode, min_approvers, \
                  timeout_hours, auto_approve_low_risk, escalation_enabled, \
-                 escalation_timeout_hours, escalation_contact, policy_settings, \
+                 COALESCE(escalation_timeout_hours, $5) AS escalation_timeout_hours, \
+                 escalation_contact, policy_settings, \
                  knowledge_settings, memory_settings \
                  FROM get_effective_governance_config($1, $2, $3, $4)",
             )
@@ -657,6 +660,7 @@ impl GovernanceStorage {
                 .bind(org_id)
                 .bind(team_id)
                 .bind(project_id)
+                .bind(GovernanceConfig::default().escalation_timeout_hours)
                 .fetch_one(&self.pool)
                 .await?;
 
@@ -1177,6 +1181,36 @@ impl GovernanceStorage {
         .await?;
 
         Ok(())
+    }
+
+    /// Revokes `principal_id`'s active `role` grants held in `tenant_id`
+    /// (at any scope inside it) and returns how many were revoked. The role
+    /// name matches case-insensitively; other tenants' grants are untouched.
+    pub async fn revoke_role_in_tenant(
+        &self,
+        principal_id: Uuid,
+        role: &str,
+        tenant_id: Uuid,
+        revoked_by: Uuid,
+    ) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            UPDATE governance_roles
+            SET revoked_at = NOW(), revoked_by = $4
+            WHERE principal_id = $1
+              AND lower(role) = lower($2)
+              AND tenant_id = $3
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(principal_id)
+        .bind(role)
+        .bind(tenant_id)
+        .bind(revoked_by)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
     }
 
     pub async fn list_roles(

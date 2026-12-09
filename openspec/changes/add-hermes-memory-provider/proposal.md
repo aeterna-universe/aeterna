@@ -20,7 +20,7 @@ The integration also depends on server behaviour that does not exist today. Each
 
 - A Redis-backed **Session-layer provider** with TTL, scoped to one session.
 - **Scoped memory identity**: memory requests carry project, agent and session identifiers. The server validates them against the credential and the hierarchy, stamps them on writes, and filters every layer by its owner on search.
-- **Add with `occurredAt` and `idempotencyKey`** (MODIFIED `Memory Add Operation`).
+- **Add with `timestamp` and `idempotencyKey`** (MODIFIED `Memory Add Operation`).
 - **`POST /api/v1/memory/ingest`**: it stores the raw turn as a Session-layer episode record and extracts durable facts asynchronously, with deterministic ids.
 - **Session outcome reward**: `POST /api/v1/sessions/{id}/end` accepts an outcome. Feedback accepts an optional `sessionId` that sets the episode of the reward.
 - **Search latency contract**: an explicit `graphMode` or `strategy: "standard"` bypasses RLM, and RLM is off by default (MODIFIED `Complexity-Based Query Routing`). A request `deadlineMs` drops optional stages instead of overrunning.

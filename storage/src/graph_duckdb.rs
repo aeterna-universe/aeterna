@@ -2239,8 +2239,9 @@ impl DuckDbGraphStore {
             )));
         }
         let started = std::time::Instant::now();
-        let sub = self
-            .read_with_conn(|conn| Self::load_subgraph_on(conn, &tenant_id, seeds, bounds, &at))?;
+        let sub = self.read_with_conn(|conn| {
+            Self::load_subgraph_on(conn, ctx, &tenant_id, seeds, bounds, &at)
+        })?;
         graph_metrics::record_ppr_latency_ms("load", started.elapsed().as_secs_f64() * 1e3);
         graph_metrics::record_ppr_subgraph_size(sub.node_ids.len(), sub.edges.len());
         if sub.truncated {
@@ -2253,10 +2254,12 @@ impl DuckDbGraphStore {
     /// it are never sent to or admitted from SQL lists.
     const LIST_SEP: char = '\u{1f}';
 
-    /// Live node ids of the tenant among `ids`, sorted. One query with the ids
-    /// bound as a single `0x1F`-separated list.
+    /// Live node ids of the tenant among `ids` that `ctx` may see
+    /// ([`crate::graph::node_visible`]), sorted. One query with the ids bound
+    /// as a single `0x1F`-separated list.
     fn live_nodes(
         conn: &Connection,
+        ctx: &TenantContext,
         tenant_id: &str,
         ids: &[String],
     ) -> Result<Vec<String>, GraphError> {
@@ -2269,14 +2272,24 @@ impl DuckDbGraphStore {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(
-            "SELECT id FROM memory_nodes WHERE tenant_id = ? AND deleted_at IS NULL \
+            "SELECT id, memory_id, properties FROM memory_nodes \
+             WHERE tenant_id = ? AND deleted_at IS NULL \
              AND id IN (SELECT unnest(string_split(?, chr(31))))",
         )?;
-        let mut out: Vec<String> = stmt
-            .query_map(params![tenant_id, ids.join("\u{1f}")], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<Result<_, _>>()?;
+        let rows = stmt.query_map(params![tenant_id, ids.join("\u{1f}")], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                json_or_null(r.get(2)?),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, memory_id, properties) = row?;
+            if crate::graph::node_visible(ctx, memory_id.as_deref(), &properties) {
+                out.push(id);
+            }
+        }
         out.sort();
         out.dedup();
         Ok(out)
@@ -2317,6 +2330,7 @@ impl DuckDbGraphStore {
 
     fn load_subgraph_on(
         conn: &Connection,
+        ctx: &TenantContext,
         tenant_id: &str,
         seeds: &[String],
         bounds: SubgraphBounds,
@@ -2325,7 +2339,7 @@ impl DuckDbGraphStore {
         use std::collections::{HashMap, HashSet};
 
         let mut truncated = false;
-        let mut seed_ids = Self::live_nodes(conn, tenant_id, seeds)?;
+        let mut seed_ids = Self::live_nodes(conn, ctx, tenant_id, seeds)?;
         if seed_ids.len() > bounds.max_nodes {
             seed_ids.truncate(bounds.max_nodes);
             truncated = true;
@@ -2353,10 +2367,10 @@ impl DuckDbGraphStore {
                     }
                 }
             }
-            // Only live nodes of this tenant are admitted (defence in depth:
-            // the write path already refuses cross-tenant or dangling edges).
+            // Only live nodes of this tenant that the caller may see are
+            // admitted (design D5); an edge needs both endpoints admitted.
             let candidate_ids: Vec<String> = candidates.keys().map(|k| (*k).to_string()).collect();
-            let live = Self::live_nodes(conn, tenant_id, &candidate_ids)?;
+            let live = Self::live_nodes(conn, ctx, tenant_id, &candidate_ids)?;
             let mut ordered: Vec<(f64, String)> = live
                 .into_iter()
                 .filter_map(|id| candidates.get(id.as_str()).map(|w| (*w, id)))
@@ -2594,7 +2608,16 @@ impl DuckDbGraphStore {
         Ok(results)
     }
 
-    #[instrument(skip(self, at), fields(start_id = %start_id, end_id = %end_id))]
+    /// Shortest directed path (fewest edges) from `start_id` to `end_id`,
+    /// over edges valid under `at`, through nodes `ctx` may see.
+    ///
+    /// Breadth-first, one query per hop. Every node on the path, including
+    /// both ends, must be a live node of the tenant visible to `ctx`
+    /// ([`crate::graph::node_visible`]): a path through a hidden node is not
+    /// returned, and a hidden end gives the same empty result as an unknown
+    /// one or no path. Among paths of equal length the one whose edges come
+    /// first by `(source_id, id)` at each hop is returned.
+    #[instrument(skip(self, ctx, at), fields(start_id = %start_id, end_id = %end_id))]
     pub fn shortest_path(
         &self,
         ctx: TenantContext,
@@ -2603,6 +2626,8 @@ impl DuckDbGraphStore {
         max_depth: Option<usize>,
         at: TemporalFilter,
     ) -> Result<Vec<GraphEdgeExtended>, GraphError> {
+        use std::collections::{HashMap, HashSet};
+
         let tenant_id = self.validate_tenant(&ctx)?;
         if let Some(depth) = max_depth
             && depth > self.config.max_path_depth
@@ -2611,75 +2636,101 @@ impl DuckDbGraphStore {
         }
         let effective_max_depth = max_depth.unwrap_or(self.config.max_path_depth);
 
-        let (pred, pred_binds) = at.sql_predicate("e");
-        let query = format!(
-            r#"
-            WITH RECURSIVE paths AS (
-                -- Base case: edges from start node
-                SELECT 
-                    e.id,
-                    e.target_id,
-                    e.id as path_str,
-                    1 as depth,
-                    CASE WHEN e.target_id = ? THEN true ELSE false END as found
-                FROM memory_edges e
-                WHERE e.source_id = ?
-                    AND e.tenant_id = ?
-                    AND {pred}
-                
-                UNION ALL
-                
-                SELECT 
-                    e.id,
-                    e.target_id,
-                    p.path_str || ',' || e.id,
-                    p.depth + 1,
-                    CASE WHEN e.target_id = ? THEN true ELSE false END
-                FROM memory_edges e
-                JOIN paths p ON e.source_id = p.target_id
-                WHERE e.tenant_id = ?
-                    AND {pred}
-                    AND p.path_str NOT LIKE '%' || e.id || '%'
-                    AND NOT p.found
-                    AND p.depth < {effective_max_depth}
-            )
-            SELECT path_str, depth
-            FROM paths
-            WHERE found = true
-            ORDER BY depth ASC
-            LIMIT 1
-            "#,
-        );
-
-        let mut binds: Vec<String> =
-            vec![end_id.to_string(), start_id.to_string(), tenant_id.clone()];
-        binds.extend(pred_binds.iter().cloned());
-        binds.push(end_id.to_string());
-        binds.push(tenant_id.clone());
-        binds.extend(pred_binds.iter().cloned());
-
         self.read_with_conn(|conn| {
-            let result = conn.query_row(&query, duckdb::params_from_iter(binds.iter()), |row| {
-                let path_str: String = row.get(0)?;
-                Ok(path_str)
-            });
-
-            match result {
-                Ok(path_str) => {
-                    let mut edges = Vec::new();
-                    for edge_id in path_str.split(',') {
+            let ends = Self::live_nodes(
+                conn,
+                &ctx,
+                &tenant_id,
+                &[start_id.to_string(), end_id.to_string()],
+            )?;
+            if !ends.iter().any(|n| n == start_id) || !ends.iter().any(|n| n == end_id) {
+                debug!("No path found between {} and {}", start_id, end_id);
+                return Ok(vec![]);
+            }
+            // node -> edge id that first reached it
+            let mut reached_by: HashMap<String, String> = HashMap::new();
+            let mut sources: HashMap<String, String> = HashMap::new();
+            let mut visited: HashSet<String> = HashSet::from([start_id.to_string()]);
+            let mut frontier = vec![start_id.to_string()];
+            for _ in 0..effective_max_depth {
+                if frontier.is_empty() {
+                    break;
+                }
+                let out = Self::outgoing_edges(conn, &tenant_id, &frontier, &at)?;
+                let fresh: Vec<String> = out
+                    .iter()
+                    .map(|(_, _, target)| target.clone())
+                    .filter(|t| !visited.contains(t))
+                    .collect();
+                let admitted: HashSet<String> = Self::live_nodes(conn, &ctx, &tenant_id, &fresh)?
+                    .into_iter()
+                    .collect();
+                let mut next = Vec::new();
+                for (edge_id, source, target) in out {
+                    if admitted.contains(&target) && visited.insert(target.clone()) {
+                        reached_by.insert(target.clone(), edge_id.clone());
+                        sources.insert(edge_id, source);
+                        next.push(target);
+                    }
+                }
+                if visited.contains(end_id) {
+                    let mut ids = Vec::new();
+                    let mut node = end_id.to_string();
+                    while node != start_id {
+                        let Some(edge_id) = reached_by.get(&node) else {
+                            break;
+                        };
+                        ids.push(edge_id.clone());
+                        node = sources.get(edge_id).cloned().unwrap_or_default();
+                    }
+                    ids.reverse();
+                    let mut edges = Vec::with_capacity(ids.len());
+                    for edge_id in &ids {
                         edges.push(self.get_edge_by_id(conn, edge_id, &tenant_id, &at)?);
                     }
                     debug!("Found path with {} edges", edges.len());
-                    Ok(edges)
+                    return Ok(edges);
                 }
-                Err(duckdb::Error::QueryReturnedNoRows) => {
-                    debug!("No path found between {} and {}", start_id, end_id);
-                    Ok(vec![])
-                }
-                Err(e) => Err(GraphError::DuckDb(e)),
+                next.sort();
+                frontier = next;
             }
+            debug!("No path found between {} and {}", start_id, end_id);
+            Ok(vec![])
         })
+    }
+
+    /// Edges valid under `at` leaving one of `frontier`, as
+    /// `(id, source_id, target_id)` ordered by `(source_id, id)`.
+    fn outgoing_edges(
+        conn: &Connection,
+        tenant_id: &str,
+        frontier: &[String],
+        at: &TemporalFilter,
+    ) -> Result<Vec<(String, String, String)>, GraphError> {
+        let frontier: Vec<&str> = frontier
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.contains(Self::LIST_SEP))
+            .collect();
+        if frontier.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pred = at.sql_predicate_inline("e");
+        let sql = format!(
+            "SELECT e.id, e.source_id, e.target_id FROM memory_edges e \
+             WHERE e.tenant_id = ? AND {pred} \
+               AND e.source_id IN (SELECT unnest(string_split(?, chr(31)))) \
+             ORDER BY e.source_id, e.id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![tenant_id, frontier.join("\u{1f}")], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     fn get_edge_by_id(
@@ -5140,8 +5191,13 @@ impl GraphStore for DuckDbGraphStore {
         binds.push(node_id.to_string());
         binds.push(tenant_id.clone());
 
+        // Design D5: a hidden start node behaves like an unknown one, and a
+        // neighbour (with the edge to it) is returned only when visible.
         let results = self
             .read_with_conn(|conn| {
+                if Self::live_nodes(conn, &ctx, &tenant_id, &[node_id.to_string()])?.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(duckdb::params_from_iter(binds.iter()), |row| {
                     let n = EDGE_SELECT_LEN;
@@ -5158,7 +5214,11 @@ impl GraphStore for DuckDbGraphStore {
 
                 let mut results = Vec::new();
                 for row in rows {
-                    results.push(row?);
+                    let (edge, node) = row?;
+                    if crate::graph::node_visible(&ctx, node.memory_id.as_deref(), &node.properties)
+                    {
+                        results.push((edge, node));
+                    }
                 }
                 Ok(results)
             })
@@ -5246,6 +5306,8 @@ impl GraphStore for DuckDbGraphStore {
         let search_pattern = format!("%{}%", query);
         let results = self
             .read_with_conn(|conn| {
+                // No SQL LIMIT: nodes the caller may not see (design D5) are
+                // dropped below, and the limit applies to what remains.
                 let mut stmt = conn.prepare(
                     r#"
                     SELECT id, label, properties, memory_id
@@ -5253,15 +5315,13 @@ impl GraphStore for DuckDbGraphStore {
                     WHERE tenant_id = ?
                         AND deleted_at IS NULL
                         AND (label ILIKE ? OR properties::TEXT ILIKE ?)
-                    ORDER BY created_at DESC
-                    LIMIT ?
+                    ORDER BY created_at DESC, id
                     "#,
                 )?;
 
                 let mut results = Vec::new();
-                let rows = stmt.query_map(
-                    params![tenant_id, search_pattern, search_pattern, limit as i64],
-                    |row| {
+                let rows =
+                    stmt.query_map(params![tenant_id, search_pattern, search_pattern], |row| {
                         Ok(GraphNode {
                             id: row.get(0)?,
                             label: row.get(1)?,
@@ -5274,10 +5334,16 @@ impl GraphStore for DuckDbGraphStore {
                             tenant_id: tenant_id.clone(),
                             memory_id: row.get(3)?,
                         })
-                    },
-                )?;
+                    })?;
                 for row in rows {
-                    results.push(row?);
+                    if results.len() >= limit {
+                        break;
+                    }
+                    let node: GraphNode = row?;
+                    if crate::graph::node_visible(&ctx, node.memory_id.as_deref(), &node.properties)
+                    {
+                        results.push(node);
+                    }
                 }
                 Ok(results)
             })
@@ -6037,7 +6103,8 @@ mod tests {
         GraphNode {
             id: id.to_string(),
             label: "L".to_string(),
-            properties: serde_json::json!({}),
+            // Tenant layer: a memory node every caller of the tenant sees.
+            properties: serde_json::json!({"layer": "Tenant"}),
             tenant_id: tenant.to_string(),
             memory_id: memory.map(str::to_string),
         }

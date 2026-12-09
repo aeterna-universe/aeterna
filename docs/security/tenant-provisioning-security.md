@@ -54,41 +54,45 @@ To rotate a `secretReferences` target (e.g. the k8s Secret behind a ref), rotate
 
 | Principal      | Check                                                 | Typical caller |
 |----------------|-------------------------------------------------------|----------------|
-| **User**       | Cedar role check: must hold `PlatformAdmin` or `TenantAdmin` on the tenant | Admin UI, interactive CLI |
-| **Service**    | JWT must carry `tenants:provision` in the `scopes` claim | CI / GitOps bots, Terraform, ArgoCD |
+| **User**       | Must hold `PlatformAdmin` | Admin UI, interactive CLI |
+| **Service**    | Service token whose capabilities include `tenants:provision` | CI / GitOps bots, Terraform, ArgoCD |
 
-Either gate is sufficient. A user principal bypasses the scope check (Cedar role is authoritative for users); a service principal bypasses the role check (it has no user identity).
+Either gate is sufficient. A user principal bypasses the capability check (the role is authoritative for users); a service principal bypasses the role check (it has no user identity).
 
 ### 2.2 Scope vocabulary
 
-The complete scope list for tenant lifecycle operations:
+The complete capability list for tenant lifecycle operations. These are the
+only admin routes that accept service tokens (`router::SERVICE_TOKEN_ADMIN_ROUTES`);
+every other admin route answers a service token with `403
+service_token_not_accepted`. All paths are under `/api/v1`.
 
-| Scope                  | Endpoints |
+| Capability             | Endpoints |
 |------------------------|-----------|
-| `tenants:read`         | `GET /admin/tenants`, `GET /admin/tenants/{slug}`, `GET /admin/tenants/{slug}/render` |
+| `tenants:read`         | `GET /admin/tenants`, `GET /admin/tenants/{tenant}`, `GET /admin/accounts`, `GET /admin/accounts/{account}`, `GET /admin/accounts/{account}/tenants` |
 | `tenants:provision`    | `POST /admin/tenants/provision` |
-| `tenants:validate`     | `POST /admin/tenants/validate` |
-| `tenants:diff`         | `POST /admin/tenants/{slug}/diff` |
-| `tenants:watch`        | `GET /admin/tenants/{slug}/watch` (SSE) |
-| `connections:manage`   | `POST/DELETE /admin/git-connections/{id}/tenants/{slug}` |
+| `tenants:diff`         | `POST /admin/tenants/diff` |
+| `tenants:render`       | `GET /admin/tenants/{slug}/manifest` |
+| `tenants:watch`        | `GET /admin/tenants/{slug}/events` (SSE) |
+| `connections:manage`   | `POST/DELETE /admin/git-provider-connections/{connection_id}/tenants/{tenant}` |
 
-Scopes are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
+Capabilities are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
 
 ### 2.3 Mint → use → revoke lifecycle
 
 ```bash
-# Platform admin mints a scoped service token:
-curl -XPOST $SERVER/api/v1/admin/service-tokens \
+# Platform admin mints a service token with tenant-lifecycle capabilities:
+curl -XPOST $SERVER/api/v1/auth/tokens \
   -H "Authorization: Bearer $ADMIN_USER_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{
-    "name":   "gitops-acme",
-    "scopes": ["tenants:read", "tenants:diff", "tenants:provision"],
-    "ttl_seconds": 3600
+    "name":         "gitops-example",
+    "tenantId":     "<tenant id or slug>",
+    "capabilities": ["tenants:read", "tenants:diff", "tenants:provision"]
   }'
 
-# Response includes {token_type:"Bearer", access_token:"…"}. The access_token is
-# a JWT with "token_type":"service" and "scopes":["tenants:provision", …] as
-# first-class claims, validated on every request by the scope middleware.
+# The response's "token" is a JWT with "token_type":"service" and the
+# capabilities as "scopes"; revocation, expiry and capabilities are checked
+# on every request.
 ```
 
 ### 2.4 Middleware enforcement
@@ -96,8 +100,8 @@ curl -XPOST $SERVER/api/v1/admin/service-tokens \
 Each protected handler calls, in order:
 
 1. `service_token_validator::validate_service_token_from_headers(headers)` → `Option<ServicePrincipal>`
-2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 insufficient_scope` on miss
-3. If `None` (user call): existing Cedar `authorise(user, "<action>", resource)` path
+2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 missing_capability` on miss
+3. If `None` (user call): the PlatformAdmin role check
 
 Validator state (principal + scopes + revocation flag) is cached in Redis with a short TTL; mint and revoke operations warm/evict the cache eagerly (see `mint_handler`, `revoke_handler` in `server::auth::service_tokens`).
 

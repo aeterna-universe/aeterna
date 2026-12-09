@@ -344,13 +344,43 @@ async fn run_cli(
     (status, stdout_buf, stderr_buf)
 }
 
+/// A redacted render returns one opaque placeholder per declared secret
+/// reference and nothing of the reference itself.
+fn assert_references_redacted(input: &Value, rendered: &Value) {
+    let declared = input["config"]["secretReferences"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let refs = rendered["config"]["secretReferences"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        refs.len(),
+        declared.len(),
+        "redacted render keeps every reference"
+    );
+    for (name, sref) in &refs {
+        assert_eq!(
+            sref["kind"], "redacted",
+            "reference {name} is redacted: {sref}"
+        );
+    }
+    for key in declared.keys() {
+        assert!(
+            !refs.contains_key(key),
+            "redacted render hides the name {key}"
+        );
+    }
+}
+
 /// Sequenced consistency suite — drives every fixture through the
 /// real `aeterna tenant apply` binary, then renders via
 /// `aeterna tenant render --redact` and asserts structural round-trip.
 ///
 /// Sequence invariant pinned identically to §13.2's API runner: the
 /// fourth fixture (`04-noop-reapply`) is a byte-identical resubmit of
-/// the third and MUST be reported with `status == "no_op"`. If the
+/// the third and MUST be reported with `status == "unchanged"`. If the
 /// CLI ever loses that status field (e.g. by re-shaping the response
 /// JSON in a future release), the assertion below catches it before
 /// the matrix CI job goes green on a silent regression.
@@ -361,6 +391,15 @@ async fn consistency_cli_runner_full_sequence() {
         return;
     };
     let jwt = mint_jwt();
+
+    // The platform admin acts from the bootstrap tenant; without a tenant
+    // selection the server answers `select_tenant`.
+    let (switch_status, switch_stdout, switch_stderr) =
+        run_cli(&url, &jwt, &["tenant", "switch", "default", "--json"]).await;
+    assert!(
+        switch_status.success(),
+        "tenant switch failed\n--- stdout ---\n{switch_stdout}\n--- stderr ---\n{switch_stderr}"
+    );
 
     let scenarios = [
         "01-bootstrap.json",
@@ -407,18 +446,19 @@ async fn consistency_cli_runner_full_sequence() {
         let scenario_status = apply_body["status"].as_str().unwrap_or("").to_string();
         if scenario == "04-noop-reapply.json" {
             assert_eq!(
-                scenario_status, "no_op",
-                "scenario {}: expected no_op, got {} (last={:?})\nbody={}",
+                scenario_status, "unchanged",
+                "scenario {}: expected unchanged, got {} (last={:?})\nbody={}",
                 scenario, scenario_status, last_status, apply_body
             );
         }
         last_status = Some(scenario_status);
 
-        // tenant render --slug <slug> --redact
+        // tenant render --slug <slug> --no-redact: the full render replays
+        // the manifest.
         let (render_status, render_stdout, render_stderr) = run_cli(
             &url,
             &jwt,
-            &["tenant", "render", "--slug", &slug, "--redact"],
+            &["tenant", "render", "--slug", &slug, "--no-redact"],
         )
         .await;
         assert!(
@@ -437,6 +477,22 @@ async fn consistency_cli_runner_full_sequence() {
             )
         });
         assert_round_trip(&manifest, &rendered);
+
+        // tenant render --slug <slug> --redact keeps every secret reference
+        // but hides where it points.
+        let (redact_status, redact_stdout, redact_stderr) = run_cli(
+            &url,
+            &jwt,
+            &["tenant", "render", "--slug", &slug, "--redact"],
+        )
+        .await;
+        assert!(
+            redact_status.success(),
+            "scenario {scenario}: redacted render failed\n--- stdout ---\n{redact_stdout}\n--- stderr ---\n{redact_stderr}"
+        );
+        let redacted: Value = serde_json::from_str(redact_stdout.trim())
+            .unwrap_or_else(|e| panic!("scenario {scenario}: redacted render is not JSON: {e}"));
+        assert_references_redacted(&manifest, &redacted);
     }
 
     // Best-effort shutdown so the background task drops its postgres

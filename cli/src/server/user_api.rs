@@ -491,7 +491,7 @@ async fn list_users_cross_tenant(
                 t.name             AS tenant_name
             FROM users u
             INNER JOIN user_roles ur ON ur.user_id IN (u.id::text, u.email)
-            INNER JOIN tenants   t  ON t.id = ur.tenant_id
+            INNER JOIN tenants   t  ON t.id::text = ur.tenant_id
             WHERE u.deleted_at IS NULL
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur2
@@ -535,7 +535,7 @@ async fn list_users_cross_tenant(
                 t.name             AS tenant_name
             FROM users u
             INNER JOIN user_roles ur ON ur.user_id IN (u.id::text, u.email)
-            INNER JOIN tenants   t  ON t.id = ur.tenant_id
+            INNER JOIN tenants   t  ON t.id::text = ur.tenant_id
             WHERE TRUE
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur2
@@ -685,7 +685,9 @@ async fn register_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    Json(req): Json<RegisterUserRequest>,
+    // Extracted as a Result so the §5.8 scope guard runs before body
+    // validation: a malformed body must not mask the write rejection.
+    body: Result<Json<RegisterUserRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     // #44.d §5.8 — block write-with-?tenant=*. The `?tenant=` param is
     // strictly a read-side broadening; attempting to write under it is
@@ -695,6 +697,10 @@ async fn register_user(
     if let Some(resp) = context::reject_cross_tenant_write(raw_query.as_deref(), "/user") {
         return resp;
     }
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let ctx = match tenant_scoped_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
@@ -1365,6 +1371,10 @@ async fn resolve_unit_scope(
     ctx: &TenantContext,
     unit_id: &str,
 ) -> Result<String, axum::response::Response> {
+    // A tenant-scope grant is held on the tenant itself, which has no unit.
+    if unit_id == ctx.tenant_id.as_str() {
+        return Ok("tenant".to_string());
+    }
     match state.postgres.get_unit_scoped(ctx, unit_id).await {
         Ok(Some(unit)) => Ok(match unit.unit_type {
             UnitType::Organization => format!("org:{}", unit.id),

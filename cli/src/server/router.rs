@@ -16,11 +16,43 @@ use tower_http::trace::TraceLayer;
 
 use super::auth_middleware::AuthenticationLayer;
 use super::{
-    AppState, admin_sync, backup_api, bootstrap_api, govern_api, graph_digest_api, health,
-    knowledge_api, lifecycle_api, manifest_api, mcp_transport, memory_api, org_api, plugin_auth,
-    project_api, role_grants, service_tokens, sessions, sync, team_api, tenant_api,
+    AppState, admin_sync, backup_api, bootstrap_api, gdpr_api, govern_api, graph_digest_api,
+    health, knowledge_api, lifecycle_api, manifest_api, mcp_transport, memory_api, org_api,
+    plugin_auth, project_api, role_grants, service_tokens, sessions, sync, team_api, tenant_api,
     tenant_events_api, tenant_wiring_api, user_api, webhooks,
 };
+
+/// Admin routes of `protected_api` that also accept service tokens. Their
+/// handlers authorise a service principal by capability
+/// (`tenant_api::require_platform_admin_or_scope`) and a user as
+/// PlatformAdmin; see `docs/security/tenant-provisioning-security.md` §2.
+/// Every other protected route refuses service tokens
+/// (`service_token_not_accepted`).
+pub(crate) const SERVICE_TOKEN_ADMIN_ROUTES: &[(&str, &str)] = &[
+    // tenants:read
+    ("GET", "/admin/accounts"),
+    ("GET", "/admin/accounts/{account}"),
+    ("GET", "/admin/accounts/{account}/tenants"),
+    ("GET", "/admin/tenants"),
+    ("GET", "/admin/tenants/{tenant}"),
+    // tenants:provision
+    ("POST", "/admin/tenants/provision"),
+    // tenants:diff
+    ("POST", "/admin/tenants/diff"),
+    // tenants:render
+    ("GET", "/admin/tenants/{slug}/manifest"),
+    // tenants:watch
+    ("GET", "/admin/tenants/{slug}/events"),
+    // connections:manage
+    (
+        "POST",
+        "/admin/git-provider-connections/{connection_id}/tenants/{tenant}",
+    ),
+    (
+        "DELETE",
+        "/admin/git-provider-connections/{connection_id}/tenants/{tenant}",
+    ),
+];
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let auth_layer = AuthenticationLayer::new(state.plugin_auth_state.clone());
@@ -66,20 +98,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(service_tokens::router(state.clone()))
         .merge(govern_api::router(state.clone()))
         .merge(sync::router(state.clone()))
-        .merge(memory_api::router(state.clone()))
         .merge(backup_api::router(state.clone()))
+        .merge(gdpr_api::router(state.clone()))
         .merge(lifecycle_api::router(state.clone()))
         .merge(graph_digest_api::router(state.clone()))
         .merge(plugin_auth::admin_session_router(state.clone()))
-        .layer(auth_layer.clone());
+        .layer(
+            auth_layer
+                .clone()
+                .accepting_service_tokens_on(SERVICE_TOKEN_ADMIN_ROUTES),
+        );
 
-    let protected_mcp =
-        mcp_transport::router(state.mcp_server.clone(), state.clone()).layer(auth_layer.clone());
+    // Routes that also accept service tokens; their handlers validate them
+    // (`service_token_validator`) and resolve users as usual.
+    let service_api =
+        memory_api::router(state.clone()).layer(auth_layer.clone().accepting_service_tokens());
+
+    let protected_mcp = mcp_transport::router(state.mcp_server.clone(), state.clone())
+        .layer(auth_layer.clone().accepting_service_tokens());
 
     let protected_openspec = knowledge_api::router(state.clone()).layer(auth_layer);
 
     let mut app = unauthenticated
         .nest("/api/v1", protected_api)
+        .nest("/api/v1", service_api)
         .nest("/mcp", protected_mcp)
         .nest("/openspec/v1", protected_openspec)
         .nest("/ws", state.ws_server.clone().router())

@@ -72,7 +72,7 @@ impl Tool for UnitCreateTool {
         let p: UnitCreateParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let unit_type = match p.unit_type.as_str() {
             "tenant" | "organization" => UnitType::Organization,
@@ -165,7 +165,7 @@ impl Tool for UnitPolicyAddTool {
         let p: UnitPolicyAddParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         self.backend
             .add_unit_policy(&ctx, &p.unit_id, &p.policy)
@@ -246,7 +246,7 @@ impl Tool for UserRoleAssignTool {
         let p: UserRoleAssignParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let user_id = mk_core::types::UserId::new(p.user_id).ok_or("Invalid user ID")?;
         let role: Role = p.role.parse()?;
 
@@ -329,7 +329,7 @@ impl Tool for UserRoleRemoveTool {
         let p: UserRoleRemoveParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let user_id = mk_core::types::UserId::new(p.user_id).ok_or("Invalid user ID")?;
         let role: Role = p.role.parse()?;
 
@@ -404,7 +404,7 @@ impl Tool for HierarchyNavigateTool {
         let p: HierarchyNavigateParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let units = match p.direction.as_str() {
             "ancestors" => self.backend.get_ancestors(ctx, &p.unit_id).await?,
@@ -525,7 +525,7 @@ impl Tool for GovernanceConfigureTool {
         let p: GovernanceConfigureParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         // Get existing config or use defaults
         let existing = self
@@ -744,7 +744,7 @@ impl Tool for GovernanceRequestCreateTool {
         let p: GovernanceRequestCreateParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         // Get effective config to determine required approvals
         let config = self
@@ -893,7 +893,7 @@ impl Tool for GovernanceApproveTool {
         let p: GovernanceApproveParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         // Find request by ID or number
         let request = if p.request_id.starts_with("REQ-") {
@@ -915,11 +915,16 @@ impl Tool for GovernanceApproveTool {
             );
         }
 
+        let approver_id: uuid::Uuid = p.approver_id.parse()?;
+        if approver_id == request.requestor_id {
+            return Err("Requestor cannot approve their own governance request".into());
+        }
+
         // Add approval decision
         let decision = CreateDecision {
             request_id: request.id,
             approver_type: PrincipalType::User,
-            approver_id: p.approver_id.parse()?,
+            approver_id,
             approver_email: p.approver_email,
             decision: Decision::Approve,
             comment: p.comment,
@@ -1038,7 +1043,7 @@ impl Tool for GovernanceRejectTool {
         let p: GovernanceRejectParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         // Find request
         let request = if p.request_id.starts_with("REQ-") {
@@ -1059,11 +1064,16 @@ impl Tool for GovernanceRejectTool {
             );
         }
 
+        let rejector_id: uuid::Uuid = p.rejector_id.parse()?;
+        if rejector_id == request.requestor_id {
+            return Err("Requestor cannot reject their own governance request".into());
+        }
+
         // Add rejection decision
         let decision = CreateDecision {
             request_id: request.id,
             approver_type: PrincipalType::User,
-            approver_id: p.rejector_id.parse()?,
+            approver_id: rejector_id,
             approver_email: p.rejector_email.clone(),
             decision: Decision::Reject,
             comment: Some(p.reason.clone()),
@@ -1191,9 +1201,10 @@ impl Tool for GovernanceRequestListTool {
 
         let requests = self.storage.list_pending_requests(&filters).await?;
 
-        let promotion_summary = if let (Some(manager), Some(ctx)) =
-            (self.knowledge_manager.as_ref(), p.tenant_context)
-        {
+        let promotion_summary = if let (Some(manager), Some(ctx)) = (
+            self.knowledge_manager.as_ref(),
+            crate::tools::caller_context(p.tenant_context),
+        ) {
             let pending = manager
                 .list_promotion_requests(ctx.clone(), Some(PromotionRequestStatus::PendingReview))
                 .await?
@@ -1460,7 +1471,8 @@ impl Tool for GovernanceRoleAssignTool {
         let p: GovernanceRoleAssignParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let _ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let _ctx =
+            crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let expires_at = p
             .expires_in_days
@@ -1554,7 +1566,8 @@ impl Tool for GovernanceRoleRevokeTool {
         let p: GovernanceRoleRevokeParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let _ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let _ctx =
+            crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         self.storage
             .revoke_role(p.principal_id.parse()?, &p.role, p.revoked_by.parse()?)
@@ -1835,6 +1848,7 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: Default::default(),
         };
         let stored = backend.get_unit_policies(ctx, "unit-abc").await.unwrap();
         assert_eq!(stored.len(), 1);

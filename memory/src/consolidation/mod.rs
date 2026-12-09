@@ -103,12 +103,19 @@ impl ConsolidationError {
 }
 
 /// The system context of `tenant_id` (user [`SYSTEM_USER_ID`]).
+///
+/// It reads the memories of every owner in the tenant
+/// ([`mk_core::types::MemoryScope::all_owners`]) and cannot write one: the
+/// jobs partition their work by owner and write through the owner's context
+/// (`crate::scope::owner_context`).
 pub fn system_context(tenant_id: &str) -> Result<TenantContext, ConsolidationError> {
     let tenant = TenantId::new(tenant_id.to_string())
         .ok_or_else(|| ConsolidationError::InvalidTenant(tenant_id.to_string()))?;
     let user = UserId::new(SYSTEM_USER_ID.to_string())
         .ok_or_else(|| ConsolidationError::InvalidTenant(SYSTEM_USER_ID.to_string()))?;
-    Ok(TenantContext::new(tenant, user))
+    let mut ctx = TenantContext::new(tenant, user);
+    ctx.scope = mk_core::types::MemoryScope::all_owners();
+    Ok(ctx)
 }
 
 /// Point in time after which a job stops taking new work.
@@ -272,7 +279,6 @@ pub struct ReplayConfig {
     pub min_negative: u32,
     pub max_reward_sum: f32,
     pub llm_calls_per_hour: u32,
-    pub target_layer: MemoryLayer,
     /// Episodes examined per tenant per run.
     pub max_episodes: usize,
 }
@@ -287,7 +293,6 @@ impl Default for ReplayConfig {
             min_negative: 2,
             max_reward_sum: -0.5,
             llm_calls_per_hour: 20,
-            target_layer: MemoryLayer::Project,
             max_episodes: 50,
         }
     }
@@ -492,9 +497,6 @@ impl ConsolidationConfig {
                 "AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR",
                 d.replay.llm_calls_per_hour,
             ),
-            target_layer: (lookup)("AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER")
-                .and_then(|v| parse_layer(&v))
-                .unwrap_or(d.replay.target_layer),
             max_episodes: d.replay.max_episodes,
         };
 
@@ -609,7 +611,6 @@ mod tests {
         assert_eq!(c.replay.min_negative, 2);
         assert!((c.replay.max_reward_sum + 0.5).abs() < f32::EPSILON);
         assert_eq!(c.replay.llm_calls_per_hour, 20);
-        assert_eq!(c.replay.target_layer, MemoryLayer::Project);
         assert_eq!(c.compaction.interval, Duration::from_hours(24));
         assert_eq!(c.compaction.min_age_secs, 604_800);
         assert!((c.compaction.max_importance - 0.5).abs() < f32::EPSILON);
@@ -637,7 +638,6 @@ mod tests {
             ("AETERNA_HINDSIGHT_REPLAY_ENABLED", "false"),
             ("AETERNA_HINDSIGHT_REPLAY_INTERVAL_SECS", "120"),
             ("AETERNA_HINDSIGHT_REPLAY_MAX_REWARD_SUM", "-1.5"),
-            ("AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER", "Team"),
             ("AETERNA_COMPACTION_MIN_CLUSTER", "4"),
             ("AETERNA_COMPACTION_MAX_CLUSTER", "8"),
             ("AETERNA_COMPACTION_SIMILARITY", "0.9"),
@@ -651,7 +651,6 @@ mod tests {
         assert!(!c.replay.enabled);
         assert_eq!(c.replay.interval, Duration::from_mins(2));
         assert!((c.replay.max_reward_sum + 1.5).abs() < f32::EPSILON);
-        assert_eq!(c.replay.target_layer, MemoryLayer::Team);
         assert_eq!((c.compaction.min_cluster, c.compaction.max_cluster), (4, 8));
         assert!((c.compaction.similarity - 0.9).abs() < f32::EPSILON);
         assert_eq!(c.zoom_in.timeout, Duration::from_millis(250));
@@ -666,7 +665,6 @@ mod tests {
         let c = ConsolidationConfig::from_lookup(&lookup(&[
             ("AETERNA_CONSOLIDATION_ENABLED", "maybe"),
             ("AETERNA_HINDSIGHT_REPLAY_INTERVAL_SECS", "0"),
-            ("AETERNA_HINDSIGHT_REPLAY_TARGET_LAYER", "nowhere"),
             ("AETERNA_COMPACTION_SIMILARITY", "1.5"),
             ("AETERNA_COMPACTION_MIN_CLUSTER", "1"),
             ("AETERNA_ZOOM_IN_MAX_SOURCES", "-3"),
@@ -808,7 +806,7 @@ mod tests {
                             .labels()
                             .any(|l| l.key() == "complete" && l.value() == complete)
                 })
-                .map(|(_, _, _, v)| v.clone())
+                .map(|(_, _, _, v)| v)
         };
         assert!(matches!(count("true"), Some(DebugValue::Counter(2))));
         assert!(matches!(count("false"), Some(DebugValue::Counter(1))));

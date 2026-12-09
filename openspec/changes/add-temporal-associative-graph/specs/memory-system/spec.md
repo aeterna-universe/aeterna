@@ -66,16 +66,7 @@ Before computing the edges to invalidate for a `supersedes` link, the linker SHA
 - **THEN** the job SHALL be deferred with no edges written
 
 ### Requirement: Graph-Augmented Retrieval Modes
-Memory search SHALL accept an optional graph retrieval mode (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) and an optional `as_of` time. The default mode SHALL be `anchor_intersection`: it loads one bounded subgraph around the vector hits, runs a breadth-first search from each anchor in memory, ranks non-anchor nodes by the number of anchors that reach them (descending) then summed hop distance (ascending), and fuses the result with vector similarity; a node reached by a single anchor is eligible only when there is a single anchor. In `ppr` mode the system SHALL seed Personalized PageRank with the vector hits weighted by similarity, run it over a bounded subgraph under the temporal filter, and fuse the scores as `λ·ppr_norm + (1−λ)·vector_similarity`. Superseded memories SHALL be demoted, and superseded or conflicting memories SHALL be annotated.
-
-#### Scenario: Multi-hop memory surfaced
-- **WHEN** a query's gold memory G is two hops from the top vector hit and is not itself a vector hit
-- **THEN** search in `ppr` mode SHALL include G within `limit` results
-
-#### Scenario: Multi-anchor intersection
-- **WHEN** a query has two or more vector anchors and the gold memory G is within the hop limit of every anchor and is not a vector hit
-- **THEN** search in `anchor_intersection` mode SHALL include G within `limit` results
-- **AND** a node reached from only some of the anchors SHALL rank below G or be omitted
+Memory search SHALL accept an optional graph retrieval mode (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) and an optional `as_of` time. When no mode is supplied the configured default SHALL apply; the shipped default SHALL be `anchor_intersection`. Superseded memories SHALL be demoted, and superseded or conflicting memories SHALL be annotated.
 
 #### Scenario: Superseded memory demoted
 - **WHEN** memory O is superseded by N and both are candidates
@@ -93,6 +84,21 @@ Memory search SHALL accept an optional graph retrieval mode (`off`, `fixed_depth
 #### Scenario: Off is vector-only
 - **WHEN** the graph mode is `off`, or the configured default is `off` and none is supplied
 - **THEN** results SHALL be identical to vector-only search
+
+### Requirement: Anchor-Intersection Ranking
+In `anchor_intersection` mode the system SHALL load one bounded subgraph around the vector hits and run a breadth-first search from each anchor in memory. It SHALL rank non-anchor nodes by the number of anchors that reach them (descending), then by summed hop distance (ascending), and SHALL fuse the result with vector similarity. A node reached by a single anchor SHALL be eligible only when there is a single anchor.
+
+#### Scenario: Multi-anchor intersection
+- **WHEN** a query has two or more vector anchors and the gold memory G is within the hop limit of every anchor and is not a vector hit
+- **THEN** search in `anchor_intersection` mode SHALL include G within `limit` results
+- **AND** a node reached from only some of the anchors SHALL rank below G or be omitted
+
+### Requirement: Personalized PageRank Retrieval
+In `ppr` mode the system SHALL seed Personalized PageRank with the vector hits weighted by similarity, run it over a bounded subgraph under the temporal filter, and fuse the scores as `λ·ppr_norm + (1−λ)·vector_similarity`.
+
+#### Scenario: Multi-hop memory surfaced
+- **WHEN** a query's gold memory G is two hops from the top vector hit and is not itself a vector hit
+- **THEN** search in `ppr` mode SHALL include G within `limit` results
 
 ### Requirement: Graph Retrieval Latency Bound
 Graph-augmented retrieval SHALL complete within a configured timeout (default 80 ms). On timeout or error it SHALL return the vector-only ranking with a fallback reason, and the search request SHALL NOT fail because of graph retrieval.

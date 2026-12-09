@@ -1,4 +1,4 @@
-import type { PluginAuthTokens, DeviceCodeResponse, AeternaClientConfig, MemoryEntry, MemoryAddParams, MemorySearchParams, MemorySearchResult, MemoryPromoteParams, KnowledgeEntry, KnowledgeQueryParams, KnowledgeSearchResult, KnowledgeProposeParams, SyncStatus, GovernanceStatus, SessionContext, ToolExecutionRecord, ProjectContext, PluginConfig, ContextAssembleParams, AssembledContext, NoteCaptureParams, GeneratedNote, HindsightQueryParams, HindsightMatch, MetaLoopStatus, GraphQueryParams, GraphQueryResult, GraphNeighborsParams, GraphPathParams, GraphPath, MemoryOptimizeParams, MemoryOptimizeResult, SyncPullParams, SyncPullResponse, SyncPushPayload, SyncPushResponse } from "./types.js";
+import type { PluginAuthTokens, DeviceCodeResponse, AeternaClientConfig, MemoryEntry, MemoryAddParams, MemorySearchParams, MemorySearchResult, MemoryPromoteParams, KnowledgeQueryParams, KnowledgeSearchResult, KnowledgeProposeParams, GovernanceStatus, SessionContext, ToolExecutionRecord, ProjectContext, PluginConfig, ContextAssembleParams, NoteCaptureParams, HindsightQueryParams, GraphQueryParams, GraphNeighborsParams, GraphPathParams, SyncPullParams, SyncPullResponse, SyncPushPayload, SyncPushResponse } from "./types.js";
 import type { MemoryRouter } from "./local/router.js";
 import type { LocalMemoryManager } from "./local/manager.js";
 import type { SyncEngine } from "./local/sync.js";
@@ -10,17 +10,38 @@ export declare class AeternaClient {
     private sessionContext;
     private pluginConfig;
     private knowledgeCache;
-    private governanceSubscription;
     private pendingCaptures;
     private captureDebounceTimer;
     private router;
     private localManager;
     private syncEngine;
+    /**
+     * Set when the server did not resolve the configured project name: memory
+     * calls then go without a project, to the layers that need none.
+     */
+    private projectUnresolved;
     constructor(config: AeternaClientConfig);
     private request;
     sessionStart(): Promise<SessionContext>;
     sessionEnd(): Promise<void>;
     memoryAdd(params: MemoryAddParams): Promise<MemoryEntry>;
+    /**
+     * The project and session of memory calls, as the server's memory API
+     * takes them: the configured project id, else the project name.
+     */
+    private memoryScope;
+    /**
+     * A POST to the memory API with the call's scope. When the server does
+     * not resolve the configured project *name* (404 `project_not_found`:
+     * unknown, or the caller holds no role on it), the client warns once and
+     * continues without a project, so the layers that need none (agent,
+     * user, session, tenant) keep working; a call for a layer that needs the
+     * project fails. A project configured by id is never dropped.
+     */
+    private memoryPost;
+    /** Runs `send` (which reads the scope anew on each call) and retries it
+     * once without the project when the project name did not resolve. */
+    private withProjectFallback;
     memoryAddRemote(params: MemoryAddParams): Promise<MemoryEntry>;
     memorySearch(params: MemorySearchParams): Promise<MemorySearchResult[]>;
     memorySearchRemote(params: MemorySearchParams): Promise<MemorySearchResult[]>;
@@ -30,13 +51,27 @@ export declare class AeternaClient {
     syncPull(params: SyncPullParams, options?: {
         signal?: AbortSignal;
     }): Promise<SyncPullResponse>;
-    memoryGet(memoryId: string): Promise<MemoryEntry | null>;
-    memoryPromote(params: MemoryPromoteParams): Promise<MemoryEntry>;
+    /**
+     * Call a tool of the server's MCP endpoint (`POST /mcp/message`,
+     * JSON-RPC `tools/call`) and return its result. The server resolves the
+     * tenant and user from the credential, as for the HTTP API.
+     */
+    callTool<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
+    memoryPromote(params: MemoryPromoteParams): Promise<unknown>;
     knowledgeQuery(params: KnowledgeQueryParams): Promise<KnowledgeSearchResult[]>;
-    knowledgePropose(params: KnowledgeProposeParams): Promise<KnowledgeEntry>;
-    getSyncStatus(): Promise<SyncStatus>;
+    knowledgePropose(params: KnowledgeProposeParams): Promise<unknown>;
+    /** The server's sync state (`sync_status` tool). */
+    getSyncStatus(): Promise<unknown>;
+    /**
+     * Governance status of the caller's scope (`GET /api/v1/govern/status`;
+     * the server requires an admin role).
+     */
     getGovernanceStatus(): Promise<GovernanceStatus>;
-    getProjectContext(): Promise<ProjectContext>;
+    /**
+     * The project the plugin works in, from its configuration and session
+     * (no server call: the server has no project-context route).
+     */
+    getProjectContext(): ProjectContext;
     queryRelevantKnowledge(message: string, options?: {
         limit?: number;
         threshold?: number;
@@ -44,10 +79,12 @@ export declare class AeternaClient {
     searchSessionMemories(query: string, options?: {
         limit?: number;
     }): Promise<MemorySearchResult[]>;
+    /**
+     * Record a tool execution for the session summary sent when the session
+     * ends (kept in the plugin; the server has no capture route).
+     */
     captureToolExecution(record: ToolExecutionRecord): Promise<void>;
     enrichToolArgs(_tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
-    checkProposalPermission(): Promise<boolean>;
-    flagForPromotion(sessionId: string, callId: string): Promise<void>;
     detectSignificance(input: {
         tool: string;
     }, output: {
@@ -67,19 +104,14 @@ export declare class AeternaClient {
     } | null;
     getSessionContext(): SessionContext | null;
     private prefetchKnowledge;
-    private subscribeToGovernance;
-    private pollGovernanceEvents;
-    private handleGovernanceEvent;
-    private flushPendingCaptures;
     private generateSessionSummary;
-    contextAssemble(params: ContextAssembleParams): Promise<AssembledContext>;
-    noteCapture(params: NoteCaptureParams): Promise<GeneratedNote>;
-    hindsightQuery(params: HindsightQueryParams): Promise<HindsightMatch[]>;
-    metaLoopStatus(loopId?: string): Promise<MetaLoopStatus>;
-    graphQuery(params: GraphQueryParams): Promise<GraphQueryResult>;
-    graphNeighbors(params: GraphNeighborsParams): Promise<GraphQueryResult>;
-    graphPath(params: GraphPathParams): Promise<GraphPath>;
-    memoryOptimize(params?: MemoryOptimizeParams): Promise<MemoryOptimizeResult>;
+    contextAssemble(params: ContextAssembleParams): Promise<unknown>;
+    noteCapture(params: NoteCaptureParams): Promise<unknown>;
+    hindsightQuery(params: HindsightQueryParams): Promise<unknown>;
+    metaLoopStatus(loopId?: string): Promise<unknown>;
+    graphQuery(params: GraphQueryParams): Promise<unknown>;
+    graphNeighbors(params: GraphNeighborsParams): Promise<unknown>;
+    graphPath(params: GraphPathParams): Promise<unknown>;
     /** Current access token – useful for inspecting auth state in tests. */
     getAccessToken(): string;
     /** Whether the client currently holds a dynamic refresh token. */

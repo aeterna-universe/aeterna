@@ -299,6 +299,13 @@ pub async fn build_test_state_with_plugin_auth(
     ));
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let tenant_store = Arc::new(TenantStore::new(postgres.pool().clone()));
+    // The server bootstrap creates the default tenant a platform admin acts
+    // from; requests without a tenant header act in it (dev headers) or
+    // select it explicitly. Tests share the database, so a concurrent create
+    // may win the race.
+    if tenant_store.ensure_tenant("default").await.is_err() {
+        tenant_store.ensure_tenant("default").await.ok()?;
+    }
     let tenant_repository_binding_store =
         Arc::new(TenantRepositoryBindingStore::new(postgres.pool().clone()));
     let git_provider_connection_registry =

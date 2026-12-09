@@ -743,3 +743,119 @@ async fn test_governance_audit_entry_struct() {
     assert!(audit_entry.new_values.is_some());
     assert!(audit_entry.old_values.is_none());
 }
+
+/// Requests created at the same time — by several replicas, or several
+/// requests on one — each get their own request number: none fails on the
+/// unique `request_number`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_get_distinct_request_numbers() {
+    let Some(storage) = create_test_governance_storage().await else {
+        eprintln!("Skipping governance storage test: Docker not available");
+        return;
+    };
+    let storage = std::sync::Arc::new(storage);
+    let tenant_id = Uuid::new_v4();
+
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                storage
+                    .create_request(&create_test_request(Some(tenant_id), Uuid::new_v4()))
+                    .await
+            })
+        })
+        .collect();
+    let mut numbers = std::collections::HashSet::new();
+    for handle in handles {
+        let created = handle
+            .await
+            .expect("task")
+            .expect("a concurrent request is created");
+        assert!(
+            numbers.insert(created.request_number.clone()),
+            "duplicate request number {}",
+            created.request_number
+        );
+    }
+    assert_eq!(numbers.len(), 16);
+}
+
+/// A tenant revokes only its own grants, and the role name matches
+/// case-insensitively (REST paths carry lower-case role names).
+#[tokio::test]
+async fn revoke_role_in_tenant_is_tenant_scoped_and_case_insensitive() {
+    let Some(storage) = create_test_governance_storage().await else {
+        eprintln!("Skipping governance storage test: Docker not available");
+        return;
+    };
+
+    let principal_id = Uuid::new_v4();
+    let granted_by = Uuid::new_v4();
+    let (tenant_a, tenant_b) = (Uuid::new_v4(), Uuid::new_v4());
+    for tenant in [tenant_a, tenant_b] {
+        storage
+            .assign_role(&CreateGovernanceRole {
+                principal_type: PrincipalType::User,
+                principal_id,
+                role: "Architect".to_string(),
+                tenant_id: Some(tenant),
+                org_id: None,
+                team_id: None,
+                project_id: None,
+                granted_by,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let revoked = storage
+        .revoke_role_in_tenant(principal_id, "architect", tenant_a, granted_by)
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+
+    assert!(
+        storage
+            .list_roles(Some(tenant_a), None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let kept = storage
+        .list_roles(Some(tenant_b), None, None)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1, "the other tenant's grant stays");
+
+    let none = storage
+        .revoke_role_in_tenant(principal_id, "architect", tenant_a, granted_by)
+        .await
+        .unwrap();
+    assert_eq!(none, 0);
+}
+
+/// A tenant without any governance config gets the database default (whose
+/// escalation timeout is unset).
+#[tokio::test]
+async fn effective_config_without_any_config_is_the_default() {
+    let Some(storage) = create_test_governance_storage().await else {
+        eprintln!("Skipping governance storage test: Docker not available");
+        return;
+    };
+
+    let config = storage
+        .get_effective_config(Some(Uuid::new_v4()), None, None, None)
+        .await
+        .unwrap();
+    // The database default: one approver, 72 hours, no escalation; the
+    // unset escalation timeout reads as the library default.
+    assert_eq!(config.min_approvers, 1);
+    assert_eq!(config.timeout_hours, 72);
+    assert!(!config.escalation_enabled);
+    assert_eq!(
+        config.escalation_timeout_hours,
+        GovernanceConfig::default().escalation_timeout_hours
+    );
+}

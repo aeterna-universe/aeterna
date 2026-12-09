@@ -14,8 +14,13 @@ use storage::redis::RedisStorage;
 use testing::{postgres, qdrant, redis, unique_id};
 use uuid::Uuid;
 
+/// A user in session `s1` of project `p1`: the flow writes Session memories
+/// and promotes them to the Project layer, both owned by those ids.
 fn test_ctx() -> TenantContext {
-    TenantContext::default()
+    let mut ctx = TenantContext::default();
+    ctx.scope.session_id = Some("s1".to_string());
+    ctx.scope.project_id = Some("p1".to_string());
+    ctx
 }
 
 fn test_uuid(prefix: &str) -> String {
@@ -44,7 +49,16 @@ async fn test_system_wide_memory_flow() -> Result<(), anyhow::Error> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let manager = MemoryManager::new();
+    // Promotion checks the target layer's governance constraints through the
+    // knowledge manager.
+    let knowledge_dir = tempfile::tempdir()?;
+    let knowledge_manager = Arc::new(knowledge::manager::KnowledgeManager::new(
+        Arc::new(knowledge::repository::GitRepository::new(
+            knowledge_dir.path(),
+        )?),
+        Arc::new(knowledge::governance::GovernanceEngine::new()),
+    ));
+    let manager = MemoryManager::new().with_knowledge_manager(knowledge_manager);
     manager
         .register_provider(MemoryLayer::User, Arc::new(qdrant_provider))
         .await;

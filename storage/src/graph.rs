@@ -679,6 +679,46 @@ pub struct SubgraphEdge {
     pub weight: f64,
 }
 
+/// Key of a memory node's memory layer in [`GraphNode::properties`].
+pub const NODE_LAYER_KEY: &str = "layer";
+/// Key of a memory node's owner ids in [`GraphNode::properties`]: an object
+/// with the memory's stamped `user_id`, `agent_id`, `session_id`,
+/// `project_id`, `team_id` and `org_id` (those it has).
+pub const NODE_OWNER_KEY: &str = "owner";
+
+/// `true` when `ctx` may see a graph node (design D5).
+///
+/// A node that represents a memory (`memory_id` set) is visible exactly
+/// when that memory is: its `properties.layer` and `properties.owner` are
+/// checked with [`mk_core::visibility::owner_visible`]. A memory node
+/// without a layer is visible to no one but system jobs, one without owner
+/// ids only in the Tenant layer (as for memories written before owner
+/// stamping). Nodes that represent no memory carry no owner and are visible
+/// tenant-wide. An edge is visible when both its endpoints are.
+///
+/// The owner ids travel in the node's `add_node` event, so every replica
+/// applies the same rule to the same data.
+#[must_use]
+pub fn node_visible(ctx: &TenantContext, memory_id: Option<&str>, properties: &Value) -> bool {
+    if memory_id.is_none() || ctx.scope.all_owners {
+        return true;
+    }
+    let Some(layer) = properties
+        .get(NODE_LAYER_KEY)
+        .and_then(Value::as_str)
+        .and_then(|l| l.parse::<mk_core::types::MemoryLayer>().ok())
+    else {
+        return false;
+    };
+    let owner = properties.get(NODE_OWNER_KEY);
+    mk_core::visibility::owner_visible(layer, ctx, |key| {
+        owner
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+    })
+}
+
 /// A bounded, tenant-scoped, temporally filtered subgraph.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Subgraph {

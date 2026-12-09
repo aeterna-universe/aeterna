@@ -169,6 +169,28 @@ async fn handle_grant_role(
         return error_response(StatusCode::BAD_REQUEST, "invalid_role_scope", &message);
     }
 
+    // The role is stored on `resource_id` (`user_roles.unit_id`), which has
+    // no foreign key: a tenant grant is stored on the tenant id, a unit
+    // grant on the unit. Check here that the resource is what the request
+    // says it is, in the caller's tenant.
+    match grant_target_matches(&state, &ctx.tenant_id, &req.resource_type, &req.resource_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "resource_not_found",
+                "No resource of that type and id in this tenant",
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "resource_lookup_failed",
+                &err.to_string(),
+            );
+        }
+    }
+
     match state
         .postgres
         .assign_role_scoped(&ctx, &user_id, &req.resource_id, req.role.clone())
@@ -398,6 +420,27 @@ async fn handle_list_grants(
     }
 
     Json(grants).into_response()
+}
+
+/// Whether `resource_id` is a resource of `resource_type` that a grant in
+/// `tenant_id` may name: the instance scope (`__root__`), the tenant itself,
+/// or an organization, team or project of the tenant. Sessions are not
+/// stored resources and cannot be granted on.
+async fn grant_target_matches(
+    state: &Arc<AppState>,
+    tenant_id: &mk_core::types::TenantId,
+    resource_type: &ResourceType,
+    resource_id: &str,
+) -> Result<bool, sqlx::Error> {
+    match resource_type {
+        ResourceType::Instance => Ok(resource_id == mk_core::types::INSTANCE_SCOPE_TENANT_ID),
+        ResourceType::Tenant => Ok(resource_id == tenant_id.as_str()),
+        ResourceType::Session => Ok(false),
+        ResourceType::Organization | ResourceType::Team | ResourceType::Project => {
+            let resolved = resolve_resource_type(state, tenant_id, resource_id).await?;
+            Ok(&resolved == resource_type)
+        }
+    }
 }
 
 async fn resolve_resource_type(

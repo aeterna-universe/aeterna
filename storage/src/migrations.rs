@@ -272,6 +272,46 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "047_scope_check_security_definer",
         sql: include_str!("../migrations/047_scope_check_security_definer.sql"),
     },
+    EmbeddedMigration {
+        version: 48,
+        name: "048_memory_entries_owner",
+        sql: include_str!("../migrations/048_memory_entries_owner.sql"),
+    },
+    EmbeddedMigration {
+        version: 49,
+        name: "049_backup_jobs",
+        sql: include_str!("../migrations/049_backup_jobs.sql"),
+    },
+    EmbeddedMigration {
+        version: 50,
+        name: "050_graph_link_jobs_owner",
+        sql: include_str!("../migrations/050_graph_link_jobs_owner.sql"),
+    },
+    EmbeddedMigration {
+        version: 51,
+        name: "051_user_roles_scope_ids",
+        sql: include_str!("../migrations/051_user_roles_scope_ids.sql"),
+    },
+    EmbeddedMigration {
+        version: 52,
+        name: "052_gdpr_tables",
+        sql: include_str!("../migrations/052_gdpr_tables.sql"),
+    },
+    EmbeddedMigration {
+        version: 53,
+        name: "053_request_number_lock",
+        sql: include_str!("../migrations/053_request_number_lock.sql"),
+    },
+    EmbeddedMigration {
+        version: 54,
+        name: "054_governance_roles_scope",
+        sql: include_str!("../migrations/054_governance_roles_scope.sql"),
+    },
+    EmbeddedMigration {
+        version: 55,
+        name: "055_unit_policies_tenant_scope",
+        sql: include_str!("../migrations/055_unit_policies_tenant_scope.sql"),
+    },
 ];
 
 /// Advisory-lock key serialising [`apply_all`] callers on one database.

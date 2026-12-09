@@ -93,7 +93,7 @@ impl Tool for KnowledgeGetTool {
         let p: KnowledgeGetParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "tenant" => mk_core::types::KnowledgeLayer::Tenant,
@@ -146,7 +146,7 @@ impl Tool for KnowledgeListTool {
         let p: KnowledgeListParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "tenant" => mk_core::types::KnowledgeLayer::Tenant,
@@ -205,7 +205,7 @@ impl Tool for KnowledgeQueryTool {
         let p: KnowledgeQueryParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let mut layers = Vec::new();
         if p.layers.is_empty() {
@@ -1335,7 +1335,7 @@ impl Tool for KnowledgePromotionPreviewTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgePromotionPreviewParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let target_layer = parse_knowledge_layer(&p.target_layer)?;
         let mode = parse_promotion_mode(p.mode.as_deref())?;
         let preview = self
@@ -1402,7 +1402,7 @@ impl Tool for KnowledgePromoteTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgePromoteParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let existing = self
             .manager
@@ -1481,7 +1481,7 @@ impl Tool for KnowledgeReviewPendingTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeReviewPendingParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let status = parse_promotion_status(p.status.as_deref())?;
         let requests = self.manager.list_promotion_requests(ctx, status).await?;
         Ok(json!({ "success": true, "count": requests.len(), "requests": requests }))
@@ -1532,7 +1532,7 @@ impl Tool for KnowledgeApproveTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeApproveParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let decision = PromotionDecision::from_str(&p.decision)?;
         let request = self
             .manager
@@ -1586,7 +1586,7 @@ impl Tool for KnowledgeRejectTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeRejectParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let request = self
             .manager
             .reject_promotion(ctx, &p.promotion_id, &p.reason, None)
@@ -1644,7 +1644,7 @@ impl Tool for KnowledgeLinkTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeLinkParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let relation = KnowledgeRelation {
             id: uuid::Uuid::new_v4().to_string(),
             source_id: p.source_id,
@@ -1708,6 +1708,7 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: Default::default(),
         }
     }
 

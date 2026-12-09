@@ -63,6 +63,46 @@ pub trait Tool: Send + Sync + 'static {
     fn description(&self) -> &str;
     fn input_schema(&self) -> Value;
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Call the tool on behalf of an authenticated caller.
+    ///
+    /// `ctx` is the caller's context as the server resolved it (tenant,
+    /// user, roles and agent from its own records, and the memory scope of
+    /// the request, which a serialised context cannot carry). For the
+    /// duration of the call [`caller_context`] returns `ctx`, so a tool acts
+    /// in it whatever `tenantContext` the payload holds.
+    async fn call_as(
+        &self,
+        ctx: &mk_core::types::TenantContext,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        CALLER.scope(ctx.clone(), self.call(params)).await
+    }
+}
+
+tokio::task_local! {
+    /// The caller of the tool call running on this task ([`Tool::call_as`]).
+    static CALLER: mk_core::types::TenantContext;
+}
+
+/// The context a tool acts in: the authenticated caller's when the tool runs
+/// through [`Tool::call_as`], else the payload's `tenantContext`.
+///
+/// Only the server sets the caller, so a payload can never supply the
+/// memory scope (project, session, team, org) or replace the caller.
+#[must_use]
+pub fn caller_context(
+    payload: Option<mk_core::types::TenantContext>,
+) -> Option<mk_core::types::TenantContext> {
+    CALLER.try_with(Clone::clone).ok().or_else(|| {
+        // A payload context carries no server-resolved scope or roles: it
+        // gets no shared-layer write rights beyond adding to the Tenant
+        // layer and changing its own memories.
+        payload.map(|mut ctx| {
+            ctx.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+            ctx
+        })
+    })
 }
 
 /// Error codes for tool execution failures.
@@ -285,6 +325,20 @@ impl ToolRegistry {
             .get(name)
             .ok_or(format!("Tool {} not found", name))?;
         tool.call(params).await
+    }
+
+    /// [`Self::call`] on behalf of an authenticated caller ([`Tool::call_as`]).
+    pub async fn call_as(
+        &self,
+        name: &str,
+        ctx: &mk_core::types::TenantContext,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or(format!("Tool {} not found", name))?;
+        tool.call_as(ctx, params).await
     }
 
     pub fn list_tools(&self) -> Vec<ToolDefinition> {

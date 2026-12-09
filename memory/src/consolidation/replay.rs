@@ -353,6 +353,10 @@ impl HindsightReplayJob {
             }
         };
         let memories = self.load_memories(ctx, &records).await;
+        // One owner per replay (`crate::scope`): the prompt holds only that
+        // user's events and the memories that user can see, and the
+        // corrective memory is written as that user.
+        let (owner, records, memories) = episode_owner(ctx, records, memories);
         let Some(request) = request_from_episode(&records, &memories) else {
             self.finish(
                 ctx,
@@ -390,8 +394,16 @@ impl HindsightReplayJob {
             return Ok(EpisodeOutcome::BudgetExhausted);
         }
 
+        let Some(owner) = owner else {
+            // `request_from_episode` needs a negative reward, which names
+            // the owner; unreachable, but never write without an owner.
+            self.ledger
+                .abandon(ctx, JobKind::HindsightReplay, episode, &self.owner)
+                .await?;
+            return Ok(EpisodeOutcome::Skipped);
+        };
         match self
-            .write_results(ctx, episode, llm, &records, &request)
+            .write_results(ctx, &owner, episode, llm, &records, &request)
             .await
         {
             Ok(corrective_id) => {
@@ -420,6 +432,7 @@ impl HindsightReplayJob {
     async fn write_results(
         &self,
         ctx: &TenantContext,
+        owner: &TenantContext,
         episode: &str,
         llm: Arc<super::DynLlm>,
         records: &[TrajectoryRecord],
@@ -464,11 +477,18 @@ impl HindsightReplayJob {
             ),
             None => None,
         };
+        // The failing principal's own private layer: a user's User layer,
+        // a service principal's Agent layer (`episode_owner`).
+        let layer = if owner.scope.service_principal {
+            MemoryLayer::Agent
+        } else {
+            MemoryLayer::User
+        };
         let entry = MemoryEntry {
             id: corrective_id.clone(),
             content: note.content.clone(),
             embedding,
-            layer: self.config.target_layer,
+            layer,
             importance_score: Some(CORRECTIVE_IMPORTANCE),
             metadata,
             created_at: now,
@@ -476,11 +496,60 @@ impl HindsightReplayJob {
             ..MemoryEntry::default()
         };
         self.memory
-            .add_to_layer(ctx.clone(), self.config.target_layer, entry)
+            .add_to_layer(owner.clone(), layer, entry)
             .await
             .map_err(ConsolidationError::memory)?;
         Ok(corrective_id)
     }
+}
+
+/// The owner of a failed episode and what of it that owner may put into a
+/// prompt.
+///
+/// The owner is the principal (user, and agent) of the earliest negative
+/// reward, with no project, team or org: its scope is never taken
+/// from a memory it rated, which another user may have written in a scope
+/// the owner has no role on (review F2). Episode ids name their principal
+/// (`crate::trajectory::episode_id_for`); events of any other principal
+/// are dropped all the same. Only the memories visible to the owner so
+/// scoped (`crate::scope::is_visible`, i.e. its own private-layer memories
+/// and the Tenant layer) go into the prompt. A service principal
+/// (`mk_core::visibility::is_service_user_id`) keeps that flag, so it sees
+/// only its Agent layer and the Tenant layer. `None` (and everything
+/// dropped) when no event carries a negative reward.
+fn episode_owner(
+    ctx: &TenantContext,
+    mut records: Vec<TrajectoryRecord>,
+    mut memories: HashMap<String, MemoryEntry>,
+) -> (
+    Option<TenantContext>,
+    Vec<TrajectoryRecord>,
+    HashMap<String, MemoryEntry>,
+) {
+    records.sort_by(|a, b| (a.created_at, &a.memory_id).cmp(&(b.created_at, &b.memory_id)));
+    let failed = records
+        .iter()
+        .find(|r| r.reward.as_ref().is_some_and(|w| w.score < 0.0));
+    let Some(failed) = failed else {
+        return (None, Vec::new(), HashMap::new());
+    };
+    let Some(user) = mk_core::types::UserId::new(failed.user_id.clone()) else {
+        return (None, Vec::new(), HashMap::new());
+    };
+    let mut owner = TenantContext::new(ctx.tenant_id.clone(), user);
+    owner.agent_id.clone_from(&failed.agent_id);
+    // A session is private to its user (Session visibility needs the same
+    // user), so the rated memory's session can widen nothing.
+    owner.scope.session_id = memories
+        .get(&failed.memory_id)
+        .and_then(|m| m.metadata.get(crate::scope::SESSION_KEY))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    owner.scope.service_principal = mk_core::visibility::is_service_user_id(owner.user_id.as_str());
+    records.retain(|r| r.user_id == owner.user_id.as_str() && r.agent_id == owner.agent_id);
+    memories.retain(|_, m| crate::scope::is_visible(m, &owner));
+    (Some(owner), records, memories)
 }
 
 #[async_trait]
@@ -570,6 +639,17 @@ mod tests {
         super::super::system_context("t1").expect("ctx")
     }
 
+    /// The user whose session the failed episode belongs to.
+    fn writer() -> TenantContext {
+        let mut c = TenantContext::new(
+            TenantId::new("t1".to_string()).expect("tenant"),
+            mk_core::types::UserId::new("u1".to_string()).expect("user"),
+        );
+        c.scope.session_id = Some("s1".to_string());
+        c.scope.project_id = Some("p1".to_string());
+        c
+    }
+
     struct CountingLlm {
         calls: AtomicU32,
         fail: bool,
@@ -647,19 +727,23 @@ mod tests {
         budget: Arc<InMemoryGraphLinkQueue>,
         sink: Arc<RecordingSink>,
         llm: Option<Arc<CountingLlm>>,
-        project: Arc<MockProvider>,
+        /// The User layer, where corrective memories go.
+        user: Arc<MockProvider>,
     }
 
     impl Fixture {
         async fn new(llm: Option<Arc<CountingLlm>>) -> Self {
             let trajectories = Arc::new(crate::trajectory::InMemoryTrajectoryStore::new());
             let memory = MemoryManager::new().with_trajectory_store(trajectories.clone());
-            let project = Arc::new(MockProvider::new());
+            let user = Arc::new(MockProvider::new());
             memory
                 .register_provider(MemoryLayer::Session, Arc::new(MockProvider::new()))
                 .await;
             memory
-                .register_provider(MemoryLayer::Project, project.clone())
+                .register_provider(MemoryLayer::Project, Arc::new(MockProvider::new()))
+                .await;
+            memory
+                .register_provider(MemoryLayer::User, user.clone())
                 .await;
             Self {
                 memory: Arc::new(memory),
@@ -668,7 +752,7 @@ mod tests {
                 budget: Arc::new(InMemoryGraphLinkQueue::with_clock(clock())),
                 sink: Arc::new(RecordingSink::default()),
                 llm,
-                project,
+                user,
             }
         }
 
@@ -731,19 +815,24 @@ mod tests {
             for (i, m) in ["m1", "m2", "m3"].iter().enumerate() {
                 self.event("session:s1", m, at + i as i64, Some(-0.6)).await;
             }
-            self.memory
-                .add_to_layer(
-                    ctx(),
-                    MemoryLayer::Session,
-                    MemoryEntry {
-                        id: "fix".to_string(),
-                        content: "Invalidate the cache on deploy".to_string(),
-                        layer: MemoryLayer::Session,
-                        ..MemoryEntry::default()
-                    },
-                )
-                .await
-                .expect("add");
+            for (id, content) in [
+                ("m1", "Trust the cached result"),
+                ("fix", "Invalidate the cache on deploy"),
+            ] {
+                self.memory
+                    .add_to_layer(
+                        writer(),
+                        MemoryLayer::Session,
+                        MemoryEntry {
+                            id: id.to_string(),
+                            content: content.to_string(),
+                            layer: MemoryLayer::Session,
+                            ..MemoryEntry::default()
+                        },
+                    )
+                    .await
+                    .expect("add");
+            }
             self.event("session:s1", "fix", at + 10, Some(0.9)).await;
         }
 
@@ -752,6 +841,81 @@ mod tests {
                 .as_ref()
                 .map_or(0, |l| l.calls.load(Ordering::SeqCst))
         }
+    }
+
+    fn record(user: &str, memory: &str, at: i64, score: f32) -> TrajectoryRecord {
+        TrajectoryRecord {
+            tenant_id: "t1".to_string(),
+            user_id: user.to_string(),
+            agent_id: None,
+            episode_id: "session:shared".to_string(),
+            memory_id: memory.to_string(),
+            layer: MemoryLayer::Session,
+            operation: MemoryOperation::Retrieve,
+            reward: Some(RewardSignal {
+                reward_type: RewardType::Irrelevant,
+                score,
+                reasoning: None,
+                agent_id: None,
+                timestamp: at,
+            }),
+            query_text: None,
+            reasoning: None,
+            created_at: at,
+        }
+    }
+
+    /// Two users whose clients reuse one session id share an episode; the
+    /// replay belongs to the first user to fail and sees nothing of the other.
+    #[test]
+    fn a_shared_episode_is_replayed_for_one_owner_only() {
+        let mut other = writer();
+        other.user_id = mk_core::types::UserId::new("u2".to_string()).expect("user");
+        let mut own = MemoryEntry {
+            id: "m1".to_string(),
+            layer: MemoryLayer::Session,
+            ..MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut own, &writer());
+        let mut foreign = MemoryEntry {
+            id: "secret".to_string(),
+            layer: MemoryLayer::Session,
+            ..MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut foreign, &other);
+        let memories = HashMap::from([("m1".to_string(), own), ("secret".to_string(), foreign)]);
+        let records = vec![
+            record("u2", "secret", NOW - 10, -0.5),
+            record("u1", "m1", NOW - 20, -0.5),
+        ];
+
+        let (owner, records, memories) = episode_owner(&ctx(), records, memories);
+
+        let owner = owner.expect("owner");
+        assert_eq!(owner.user_id.as_str(), "u1");
+        assert!(!owner.scope.all_owners);
+        assert_eq!(owner.scope.session_id.as_deref(), Some("s1"));
+        // The rated memory's project is not the owner's (review F2).
+        assert_eq!(owner.scope.project_id, None);
+        assert!(!owner.scope.service_principal);
+        assert!(records.iter().all(|r| r.user_id == "u1"));
+        assert_eq!(records.len(), 1);
+        assert!(memories.contains_key("m1"));
+        assert!(!memories.contains_key("secret"));
+    }
+
+    /// A service principal's episode is owned by that principal, which
+    /// keeps its service flag (its corrective memory goes to its Agent
+    /// layer).
+    #[test]
+    fn a_service_principals_episode_stays_a_service_principals() {
+        let mut r = record("agent:a1", "m1", NOW - 10, -0.5);
+        r.agent_id = Some("a1".to_string());
+        let (owner, _, _) = episode_owner(&ctx(), vec![r], HashMap::new());
+        let owner = owner.expect("owner");
+        assert!(owner.scope.service_principal);
+        assert_eq!(owner.agent_id.as_deref(), Some("a1"));
+        assert_eq!(owner.scope.project_id, None);
     }
 
     fn llm(fail: bool) -> Option<Arc<CountingLlm>> {
@@ -809,11 +973,15 @@ mod tests {
 
         let stored = f
             .memory
-            .get_from_layer(ctx(), MemoryLayer::Project, &corrective)
+            .get_from_layer(ctx(), MemoryLayer::User, &corrective)
             .await
             .expect("get")
             .expect("corrective memory");
         assert_eq!(stored.metadata["kind"], "corrective");
+        // The failing user's own memory, without the project of the
+        // memories it rated (review F2).
+        assert_eq!(stored.metadata["user_id"], "u1");
+        assert!(!stored.metadata.contains_key("project_id"), "{stored:?}");
         assert_eq!(stored.metadata["source_episode"], "session:s1");
         assert_eq!(
             stored.metadata["hindsight_note_id"],
@@ -825,9 +993,9 @@ mod tests {
         );
         assert_eq!(stored.importance_score, Some(CORRECTIVE_IMPORTANCE));
         let (all, _) = mk_core::traits::MemoryProviderAdapter::list(
-            f.project.as_ref(),
+            f.user.as_ref(),
             ctx(),
-            MemoryLayer::Project,
+            MemoryLayer::User,
             100,
             None,
         )

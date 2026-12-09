@@ -6,6 +6,7 @@ import type {
   MemorySearchParams,
   MemorySearchResult,
 } from "../types.js";
+import { DEFAULT_MEMORY_LAYER } from "../types.js";
 import type { LocalConfig } from "./config.js";
 import type { LocalMemoryManager } from "./manager.js";
 
@@ -86,7 +87,7 @@ export class MemoryRouter {
   }
 
   async add(params: MemoryAddParams): Promise<MemoryEntry> {
-    const layer = params.layer ?? "session";
+    const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
     if (PERSONAL_LAYERS.includes(layer)) {
       return this.localManager.add({
         ...params,

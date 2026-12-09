@@ -269,13 +269,19 @@ async fn create_project(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    Json(req): Json<CreateProjectRequest>,
+    // Extracted as a Result so the §5.8 scope guard runs before body
+    // validation: a malformed body must not mask the write rejection.
+    body: Result<Json<CreateProjectRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     // #44.d §5.8 — block write-with-?tenant=* (see user_api for rationale).
     if let Some(resp) = super::context::reject_cross_tenant_write(raw_query.as_deref(), "/project")
     {
         return resp;
     }
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let ctx = match require_admin_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
@@ -312,7 +318,7 @@ async fn create_project(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_event(
                 &state,
                 &ctx,

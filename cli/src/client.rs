@@ -93,6 +93,35 @@ pub(crate) fn tagged_http_client() -> Client {
     build_http_client()
 }
 
+/// `id` as one URL path segment. Knowledge item ids are repository paths
+/// (`specs/api.md`); the server's `/knowledge/{id}` routes match one
+/// segment, so every byte outside RFC 3986's unreserved set, `/`
+/// included, is percent-encoded. The server decodes the segment back.
+fn path_segment(id: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod path_segment_tests {
+    use super::path_segment;
+
+    #[test]
+    fn knowledge_ids_are_one_path_segment() {
+        assert_eq!(path_segment("specs/api.md"), "specs%2Fapi.md");
+        assert_eq!(path_segment("a b/ü"), "a%20b%2F%C3%BC");
+        assert_eq!(path_segment("plain-id_1.md~"), "plain-id_1.md~");
+    }
+}
+
 #[cfg(test)]
 mod client_kind_tagging_tests {
     //! B2 §7.7 — pin that `tagged_http_client()` installs the two
@@ -255,6 +284,8 @@ pub struct AeternaClient {
     /// Optional explicit target tenant for PlatformAdmin cross-tenant operations.
     /// When set, injected as `X-Admin-Target-Tenant` header on every request.
     target_tenant: Option<String>,
+    /// Tenant to act in, sent as `X-Tenant-ID` when set.
+    tenant: Option<String>,
 }
 
 impl AeternaClient {
@@ -297,6 +328,7 @@ impl AeternaClient {
                     profile_name: profile_name.clone(),
                     access_token: tok.to_string(),
                     target_tenant: None,
+                    tenant: None,
                 });
             }
             // Empty value in env is treated as "unset" — falling
@@ -326,6 +358,7 @@ impl AeternaClient {
             profile_name: profile_name.clone(),
             access_token,
             target_tenant: None,
+            tenant: None,
         })
     }
 
@@ -343,15 +376,49 @@ impl AeternaClient {
         self
     }
 
+    /// Return this client acting in `tenant` (sent as `X-Tenant-ID`).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+
+    /// The tenant headers of every request.
+    fn tenant_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref t) = self.target_tenant {
+            req = req.header("x-target-tenant-id", t.as_str());
+        }
+        if let Some(ref t) = self.tenant {
+            req = req.header("x-tenant-id", t.as_str());
+        }
+        req
+    }
+
+    /// Make an authenticated POST request with a raw body of `content_type`.
+    pub async fn post_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Response> {
+        let req = self
+            .inner
+            .post(format!("{}{}", self.server_url, path))
+            .bearer_auth(&self.access_token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        self.tenant_headers(req)
+            .send()
+            .await
+            .with_context(|| format!("POST {path} failed"))
+    }
+
     /// Make an authenticated GET request.
     pub async fn get(&self, path: &str) -> Result<Response> {
         let mut req = self
             .inner
             .get(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("GET {path} failed"))
@@ -364,9 +431,7 @@ impl AeternaClient {
             .post(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("POST {path} failed"))
@@ -378,9 +443,7 @@ impl AeternaClient {
             .inner
             .delete(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("DELETE {path} failed"))
@@ -392,9 +455,7 @@ impl AeternaClient {
             .delete(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("DELETE {path} failed"))
@@ -439,9 +500,7 @@ impl AeternaClient {
             .put(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("PUT {path} failed"))
@@ -458,9 +517,7 @@ impl AeternaClient {
             .patch(format!("{}{}", self.server_url, path))
             .bearer_auth(&self.access_token)
             .json(body);
-        if let Some(ref t) = self.target_tenant {
-            req = req.header("x-target-tenant-id", t.as_str());
-        }
+        req = self.tenant_headers(req);
         req.send()
             .await
             .with_context(|| format!("PATCH {path} failed"))
@@ -890,7 +947,7 @@ impl AeternaClient {
     /// GET /api/v1/knowledge/{id}/metadata — get metadata for a knowledge item.
     pub async fn knowledge_metadata(&self, id: &str) -> Result<serde_json::Value> {
         parse_json_response(
-            self.get(&format!("/api/v1/knowledge/{id}/metadata"))
+            self.get(&format!("/api/v1/knowledge/{}/metadata", path_segment(id)))
                 .await?,
         )
         .await
@@ -907,7 +964,11 @@ impl AeternaClient {
         // We handle that by returning a synthetic success value.
         let resp = self
             .inner
-            .delete(format!("{}/api/v1/knowledge/{}", self.server_url, id))
+            .delete(format!(
+                "{}/api/v1/knowledge/{}",
+                self.server_url,
+                path_segment(id)
+            ))
             .bearer_auth(&self.access_token)
             .send()
             .await
@@ -934,8 +995,11 @@ impl AeternaClient {
             body["mode"] = serde_json::json!(m);
         }
         parse_json_response(
-            self.post(&format!("/api/v1/knowledge/{id}/promotions/preview"), &body)
-                .await?,
+            self.post(
+                &format!("/api/v1/knowledge/{}/promotions/preview", path_segment(id)),
+                &body,
+            )
+            .await?,
         )
         .await
     }
@@ -947,8 +1011,11 @@ impl AeternaClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         parse_json_response(
-            self.post(&format!("/api/v1/knowledge/{id}/promotions"), body)
-                .await?,
+            self.post(
+                &format!("/api/v1/knowledge/{}/promotions", path_segment(id)),
+                body,
+            )
+            .await?,
         )
         .await
     }
@@ -1029,8 +1096,11 @@ impl AeternaClient {
             "relation_type": relation_type,
         });
         parse_json_response(
-            self.post(&format!("/api/v1/knowledge/{id}/relations"), &body)
-                .await?,
+            self.post(
+                &format!("/api/v1/knowledge/{}/relations", path_segment(id)),
+                &body,
+            )
+            .await?,
         )
         .await
     }

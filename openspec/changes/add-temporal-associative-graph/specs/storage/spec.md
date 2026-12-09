@@ -29,7 +29,7 @@ The DuckDB `memory_edges` table SHALL record transaction time (`created_at`, `de
 - **AND** every pod SHALL apply the purge at its log position, so a node that is deleted, purged and re-added SHALL be live on every pod
 
 ### Requirement: Graph Schema Migration v2
-The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2 at startup through the existing versioned migration mechanism. The upgrade SHALL rebuild `memory_edges` with the bi-temporal columns, set `valid_from = created_at` for existing rows, and normalise existing relation strings. Migration v3 SHALL then rebuild `memory_nodes`, `memory_edges`, `entities` and `entity_edges` with primary key `(tenant_id, id)` and a `change_seq` column. A fresh database SHALL be created directly at the latest version (3), and re-running the migrations SHALL be a no-op.
+The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2 at startup through the existing versioned migration mechanism. The upgrade SHALL rebuild `memory_edges` with the bi-temporal columns, set `valid_from = created_at` for existing rows, and normalise existing relation strings.
 
 #### Scenario: v1 file upgrades
 - **WHEN** a store opens a DuckDB file created with the v1 schema and containing edges with relations `RELATES_TO` and `has`
@@ -37,6 +37,9 @@ The graph store SHALL upgrade an existing v1 DuckDB database to schema version 2
 - **AND** every edge SHALL have `valid_from` equal to its `created_at` and `invalid_at` NULL
 - **AND** `RELATES_TO` SHALL be stored as `related_to`
 - **AND** `has` SHALL be stored as `related_to` with `properties.legacy_relation = "has"`
+
+### Requirement: Graph Schema Migration v3
+Migration v3 SHALL rebuild `memory_nodes`, `memory_edges`, `entities` and `entity_edges` with primary key `(tenant_id, id)` and a `change_seq` column. A fresh database SHALL be created directly at the latest version (3), and re-running the migrations SHALL be a no-op.
 
 #### Scenario: Idempotent re-open
 - **WHEN** an already-migrated database is opened again
@@ -121,19 +124,22 @@ The consistency digest SHALL cover node `id`, `label`, `properties`, `memory_id`
 - **THEN** the stored properties text and the digests SHALL be identical
 
 ### Requirement: Named-Column Graph Snapshots
-Parquet full and delta snapshots and Iceberg sync SHALL use an explicit, named column list (format version 2) that includes the bi-temporal columns and `weight`. Snapshots SHALL include edges that are invalidated, and deleted rows as tombstones. A snapshot SHALL record as its seq the projector's contiguous applied position, read under the same lock as the export. Delta snapshots SHALL contain every row changed (added, invalidated or deleted) after the previous delta. A full import SHALL replace the tenant's graph in one transaction and SHALL force every row to the target tenant. Import SHALL read by column name and SHALL accept version-1 files by defaulting `valid_from` to `created_at` and `invalid_at` to NULL.
+Parquet full and delta snapshots and Iceberg sync SHALL use an explicit, named column list (format version 2) that includes the bi-temporal columns and `weight`. Snapshots SHALL include edges that are invalidated, and deleted rows as tombstones. A snapshot SHALL record as its seq the projector's contiguous applied position, read under the same lock as the export. Delta snapshots SHALL contain every row changed (added, invalidated or deleted) after the previous delta.
 
 #### Scenario: Round trip keeps validity
 - **WHEN** a tenant with one invalidated edge is exported and imported into an empty store
 - **THEN** the imported edge SHALL have the same `valid_from`, `invalid_at`, `invalidated_by` and `weight`
 
-#### Scenario: Failed import keeps previous data
-- **WHEN** a full import fails part-way
-- **THEN** the tenant's previous graph SHALL be unchanged
-
 #### Scenario: Restore after projector lag loses nothing
 - **WHEN** a pod has applied its own event at seq 2 locally while seq 1 from another pod is not yet applied, and a snapshot is taken
 - **THEN** the snapshot seq SHALL be at most 0, and restoring the snapshot and replaying the log SHALL yield both rows
+
+### Requirement: Graph Snapshot Import
+A full snapshot import SHALL replace the tenant's graph in one transaction and SHALL force every row to the target tenant. Import SHALL read by column name and SHALL accept version-1 files by defaulting `valid_from` to `created_at` and `invalid_at` to NULL.
+
+#### Scenario: Failed import keeps previous data
+- **WHEN** a full import fails part-way
+- **THEN** the tenant's previous graph SHALL be unchanged
 
 #### Scenario: v1 snapshot still imports
 - **WHEN** a version-1 Parquet snapshot is imported
@@ -167,7 +173,14 @@ The storage crate SHALL provide a pure, deterministic `personalized_pagerank` fu
 - **THEN** the score vectors SHALL be bitwise identical
 
 ### Requirement: Graph Link Job Queue
-The platform SHALL provide a durable Postgres-backed queue (`graph_link_jobs`) for write-time linking. Enqueue SHALL be idempotent per `(tenant_id, memory_id, linker_version)`. Claims SHALL use `FOR UPDATE SKIP LOCKED` with an expiring lease and a per-tenant in-flight cap. Completion, failure and deferral SHALL succeed only for the current lease owner. Failures SHALL back off exponentially and become `dead` after `max_attempts`; reclaiming an expired lease SHALL count as a failed attempt. The per-tenant cap SHALL hold for a single claim call and across concurrent claimers. The queue SHALL NOT store memory content.
+The platform SHALL provide a durable Postgres-backed queue (`graph_link_jobs`) for write-time linking. Enqueue SHALL be idempotent per `(tenant_id, memory_id, linker_version)`. The queue SHALL NOT store memory content.
+
+#### Scenario: Duplicate enqueue ignored
+- **WHEN** the same memory is enqueued twice for the same linker version
+- **THEN** only one job row SHALL exist
+
+### Requirement: Graph Link Job Leases
+Claims SHALL use `FOR UPDATE SKIP LOCKED` with an expiring lease and a per-tenant in-flight cap. Completion, failure and deferral SHALL succeed only for the current lease owner. The per-tenant cap SHALL hold for a single claim call and across concurrent claimers.
 
 #### Scenario: Exactly-once processing across replicas
 - **WHEN** three workers concurrently claim from a queue of 100 pending jobs
@@ -183,13 +196,12 @@ The platform SHALL provide a durable Postgres-backed queue (`graph_link_jobs`) f
 - **WHEN** ten workers concurrently claim with `max_inflight_per_tenant = 3` from 30 pending jobs of one tenant
 - **THEN** exactly 3 jobs of that tenant SHALL be leased
 
+### Requirement: Graph Link Job Retries
+Failures SHALL back off exponentially and the job SHALL become `dead` after `max_attempts`; reclaiming an expired lease SHALL count as a failed attempt.
+
 #### Scenario: Crashing job becomes dead
 - **WHEN** a job's lease expires `max_attempts` times without completion
 - **THEN** the job SHALL be `dead` and SHALL NOT be claimed again
-
-#### Scenario: Duplicate enqueue ignored
-- **WHEN** the same memory is enqueued twice for the same linker version
-- **THEN** only one job row SHALL exist
 
 ### Requirement: Per-Tenant Background LLM Budget
 The platform SHALL meter background LLM calls per `(tenant_id, job_kind)` per hourly window in the Postgres table `llm_job_budget`, using an atomic conditional increment. A call SHALL be made only after a unit has been consumed successfully. When the budget is exhausted, the caller SHALL defer the work to the end of the window without counting a failure.

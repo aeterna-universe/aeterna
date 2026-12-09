@@ -18,30 +18,45 @@ Aeterna aims to complete all GDPR requests within **30 days**, as required by th
 
 ## Procedures
 
+Both requests are served by the API and act in the tenant the caller works in
+(`X-Tenant-ID`); they need TenantAdmin of that tenant or PlatformAdmin. `userId`
+is the id the user's memories are stamped with (`user_id`).
+
 ### 1. Right-to-be-Forgotten (Deletion)
 
-This procedure hard-deletes all data associated with a user from PostgreSQL, Redis, and Qdrant.
+`POST /api/v1/admin/gdpr/erase` with `{"userId": "<id>"}` deletes, in one call:
+
+- every vector-store (Qdrant) memory the user wrote, in every layer, together
+  with its graph node and compaction state;
+- the sync-store rows (`memory_entries`) stamped with the user;
+- knowledge items authored by the user (anonymised: the author is removed);
+- the user's trajectory history;
+- the user's cached Redis keys (when Redis is configured).
+
+The response lists `erasedVectorMemoryIds` and the Postgres result
+(`deleted_memory_ids`, counts). A failed call can be repeated: it finds what is
+left. Other users' data is never touched.
 
 **Step-by-Step**:
 1. Verify the requester's identity.
-2. Call the `delete_user_data` function in the `storage/src/gdpr.rs` API.
-3. Obtain the list of `deleted_memory_ids` from the response.
-4. Manually trigger the deletion of these IDs from the corresponding **Qdrant** collections if not already handled by the service wrapper.
-5. Verify that no references to the user ID remain in the **Knowledge Repository**.
-6. Send a confirmation notice to the requester.
+2. Call the erase route for the user.
+3. Keep the response with the request record.
+4. Backup archives taken before the erasure still hold the user's data; they are
+   deleted by the archive retention (`AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS`,
+   default 30 days). Delete them earlier from the backup bucket if required.
+5. Send a confirmation notice to the requester.
 
 ### 2. Data Export (Portability)
 
-This procedure provides the user with a copy of all their data in a machine-readable JSON format.
+`POST /api/v1/admin/gdpr/export` with `{"userId": "<id>"}` returns JSON with
+`vector_memories` (without embeddings), `memories` (sync store),
+`knowledge_items`, `trajectory_events`, `role_assignments`, consent records and
+the audit log.
 
 **Step-by-Step**:
-1. Identify the user's `user_id` and `tenant_id`.
-2. Call `export_user_data` from the `GdprOperations` trait.
-3. Review the generated JSON for accuracy and ensure it includes:
-   - All memory entries
-   - Knowledge items created by the user
-   - Consent records
-   - Relevant audit logs (last 90 days)
+1. Identify the user's `userId` and the tenant.
+2. Call the export route.
+3. Review the JSON for accuracy.
 4. Securely deliver the JSON file to the requester.
 
 ### 3. Anonymization

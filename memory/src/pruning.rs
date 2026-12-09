@@ -129,13 +129,18 @@ impl CompressionManager {
             return Err("summary_id must not be empty".into());
         }
 
-        let mut prompt = String::from(
-            "Compress the following related memories into a single, high-density summary. \
-             Preserve all key facts and entities:\n\n",
-        );
+        // Memory content is written by users: it goes into one data block
+        // (`mk_core::untrusted`), and the instructions say it is data.
+        let mut listed = String::new();
         for (i, m) in memories.iter().enumerate() {
-            prompt.push_str(&format!("{}. {}\n", i + 1, m.content));
+            listed.push_str(&format!("{}. {}\n", i + 1, m.content));
         }
+        let prompt = format!(
+            "Compress the following related memories into a single, high-density summary. \
+             Preserve all key facts and entities.\n{}\n\n{}\n",
+            mk_core::untrusted::DATA_RULE,
+            mk_core::untrusted::block("memories", listed.trim_end())
+        );
         let compressed_content = self.llm_service.generate(&prompt).await?;
 
         let mut positive = 0_u32;

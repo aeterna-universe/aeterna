@@ -59,6 +59,7 @@ async fn test_governance_dashboard_api_get_drift_status() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let res = get_drift_status(api.clone(), &ctx, &project_id)
@@ -106,7 +107,6 @@ async fn test_governance_dashboard_api_get_org_report() {
     ));
 
     let tenant_id = TenantId::new(unique_id("t")).unwrap();
-    let org_id = unique_id("org");
     let team_id = unique_id("team");
     let project_id = unique_id("p");
 
@@ -116,6 +116,7 @@ async fn test_governance_dashboard_api_get_org_report() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let company_unit = OrganizationalUnit {
@@ -131,25 +132,12 @@ async fn test_governance_dashboard_api_get_org_report() {
     };
     storage.create_unit(&company_unit).await.unwrap();
 
-    let org_unit = OrganizationalUnit {
-        id: org_id.clone(),
-        name: "Org 1".to_string(),
-        unit_type: UnitType::Organization,
-        tenant_id: tenant_id.clone(),
-        parent_id: Some(tenant_id.as_str().to_string()),
-        metadata: std::collections::HashMap::new(),
-        created_at: chrono::DateTime::from_timestamp(1000, 0).unwrap(),
-        updated_at: chrono::DateTime::from_timestamp(1000, 0).unwrap(),
-        source_owner: RecordSource::Admin,
-    };
-    storage.create_unit(&org_unit).await.unwrap();
-
     let team_unit = OrganizationalUnit {
         id: team_id.clone(),
         name: "Team 1".to_string(),
         unit_type: UnitType::Team,
         tenant_id: tenant_id.clone(),
-        parent_id: Some(org_id.clone()),
+        parent_id: Some(tenant_id.as_str().to_string()),
         metadata: std::collections::HashMap::new(),
         created_at: chrono::DateTime::from_timestamp(1000, 0).unwrap(),
         updated_at: chrono::DateTime::from_timestamp(1000, 0).unwrap(),
@@ -223,6 +211,7 @@ async fn test_governance_dashboard_api_proposals() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let prop1_path = unique_id("prop");
@@ -309,6 +298,7 @@ async fn test_governance_dashboard_api_get_job_status() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let job1 = unique_id("test-job");
@@ -367,6 +357,7 @@ async fn test_governance_dashboard_api_replay_events() {
         agent_id: Some(unique_id("a")),
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let unit1_id = unique_id("u");

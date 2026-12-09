@@ -1005,7 +1005,8 @@ mod admin_subcommand {
             .assert()
             .success()
             .stdout(predicate::str::contains("Export"))
-            .stdout(predicate::str::contains("--format"));
+            .stdout(predicate::str::contains("--output"))
+            .stdout(predicate::str::contains("--tenant"));
     }
 
     #[test]

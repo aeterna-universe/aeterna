@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use memory::providers::qdrant::QdrantProvider;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch, TenantContext, TenantId, UserId};
+use mk_core::types::{
+    MemoryEntry, MemoryLayer, MemoryPatch, MemoryScope, TenantContext, TenantId, UserId,
+};
 use qdrant_client::{Qdrant, config::QdrantConfig};
 use serde_json::{Value, json};
 
@@ -26,11 +28,27 @@ async fn provider() -> QdrantProvider {
     p
 }
 
+/// A user of project `p1` (team `t1`, org `o1`) in `tenant`: the Project,
+/// Team and Org layers are visible only with those identifiers.
 fn ctx(tenant: &str) -> TenantContext {
-    TenantContext::new(
+    let mut c = TenantContext::new(
         TenantId::new(tenant.to_string()).expect("tenant id"),
         UserId::new("live-user".to_string()).expect("user id"),
-    )
+    );
+    c.scope = MemoryScope {
+        project_id: Some("p1".to_string()),
+        team_id: Some("t1".to_string()),
+        org_id: Some("o1".to_string()),
+        ..MemoryScope::default()
+    };
+    c
+}
+
+fn as_user(tenant: &str, user: &str, project: &str) -> TenantContext {
+    let mut c = ctx(tenant);
+    c.user_id = UserId::new(user.to_string()).expect("user id");
+    c.scope.project_id = Some(project.to_string());
+    c
 }
 
 fn vector(seed: f32) -> Vec<f32> {
@@ -299,6 +317,85 @@ async fn a_rejected_write_is_reported_not_silently_dropped() {
     assert!(p.get(c, "bad-dim").await.expect("get").is_none());
 }
 
+/// Owner isolation inside one tenant (`memory::scope`): user-b sees none of
+/// user-a's User-layer memories and project py none of project px's, on
+/// search, get, list, patch, update and delete; the Team layer they share
+/// stays visible to both. Entries without owner fields (written before
+/// stamping) are invisible outside the Tenant layer.
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn owners_are_isolated_on_every_path() {
+    let p = provider().await;
+    let a = as_user("live-owner", "user-a", "px");
+    let b = as_user("live-owner", "user-b", "py");
+    p.add(a.clone(), entry("ua", MemoryLayer::User, None))
+        .await
+        .expect("add");
+    p.add(a.clone(), entry("pa", MemoryLayer::Project, None))
+        .await
+        .expect("add");
+    p.add(a.clone(), entry("ta", MemoryLayer::Team, None))
+        .await
+        .expect("add");
+
+    let hits = ids(&p
+        .search(b.clone(), vector(0.5), 10, HashMap::new())
+        .await
+        .expect("search"));
+    assert_eq!(hits, HashSet::from(["ta".to_string()]), "user-b's search");
+    let own = ids(&p
+        .search(a.clone(), vector(0.5), 10, HashMap::new())
+        .await
+        .expect("search"));
+    assert_eq!(
+        own,
+        HashSet::from(["ua".to_string(), "pa".to_string(), "ta".to_string()])
+    );
+    for id in ["ua", "pa"] {
+        assert!(p.get(b.clone(), id).await.expect("get").is_none(), "{id}");
+    }
+    for layer in [MemoryLayer::User, MemoryLayer::Project] {
+        let (page, _) = p.list(b.clone(), layer, 10, None).await.expect("list");
+        assert!(page.is_empty(), "{layer}: {:?}", ids(&page));
+    }
+    p.patch(
+        b.clone(),
+        "ua",
+        MemoryPatch::default().set("compacted_into", json!("cmp_x")),
+    )
+    .await
+    .expect("patch");
+    let mut forged = entry("ua", MemoryLayer::User, None);
+    forged.content = "overwritten".to_string();
+    assert!(p.update(b.clone(), forged).await.is_err(), "update");
+    p.delete(b.clone(), "ua").await.expect("delete");
+    let ua = p.get(a.clone(), "ua").await.expect("get").expect("kept");
+    assert_eq!(ua.content, "content of ua");
+    assert_eq!(ua.metadata.get("compacted_into"), None);
+
+    // An update by the owner keeps the owner fields.
+    let mut changed = entry("ua", MemoryLayer::User, None);
+    changed.content = "changed".to_string();
+    p.update(a.clone(), changed).await.expect("update");
+    let ua = p.get(a.clone(), "ua").await.expect("get").expect("kept");
+    assert_eq!(ua.content, "changed");
+    assert!(p.get(b.clone(), "ua").await.expect("get").is_none());
+
+    // A context reading every owner sees all three and cannot write.
+    let mut system = ctx("live-owner");
+    system.scope = MemoryScope::all_owners();
+    let all = ids(&p
+        .search(system.clone(), vector(0.5), 10, HashMap::new())
+        .await
+        .expect("search"));
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert!(
+        p.add(system, entry("sys", MemoryLayer::Tenant, None))
+            .await
+            .is_err()
+    );
+}
+
 /// Regression (e2e_product scenario 1): the first search after startup
 /// failed with "Collection ... already exists" because the linker worker
 /// created the same lazily-created collection concurrently.
@@ -320,4 +417,152 @@ async fn concurrent_first_use_of_a_collection_does_not_fail() {
             .expect("join")
             .unwrap_or_else(|e| panic!("concurrent ensure_collection failed: {e}"));
     }
+}
+
+/// Review F9: collections are shared by every tenant and the point id is
+/// the memory id. An `add` whose id names a point of another tenant or
+/// owner must not replace it; the owner's own re-add still does.
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn add_does_not_overwrite_another_owners_point() {
+    let p = provider().await;
+    let owner = as_user("live-f9-a", "alice", "p1");
+    let mut original = entry("shared-id", MemoryLayer::User, None);
+    original.content = "alice's memory".to_string();
+    p.add(owner.clone(), original).await.expect("add");
+
+    for (who, intruder) in [
+        ("another tenant", as_user("live-f9-b", "alice", "p1")),
+        ("another user", as_user("live-f9-a", "mallory", "p1")),
+    ] {
+        let mut forged = entry("shared-id", MemoryLayer::User, None);
+        forged.content = "overwritten".to_string();
+        assert!(
+            p.add(intruder, forged).await.is_err(),
+            "{who} replaced the point"
+        );
+    }
+    // Another layer's collection is separate, so only same-layer clashes
+    // matter; a different owner key in a shared layer is refused too.
+    let mut px = entry("project-id", MemoryLayer::Project, None);
+    px.content = "p1 memory".to_string();
+    p.add(owner.clone(), px).await.expect("add project memory");
+    let mut forged = entry("project-id", MemoryLayer::Project, None);
+    forged.content = "overwritten".to_string();
+    assert!(
+        p.add(as_user("live-f9-a", "bob", "p2"), forged)
+            .await
+            .is_err(),
+        "another project replaced the point"
+    );
+
+    let kept = p
+        .get(owner.clone(), "shared-id")
+        .await
+        .expect("get")
+        .expect("still there");
+    assert_eq!(kept.content, "alice's memory");
+    let kept = p
+        .get(owner.clone(), "project-id")
+        .await
+        .expect("get")
+        .expect("still there");
+    assert_eq!(kept.content, "p1 memory");
+
+    let mut again = entry("shared-id", MemoryLayer::User, None);
+    again.content = "alice's update".to_string();
+    p.add(owner.clone(), again).await.expect("owner re-add");
+    let kept = p
+        .get(owner, "shared-id")
+        .await
+        .expect("get")
+        .expect("still there");
+    assert_eq!(kept.content, "alice's update");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (Qdrant)"]
+async fn restore_keeps_owner_stamps_and_never_takes_another_tenants_id() {
+    use mk_core::types::{RestoreMode, RestoreOutcome};
+    let p = provider().await;
+    let owner = as_user("live-restore", "alice", "px");
+    let id = p
+        .add(
+            owner.clone(),
+            entry("restored-1", MemoryLayer::Project, None),
+        )
+        .await
+        .expect("add");
+    let mut all = ctx("live-restore");
+    all.scope = MemoryScope::all_owners();
+    let (archived, _) = p
+        .list(all, MemoryLayer::Project, 10, None)
+        .await
+        .expect("list");
+    let archived = archived.into_iter().find(|e| e.id == id).expect("listed");
+    p.delete(owner.clone(), &id).await.expect("delete");
+
+    let tenant = TenantId::new("live-restore".to_string()).expect("tenant");
+    // Dry run writes nothing.
+    let dry = p
+        .restore(&tenant, archived.clone(), RestoreMode::Merge, true)
+        .await
+        .expect("dry run");
+    assert_eq!(dry, RestoreOutcome::Written { replaced: false });
+    assert!(p.get(owner.clone(), &id).await.expect("get").is_none());
+
+    let done = p
+        .restore(&tenant, archived.clone(), RestoreMode::Merge, false)
+        .await
+        .expect("restore");
+    assert_eq!(done, RestoreOutcome::Written { replaced: false });
+    let back = p
+        .get(owner.clone(), &id)
+        .await
+        .expect("get")
+        .expect("restored");
+    assert_eq!(back.content, archived.content);
+    assert!(
+        p.get(as_user("live-restore", "bob", "py"), &id)
+            .await
+            .expect("get as bob")
+            .is_none(),
+        "owner stamps survive the restore: another project cannot see it"
+    );
+
+    // Same tenant: skip keeps, merge keeps an equally recent copy, replace
+    // overwrites.
+    let mut changed = archived.clone();
+    changed.content = "changed".to_string();
+    assert_eq!(
+        p.restore(&tenant, changed.clone(), RestoreMode::SkipExisting, false)
+            .await
+            .expect("skip"),
+        RestoreOutcome::KeptExisting
+    );
+    assert_eq!(
+        p.restore(&tenant, changed.clone(), RestoreMode::Merge, false)
+            .await
+            .expect("merge"),
+        RestoreOutcome::KeptExisting
+    );
+    assert_eq!(
+        p.restore(&tenant, changed.clone(), RestoreMode::Replace, false)
+            .await
+            .expect("replace"),
+        RestoreOutcome::Written { replaced: true }
+    );
+    let back = p.get(owner.clone(), &id).await.expect("get").expect("kept");
+    assert_eq!(back.content, "changed");
+
+    // Another tenant restoring the same archive cannot take the id.
+    let other = TenantId::new("live-restore-other".to_string()).expect("tenant");
+    assert_eq!(
+        p.restore(&other, archived.clone(), RestoreMode::Replace, false)
+            .await
+            .expect("foreign"),
+        RestoreOutcome::ForeignTenant
+    );
+    let back = p.get(owner, &id).await.expect("get").expect("still there");
+    assert_eq!(back.content, "changed");
 }

@@ -166,8 +166,41 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
 **Key types**:
 - `BackupManifest` (`backup/src/manifest.rs`) -- Archive metadata
 - `ArchiveWriter` / `ArchiveReader` (`backup/src/archive.rs`) -- Tar/gzip I/O
-- `ExportDestination` (`backup/src/destination.rs`) -- Local or S3 target
+- `ExportDestination` (`backup/src/destination.rs`) -- Local or S3 target (the server's export jobs use S3 only)
 - `JobStatus` (`cli/src/server/backup_api.rs`) -- Pending/Running/Completed/Failed/Cancelled
+
+**Jobs, archives and access** (every replica must see the same jobs and archives):
+- Export and import jobs are rows of the Postgres `backup_jobs` table (migration 049),
+  never process memory; updates run under a row lock. Each job records its tenant.
+- Status, download, cancel, confirm and listing answer "not found" (or leave the job
+  out) unless the caller is a PlatformAdmin or a TenantAdmin acting in the job's tenant.
+- An export builds its archive in a scratch directory (`AETERNA_BACKUP_LOCAL_DIR`,
+  default `/tmp/aeterna-backup-scratch`), uploads it to the tenant's backup bucket
+  (platform default or per-tenant S3 destination) and always deletes the scratch copy.
+  Without a bucket the export fails; there is no local-disk destination. Download
+  reads the object from the bucket.
+- An import reads its archive from the tenant's backup bucket only: server-local
+  paths are refused, and a TenantAdmin may name only keys under `<prefix>/<tenant>/`
+  (a PlatformAdmin may restore any key of the bucket). `aeterna admin import` uploads
+  the archive instead (`POST /api/v1/admin/import` with an `application/gzip` body,
+  query `mode` = `merge` | `replace` | `skip_existing`, `dryRun`); the server stores it
+  at `<prefix>/<tenant>/imports/<job>.tar.gz` (limit `AETERNA_BACKUP_MAX_UPLOAD_BYTES`,
+  default 512 MiB) and imports it. Confirming a dry run runs the import it reported.
+- An import writes into the caller's tenant only. A row or memory whose id is stored
+  for another tenant is never overwritten (reported as a conflict); references
+  (units, parents, role scopes) must resolve inside the tenant; PlatformAdmin role
+  rows are imported only by a PlatformAdmin. Owner columns and owner stamps
+  (`user_id`, `project_id`, ... of memories) are kept as archived. Only a
+  PlatformAdmin restoring a full-instance archive keeps the archived tenants.
+- An archive contains the Postgres tables (memories, knowledge items, units, unit
+  policies, role assignments, governance events) and the vector-store memories of
+  every layer (`vector_memories.ndjson`, with their owner stamps).
+- Archive retention: a lifecycle task (one replica at a time, under a Postgres
+  advisory lock) deletes export and import archives older than
+  `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30, fractions allowed; `0`
+  disables the sweep) every `AETERNA_BACKUP_ARCHIVE_SWEEP_INTERVAL_SECS` (default
+  86400), under every tenant's prefix of its backup bucket (platform default or the
+  tenant's own destination). A swept export's download answers `410 Gone`.
 
 **Adding a new entity type to backup**:
 1. Add the entity to `EntityCounts` in `backup/src/manifest.rs`.

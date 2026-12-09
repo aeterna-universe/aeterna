@@ -1,6 +1,6 @@
 export const createSystemHook = (client) => {
     return async (_input, output) => {
-        const projectContext = await client.getProjectContext();
+        const projectContext = client.getProjectContext();
         const policiesText = projectContext.policies
             .map((p) => `- ${p.name}: ${p.summary}`)
             .join("\n");

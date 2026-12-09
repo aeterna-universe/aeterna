@@ -306,6 +306,7 @@ mod tests {
             content: format!("content of {id}"),
             similarity,
             created_at: 1_700_000_000,
+            owner: [("project_id".to_string(), "p1".to_string())].into(),
         }
     }
 
@@ -423,7 +424,12 @@ mod tests {
         let queue = Arc::new(InMemoryGraphLinkQueue::new());
         for id in ["a", "missing-1", "missing-2"] {
             queue
-                .enqueue(TENANT, id, MemoryLayer::Project)
+                .enqueue(
+                    TENANT,
+                    id,
+                    MemoryLayer::Project,
+                    &std::collections::BTreeMap::new(),
+                )
                 .await
                 .expect("enqueue");
         }
@@ -473,7 +479,12 @@ mod tests {
     async fn worker_does_not_start_when_already_shut_down() {
         let queue = Arc::new(InMemoryGraphLinkQueue::new());
         queue
-            .enqueue(TENANT, "a", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "a",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let (_tx, rx) = watch::channel(true);
@@ -549,9 +560,23 @@ mod tests {
         log.append(TENANT, "unknown_kind", serde_json::json!({}))
             .await
             .expect("append");
-        // The projector sleeps a full hour before its first poll.
-        let barrier =
-            EventLogProjectorBarrier::new(log.clone(), projector_for(log, Duration::from_hours(1)));
+        // The projector tails once at start, then sleeps a full hour
+        // before its next poll. Let it apply the first event, then append
+        // a second one it will not see in time.
+        let projector = projector_for(log.clone(), Duration::from_hours(1));
+        projector.start_tenant(TENANT.to_string());
+        let started = Instant::now();
+        while projector.last_applied_seq(TENANT).expect("seq") < 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "first tail did not run"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        log.append(TENANT, "unknown_kind", serde_json::json!({}))
+            .await
+            .expect("append");
+        let barrier = EventLogProjectorBarrier::new(log.clone(), projector);
         assert!(
             !barrier
                 .wait_caught_up(&tenant_ctx(), Duration::from_millis(100))

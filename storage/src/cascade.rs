@@ -656,9 +656,10 @@ impl CascadeDeleter {
         tenant_id: &str,
     ) -> Result<u64, sqlx::Error> {
         // unit_policies table does not have tenant_id column directly,
-        // so we join through organizational_units.
+        // so we join through organizational_units; tenant-level policies
+        // are stored on the tenant id itself (migration 055).
         let result = sqlx::query(
-            "DELETE FROM unit_policies WHERE unit_id IN \
+            "DELETE FROM unit_policies WHERE unit_id = $1 OR unit_id IN \
              (SELECT id FROM organizational_units WHERE tenant_id = $1)",
         )
         .bind(tenant_id)

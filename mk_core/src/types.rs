@@ -437,6 +437,71 @@ pub struct TenantContext {
     #[serde(default)]
     pub roles: Vec<RoleIdentifier>,
     pub target_tenant_id: Option<TenantId>,
+    /// Memory scope below the tenant (session, project, team, org).
+    ///
+    /// Resolved and authorised by the server for each request; never read
+    /// from or written to a serialised context, so a client payload that
+    /// deserialises into a `TenantContext` (MCP, A2A) cannot assert it.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub scope: MemoryScope,
+}
+
+/// The identifiers that own a memory below the tenant, carried by a
+/// [`TenantContext`].
+///
+/// A memory is visible only to a context whose identifier for the memory's
+/// layer matches the one stamped on it (`memory::scope`): Agent needs the
+/// same user and agent, User the same user, Session the same user and
+/// session, Project / Team / Org the same project / team / org, Tenant only
+/// the tenant. A layer whose identifier the context lacks is not visible.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MemoryScope {
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+    pub team_id: Option<String>,
+    pub org_id: Option<String>,
+    /// System jobs only: read the memories of every owner in the tenant.
+    ///
+    /// Used to discover which owner a memory belongs to (the graph linker
+    /// loading its subject, compaction listing a layer). Work done on an
+    /// owner's behalf must then use that owner's context
+    /// (`memory::scope::owner_context`). A context with this flag cannot
+    /// write. Never set from a request.
+    pub all_owners: bool,
+    /// A service principal (a service token's agent): it reaches only its
+    /// own Agent-layer memories and the Tenant layer. Set by the server when
+    /// it authenticates a service token, never from a payload.
+    pub service_principal: bool,
+    /// What a request's caller may change in the shared layers
+    /// ([`crate::visibility::may_write`]). Set by the server when it resolves
+    /// a request's scope; `None` for internal and system callers (jobs that
+    /// write through an owner's context), which visibility alone governs.
+    pub write_grant: Option<WriteGrant>,
+}
+
+/// The shared-layer write rights of a request's caller (beyond
+/// visibility): a role on the Team or Org unit the request resolves to, or
+/// tenant/platform administration. See [`crate::visibility::may_write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteGrant {
+    /// The caller holds a role on the request's team itself.
+    pub team: bool,
+    /// The caller holds a role on the request's org itself.
+    pub org: bool,
+    /// The caller is a TenantAdmin of the tenant or a PlatformAdmin.
+    pub admin: bool,
+}
+
+impl MemoryScope {
+    /// The scope of a system job that reads every owner's memories.
+    #[must_use]
+    pub fn all_owners() -> Self {
+        Self {
+            all_owners: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(
@@ -490,6 +555,7 @@ impl TenantContext {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 
@@ -500,6 +566,7 @@ impl TenantContext {
             agent_id: Some(agent_id),
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 
@@ -549,6 +616,7 @@ impl TenantContext {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 
@@ -571,6 +639,7 @@ impl TenantContext {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 }
@@ -1296,6 +1365,61 @@ impl Default for MemoryEntry {
             updated_at: 0,
         }
     }
+}
+
+/// How a backup restore treats a memory whose id is already stored for the
+/// same tenant.
+///
+/// # Examples
+///
+/// ```
+/// use mk_core::types::RestoreMode;
+/// assert_eq!("skip_existing".parse::<RestoreMode>(), Ok(RestoreMode::SkipExisting));
+/// assert!("upsert".parse::<RestoreMode>().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    /// Keep whichever copy was updated last.
+    Merge,
+    /// The archived copy replaces the stored one.
+    Replace,
+    /// The stored copy is kept.
+    SkipExisting,
+}
+
+impl std::str::FromStr for RestoreMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "merge" => Ok(Self::Merge),
+            "replace" => Ok(Self::Replace),
+            "skip_existing" => Ok(Self::SkipExisting),
+            other => Err(format!(
+                "unknown restore mode {other:?}: expected merge, replace or skip_existing"
+            )),
+        }
+    }
+}
+
+/// What restoring one archived memory did (or, in a dry run, would do).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The archived memory was written; `replaced` when it overwrote a
+    /// stored copy of the same tenant.
+    Written {
+        /// Whether a stored copy was overwritten.
+        replaced: bool,
+    },
+    /// A stored copy of the same tenant was kept (skip mode, or merge with
+    /// a stored copy at least as recent).
+    KeptExisting,
+    /// The id is taken by another tenant's memory, which is never
+    /// overwritten.
+    ForeignTenant,
+    /// The provider cannot restore memories.
+    Unsupported,
 }
 
 /// A partial update of one stored memory: only the named fields change,

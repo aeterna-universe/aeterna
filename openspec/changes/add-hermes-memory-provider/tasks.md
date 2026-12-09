@@ -44,10 +44,10 @@ Every task is test-first: write the failing test named in the task, then the cod
 ## 2. Memory: server prerequisites (memory owner)
 
 ### 2.1 Scoped memory identity (design D5)
-- [ ] 2.1.1 Add `project_id`, `team_id`, `org_id` and `session_id` to `RESERVED_METADATA_KEYS` (`memory/src/providers/mod.rs`). Test: add with these keys in caller metadata is rejected.
-- [ ] 2.1.2 Add `MemoryScope { project_id, team_id, org_id, session_id }` and a resolver from project id to team and org (Postgres, `DashMap` with TTL). Tests: unknown project → error; cache TTL expiry re-reads.
-- [ ] 2.1.3 Stamp the scope on write in `MemoryManager::add_with_metadata`. Test with the mock provider: the stored metadata carries all scope keys.
-- [ ] 2.1.4 `search_filter` per layer (Agent → `agent_id`, User → `user_id`, Session → `session_id`, Project → `project_id`, Team → `team_id`, Org → `org_id`, Tenant → tenant only). A layer with a missing identifier is skipped. The filter is gated by `AETERNA_SCOPED_SEARCH` (default `false`). Tests assert the built Qdrant filter for each layer, and that it is unchanged with the flag off.
+- [ ] 2.1.1 Add `project_id`, `team_id`, `org_id` and `session_id` to `RESERVED_METADATA_KEYS` (`memory/src/providers/mod.rs`). Test: add with these keys in caller metadata is rejected. *(Status: `project_id`, `team_id`, `org_id` are reserved; `session_id` is not yet.)*
+- [ ] 2.1.2 Add `MemoryScope { project_id, team_id, org_id, session_id }` and a resolver from project id to team and org (Postgres, `DashMap` with TTL). Tests: unknown project → error; cache TTL expiry re-reads. *(Status: `MemoryScope` and the per-request resolver exist; the TTL cache does not.)*
+- [x] 2.1.3 Stamp the scope on write in `MemoryManager::add_with_metadata`. Test with the mock provider: the stored metadata carries all scope keys.
+- [x] 2.1.4 `search_filter` per layer (Agent → `agent_id`, User → `user_id`, Session → `session_id`, Project → `project_id`, Team → `team_id`, Org → `org_id`, Tenant → tenant only). A layer with a missing identifier is skipped. The filter is always on (no rollout flag). Tests assert the built Qdrant filter for each layer.
 - [ ] 2.1.5 Proptest: for random (user, agent, project) triples within one tenant, no Agent/User/Session hit belongs to another owner (mock provider honouring the filter).
 
 ### 2.2 Session layer (design D6)
@@ -60,11 +60,11 @@ Every task is test-first: write the failing test named in the task, then the cod
 - [ ] 2.2.2 `plan_layer_providers` registers it when Redis is configured. Update `bootstrap.rs` tests `plan_layer_providers("mem")`: Session moves from `unregistered` to a Redis entry when Redis is configured, and stays unregistered otherwise.
 
 ### 2.3 Add with occurrence time and idempotency (design D8)
-- [ ] 2.3.1 `MemoryManager::add_with_options(ctx, content, layer, metadata, AddOptions { occurred_at, idempotency_key, scope })`. `add_with_metadata` delegates to it. Tests:
+- [ ] 2.3.1 `MemoryManager::add_with_options(ctx, content, layer, metadata, AddOptions { occurred_at, idempotency_key, scope })`. `add_with_metadata` delegates to it. (The occurrence time is done as `MemoryManager::add_at`; the idempotency key is open.) Tests:
   - same key twice → same id, one stored entry;
   - `occurred_at` sets `created_at`, and `updated_at` is now;
   - more than 300 s in the future → error.
-- [ ] 2.3.2 The graph `valid_from` of the new node uses `occurred_at`. Test with the in-memory graph store.
+- [x] 2.3.2 The graph `valid_from` of the new node uses `occurred_at` (the linker's edges take the memory's `created_at`). Test with the in-memory graph store.
 
 ### 2.4 Ingest with fact extraction (design D7)
 - [ ] 2.4.1 Migration `NNN_memory_ingest_ledger.sql` (RLS, `UNIQUE (tenant_id, idempotency_key)`, status, lease, attempts, fact ids). Add it to `storage/src/cascade.rs`. Extend the cascade test.
@@ -72,7 +72,7 @@ Every task is test-first: write the failing test named in the task, then the cod
   - state machine `pending → running → done | deferred | dead`;
   - an expired lease is reclaimable;
   - 3 concurrent claims → one owner (Postgres integration test).
-- [ ] 2.4.3 `FactExtractor` in `memory/src/llm/fact_extractor.rs`: prompt, a JSON schema of at most 8 facts with `text`, `kind`, `layer` and `occurredAt?`, strict parsing. Tests use the mock LLM: malformed JSON → error; facts beyond 8 dropped; unknown layer dropped.
+- [ ] 2.4.3 `FactExtractor` in `memory/src/llm/fact_extractor.rs`: prompt, a JSON schema of at most 8 facts with `text`, `kind`, `layer` and `timestamp?`, strict parsing. Tests use the mock LLM: malformed JSON → error; facts beyond 8 dropped; unknown layer dropped.
 - [ ] 2.4.4 `memory/src/ingest/mod.rs`: `ingest_turn` (steps 1–2) and `extract_pending` (steps 3–6). Tests:
   - deterministic fact ids (proptest);
   - near-duplicate → reward instead of add;
@@ -98,7 +98,7 @@ Every task is test-first: write the failing test named in the task, then the cod
 
 - [ ] 3.1 `memory_api.rs`:
   - `projectId` and `sessionId` on search, add, list and feedback;
-  - `occurredAt` and `idempotencyKey` on add;
+  - `timestamp` (done) and `idempotencyKey` on add;
   - `strategy` and `deadlineMs` on search;
   - `degraded` in the search response.
   
@@ -106,8 +106,8 @@ Every task is test-first: write the failing test named in the task, then the cod
 - [ ] 3.2 `POST /memory/ingest` → 202 `accepted|duplicate`. Tests: second call with the same key → `duplicate`; missing `sessionId` → 400.
 - [ ] 3.3 `GET /memory/{id}/neighbors?layer&depth&asOf` (scope-checked, depth ≤ 2), listed in discovery. Tests: 404 outside scope; depth 3 → 400.
 - [ ] 3.4 `sessions.rs`: `end` accepts `outcome`, `score` and `reason`, authenticates through `authenticated_tenant_context`, and calls 2.5.1. Tests: outcome parsing; `failure` records an event (in-memory trajectory store).
-- [ ] 3.5 The discovery response lists `ingest`, `neighbors`, the new fields and `scopedSearch: <AETERNA_SCOPED_SEARCH>`. The plug-in's `doctor` reads this flag. Test.
-- [ ] 3.6 Update the `memory_api` docs in `docs/` and the env keys in `AGENTS.md` (`AETERNA_SCOPED_SEARCH`, `AETERNA_SESSION_TTL_SECS`, `AETERNA_SESSION_MAX_ENTRIES`, `AETERNA_INGEST_DEDUP_SIMILARITY`, `AETERNA_SERVICE_TOKEN_MAX_TTL_SECS`).
+- [ ] 3.5 The discovery response lists `ingest`, `neighbors`, the new fields. Test.
+- [ ] 3.6 Update the `memory_api` docs in `docs/` and the env keys in `AGENTS.md` (`AETERNA_SESSION_TTL_SECS`, `AETERNA_SESSION_MAX_ENTRIES`, `AETERNA_INGEST_DEDUP_SIMILARITY`, `AETERNA_SERVICE_TOKEN_MAX_TTL_SECS`).
 
 ## 4. Plug-in package (plug-in owner)
 

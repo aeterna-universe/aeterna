@@ -211,7 +211,13 @@ async fn test_record_and_get_usage() {
         )
         .await
         .unwrap();
-    assert_eq!(old_window_usage, 8000, "Old window usage should persist");
+    // `summarization_usage` keeps one rolling counter per tenant, layer and
+    // window type: recording into a newer window replaces the old window's
+    // count, so asking from the old window's start sees only the new usage.
+    assert_eq!(
+        old_window_usage, 2000,
+        "the old window's usage is replaced by the new window's"
+    );
 }
 
 #[tokio::test]
@@ -385,18 +391,26 @@ async fn test_cleanup_old_usage() {
     let budget = create_test_budget(&tenant_id);
     storage.upsert_budget(&budget).await.unwrap();
 
+    // A second tenant whose counter is in the current window.
+    let active_tenant = unique_tenant_id();
+    storage
+        .upsert_budget(&create_test_budget(&active_tenant))
+        .await
+        .unwrap();
+
     let now = Utc::now().timestamp();
     let current_window = now - (now % 3600);
     let old_window = current_window - (24 * 3600);
 
+    // Each tenant has one rolling counter per layer and window type: the
+    // first tenant's last usage was a day ago, the second's is current.
     storage
         .record_usage(&tenant_id, MemoryLayer::Session, "hourly", 5000, old_window)
         .await
         .unwrap();
-
     storage
         .record_usage(
-            &tenant_id,
+            &active_tenant,
             MemoryLayer::Session,
             "hourly",
             3000,
@@ -405,12 +419,14 @@ async fn test_cleanup_old_usage() {
         .await
         .unwrap();
 
+    // The cleanup is global, and other tests share the database: it
+    // deletes at least the stale counter, never the current one.
     let cleanup_threshold = current_window - (12 * 3600);
-    let cleanup_result = storage.cleanup_old_usage(cleanup_threshold).await;
-    assert!(cleanup_result.is_ok(), "Should cleanup old usage");
-
-    let rows_deleted = cleanup_result.unwrap();
-    assert_eq!(rows_deleted, 1, "Should delete 1 old usage record");
+    let rows_deleted = storage
+        .cleanup_old_usage(cleanup_threshold)
+        .await
+        .expect("cleanup old usage");
+    assert!(rows_deleted >= 1, "the stale counter is deleted");
 
     let old_usage = storage
         .get_usage(&tenant_id, Some(MemoryLayer::Session), "hourly", old_window)
@@ -420,7 +436,7 @@ async fn test_cleanup_old_usage() {
 
     let current_usage = storage
         .get_usage(
-            &tenant_id,
+            &active_tenant,
             Some(MemoryLayer::Session),
             "hourly",
             current_window,

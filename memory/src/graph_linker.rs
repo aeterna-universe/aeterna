@@ -106,6 +106,9 @@ pub struct LinkCandidate {
     pub similarity: f32,
     /// Creation time, Unix seconds.
     pub created_at: i64,
+    /// The memory's stamped owner ids ([`crate::scope::owner_ids`]), copied
+    /// onto its graph node so graph reads apply the memory's visibility.
+    pub owner: std::collections::BTreeMap<String, String>,
 }
 
 /// Which way a proposed relation points.
@@ -170,24 +173,40 @@ impl TenantLlmResolver for MemoryManager {
 /// Subject loading and vector neighbour search, tenant scoped.
 #[async_trait]
 pub trait NeighbourSource: Send + Sync {
-    /// The subject and its embedding, or `None` if the memory is gone.
+    /// The subject, its embedding and its owner's context, or `None` if the
+    /// memory is gone. `ctx` reads every owner's memories (the job does not
+    /// know the owner yet).
     async fn subject(
         &self,
         ctx: &TenantContext,
         memory_id: &str,
         layer: MemoryLayer,
-    ) -> Result<Option<(LinkCandidate, Vec<f32>)>, LinkerError>;
+    ) -> Result<Option<LinkSubject>, LinkerError>;
 
-    /// Up to `k` neighbours with similarity at least `min_similarity`,
-    /// best first, never including `exclude_id` or compacted memories.
+    /// Up to `k` neighbours of `subject` with similarity at least
+    /// `min_similarity`, best first, never the subject itself or compacted
+    /// memories, and only memories that may share a prompt and an edge
+    /// with the subject (`crate::scope::link_allowed`: each visible to the
+    /// other's owner, and private only with private). `owner` is the
+    /// subject's owner.
     async fn top_k(
         &self,
-        ctx: &TenantContext,
+        owner: &TenantContext,
         embedding: &[f32],
-        exclude_id: &str,
+        subject: &LinkCandidate,
         k: usize,
         min_similarity: f32,
     ) -> Result<Vec<LinkCandidate>, LinkerError>;
+}
+
+/// A link job's subject ([`NeighbourSource::subject`]).
+#[derive(Debug, Clone)]
+pub struct LinkSubject {
+    pub candidate: LinkCandidate,
+    pub embedding: Vec<f32>,
+    /// The context of the subject's owner (`crate::scope::owner_context`):
+    /// neighbours are searched as this owner.
+    pub owner: TenantContext,
 }
 
 /// Waits until this pod's graph projection has caught up with the event log
@@ -466,6 +485,50 @@ impl LinkProposer for LlmLinkProposer {
     }
 }
 
+/// `candidate` as an entry carrying its stamped owner, for the visibility
+/// rule of [`crate::scope`].
+fn candidate_entry(candidate: &LinkCandidate) -> mk_core::types::MemoryEntry {
+    mk_core::types::MemoryEntry {
+        id: candidate.memory_id.clone(),
+        layer: candidate.layer,
+        metadata: candidate
+            .owner
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
+        ..mk_core::types::MemoryEntry::default()
+    }
+}
+
+/// Split `neighbours` (best first) into the groups sent to the model in
+/// one prompt each: every pair within a group may be linked
+/// ([`crate::scope::link_allowed`], i.e. each is visible to the other's
+/// owner). Greedy and order-preserving: a neighbour joins the first group
+/// all of whose members it may be linked to. Neighbours of one owner class
+/// (the common case) stay in one prompt.
+#[must_use]
+pub fn prompt_groups(
+    base: &TenantContext,
+    neighbours: &[LinkCandidate],
+) -> Vec<Vec<LinkCandidate>> {
+    let mut groups: Vec<Vec<(mk_core::types::MemoryEntry, LinkCandidate)>> = Vec::new();
+    for n in neighbours {
+        let entry = candidate_entry(n);
+        let slot = groups.iter().position(|g| {
+            g.iter()
+                .all(|(other, _)| crate::scope::link_allowed(base, &entry, other))
+        });
+        match slot {
+            Some(i) => groups[i].push((entry, n.clone())),
+            None => groups.push(vec![(entry, n.clone())]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|g| g.into_iter().map(|(_, c)| c).collect())
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // GraphLinker (D9 steps 2-10)
 // ---------------------------------------------------------------------------
@@ -516,10 +579,14 @@ pub struct GraphLinker {
     config: LinkerConfig,
 }
 
+/// The linker's context: it reads every owner's memories to load a job's
+/// subject, then searches neighbours as the subject's owner.
 fn system_context(tenant_id: &str) -> Result<TenantContext, LinkerError> {
     let tenant = TenantId::new(tenant_id.to_string()).ok_or(LinkerError::InvalidTenant)?;
     let user = UserId::new("system:graph-linker".to_string()).ok_or(LinkerError::InvalidTenant)?;
-    Ok(TenantContext::new(tenant, user))
+    let mut ctx = TenantContext::new(tenant, user);
+    ctx.scope = mk_core::types::MemoryScope::all_owners();
+    Ok(ctx)
 }
 
 fn content_hash(content: &str) -> String {
@@ -531,8 +598,9 @@ fn memory_node(ctx: &TenantContext, c: &LinkCandidate) -> GraphNode {
         id: c.memory_id.clone(),
         label: "memory".to_string(),
         properties: serde_json::json!({
-            "layer": c.layer.to_string(),
+            storage::graph::NODE_LAYER_KEY: c.layer.to_string(),
             "content_hash": content_hash(&c.content),
+            storage::graph::NODE_OWNER_KEY: c.owner,
         }),
         tenant_id: ctx.tenant_id.to_string(),
         memory_id: Some(c.memory_id.clone()),
@@ -612,7 +680,11 @@ impl GraphLinker {
         let ctx = system_context(&job.tenant_id)?;
 
         // 2. subject
-        let Some((subject, embedding)) = self
+        let Some(LinkSubject {
+            candidate: subject,
+            embedding,
+            owner,
+        }) = self
             .neighbours
             .subject(&ctx, &job.memory_id, job.memory_layer)
             .await?
@@ -620,13 +692,14 @@ impl GraphLinker {
             return Ok(LinkOutcome::Skipped(SkipReason::MemoryMissing));
         };
 
-        // 3. neighbours
+        // 3. neighbours, as the subject's owner: the prompt and the edges
+        // never pair memories whose owners could not see each other's.
         let mut neighbours = self
             .neighbours
             .top_k(
-                &ctx,
+                &owner,
                 &embedding,
-                &subject.memory_id,
+                &subject,
                 self.config.top_k as usize,
                 self.config.min_similarity,
             )
@@ -651,34 +724,39 @@ impl GraphLinker {
             });
         }
 
-        // 4. budget
-        let allowed = self
-            .budget
-            .try_consume(
-                &job.tenant_id,
-                BUDGET_JOB_KIND,
-                self.config.llm_calls_per_tenant_per_hour,
-            )
-            .await
-            .map_err(|e| LinkerError::Queue(e.to_string()))?;
-        if !allowed {
-            metrics::counter!("graph_linker_budget_exhausted_total").increment(1);
-            return Ok(LinkOutcome::Deferred {
-                until: self.budget.window_end(Utc::now()),
-            });
-        }
-
-        // 5. propose
-        let proposed = match self
-            .proposer
-            .propose_links(&ctx, &subject, &neighbours)
-            .await
-        {
-            Err(LinkerError::NotConfigured) => {
-                return Ok(LinkOutcome::Skipped(SkipReason::LlmNotConfigured));
+        // 4-5. One prompt per group of neighbours that are pairwise visible
+        // to each other's owners (each is already linkable to the subject):
+        // a prompt never shows the model, and through it any writer of a
+        // prompt's memory, text its owner could not read. One budget unit
+        // per prompt; once the budget runs out, later groups are dropped
+        // (the job is deferred only if not even the first group ran).
+        let mut proposed = Vec::new();
+        for (i, group) in prompt_groups(&ctx, &neighbours).iter().enumerate() {
+            let allowed = self
+                .budget
+                .try_consume(
+                    &job.tenant_id,
+                    BUDGET_JOB_KIND,
+                    self.config.llm_calls_per_tenant_per_hour,
+                )
+                .await
+                .map_err(|e| LinkerError::Queue(e.to_string()))?;
+            if !allowed {
+                metrics::counter!("graph_linker_budget_exhausted_total").increment(1);
+                if i == 0 {
+                    return Ok(LinkOutcome::Deferred {
+                        until: self.budget.window_end(Utc::now()),
+                    });
+                }
+                break;
             }
-            other => other?,
-        };
+            match self.proposer.propose_links(&ctx, &subject, group).await {
+                Err(LinkerError::NotConfigured) => {
+                    return Ok(LinkOutcome::Skipped(SkipReason::LlmNotConfigured));
+                }
+                other => proposed.extend(other?),
+            }
+        }
 
         // 6. validate
         let links = self.select_links(proposed, &neighbours);
@@ -712,10 +790,12 @@ impl GraphLinker {
             let mut edge = GraphEdge::new(id, src, dst, link.relation.clone(), tenant.clone());
             edge.weight = round4(link.confidence);
             edge.valid_from = Some(valid_from);
+            // The model's free-text rationale is not kept: edges are read by
+            // every owner of either end, and the text could carry content of
+            // the prompt's other memories.
             edge.properties = serde_json::json!({
                 "origin": "linker",
                 "linker_version": job.linker_version,
-                "rationale": clean_rationale(&link.rationale),
                 "confidence": round4(link.confidence),
             });
             edges.push(edge);
@@ -944,7 +1024,7 @@ impl NeighbourSource for ManagerNeighbourSource {
         ctx: &TenantContext,
         memory_id: &str,
         layer: MemoryLayer,
-    ) -> Result<Option<(LinkCandidate, Vec<f32>)>, LinkerError> {
+    ) -> Result<Option<LinkSubject>, LinkerError> {
         let entry = self
             .manager
             .get_from_layer(ctx.clone(), layer, memory_id)
@@ -966,8 +1046,10 @@ impl NeighbourSource for ManagerNeighbourSource {
                     .map_err(|e| LinkerError::Neighbours(e.to_string()))?
             }
         };
-        Ok(Some((
-            LinkCandidate {
+        let owner = crate::scope::owner_context(ctx, &entry);
+        Ok(Some(LinkSubject {
+            candidate: LinkCandidate {
+                owner: crate::scope::owner_ids(&entry),
                 memory_id: entry.id,
                 layer: entry.layer,
                 content: entry.content,
@@ -975,27 +1057,40 @@ impl NeighbourSource for ManagerNeighbourSource {
                 created_at: entry.created_at,
             },
             embedding,
-        )))
+            owner,
+        }))
     }
 
     async fn top_k(
         &self,
-        ctx: &TenantContext,
+        owner: &TenantContext,
         embedding: &[f32],
-        exclude_id: &str,
+        subject: &LinkCandidate,
         k: usize,
         min_similarity: f32,
     ) -> Result<Vec<LinkCandidate>, LinkerError> {
-        // Over-fetch: the subject itself and compacted entries are removed below.
+        // Over-fetch: the subject itself, compacted entries and entries
+        // whose owner may not see the subject are removed below.
         let per_layer = k.saturating_mul(3).saturating_add(2);
+        // The providers return only what the owner may see; the subject as
+        // its owner stamped it checks the other direction.
         let entries = self
             .manager
-            .search_vector_layers(ctx.clone(), embedding.to_vec(), per_layer, HashMap::new())
+            .search_vector_layers(owner.clone(), embedding.to_vec(), per_layer, HashMap::new())
             .await
             .map_err(|e| LinkerError::Neighbours(e.to_string()))?;
+        let mut stamped = mk_core::types::MemoryEntry {
+            id: subject.memory_id.clone(),
+            layer: subject.layer,
+            ..mk_core::types::MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut stamped, owner);
         let mut best: HashMap<String, LinkCandidate> = HashMap::new();
         for e in entries {
-            if e.id == exclude_id || e.metadata.contains_key("compacted_into") {
+            if e.id == subject.memory_id || e.metadata.contains_key("compacted_into") {
+                continue;
+            }
+            if !crate::scope::link_allowed(owner, &stamped, &e) {
                 continue;
             }
             #[allow(clippy::cast_possible_truncation)]
@@ -1010,6 +1105,7 @@ impl NeighbourSource for ManagerNeighbourSource {
                 continue;
             }
             let cand = LinkCandidate {
+                owner: crate::scope::owner_ids(&e),
                 memory_id: e.id.clone(),
                 layer: e.layer,
                 content: e.content,
@@ -1045,7 +1141,8 @@ pub use mocks::{MockLinkProposer, MockNeighbourSource, StaticBarrier};
 #[cfg(any(test, feature = "test-support"))]
 mod mocks {
     use super::{
-        LinkCandidate, LinkProposer, LinkerError, NeighbourSource, ProjectorBarrier, ProposedLink,
+        LinkCandidate, LinkProposer, LinkSubject, LinkerError, NeighbourSource, ProjectorBarrier,
+        ProposedLink,
     };
     use async_trait::async_trait;
     use mk_core::types::{MemoryLayer, TenantContext};
@@ -1151,6 +1248,7 @@ mod mocks {
     #[derive(Default)]
     pub struct MockNeighbourSource {
         subjects: Mutex<HashMap<String, (LinkCandidate, Vec<f32>)>>,
+        owners: Mutex<Vec<TenantContext>>,
         neighbours: Mutex<HashMap<String, Vec<LinkCandidate>>>,
     }
 
@@ -1166,6 +1264,11 @@ mod mocks {
             self
         }
 
+        /// The owner contexts `top_k` was called with, in call order.
+        pub fn owners(&self) -> Vec<TenantContext> {
+            lock(&self.owners).clone()
+        }
+
         /// Neighbours returned for `subject_id` (best first).
         #[must_use]
         pub fn with_neighbours(self, subject_id: &str, neighbours: Vec<LinkCandidate>) -> Self {
@@ -1176,23 +1279,35 @@ mod mocks {
 
     #[async_trait]
     impl NeighbourSource for MockNeighbourSource {
+        /// The owner is `ctx` without its all-owners flag.
         async fn subject(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             memory_id: &str,
             _layer: MemoryLayer,
-        ) -> Result<Option<(LinkCandidate, Vec<f32>)>, LinkerError> {
-            Ok(lock(&self.subjects).get(memory_id).cloned())
+        ) -> Result<Option<LinkSubject>, LinkerError> {
+            let mut owner = ctx.clone();
+            owner.scope.all_owners = false;
+            Ok(lock(&self.subjects)
+                .get(memory_id)
+                .cloned()
+                .map(|(candidate, embedding)| LinkSubject {
+                    candidate,
+                    embedding,
+                    owner,
+                }))
         }
 
         async fn top_k(
             &self,
-            _ctx: &TenantContext,
+            owner: &TenantContext,
             _embedding: &[f32],
-            exclude_id: &str,
+            subject: &LinkCandidate,
             k: usize,
             min_similarity: f32,
         ) -> Result<Vec<LinkCandidate>, LinkerError> {
+            lock(&self.owners).push(owner.clone());
+            let exclude_id = subject.memory_id.as_str();
             let mut out: Vec<LinkCandidate> = lock(&self.neighbours)
                 .get(exclude_id)
                 .cloned()
@@ -1241,7 +1356,69 @@ mod tests {
             content: content.to_string(),
             similarity: sim,
             created_at,
+            owner: [("project_id".to_string(), "p1".to_string())].into(),
         }
+    }
+
+    fn owned(id: &str, layer: MemoryLayer, owner: &[(&str, &str)]) -> LinkCandidate {
+        LinkCandidate {
+            memory_id: id.to_string(),
+            layer,
+            content: format!("content of {id}"),
+            similarity: 0.9,
+            created_at: 1,
+            owner: owner
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .chain([("tenant_id".to_string(), TENANT.to_string())])
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn neighbours_go_to_one_prompt_only_when_pairwise_visible() {
+        // n1, n3: project p1 (user a). n2: Tenant layer, written by b in p2;
+        // b cannot see p1's memories. n4: another p1 Tenant-layer memory.
+        let n1 = owned(
+            "n1",
+            MemoryLayer::Project,
+            &[("user_id", "a"), ("project_id", "p1")],
+        );
+        let n2 = owned(
+            "n2",
+            MemoryLayer::Tenant,
+            &[("user_id", "b"), ("project_id", "p2")],
+        );
+        let n3 = owned(
+            "n3",
+            MemoryLayer::Project,
+            &[("user_id", "c"), ("project_id", "p1")],
+        );
+        let n4 = owned(
+            "n4",
+            MemoryLayer::Tenant,
+            &[("user_id", "a"), ("project_id", "p1")],
+        );
+        let groups = prompt_groups(&ctx(), &[n1, n2, n3, n4]);
+        let ids: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.iter().map(|c| c.memory_id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, vec![vec!["n1", "n3", "n4"], vec!["n2"]]);
+        // One owner class: one prompt.
+        let x = owned(
+            "x",
+            MemoryLayer::Team,
+            &[("user_id", "a"), ("team_id", "t1")],
+        );
+        let y = owned(
+            "y",
+            MemoryLayer::Team,
+            &[("user_id", "b"), ("team_id", "t1")],
+        );
+        let same = prompt_groups(&ctx(), &[x, y]);
+        assert_eq!(same.len(), 1);
+        assert!(prompt_groups(&ctx(), &[]).is_empty());
     }
 
     fn link(target: &str, rel: R, dir: LinkDirection, conf: f32) -> ProposedLink {
@@ -1557,6 +1734,11 @@ mod tests {
         assert_eq!(dep.1.label, "memory");
         assert_eq!(dep.1.memory_id.as_deref(), Some("old"));
         assert_eq!(dep.1.properties["layer"], "Project");
+        assert_eq!(
+            dep.1.properties["owner"],
+            serde_json::json!({"project_id": "p1"}),
+            "the node carries its memory's owner ids"
+        );
         assert!(
             dep.1.properties["content_hash"]
                 .as_str()
@@ -1865,7 +2047,12 @@ mod tests {
             LinkerConfig::default(),
         );
         h.queue
-            .enqueue(TENANT, "new", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "new",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let claimed = h
@@ -1895,7 +2082,12 @@ mod tests {
             LinkerConfig::default(),
         );
         h.queue
-            .enqueue(TENANT, "new", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "new",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let claimed = h
@@ -1920,7 +2112,12 @@ mod tests {
             LinkerConfig::default(),
         );
         h.queue
-            .enqueue(TENANT, "ghost", MemoryLayer::Project)
+            .enqueue(
+                TENANT,
+                "ghost",
+                MemoryLayer::Project,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("enqueue");
         let claimed = h
@@ -1953,16 +2150,31 @@ mod tests {
         }
     }
 
+    /// `user` of project `project` in [`TENANT`].
+    fn owner(user: &str, project: &str) -> TenantContext {
+        let mut c = TenantContext::new(
+            TenantId::new(TENANT.to_string()).expect("tenant"),
+            UserId::new(user.to_string()).expect("user"),
+        );
+        c.scope.project_id = Some(project.to_string());
+        c
+    }
+
+    async fn manager_with(layers: &[MemoryLayer]) -> Arc<MemoryManager> {
+        let manager = Arc::new(MemoryManager::new());
+        for layer in layers {
+            manager
+                .register_provider(*layer, Arc::new(crate::providers::MockProvider::new()))
+                .await;
+        }
+        manager
+    }
+
     #[tokio::test]
     async fn manager_neighbour_source_excludes_subject_and_compacted() {
-        let manager = Arc::new(MemoryManager::new());
-        manager
-            .register_provider(
-                MemoryLayer::Project,
-                Arc::new(crate::providers::MockProvider::new()),
-            )
-            .await;
+        let manager = manager_with(&[MemoryLayer::Project]).await;
         let c = ctx();
+        let writer = owner("u1", "p1");
         for e in [
             entry("subj", vec![1.0, 0.0], &[]),
             entry("near", vec![0.9, 0.1], &[]),
@@ -1974,19 +2186,26 @@ mod tests {
             ),
         ] {
             manager
-                .add_to_layer(c.clone(), MemoryLayer::Project, e)
+                .add_to_layer(writer.clone(), MemoryLayer::Project, e)
                 .await
                 .expect("add");
         }
         let source = ManagerNeighbourSource::new(manager);
 
-        let (subject, emb) = source
+        let LinkSubject {
+            candidate: subject,
+            embedding: emb,
+            owner: subject_owner,
+        } = source
             .subject(&c, "subj", MemoryLayer::Project)
             .await
             .expect("subject")
             .expect("present");
         assert_eq!(subject.memory_id, "subj");
         assert_eq!(emb, vec![1.0, 0.0]);
+        assert_eq!(subject_owner.user_id.as_str(), "u1");
+        assert_eq!(subject_owner.scope.project_id.as_deref(), Some("p1"));
+        assert!(!subject_owner.scope.all_owners);
         assert!(
             source
                 .subject(&c, "ghost", MemoryLayer::Project)
@@ -1996,7 +2215,7 @@ mod tests {
         );
 
         let got = source
-            .top_k(&c, &emb, "subj", 8, 0.55)
+            .top_k(&subject_owner, &emb, &subject, 8, 0.55)
             .await
             .expect("top_k");
         let got_ids: Vec<&str> = got.iter().map(|c| c.memory_id.as_str()).collect();
@@ -2010,14 +2229,9 @@ mod tests {
 
     #[tokio::test]
     async fn manager_neighbour_source_is_tenant_scoped() {
-        let manager = Arc::new(MemoryManager::new());
-        manager
-            .register_provider(
-                MemoryLayer::Project,
-                Arc::new(crate::providers::MockProvider::new()),
-            )
-            .await;
-        let other = system_context("other-tenant").expect("ctx");
+        let manager = manager_with(&[MemoryLayer::Project]).await;
+        let mut other = owner("u1", "p1");
+        other.tenant_id = TenantId::new("other-tenant".to_string()).expect("tenant");
         manager
             .add_to_layer(
                 other,
@@ -2027,10 +2241,94 @@ mod tests {
             .await
             .expect("add");
         let source = ManagerNeighbourSource::new(manager);
+        let me = LinkCandidate {
+            memory_id: "me".to_string(),
+            layer: MemoryLayer::Project,
+            content: String::new(),
+            similarity: 1.0,
+            created_at: 0,
+            owner: std::collections::BTreeMap::new(),
+        };
         let got = source
-            .top_k(&ctx(), &[1.0, 0.0], "me", 8, 0.0)
+            .top_k(&owner("u1", "p1"), &[1.0, 0.0], &me, 8, 0.0)
             .await
             .expect("top_k");
         assert!(got.is_empty());
+    }
+
+    /// The linker prompt for user-a's memory must never contain another
+    /// user's private memory or another project's memory, and a private
+    /// memory is never paired with a shared one (`crate::scope::link_allowed`).
+    #[tokio::test]
+    async fn manager_neighbour_source_never_crosses_owners() {
+        let manager = manager_with(&[MemoryLayer::User, MemoryLayer::Project]).await;
+        let a = owner("user-a", "px");
+        let b = owner("user-b", "px");
+        let y = owner("user-a", "py");
+        let user_entry = |id: &str| MemoryEntry {
+            layer: MemoryLayer::User,
+            ..entry(id, vec![1.0, 0.0], &[])
+        };
+        let add = |c: TenantContext, layer: MemoryLayer, e: MemoryEntry| {
+            let manager = manager.clone();
+            async move { manager.add_to_layer(c, layer, e).await.expect("add") }
+        };
+        add(a.clone(), MemoryLayer::User, user_entry("a-private")).await;
+        add(a.clone(), MemoryLayer::User, user_entry("a-private-2")).await;
+        add(b.clone(), MemoryLayer::User, user_entry("b-private")).await;
+        add(
+            a.clone(),
+            MemoryLayer::Project,
+            entry("a-px", vec![1.0, 0.0], &[]),
+        )
+        .await;
+        add(
+            b.clone(),
+            MemoryLayer::Project,
+            entry("b-px", vec![1.0, 0.0], &[]),
+        )
+        .await;
+        add(
+            y.clone(),
+            MemoryLayer::Project,
+            entry("a-py", vec![1.0, 0.0], &[]),
+        )
+        .await;
+        let source = ManagerNeighbourSource::new(manager);
+
+        let neighbours = |id: &'static str, layer: MemoryLayer| {
+            let source = &source;
+            async move {
+                let s = source
+                    .subject(&ctx(), id, layer)
+                    .await
+                    .expect("subject")
+                    .expect("present");
+                let mut got: Vec<String> = source
+                    .top_k(&s.owner, &s.embedding, &s.candidate, 10, 0.0)
+                    .await
+                    .expect("top_k")
+                    .into_iter()
+                    .map(|c| c.memory_id)
+                    .collect();
+                got.sort();
+                got
+            }
+        };
+        assert_eq!(
+            neighbours("a-private", MemoryLayer::User).await,
+            vec!["a-private-2"],
+            "user-a's own private memories only"
+        );
+        assert_eq!(
+            neighbours("b-px", MemoryLayer::Project).await,
+            vec!["a-px"],
+            "project px only, and no private memory of either user"
+        );
+        assert_eq!(
+            neighbours("a-py", MemoryLayer::Project).await,
+            Vec::<String>::new(),
+            "project py sees nothing of px, nor user-a's private notes written under px"
+        );
     }
 }

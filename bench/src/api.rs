@@ -5,6 +5,7 @@
 //! and the Prometheus `/metrics` endpoint.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -93,6 +94,10 @@ pub struct Server {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Per tenant slug, the project created with it by [`Self::create_tenant`].
+    /// `/memory/*` requests of that tenant act in it (Project, Team and Org
+    /// memories are visible only within their project, team or org).
+    projects: Arc<Mutex<HashMap<String, String>>>,
 }
 
 const ATTEMPTS: u32 = 4;
@@ -107,6 +112,7 @@ impl Server {
             http,
             base: base.trim_end_matches('/').to_string(),
             token,
+            projects: Arc::default(),
         })
     }
 
@@ -120,6 +126,18 @@ impl Server {
         body: Option<&Value>,
     ) -> Result<(u16, Value), BenchError> {
         let url = format!("{}/api/v1{path}", self.base);
+        let scoped = path.starts_with("/memory/") && !path.starts_with("/memory/link-status");
+        let project = scoped.then(|| self.project_of(tenant)).flatten();
+        let with_project;
+        let body = match (body, project) {
+            (Some(b), Some(p)) if b.is_object() && b.get("projectId").is_none() => {
+                let mut b = b.clone();
+                b["projectId"] = json!(p);
+                with_project = b;
+                Some(&with_project)
+            }
+            (b, _) => b,
+        };
         let mut last = String::new();
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
@@ -158,7 +176,39 @@ impl Server {
         }
     }
 
-    /// Create a tenant (as the platform admin, from the `default` tenant).
+    fn project_of(&self, tenant: &str) -> Option<String> {
+        self.projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tenant)
+            .cloned()
+    }
+
+    /// Create an org, a team in it and a project in that team in `tenant`;
+    /// returns the project id.
+    async fn create_project(&self, tenant: &str) -> Result<String, BenchError> {
+        let mut parent: Option<String> = None;
+        for (path, parent_key) in [
+            ("/org", None),
+            ("/team", Some("orgId")),
+            ("/project", Some("teamId")),
+        ] {
+            let mut body = json!({"name": format!("{tenant}{}", path.replace('/', "-"))});
+            if let (Some(key), Some(id)) = (parent_key, &parent) {
+                body[key] = json!(id);
+            }
+            let (status, resp) = self
+                .call(reqwest::Method::POST, path, tenant, Some(&body))
+                .await?;
+            Self::expect(status, 201, &format!("create {path} in {tenant}"), &resp)?;
+            parent = resp["id"].as_str().map(str::to_string);
+        }
+        parent.ok_or_else(|| BenchError::Server(format!("create project in {tenant}: no id")))
+    }
+
+    /// Create a tenant (as the platform admin, from the `default` tenant)
+    /// with one project, in which this client's memory requests of the
+    /// tenant then act.
     pub async fn create_tenant(&self, slug: &str) -> Result<String, BenchError> {
         let body = json!({"slug": slug, "name": slug});
         let (status, resp) = self
@@ -170,21 +220,32 @@ impl Server {
             )
             .await?;
         Self::expect(status, 201, &format!("create tenant {slug}"), &resp)?;
-        resp["tenant"]["id"]
+        let id = resp["tenant"]["id"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| BenchError::Server(format!("create tenant {slug}: no id in {resp}")))
+            .ok_or_else(|| BenchError::Server(format!("create tenant {slug}: no id in {resp}")))?;
+        let project = self.create_project(slug).await?;
+        self.projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(slug.to_string(), project);
+        Ok(id)
     }
 
-    /// Add a memory; returns its id.
+    /// Add a memory that happened at `timestamp` (RFC 3339; default: now);
+    /// returns its id.
     pub async fn add(
         &self,
         tenant: &str,
         layer: &str,
         content: &str,
         metadata: Value,
+        timestamp: Option<&str>,
     ) -> Result<String, BenchError> {
-        let body = json!({"content": content, "layer": layer, "metadata": metadata});
+        let mut body = json!({"content": content, "layer": layer, "metadata": metadata});
+        if let (Some(ts), Some(obj)) = (timestamp, body.as_object_mut()) {
+            obj.insert("timestamp".to_string(), json!(ts));
+        }
         let (status, resp) = self
             .call(reqwest::Method::POST, "/memory/add", tenant, Some(&body))
             .await?;
@@ -234,9 +295,13 @@ impl Server {
 
     /// Graph-linker job counts of a tenant.
     pub async fn link_status(&self, tenant: &str) -> Result<LinkStatus, BenchError> {
-        let (status, resp) = self
-            .call(reqwest::Method::GET, "/memory/link-status", tenant, None)
-            .await?;
+        // The server counts only the jobs of memories the caller can see in
+        // the scope named, so name the project the bench writes to.
+        let path = match self.project_of(tenant) {
+            Some(project) => format!("/memory/link-status?projectId={project}"),
+            None => "/memory/link-status".to_string(),
+        };
+        let (status, resp) = self.call(reqwest::Method::GET, &path, tenant, None).await?;
         Self::expect(status, 200, "link status", &resp)?;
         let n = |k: &str| resp[k].as_u64().unwrap_or(0);
         Ok(LinkStatus {
@@ -421,6 +486,53 @@ odd{a=\"x\\\"y,z\"} 2 1700000000\n";
         assert!(mint_token("s", "admin", 60).is_ok());
     }
 
+    /// A created tenant gets a project, and memory requests of that tenant
+    /// act in it.
+    #[tokio::test]
+    async fn memory_requests_act_in_the_tenants_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/admin/tenants"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"tenant": {"id": "tid"}})),
+            )
+            .mount(&server)
+            .await;
+        for (unit, id) in [("org", "o1"), ("team", "t1"), ("project", "p1")] {
+            Mock::given(method("POST"))
+                .and(path(format!("/api/v1/{unit}")))
+                .and(header("X-Tenant-ID", "bench-q0001"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": id})))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/v1/memory/add"))
+            .and(body_partial_json(
+                json!({"projectId": "p1", "timestamp": "2023-04-10T23:07:00Z"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"memoryId": "m1"})))
+            .mount(&server)
+            .await;
+
+        let api = Server::new(&server.uri(), "tok".into()).expect("client");
+        assert_eq!(
+            api.create_tenant("bench-q0001").await.expect("tenant"),
+            "tid"
+        );
+        let id = api
+            .add(
+                "bench-q0001",
+                "project",
+                "x",
+                json!({}),
+                Some("2023-04-10T23:07:00Z"),
+            )
+            .await
+            .expect("add in the project");
+        assert_eq!(id, "m1");
+    }
+
     #[tokio::test]
     async fn the_client_sends_tenant_and_token_and_retries_5xx() {
         let server = MockServer::start().await;
@@ -464,7 +576,7 @@ odd{a=\"x\\\"y,z\"} 2 1700000000\n";
 
         let api = Server::new(&server.uri(), "tok".into()).expect("client");
         let id = api
-            .add("t1", "project", "x", json!({"session_id": "s"}))
+            .add("t1", "project", "x", json!({"session_id": "s"}), None)
             .await
             .expect("add after one retry");
         assert_eq!(id, "m1");

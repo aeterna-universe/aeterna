@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -9,6 +9,29 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, authenticated_tenant_context};
+
+/// The project and session a memory request acts in.
+///
+/// The user comes from the authenticated identity and the tenant from the
+/// tenant header; neither can be named here. `projectId` must be a project
+/// of the tenant on which the caller holds a role (on the project, its team
+/// or org), or the caller must be a tenant or platform admin; its team and
+/// org are derived from the unit hierarchy, never taken from the request.
+/// `sessionId` is the caller's own client session: Session-layer memories
+/// are scoped by user *and* session, so naming another session only ever
+/// reaches the caller's own memories of it.
+#[derive(Debug, Default, Deserialize)]
+pub struct ScopeParams {
+    #[serde(rename = "projectId", default)]
+    pub project_id: Option<String>,
+    /// The project by name, for clients that know only the name: it must
+    /// name exactly one project of the tenant. Not together with
+    /// `projectId`.
+    #[serde(rename = "projectName", default)]
+    pub project_name: Option<String>,
+    #[serde(rename = "sessionId", default)]
+    pub session_id: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct MemorySearchRequest {
@@ -41,6 +64,8 @@ pub struct MemorySearchRequest {
     /// only into sources that score at least as well as the summary.
     #[serde(rename = "expandCompacted", default)]
     pub expand_compacted: bool,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,11 +74,20 @@ pub struct MemoryAddRequest {
     pub layer: String,
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
+    /// When the memory happened (RFC 3339); default now. Sets its
+    /// creation time and its graph edges' valid-from. At most
+    /// `MAX_FUTURE_SKEW_SECS` ahead of the server.
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MemoryDeleteRequest {
     pub layer: String,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +95,8 @@ pub struct MemoryListRequest {
     pub layer: String,
     #[serde(default = "default_list_limit")]
     pub limit: usize,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +108,8 @@ pub struct MemoryFeedbackRequest {
     pub reward_type: String,
     pub score: f32,
     pub reasoning: Option<String>,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,7 +217,7 @@ async fn search_handler(
     headers: HeaderMap,
     Json(req): Json<MemorySearchRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -191,6 +229,7 @@ async fn search_handler(
         };
 
     let options = search_options(&req, graph_mode, as_of);
+    let ctx_for_touch = ctx.clone();
     match state
         .memory_manager
         .search_text_with_options(
@@ -214,14 +253,26 @@ async fn search_handler(
                     .unwrap_or_default()
                     .as_secs() as i64;
                 let pool = state.postgres.pool().clone();
+                // Only rows of this tenant that the caller can see: the
+                // touch feeds importance decay, so it must not reach another
+                // owner's sync entries that happen to share an id.
+                let mut touch = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                    "UPDATE memory_entries SET last_accessed_at = ",
+                );
+                touch
+                    .push_bind(now_epoch)
+                    .push(" WHERE tenant_id = ")
+                    .push_bind(ctx_for_touch.tenant_id.as_str().to_string())
+                    .push(" AND id = ANY(")
+                    .push_bind(ids)
+                    .push(") AND ");
+                storage::owner_sql::push_visible(
+                    &mut touch,
+                    &ctx_for_touch,
+                    &mk_core::visibility::ALL_LAYERS,
+                );
                 tokio::spawn(async move {
-                    let res = sqlx::query(
-                        "UPDATE memory_entries SET last_accessed_at = $1 WHERE id = ANY($2)",
-                    )
-                    .bind(now_epoch)
-                    .bind(&ids)
-                    .execute(&pool)
-                    .await;
+                    let res = touch.build().execute(&pool).await;
                     if let Err(e) = res {
                         tracing::debug!(error = %e, "Failed to update last_accessed_at");
                     }
@@ -250,11 +301,7 @@ async fn search_handler(
         }
         Err(err) => {
             tracing::error!(error = %err, "memory search failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_search_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_search_failed")
         }
     }
 }
@@ -264,7 +311,7 @@ async fn add_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryAddRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_WRITE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -277,10 +324,27 @@ async fn add_handler(
     if let Err(response) = check_add_metadata(&req.metadata) {
         return response;
     }
+    let occurred_at = match req
+        .timestamp
+        .as_deref()
+        .map(|raw| memory::manager::parse_occurred_at(raw, chrono::Utc::now()))
+        .transpose()
+    {
+        Ok(at) => at,
+        Err(message) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_timestamp", &message);
+        }
+    };
 
     match state
         .memory_manager
-        .add_with_metadata(ctx, &req.content, layer, req.metadata.into_iter().collect())
+        .add_at(
+            ctx,
+            &req.content,
+            layer,
+            req.metadata.into_iter().collect(),
+            occurred_at,
+        )
         .await
     {
         Ok(memory_id) => (
@@ -293,32 +357,32 @@ async fn add_handler(
             .into_response(),
         Err(err) => {
             tracing::error!(error = %err, layer = %req.layer, "memory add failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_add_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_add_failed")
         }
     }
 }
 
-/// `GET /api/v1/memory/link-status`: the caller's tenant's graph-linker
-/// jobs by status. Clients use `open == 0 && total >= memories added` to know
-/// that linking of what they wrote has finished (enqueue is asynchronous, so
-/// `total` can lag the adds briefly).
+/// `GET /api/v1/memory/link-status`: the graph-linker jobs, by status, of
+/// the memories the caller can see in the scope the query names
+/// (`projectId` / `projectName`, `sessionId`, as for search; without a
+/// project, the caller's own private-layer memories and the Tenant layer).
+/// Clients use `open == 0 && total >= memories added` to know that linking
+/// of what they wrote has finished (enqueue is asynchronous, so `total` can
+/// lag the adds briefly).
 async fn link_status_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(scope): Query<ScopeParams>,
 ) -> impl IntoResponse {
     use storage::graph_link_queue::{GraphLinkQueue, PgGraphLinkQueue};
 
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &scope, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
     let enabled = state.config.providers.graph.linker.enabled;
     let queue = PgGraphLinkQueue::new(state.postgres.pool().clone());
-    match queue.tenant_status_counts(ctx.tenant_id.as_str()).await {
+    match queue.visible_status_counts(&ctx).await {
         Ok(counts) => (
             StatusCode::OK,
             Json(link_status_body(enabled, ctx.tenant_id.as_str(), counts)),
@@ -358,7 +422,7 @@ async fn list_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryListRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_READ).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -383,11 +447,7 @@ async fn list_handler(
         }
         Err(err) => {
             tracing::error!(error = %err, layer = %req.layer, "memory list failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_list_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_list_failed")
         }
     }
 }
@@ -397,7 +457,7 @@ async fn feedback_handler(
     headers: HeaderMap,
     Json(req): Json<MemoryFeedbackRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_WRITE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -442,11 +502,7 @@ async fn feedback_handler(
                 layer = %req.layer,
                 "memory feedback failed"
             );
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_feedback_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_feedback_failed")
         }
     }
 }
@@ -457,7 +513,7 @@ async fn delete_handler(
     Path(memory_id): Path<String>,
     Json(req): Json<MemoryDeleteRequest>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &req.scope, MEMORY_DELETE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -469,7 +525,7 @@ async fn delete_handler(
 
     match state
         .memory_manager
-        .delete_existing_from_layer(ctx, layer, &memory_id)
+        .delete_from_layer(ctx, layer, &memory_id)
         .await
     {
         // Unknown in this tenant (also: another tenant's id): nothing was
@@ -494,11 +550,7 @@ async fn delete_handler(
                 layer = %req.layer,
                 "memory delete failed"
             );
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "memory_delete_failed",
-                &err.to_string(),
-            )
+            memory_error_response(&err.to_string(), "memory_delete_failed")
         }
     }
 }
@@ -548,8 +600,9 @@ async fn uncompact_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(summary_id): Path<String>,
+    Query(scope): Query<ScopeParams>,
 ) -> impl IntoResponse {
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match scoped_context(&state, &headers, &scope, MEMORY_WRITE).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -559,7 +612,9 @@ async fn uncompact_handler(
 /// Status and error code of a failed uncompact, by message (the manager
 /// reports its failures as boxed string errors).
 fn uncompact_error_status(message: &str) -> (StatusCode, &'static str) {
-    if message.contains("Permission denied") {
+    if message.starts_with(memory::manager::WRITE_DENIED_ERROR) {
+        (StatusCode::FORBIDDEN, "forbidden_layer")
+    } else if message.contains("Permission denied") {
         (StatusCode::FORBIDDEN, "permission_denied")
     } else if message.contains("Compaction is not configured") {
         (StatusCode::NOT_IMPLEMENTED, "compaction_not_configured")
@@ -637,7 +692,7 @@ fn parse_graph_params(
     Ok((mode, as_of))
 }
 
-fn parse_memory_layer(layer: &str) -> Result<mk_core::types::MemoryLayer, &'static str> {
+pub(crate) fn parse_memory_layer(layer: &str) -> Result<mk_core::types::MemoryLayer, &'static str> {
     match layer.to_lowercase().as_str() {
         "agent" => Ok(mk_core::types::MemoryLayer::Agent),
         "user" => Ok(mk_core::types::MemoryLayer::User),
@@ -661,11 +716,277 @@ fn parse_reward_type(reward_type: &str) -> Result<mk_core::types::RewardType, &'
     }
 }
 
+/// The authenticated tenant context with the request's memory scope
+/// ([`ScopeParams`]) resolved and authorised.
+///
+/// `404 project_not_found` when `projectId` (or `projectName`) names no
+/// project of the tenant on which the caller holds a role (nor on its team
+/// or org) and the caller is not a tenant or platform admin; `400
+/// invalid_session_id` for an empty session id.
+async fn scoped_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &ScopeParams,
+    capability: &str,
+) -> Result<mk_core::types::TenantContext, axum::response::Response> {
+    let ctx = tenant_context_from_request(state, headers, capability).await?;
+    apply_scope(state, ctx, params).await
+}
+
+/// Add the memory scope a request names (`params`) to the caller's
+/// context: the session as given, the project (by id, or by a name that
+/// names one project of the tenant) once the caller is found to hold a role
+/// on it, its team and org from the unit hierarchy. Shared by the HTTP
+/// memory API and the MCP transport.
+pub(crate) async fn apply_scope(
+    state: &AppState,
+    mut ctx: mk_core::types::TenantContext,
+    params: &ScopeParams,
+) -> Result<mk_core::types::TenantContext, axum::response::Response> {
+    use mk_core::types::UnitType;
+
+    if ctx.scope.service_principal
+        && (params.session_id.is_some()
+            || params.project_id.is_some()
+            || params.project_name.is_some())
+    {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "service_scope_not_supported",
+            "A service token reaches only the Agent and Tenant layers; \
+             it cannot name a project or session",
+        ));
+    }
+    // Shared-layer write rights (`mk_core::visibility::may_write`): admin
+    // from the server-resolved roles; Team and Org once the project's units
+    // are known below.
+    let mut grant = mk_core::types::WriteGrant {
+        admin: ctx.has_known_role(&mk_core::types::Role::TenantAdmin)
+            || ctx.has_known_role(&mk_core::types::Role::PlatformAdmin),
+        ..mk_core::types::WriteGrant::default()
+    };
+    ctx.scope.write_grant = Some(grant);
+    if let Some(session) = &params.session_id {
+        if session.trim().is_empty() {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_session_id",
+                "sessionId must not be empty",
+            ));
+        }
+        ctx.scope.session_id = Some(session.clone());
+    }
+    let internal = |e: storage::postgres::PostgresError| {
+        tracing::error!(error = %e, "memory scope lookup failed");
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scope_lookup_failed",
+            &e.to_string(),
+        )
+    };
+    let candidates: Vec<String> = match (&params.project_id, &params.project_name) {
+        (Some(_), Some(_)) => {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_project",
+                "Give projectId or projectName, not both",
+            ));
+        }
+        (Some(id), None) => vec![id.clone()],
+        (None, Some(name)) => state
+            .postgres
+            .project_ids_named_scoped(&ctx, name)
+            .await
+            .map_err(internal)?,
+        (None, None) => return Ok(ctx),
+    };
+    let assignments = state
+        .postgres
+        .get_user_roles_scoped(&ctx, &ctx.user_id, &ctx.tenant_id)
+        .await
+        .map_err(internal)?;
+    // The named projects the caller may act in, with their team and org. A
+    // project the caller holds no role on is answered exactly like one
+    // that does not exist, by id and by name (and does not make a name
+    // ambiguous), so the answer reveals nothing about others' projects.
+    let mut actable = Vec::new();
+    for project_id in candidates {
+        let unit = state
+            .postgres
+            .get_unit_scoped(&ctx, &project_id)
+            .await
+            .map_err(internal)?;
+        if !unit.is_some_and(|u| u.unit_type == UnitType::Project) {
+            continue;
+        }
+        let ancestors = state
+            .postgres
+            .get_ancestors_scoped(&ctx, &project_id)
+            .await
+            .map_err(internal)?;
+        let team_id = ancestors
+            .iter()
+            .find(|u| u.unit_type == UnitType::Team)
+            .map(|u| u.id.clone());
+        let org_id = ancestors
+            .iter()
+            .find(|u| u.unit_type == UnitType::Organization)
+            .map(|u| u.id.clone());
+        let units: Vec<&str> = std::iter::once(project_id.as_str())
+            .chain(team_id.as_deref())
+            .chain(org_id.as_deref())
+            .collect();
+        if may_act_in_project(&ctx, &assignments, &units) {
+            actable.push((project_id, team_id, org_id));
+        }
+    }
+    if actable.len() > 1 {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "ambiguous_project_name",
+            "More than one of your projects has this name; use projectId",
+        ));
+    }
+    let Some((project_id, team_id, org_id)) = actable.pop() else {
+        return Err(project_not_found());
+    };
+    let holds_role_on = |unit: &Option<String>| {
+        unit.as_deref()
+            .is_some_and(|u| assignments.iter().any(|(on, _)| on == u))
+    };
+    grant.team = holds_role_on(&team_id);
+    grant.org = holds_role_on(&org_id);
+    ctx.scope.write_grant = Some(grant);
+    ctx.scope.project_id = Some(project_id);
+    ctx.scope.team_id = team_id;
+    ctx.scope.org_id = org_id;
+    Ok(ctx)
+}
+
+fn project_not_found() -> axum::response::Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        "project_not_found",
+        "No such project in this tenant",
+    )
+}
+
+/// Whether the caller may act in a project: a tenant or platform admin, or
+/// a role on one of `units` (the project, its team, its org).
+fn may_act_in_project(
+    ctx: &mk_core::types::TenantContext,
+    assignments: &[(String, mk_core::types::RoleIdentifier)],
+    units: &[&str],
+) -> bool {
+    use mk_core::types::Role;
+    ctx.has_known_role(&Role::PlatformAdmin)
+        || ctx.has_known_role(&Role::TenantAdmin)
+        || assignments
+            .iter()
+            .any(|(unit, _)| units.contains(&unit.as_str()))
+}
+
+/// Status of a failed memory operation, by message (the manager reports
+/// its failures as boxed string errors): `400 missing_identifier` when the
+/// request lacks the identifier of the layer's scope, `404
+/// memory_not_found` when the memory is not visible to the caller, `500`
+/// otherwise.
+fn memory_error_response(message: &str, fallback: &str) -> axum::response::Response {
+    if message.starts_with(memory::manager::MISSING_IDENTIFIER_ERROR) {
+        error_response(StatusCode::BAD_REQUEST, "missing_identifier", message)
+    } else if message.starts_with(memory::manager::WRITE_DENIED_ERROR) {
+        error_response(StatusCode::FORBIDDEN, "forbidden_layer", message)
+    } else if message.starts_with("Memory ") && message.contains(" not found") {
+        error_response(StatusCode::NOT_FOUND, "memory_not_found", message)
+    } else {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, fallback, message)
+    }
+}
+
+/// Capability a service token needs for memory reads (search, list,
+/// link status; MCP search and graph tools).
+pub(crate) const MEMORY_READ: &str = "memory:read";
+/// Capability a service token needs for memory writes (add, feedback,
+/// uncompact).
+pub(crate) const MEMORY_WRITE: &str = "memory:write";
+/// Capability a service token needs to delete a memory.
+pub(crate) const MEMORY_DELETE: &str = "memory:delete";
+
+/// The caller of a memory request: a service token's agent (which needs
+/// `capability`), else the authenticated user
+/// ([`authenticated_tenant_context`]).
 pub(crate) async fn tenant_context_from_request(
     state: &AppState,
     headers: &HeaderMap,
+    capability: &str,
 ) -> Result<mk_core::types::TenantContext, axum::response::Response> {
-    authenticated_tenant_context(state, headers).await
+    match service_context(state, headers, capability).await? {
+        Some(ctx) => Ok(ctx),
+        None => authenticated_tenant_context(state, headers).await,
+    }
+}
+
+/// The context of a service-token caller, or `None` when the bearer is not
+/// a service token.
+///
+/// The principal is the token's agent in the token's tenant: user
+/// `agent:<agent id>`, agent `<agent id>`, no roles, and
+/// [`mk_core::types::MemoryScope::service_principal`] set, so it reaches
+/// its own Agent-layer memories and the Tenant layer only. The token must
+/// hold `capability` (`403 missing_capability`), and an `X-Tenant-ID`
+/// naming another tenant is refused (`403 forbidden_tenant`).
+pub(crate) async fn service_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    capability: &str,
+) -> Result<Option<mk_core::types::TenantContext>, axum::response::Response> {
+    use super::service_token_validator::{require_capability, validate_service_token_from_headers};
+    use mk_core::types::{MemoryScope, TenantContext, TenantId, UserId};
+
+    let Some(principal) = validate_service_token_from_headers(state, headers).await? else {
+        return Ok(None);
+    };
+    require_capability(Some(&principal), capability)?;
+    let tenant = principal.tenant_id.to_string();
+    if let Some(named) = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        && named != tenant
+    {
+        let slug = state
+            .tenant_store
+            .get_tenant(&tenant)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.slug);
+        if slug.as_deref() != Some(named) {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_tenant",
+                "A service token acts only in its own tenant",
+            ));
+        }
+    }
+    let agent = principal.agent_id.to_string();
+    let (Some(tenant_id), Some(user_id)) = (
+        TenantId::new(tenant),
+        UserId::new(mk_core::visibility::service_user_id(&agent)),
+    ) else {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_service_token",
+            "Service token identity is malformed",
+        ));
+    };
+    let mut ctx = TenantContext::new(tenant_id, user_id);
+    ctx.agent_id = Some(agent);
+    ctx.scope = MemoryScope {
+        service_principal: true,
+        ..MemoryScope::default()
+    };
+    Ok(Some(ctx))
 }
 
 fn error_response(status: StatusCode, error: &str, message: &str) -> axum::response::Response {
@@ -683,6 +1004,62 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 mod tests {
     use super::*;
     use memory::graph_retrieval::GraphRetrievalMode;
+
+    #[test]
+    fn scope_params_are_read_from_the_body() {
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q", "projectId": "p1", "sessionId": "s1"}"#)
+                .expect("parse");
+        assert_eq!(req.scope.project_id.as_deref(), Some("p1"));
+        assert_eq!(req.scope.session_id.as_deref(), Some("s1"));
+        let add: MemoryAddRequest =
+            serde_json::from_str(r#"{"content": "c", "layer": "user"}"#).expect("parse");
+        assert!(add.scope.project_id.is_none());
+    }
+
+    #[test]
+    fn project_access_needs_a_role_on_the_project_or_an_ancestor_or_admin() {
+        use mk_core::types::{Role, RoleIdentifier, TenantContext, TenantId, UserId};
+        let ctx = TenantContext::new(
+            TenantId::new("tenant-a".to_string()).expect("tenant"),
+            UserId::new("user-b".to_string()).expect("user"),
+        );
+        let dev = RoleIdentifier::Known(Role::Developer);
+        let units = ["px", "team-1", "org-1"];
+        assert!(!may_act_in_project(&ctx, &[], &units));
+        assert!(!may_act_in_project(
+            &ctx,
+            &[("py".to_string(), dev.clone())],
+            &units
+        ));
+        assert!(may_act_in_project(
+            &ctx,
+            &[("px".to_string(), dev.clone())],
+            &units
+        ));
+        assert!(may_act_in_project(
+            &ctx,
+            &[("org-1".to_string(), dev)],
+            &units
+        ));
+        let mut admin = ctx.clone();
+        admin.roles = vec![RoleIdentifier::Known(Role::TenantAdmin)];
+        assert!(may_act_in_project(&admin, &[], &units));
+    }
+
+    #[test]
+    fn memory_errors_map_to_statuses() {
+        let status = |m: &str| memory_error_response(m, "x").status();
+        assert_eq!(
+            status("missing identifier: the project layer needs a project_id"),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status("Memory m1 not found in layer User"),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(status("qdrant down"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[test]
     fn link_status_body_reports_counts_open_and_total() {
@@ -905,6 +1282,14 @@ mod tests {
             system_context("t1").expect("ctx")
         }
 
+        /// A caller acting in project `p1`, with the system context's roles.
+        fn member() -> TenantContext {
+            let mut c = ctx();
+            c.scope = mk_core::types::MemoryScope::default();
+            c.scope.project_id = Some("p1".to_string());
+            c
+        }
+
         fn source(id: &str, embedding: [f32; 3]) -> MemoryEntry {
             let old = chrono::Utc::now().timestamp() - 8 * 86_400;
             MemoryEntry {
@@ -921,7 +1306,7 @@ mod tests {
 
         async fn visible(memory: &MemoryManager) -> Vec<String> {
             let mut ids: Vec<String> = memory
-                .search_hierarchical(ctx(), vec![1.0, 0.0, 0.0], 100, HashMap::new())
+                .search_hierarchical(member(), vec![1.0, 0.0, 0.0], 100, HashMap::new())
                 .await
                 .expect("search")
                 .into_iter()
@@ -950,7 +1335,7 @@ mod tests {
                 ("s3", [0.98, 0.05, 0.05]),
             ] {
                 memory
-                    .add_to_layer(ctx(), MemoryLayer::Project, source(id, emb))
+                    .add_to_layer(member(), MemoryLayer::Project, source(id, emb))
                     .await
                     .expect("add");
             }
@@ -985,9 +1370,21 @@ mod tests {
         #[tokio::test]
         async fn unknown_summary_is_a_404() {
             let (memory, _) = compacted().await;
-            let response = uncompact_response(&memory, &ctx(), "cmp_does_not_exist").await;
+            let response = uncompact_response(&memory, &member(), "cmp_does_not_exist").await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert_eq!(body_of(response).await["error"], "summary_not_found");
+        }
+
+        /// A caller of another project cannot undo (or learn of) the
+        /// compaction of project `p1`.
+        #[tokio::test]
+        async fn another_projects_summary_is_a_404() {
+            let (memory, summary) = compacted().await;
+            let mut outsider = member();
+            outsider.scope.project_id = Some("p2".to_string());
+            let response = uncompact_response(&memory, &outsider, &summary).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(visible(&memory).await, vec![summary]);
         }
 
         #[tokio::test]
@@ -995,7 +1392,7 @@ mod tests {
             let (memory, summary) = compacted().await;
             assert_eq!(visible(&memory).await, vec![summary.clone()]);
 
-            let response = uncompact_response(&memory, &ctx(), &summary).await;
+            let response = uncompact_response(&memory, &member(), &summary).await;
             assert_eq!(response.status(), StatusCode::OK);
             let body = body_of(response).await;
             assert_eq!(body["success"], true);
@@ -1003,14 +1400,14 @@ mod tests {
 
             assert_eq!(visible(&memory).await, vec!["s1", "s2", "s3"]);
             // Second call: the summary is gone.
-            let again = uncompact_response(&memory, &ctx(), &summary).await;
+            let again = uncompact_response(&memory, &member(), &summary).await;
             assert_eq!(again.status(), StatusCode::NOT_FOUND);
         }
 
         #[tokio::test]
         async fn manager_without_compaction_is_a_501() {
             let memory = MemoryManager::new();
-            let response = uncompact_response(&memory, &ctx(), "cmp_x").await;
+            let response = uncompact_response(&memory, &member(), "cmp_x").await;
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
         }
     }
