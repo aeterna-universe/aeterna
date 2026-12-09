@@ -493,6 +493,7 @@ fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) ->
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
             scopes: Vec::new(),
+            sid: None,
         },
         &EncodingKey::from_secret(secret.as_bytes()),
     )

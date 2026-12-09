@@ -263,7 +263,11 @@ pub(crate) async fn resolve_identity(
                         "This route does not accept service tokens",
                     ));
                 }
-                match state.postgres.is_access_token_revoked(&identity.jti).await {
+                match state
+                    .postgres
+                    .is_any_access_token_revoked(&identity.revocation_keys())
+                    .await
+                {
                     Ok(false) => {}
                     Ok(true) => {
                         return Err(error_json(

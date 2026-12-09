@@ -2162,6 +2162,24 @@ impl PostgresBackend {
         Ok(found.is_some())
     }
 
+    /// Whether any of `keys` (an access token `jti`, or a session key) was
+    /// revoked ([`Self::revoke_access_token`]).
+    ///
+    /// # Errors
+    /// The revocations cannot be read (callers fail closed).
+    pub async fn is_any_access_token_revoked(
+        &self,
+        keys: &[String],
+    ) -> Result<bool, PostgresError> {
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM revoked_access_tokens WHERE jti = ANY($1) AND expires_at >= now() LIMIT 1",
+        )
+        .bind(keys)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// Bootstrap variant of [`Self::get_user_roles_for_auth`].
     pub async fn get_user_roles_for_auth_bootstrap(
         &self,

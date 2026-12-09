@@ -42,6 +42,11 @@ pub(super) struct RefreshEntry {
     email: Option<String>,
     expires_at: i64,
     token_kind: String,
+    /// The login session the token belongs to: every access token issued
+    /// with it carries the same `sid`, so a logout can end them all.
+    /// Absent on entries written before sessions existed.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +77,7 @@ impl RefreshTokenStore {
         email: Option<String>,
         token_kind: String,
         ttl_seconds: u64,
+        session_id: Option<String>,
     ) {
         let expires_at = Utc::now().timestamp() + ttl_seconds as i64;
         self.tokens.write().await.insert(
@@ -83,6 +89,7 @@ impl RefreshTokenStore {
                 email,
                 expires_at,
                 token_kind,
+                session_id,
             },
         );
     }
@@ -114,14 +121,19 @@ impl RefreshTokenStore {
         }
     }
 
-    pub async fn revoke_for_kind(&self, token: &str, expected_kind: &str) {
+    pub(super) async fn revoke_for_kind(
+        &self,
+        token: &str,
+        expected_kind: &str,
+    ) -> Option<RefreshEntry> {
         let mut guard = self.tokens.write().await;
         let should_remove = guard
             .get(token)
-            .map(|entry| entry.token_kind == expected_kind)
-            .unwrap_or(false);
+            .is_some_and(|entry| entry.token_kind == expected_kind);
         if should_remove {
-            guard.remove(token);
+            guard.remove(token)
+        } else {
+            None
         }
     }
 }
@@ -150,6 +162,7 @@ impl RedisRefreshTokenStore {
         email: Option<String>,
         token_kind: String,
         ttl_seconds: u64,
+        session_id: Option<String>,
     ) {
         let expires_at = Utc::now().timestamp() + ttl_seconds as i64;
         let entry = RefreshEntry {
@@ -159,6 +172,7 @@ impl RedisRefreshTokenStore {
             email,
             expires_at,
             token_kind,
+            session_id,
         };
         if let Err(e) = self.store.set(&token, &entry, Some(ttl_seconds)).await {
             tracing::error!("Failed to store refresh token in Redis: {e}");
@@ -195,17 +209,27 @@ impl RedisRefreshTokenStore {
         }
     }
 
-    /// Revoke (delete) a refresh token if it matches the expected token kind.
-    pub async fn revoke_for_kind(&self, token: &str, expected_kind: &str) {
+    /// Revoke (delete) a refresh token if it matches the expected token
+    /// kind, returning what it was.
+    pub(super) async fn revoke_for_kind(
+        &self,
+        token: &str,
+        expected_kind: &str,
+    ) -> Option<RefreshEntry> {
         match self.store.get::<RefreshEntry>(token).await {
             Ok(Some(entry)) if entry.token_kind == expected_kind => {
-                if let Err(e) = self.store.delete(token).await {
-                    tracing::error!("Failed to revoke refresh token in Redis: {e}");
+                match self.store.take::<RefreshEntry>(token).await {
+                    Ok(taken) => taken,
+                    Err(e) => {
+                        tracing::error!("Failed to revoke refresh token in Redis: {e}");
+                        None
+                    }
                 }
             }
-            Ok(_) => {}
+            Ok(_) => None,
             Err(e) => {
                 tracing::error!("Failed to inspect refresh token in Redis: {e}");
+                None
             }
         }
     }
@@ -241,6 +265,7 @@ impl RefreshTokenStoreBackend {
         email: Option<String>,
         token_kind: String,
         ttl_seconds: u64,
+        session_id: Option<String>,
     ) {
         match self {
             Self::InMemory(s) => {
@@ -252,6 +277,7 @@ impl RefreshTokenStoreBackend {
                     email,
                     token_kind,
                     ttl_seconds,
+                    session_id,
                 )
                 .await;
             }
@@ -264,6 +290,7 @@ impl RefreshTokenStoreBackend {
                     email,
                     token_kind,
                     ttl_seconds,
+                    session_id,
                 )
                 .await;
             }
@@ -281,8 +308,13 @@ impl RefreshTokenStoreBackend {
         }
     }
 
-    /// Revoke a refresh token if it matches the expected kind.
-    pub async fn revoke_for_kind(&self, token: &str, expected_kind: &str) {
+    /// Revoke a refresh token if it matches the expected kind, returning
+    /// what it was (`None` when there was no such token of that kind).
+    pub(super) async fn revoke_for_kind(
+        &self,
+        token: &str,
+        expected_kind: &str,
+    ) -> Option<RefreshEntry> {
         match self {
             Self::InMemory(s) => s.revoke_for_kind(token, expected_kind).await,
             Self::Redis(s) => s.revoke_for_kind(token, expected_kind).await,
@@ -363,6 +395,12 @@ pub struct PluginTokenClaims {
     /// to role-based checks — matching the pre-§10 behaviour.
     #[serde(default)]
     pub scopes: Vec<String>,
+
+    /// The login session the token was issued in (bootstrap, then every
+    /// refresh, keep it). A logout revokes the session, which ends every
+    /// access token issued in it. Absent on older tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 impl PluginTokenClaims {
@@ -423,6 +461,29 @@ pub struct PluginIdentity {
     /// Expiry of the token (unix seconds): how long a revocation of its
     /// `jti` must be kept.
     pub expires_at: i64,
+
+    /// The login session the token was issued in (`sid`), if any.
+    pub session_id: Option<String>,
+}
+
+impl PluginIdentity {
+    /// The revocation keys that refuse this token: its `jti`, and its
+    /// session ([`session_revocation_key`]).
+    #[must_use]
+    pub fn revocation_keys(&self) -> Vec<String> {
+        let mut keys = vec![self.jti.clone()];
+        if let Some(sid) = &self.session_id {
+            keys.push(session_revocation_key(sid));
+        }
+        keys
+    }
+}
+
+/// The revocation key of a login session: revoking it refuses every access
+/// token issued in that session.
+#[must_use]
+pub fn session_revocation_key(session_id: &str) -> String {
+    format!("session:{session_id}")
 }
 
 /// The issuer every token of this server carries (`iss`):
@@ -471,6 +532,7 @@ fn admin_ui_ttls() -> (u64, u64) {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // every claim of the token is an input
 fn mint_access_token_for_kind(
     jwt_secret: &str,
     issuer: &str,
@@ -479,8 +541,9 @@ fn mint_access_token_for_kind(
     ttl_seconds: u64,
     audience: &str,
     kind: &str,
+    session_id: &str,
 ) -> anyhow::Result<String> {
-    mint_access_token(
+    mint_session_access_token(
         jwt_secret,
         issuer,
         tenant_id,
@@ -488,6 +551,7 @@ fn mint_access_token_for_kind(
         ttl_seconds,
         audience,
         kind,
+        Some(session_id),
     )
 }
 
@@ -570,6 +634,7 @@ async fn bootstrap_for_kind(
             .into_response();
     };
 
+    let session_id = Uuid::new_v4().to_string();
     let access_token = match mint_access_token_for_kind(
         &jwt_secret,
         &issuer,
@@ -578,6 +643,7 @@ async fn bootstrap_for_kind(
         access_ttl,
         audience,
         kind,
+        &session_id,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -605,6 +671,7 @@ async fn bootstrap_for_kind(
             github_user.email.clone(),
             kind.to_string(),
             refresh_ttl,
+            Some(session_id),
         )
         .await;
 
@@ -697,6 +764,40 @@ async fn refresh_for_kind(
         email: entry.email,
     };
 
+    // A session ended by a logout issues nothing more.
+    let session_id = entry
+        .session_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if let Some(postgres) = state.plugin_auth_state.postgres.as_ref() {
+        match postgres
+            .is_any_access_token_revoked(&[session_revocation_key(&session_id)])
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "invalid_refresh_token",
+                        "message": "The session of this refresh token has ended"
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "reading session revocations failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "revocation_lookup_failed",
+                        "message": "Token revocations could not be read"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let access_token = match mint_access_token_for_kind(
         &jwt_secret,
         &issuer,
@@ -705,6 +806,7 @@ async fn refresh_for_kind(
         access_ttl,
         audience,
         kind,
+        &session_id,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -732,6 +834,7 @@ async fn refresh_for_kind(
             user_info.email.clone(),
             kind.to_string(),
             refresh_ttl,
+            Some(session_id),
         )
         .await;
 
@@ -750,38 +853,84 @@ async fn refresh_for_kind(
         .into_response()
 }
 
+/// Logout: end the login session of the bearer and of the refresh token the
+/// request presents. Every access token issued in that session is refused
+/// on every replica (Postgres) until it would have expired, and the refresh
+/// token is gone. A logout that revokes nothing answers 404
+/// `nothing_revoked`.
 async fn revoke_for_kind(
     state: Arc<AppState>,
     headers: &HeaderMap,
     req: PluginAuthLogoutRequest,
     kind: &str,
+    (access_ttl, refresh_ttl): (u64, u64),
 ) -> axum::response::Response {
-    // The access token the request presents is revoked on every replica
-    // (Postgres) until it expires.
+    let now = Utc::now().timestamp();
+    // Every access token of a session expires at most `access_ttl` after its
+    // refresh token was last used, and that refresh token lasts at most
+    // `refresh_ttl`: session revocations are kept that long.
+    let session_horizon = now + access_ttl.max(refresh_ttl) as i64;
+    let mut revocations: Vec<(String, i64)> = Vec::new();
+
     if let Some(secret) = state.plugin_auth_state.config.jwt_secret.as_deref()
         && let Some(identity) = validate_plugin_bearer(headers, secret)
         && identity.kind == kind
-        && let Some(postgres) = state.plugin_auth_state.postgres.as_ref()
-        && let Err(e) = postgres
-            .revoke_access_token(&identity.jti, identity.expires_at)
+    {
+        revocations.push((identity.jti.clone(), identity.expires_at));
+        if let Some(sid) = &identity.session_id {
+            revocations.push((session_revocation_key(sid), session_horizon));
+        }
+    }
+    let mut refresh_revoked = false;
+    if let Some(token) = &req.refresh_token
+        && let Some(entry) = state
+            .plugin_auth_state
+            .refresh_store
+            .revoke_for_kind(token, kind)
             .await
     {
-        tracing::error!(error = %e, "revoking the access token failed");
+        refresh_revoked = true;
+        if let Some(sid) = &entry.session_id {
+            let until = entry.expires_at.max(now + access_ttl as i64);
+            revocations.push((session_revocation_key(sid), until));
+        }
+    }
+
+    if revocations.is_empty() && !refresh_revoked {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({
-                "error": "logout_failed",
-                "message": "The access token could not be revoked"
+                "error": "nothing_revoked",
+                "message": "The request presented no token of this login to revoke"
             })),
         )
             .into_response();
     }
-    if let Some(token) = &req.refresh_token {
-        state
-            .plugin_auth_state
-            .refresh_store
-            .revoke_for_kind(token, kind)
-            .await;
+    if !revocations.is_empty() {
+        let Some(postgres) = state.plugin_auth_state.postgres.as_ref() else {
+            tracing::error!("no token revocation store: access tokens stay valid until expiry");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "logout_failed",
+                    "message": "The access tokens could not be revoked"
+                })),
+            )
+                .into_response();
+        };
+        for (key, until) in &revocations {
+            if let Err(e) = postgres.revoke_access_token(key, *until).await {
+                tracing::error!(error = %e, "revoking the access token failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "logout_failed",
+                        "message": "The access token could not be revoked"
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
 
     (
@@ -831,7 +980,8 @@ async fn logout_handler(
     headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, &headers, req, PluginTokenClaims::KIND).await
+    let ttls = plugin_access_ttls(&state.plugin_auth_state.config);
+    revoke_for_kind(state, &headers, req, PluginTokenClaims::KIND, ttls).await
 }
 
 #[tracing::instrument(skip_all, fields(provider = %req.provider))]
@@ -874,7 +1024,14 @@ async fn admin_ui_revoke_handler(
     headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, &headers, req, PluginTokenClaims::ADMIN_UI_KIND).await
+    revoke_for_kind(
+        state,
+        &headers,
+        req,
+        PluginTokenClaims::ADMIN_UI_KIND,
+        admin_ui_ttls(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,6 +1261,7 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
                 token_type: data.claims.token_type,
                 scopes: data.claims.scopes,
                 expires_at: data.claims.exp,
+                session_id: data.claims.sid,
             })
         }
         Ok(_) => {
@@ -1224,6 +1382,7 @@ async fn fetch_github_user(
     })
 }
 
+#[cfg(test)]
 fn mint_access_token(
     jwt_secret: &str,
     issuer: &str,
@@ -1232,6 +1391,29 @@ fn mint_access_token(
     ttl_seconds: u64,
     audience: &str,
     kind: &str,
+) -> anyhow::Result<String> {
+    mint_session_access_token(
+        jwt_secret,
+        issuer,
+        tenant_id,
+        user,
+        ttl_seconds,
+        audience,
+        kind,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // every claim of the token is an input
+fn mint_session_access_token(
+    jwt_secret: &str,
+    issuer: &str,
+    tenant_id: &str,
+    user: &GitHubUser,
+    ttl_seconds: u64,
+    audience: &str,
+    kind: &str,
+    session_id: Option<&str>,
 ) -> anyhow::Result<String> {
     let now = Utc::now().timestamp();
     let claims = PluginTokenClaims {
@@ -1250,6 +1432,7 @@ fn mint_access_token(
         // role checks for user tokens; `scopes` is intentionally empty.
         token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
         scopes: Vec::new(),
+        sid: session_id.map(str::to_string),
     };
 
     let key = EncodingKey::from_secret(jwt_secret.as_bytes());
@@ -1668,7 +1851,8 @@ async fn web_callback(
         return Redirect::to(&format!("{error_redirect}?error=tenant_not_configured"));
     };
 
-    let access_token = match mint_access_token(
+    let session_id = Uuid::new_v4().to_string();
+    let access_token = match mint_access_token_for_kind(
         &jwt_secret,
         &issuer,
         &tenant_id,
@@ -1676,6 +1860,7 @@ async fn web_callback(
         access_ttl,
         PluginTokenClaims::ADMIN_UI_AUDIENCE,
         PluginTokenClaims::ADMIN_UI_KIND,
+        &session_id,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -1696,6 +1881,7 @@ async fn web_callback(
             github_user.email.clone(),
             PluginTokenClaims::ADMIN_UI_KIND.to_string(),
             refresh_ttl,
+            Some(session_id),
         )
         .await;
 
@@ -1960,6 +2146,7 @@ mod tests {
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
             scopes: vec!["tenants:read".to_string(), "agents:write".to_string()],
+            sid: None,
         };
         let token = jsonwebtoken::encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),
@@ -2046,6 +2233,7 @@ mod tests {
                 None,
                 PluginTokenClaims::KIND.to_string(),
                 3600,
+                None,
             )
             .await;
 
@@ -2075,6 +2263,7 @@ mod tests {
                 None,
                 PluginTokenClaims::ADMIN_UI_KIND.to_string(),
                 3600,
+                None,
             )
             .await;
 
@@ -2102,6 +2291,7 @@ mod tests {
                 None,
                 PluginTokenClaims::KIND.to_string(),
                 3600,
+                None,
             )
             .await;
         store.revoke_for_kind("tok", PluginTokenClaims::KIND).await;
@@ -2124,6 +2314,7 @@ mod tests {
                 None,
                 PluginTokenClaims::KIND.to_string(),
                 0,
+                None,
             )
             .await;
         assert!(matches!(

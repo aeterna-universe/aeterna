@@ -257,7 +257,10 @@ where
 
             // A token revoked by logout is refused on every replica.
             if let Some(postgres) = auth_state.postgres.as_ref() {
-                match postgres.is_access_token_revoked(&identity.jti).await {
+                match postgres
+                    .is_any_access_token_revoked(&identity.revocation_keys())
+                    .await
+                {
                     Ok(false) => {}
                     Ok(true) => {
                         return Ok(error_response(
@@ -704,6 +707,7 @@ mod tests {
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
             scopes: Vec::new(),
+            sid: None,
         };
         let token = jsonwebtoken::encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),
@@ -767,6 +771,7 @@ mod tests {
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
             scopes: vec!["memory:read".to_string()],
+            sid: None,
         };
         let token = jsonwebtoken::encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),

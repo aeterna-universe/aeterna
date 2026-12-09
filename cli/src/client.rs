@@ -1840,8 +1840,14 @@ pub async fn refresh_token(server_url: &str, refresh_token: &str) -> Result<Toke
 // Logout
 // ---------------------------------------------------------------------------
 
-/// Call `POST /api/v1/auth/plugin/logout` to revoke the refresh token.
-pub async fn server_logout(server_url: &str, refresh_token_val: &str) -> Result<()> {
+/// Call `POST /api/v1/auth/plugin/logout`, presenting the access token as
+/// bearer and the refresh token in the body: the server ends the login
+/// session, so its access tokens stop working on every replica.
+pub async fn server_logout(
+    server_url: &str,
+    access_token: &str,
+    refresh_token_val: &str,
+) -> Result<()> {
     let url = format!(
         "{}/api/v1/auth/plugin/logout",
         server_url.trim_end_matches('/')
@@ -1850,9 +1856,11 @@ pub async fn server_logout(server_url: &str, refresh_token_val: &str) -> Result<
         refresh_token: refresh_token_val.to_string(),
     };
     let client = build_http_client();
-    let resp = client
-        .post(&url)
-        .json(&body)
+    let mut req = client.post(&url).json(&body);
+    if !access_token.is_empty() {
+        req = req.bearer_auth(access_token);
+    }
+    let resp = req
         .send()
         .await
         .context("Cannot reach Aeterna server for logout")?;
@@ -1941,6 +1949,26 @@ async fn parse_json_response<T: for<'de> Deserialize<'de>>(resp: Response) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R6: logout sends the access token as bearer, so the server can end
+    /// the session's access tokens, not only the refresh token.
+    #[tokio::test]
+    async fn server_logout_sends_the_access_token_as_bearer() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/plugin/logout"))
+            .and(header("authorization", "Bearer access-1"))
+            .and(body_json(serde_json::json!({"refresh_token": "refresh-1"})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server_logout(&server.uri(), "access-1", "refresh-1")
+            .await
+            .expect("logout");
+    }
 
     #[test]
     fn test_not_logged_in_message() {

@@ -239,6 +239,7 @@ pub fn mint_service_jwt(
         kind: PluginTokenClaims::KIND.to_string(),
         token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
         scopes: capabilities.to_vec(),
+        sid: None,
     };
     let key = EncodingKey::from_secret(jwt_secret.as_bytes());
     encode(&Header::new(jsonwebtoken::Algorithm::HS256), &claims, &key)

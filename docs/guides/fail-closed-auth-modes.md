@@ -31,8 +31,15 @@ Every bearer token must carry this server's issuer
 (`AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna`) and audience; the
 user it names must be provisioned and active (`users.status = 'active'`,
 not deactivated or deleted). Logging out (`/auth/plugin/logout`,
-`/auth/admin-ui/revoke`) with the access token as bearer revokes that token
-on every replica until it expires (`revoked_access_tokens`).
+`/auth/admin-ui/revoke`) ends the login session: with the access token as
+bearer, or with the session's refresh token alone, every access token issued
+in that session (bootstrap and each refresh share its `sid` claim) is refused
+on every replica until it would have expired (`revoked_access_tokens`), and
+the refresh token is gone. A refresh token of an ended session is refused. A
+logout that revokes nothing (no token of that login kind) answers 404
+`nothing_revoked`. Tokens minted before sessions existed carry no `sid`:
+for those only the bearer itself is revoked. The CLI (`aeterna auth logout`)
+and the OpenCode plugin send both tokens.
 
 Cross-origin requests are allowed only from the origins listed in
 `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none

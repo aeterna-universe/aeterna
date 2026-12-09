@@ -4238,3 +4238,128 @@ async fn r4_r5_web_login_redirects_encode_what_the_request_supplies() {
     assert!(resp.status().is_redirection(), "{}", resp.status());
     w.teardown().await;
 }
+
+/// R6: a logout with only the refresh token ends the whole session: the
+/// access tokens issued with it stop working on every replica. A logout that
+/// revokes nothing says so.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn r4_r6_a_refresh_token_logout_ends_the_session_everywhere() {
+    let w = World::build("r4_r6").await;
+    let login_env = ServerOpts {
+        no_redis: false,
+        extra_env: vec![
+            (
+                "AETERNA_GITHUB_API_BASE_URL".to_string(),
+                w.env.stub.root_url.clone(),
+            ),
+            (
+                "AETERNA_DEFAULT_TENANT_ID".to_string(),
+                "default".to_string(),
+            ),
+        ],
+    };
+    let a = w.env.server("login-a", &login_env).await;
+    let b = w.env.server("login-b", &login_env).await;
+    let http = reqwest::Client::new();
+    let bootstrap = |path: &'static str| {
+        let http = http.clone();
+        let base = a.base.clone();
+        async move {
+            let resp = http
+                .post(format!("{base}/api/v1/auth/{path}/bootstrap"))
+                .json(&json!({"provider": "github", "github_access_token": "gh:alice"}))
+                .send()
+                .await
+                .expect("bootstrap");
+            assert_eq!(resp.status(), StatusCode::OK, "{path} bootstrap");
+            let body: Value = resp.json().await.expect("bootstrap body");
+            (
+                body["access_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                body["refresh_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }
+    };
+    let session = |server: &Server, token: &str| {
+        let api = Api::with_token(server, token);
+        async move {
+            api.send(Method::GET, "/auth/session", Some("acme"), None)
+                .await
+                .0
+        }
+    };
+    let logout = |path: &'static str, bearer: Option<String>, refresh: Option<String>| {
+        let http = http.clone();
+        let base = a.base.clone();
+        async move {
+            let mut req = http.post(format!("{base}/api/v1/auth/{path}"));
+            if let Some(bearer) = bearer {
+                req = req.bearer_auth(bearer);
+            }
+            let body = match refresh {
+                Some(r) => json!({"refresh_token": r}),
+                None => json!({}),
+            };
+            let resp = req.json(&body).send().await.expect("logout");
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+
+    // Bootstrap, then refresh once: two access tokens of one session.
+    let (first_access, first_refresh) = bootstrap("plugin").await;
+    assert_eq!(session(&b, &first_access).await, StatusCode::OK);
+    let resp = http
+        .post(format!("{}/api/v1/auth/plugin/refresh", a.base))
+        .json(&json!({"refresh_token": first_refresh}))
+        .send()
+        .await
+        .expect("refresh");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("refresh body");
+    let second_access = body["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let second_refresh = body["refresh_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(session(&b, &second_access).await, StatusCode::OK);
+
+    // Logout with the refresh token alone, as an old client sends it.
+    let (s, body) = logout("plugin/logout", None, Some(second_refresh)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        session(&b, &second_access).await,
+        StatusCode::UNAUTHORIZED,
+        "the session's current access token survived a refresh-token logout"
+    );
+    assert_eq!(
+        session(&b, &first_access).await,
+        StatusCode::UNAUTHORIZED,
+        "the session's earlier access token survived a refresh-token logout"
+    );
+
+    // Another session of the same user is untouched.
+    let (other_access, _) = bootstrap("plugin").await;
+    assert_eq!(session(&b, &other_access).await, StatusCode::OK);
+
+    // A logout that revokes nothing says so: an admin UI token sent to the
+    // plugin logout, and an unknown refresh token.
+    let (admin_access, _) = bootstrap("admin-ui").await;
+    let (s, body) = logout("plugin/logout", Some(admin_access.clone()), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "nothing_revoked", "{body}");
+    assert_eq!(session(&b, &admin_access).await, StatusCode::OK);
+    let (s, body) = logout("plugin/logout", None, Some("no-such-token".into())).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    w.teardown().await;
+}

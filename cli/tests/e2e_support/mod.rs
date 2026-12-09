@@ -239,6 +239,7 @@ impl Stub {
             .route("/v1/embeddings", post(stub_embeddings))
             .route("/v1/chat/completions", post(stub_chat))
             .route("/v1/messages", post(stub_messages))
+            .route("/user", axum::routing::get(stub_github_user))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -313,6 +314,26 @@ pub fn embed_dim(text: &str, dim: usize) -> Vec<f32> {
         }
     }
     v
+}
+
+/// GitHub's `GET /user` for the OAuth bootstrap: the access token
+/// `gh:<login>` belongs to `<login>`, whose email is `<login>@example.com`.
+pub async fn stub_github_user(headers: axum::http::HeaderMap) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let login = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer gh:"))
+        .map(str::to_string);
+    match login {
+        Some(login) => axum::Json(json!({
+            "id": 4242,
+            "login": login,
+            "email": format!("{login}@example.com"),
+        }))
+        .into_response(),
+        None => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+    }
 }
 
 pub async fn stub_embeddings(

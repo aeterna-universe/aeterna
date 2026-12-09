@@ -1701,7 +1701,7 @@ impl TokenValidator for PluginWsTokenValidator {
         // token not revoked, and the tenant from stored membership.
         if self
             .postgres
-            .is_access_token_revoked(&identity.jti)
+            .is_any_access_token_revoked(&identity.revocation_keys())
             .await
             .unwrap_or(true)
         {
@@ -2000,6 +2000,7 @@ mod tests {
             kind: crate::server::plugin_auth::PluginTokenClaims::KIND.into(),
             token_type: token_type.into(),
             scopes: Vec::new(),
+            sid: None,
         };
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
