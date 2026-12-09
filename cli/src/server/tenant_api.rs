@@ -544,10 +544,6 @@ fn is_ambient_credential_key(key: &str) -> bool {
         .any(|suffix| key.ends_with(suffix))
 }
 
-/// Provider kinds that authenticate with the platform's ambient cloud
-/// credentials instead of a key the tenant supplies.
-const AMBIENT_CREDENTIAL_PROVIDERS: [&str; 3] = ["google", "vertex", "bedrock"];
-
 /// Config keys naming an endpoint the server would call.
 fn is_endpoint_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
@@ -556,20 +552,24 @@ fn is_endpoint_key(key: &str) -> bool {
         .any(|suffix| key.ends_with(&format!("_{suffix}")) || key.ends_with(&format!(".{suffix}")))
 }
 
+/// Whether `value` is an endpoint URL `allowlist` admits, matched on URL
+/// boundaries ([`memory::provider_registry::endpoint_policy::endpoint_allowed`]).
+fn endpoint_admitted(value: &serde_json::Value, allowlist: &[String]) -> bool {
+    value.as_str().is_some_and(|url| {
+        memory::provider_registry::endpoint_policy::endpoint_allowed(url, allowlist)
+    })
+}
+
 /// Operator allowlist of endpoints a tenant may configure
 /// (`AETERNA_TENANT_ENDPOINT_ALLOWLIST`, comma-separated URL prefixes such as
 /// `https://api.openai.com/`). Empty by default: tenants configure no
-/// endpoint.
+/// endpoint. The provider registry applies the same check when it reads
+/// `llm_base_url` / `embedding_base_url`.
 fn tenant_endpoint_allowed(value: &serde_json::Value) -> bool {
-    let Some(url) = value.as_str() else {
-        return false;
-    };
-    std::env::var("AETERNA_TENANT_ENDPOINT_ALLOWLIST")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|prefix| !prefix.is_empty())
-        .any(|prefix| url.starts_with(prefix))
+    endpoint_admitted(
+        value,
+        &memory::provider_registry::endpoint_policy::allowlist_from_env(),
+    )
 }
 
 /// Why a tenant admin may not set field `key` to `field`, if not.
@@ -578,9 +578,10 @@ fn tenant_field_refusal(key: &str, field: &TenantConfigField) -> Option<String> 
         return Some(format!("config field '{key}' is set by the platform only"));
     }
     if key.ends_with("provider")
-        && field.value.as_str().is_some_and(|v| {
-            AMBIENT_CREDENTIAL_PROVIDERS.contains(&v.to_ascii_lowercase().as_str())
-        })
+        && field
+            .value
+            .as_str()
+            .is_some_and(memory::provider_registry::endpoint_policy::is_ambient_credential_provider)
     {
         return Some(format!(
             "config field '{key}': providers that run on the platform's cloud credentials \
@@ -6655,6 +6656,39 @@ async fn diff_tenant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every provider spelling the registry maps to a cloud provider that
+    /// runs on the platform's credentials is refused to a tenant; endpoint
+    /// keys match the allowlist on URL boundaries.
+    #[test]
+    fn tenant_field_refusal_covers_provider_aliases_and_url_boundaries() {
+        let field = |value: &str| TenantConfigField {
+            ownership: TenantConfigOwnership::Tenant,
+            value: serde_json::json!(value),
+        };
+        for alias in [
+            "gemini",
+            "vertex_ai",
+            "VertexAI",
+            "aws-bedrock",
+            "aws_bedrock",
+        ] {
+            assert!(
+                tenant_field_refusal("llm_provider", &field(alias)).is_some(),
+                "{alias} was accepted"
+            );
+        }
+        assert!(tenant_field_refusal("llm_provider", &field("openai")).is_none());
+        let allow = vec!["https://api.openai.com".to_string()];
+        assert!(!endpoint_admitted(
+            &serde_json::json!("https://api.openai.com.evil.example/"),
+            &allow
+        ));
+        assert!(endpoint_admitted(
+            &serde_json::json!("https://api.openai.com/v1"),
+            &allow
+        ));
+    }
     use crate::server::PluginAuthState;
 
     // -------------------------------------------------------------------

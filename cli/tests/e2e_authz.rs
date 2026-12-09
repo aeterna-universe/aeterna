@@ -2687,7 +2687,17 @@ async fn r3_f14_identity_and_role_grants_are_the_servers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r3_f4_tenant_config_cannot_reference_server_secrets() {
-    let w = World::build("r3_f4_secrets").await;
+    let w = World::build_with(
+        "r3_f4_secrets",
+        &ServerOpts {
+            extra_env: vec![(
+                "AETERNA_TENANT_ENDPOINT_ALLOWLIST".into(),
+                "https://api.openai.com".into(),
+            )],
+            ..ServerOpts::default()
+        },
+    )
+    .await;
     let eve = w.api("eve");
     for reference in [
         json!({"logicalName": "embedding_api_key", "ownership": "Tenant",
@@ -2727,6 +2737,60 @@ async fn r3_f4_tenant_config_cannot_reference_server_secrets() {
         refused(s) || s == StatusCode::BAD_REQUEST || s == StatusCode::UNPROCESSABLE_ENTITY,
         "eve set a provider base URL: {s} {b}"
     );
+    // The base URL keys the provider registry reads (`llm_base_url`,
+    // `embedding_base_url`) are checked against the allowlist on URL
+    // boundaries: a host that merely starts with an allowed one is refused,
+    // with the key named, and an allowed URL is stored.
+    for (key, url, allowed) in [
+        (
+            "embedding_base_url",
+            "https://api.openai.com.evil.example/",
+            false,
+        ),
+        (
+            "llm_base_url",
+            "https://api.openai.com.evil.example/v1",
+            false,
+        ),
+        ("llm_base_url", "https://api.openai.com:8443/v1", false),
+        ("embedding_base_url", "https://api.openai.com/v1", true),
+    ] {
+        let provider = key.replace("base_url", "provider");
+        let (s, b) = eve
+            .send(
+                Method::PUT,
+                "/admin/tenant-config",
+                Some("other"),
+                Some(json!({"fields": {
+                    provider: {"ownership": "Tenant", "value": "openai"},
+                    key: {"ownership": "Tenant", "value": url}}})),
+            )
+            .await;
+        if allowed {
+            assert_eq!(s, StatusCode::OK, "eve could not set an allowed {key}: {b}");
+        } else {
+            assert_eq!(s, StatusCode::FORBIDDEN, "eve set {key}={url}: {b}");
+            assert!(b.to_string().contains(key), "{key}: {b}");
+        }
+    }
+    // Every spelling of a provider that runs on the platform's cloud
+    // credentials is the platform's to configure.
+    for alias in ["gemini", "vertex_ai", "aws-bedrock"] {
+        let (s, b) = eve
+            .send(
+                Method::PUT,
+                "/admin/tenant-config",
+                Some("other"),
+                Some(json!({"fields": {
+                    "llm_provider": {"ownership": "Tenant", "value": alias}}})),
+            )
+            .await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "eve set llm_provider={alias}: {b}"
+        );
+    }
     w.teardown().await;
 }
 

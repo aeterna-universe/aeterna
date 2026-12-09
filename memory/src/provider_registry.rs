@@ -23,6 +23,99 @@ use crate::llm::factory::{
     OpenAiLlmConfig, create_llm_service,
 };
 
+/// What a tenant may point its providers at, shared by the config write
+/// checks (`cli` tenant API) and the registry that reads the config.
+pub mod endpoint_policy {
+    use mk_core::types::TenantConfigDocument;
+
+    /// Operator allowlist of endpoints a tenant may configure: comma-separated
+    /// URL prefixes such as `https://api.openai.com/`. Empty by default.
+    pub const ENDPOINT_ALLOWLIST_ENV: &str = "AETERNA_TENANT_ENDPOINT_ALLOWLIST";
+
+    /// Provider spellings the registry maps to Google (Vertex AI).
+    pub const GOOGLE_PROVIDER_ALIASES: [&str; 5] =
+        ["google", "vertex", "vertex_ai", "vertexai", "gemini"];
+    /// Provider spellings the registry maps to AWS Bedrock.
+    pub const BEDROCK_PROVIDER_ALIASES: [&str; 3] = ["bedrock", "aws_bedrock", "aws-bedrock"];
+
+    /// Whether provider `kind` (any case) runs on the platform's ambient
+    /// cloud credentials rather than a key the tenant supplies.
+    #[must_use]
+    pub fn is_ambient_credential_provider(kind: &str) -> bool {
+        let kind = kind.trim().to_ascii_lowercase();
+        GOOGLE_PROVIDER_ALIASES.contains(&kind.as_str())
+            || BEDROCK_PROVIDER_ALIASES.contains(&kind.as_str())
+    }
+
+    /// The allowlist from [`ENDPOINT_ALLOWLIST_ENV`].
+    #[must_use]
+    pub fn allowlist_from_env() -> Vec<String> {
+        std::env::var(ENDPOINT_ALLOWLIST_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether `url` is admitted by an entry of `allowlist`: same scheme,
+    /// host and port, no user info, and the entry's path a prefix of the
+    /// URL's path by whole segments (`https://h/v1` admits `https://h/v1`
+    /// and `https://h/v1/x`, not `https://h/v10`; `https://h` does not admit
+    /// `https://h.evil.example`).
+    #[must_use]
+    pub fn endpoint_allowed(url: &str, allowlist: &[String]) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+            return false;
+        }
+        allowlist.iter().any(|entry| {
+            let Ok(prefix) = url::Url::parse(entry) else {
+                return false;
+            };
+            if prefix.scheme() != url.scheme()
+                || prefix.host_str() != url.host_str()
+                || prefix.port_or_known_default() != url.port_or_known_default()
+            {
+                return false;
+            }
+            let want = prefix.path();
+            let have = url.path();
+            if want.ends_with('/') {
+                have.starts_with(want)
+            } else {
+                have == want || have.starts_with(&format!("{want}/"))
+            }
+        })
+    }
+
+    /// The base URL field `key` of `config`: `None` when unset, the URL
+    /// when `allowlist` admits it, an error otherwise (the registry then
+    /// falls back to the platform provider).
+    ///
+    /// # Errors
+    /// The field names an endpoint the allowlist does not admit.
+    pub fn tenant_base_url(
+        config: &TenantConfigDocument,
+        key: &str,
+        allowlist: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let Some(url) = super::get_field_str(config, key) else {
+            return Ok(None);
+        };
+        if endpoint_allowed(url, allowlist) {
+            Ok(Some(url.to_string()))
+        } else {
+            Err(anyhow::anyhow!(
+                "tenant config '{key}' names an endpoint outside the operator allowlist"
+            ))
+        }
+    }
+}
+
 /// Well-known tenant config field names for LLM provider configuration.
 pub mod config_keys {
     /// LLM provider type (`openai`, `google`, `bedrock`, `anthropic`).
@@ -50,6 +143,13 @@ pub mod config_keys {
     pub const EMBEDDING_GOOGLE_LOCATION: &str = "embedding_google_location";
     /// AWS region for Bedrock embedding.
     pub const EMBEDDING_BEDROCK_REGION: &str = "embedding_bedrock_region";
+    /// Base URL of an OpenAI-compatible LLM endpoint, read only when the
+    /// operator's endpoint allowlist admits it
+    /// ([`super::endpoint_policy`]).
+    pub const LLM_BASE_URL: &str = "llm_base_url";
+    /// Base URL of an OpenAI-compatible embedding endpoint, read only when
+    /// the operator's endpoint allowlist admits it.
+    pub const EMBEDDING_BASE_URL: &str = "embedding_base_url";
 }
 
 /// Well-known tenant config field names for GitHub org sync.
@@ -658,15 +758,18 @@ impl TenantProviderRegistry {
                             model
                         },
                         api_key,
-                        // Per-tenant DB-stored providers always use the public
-                        // OpenAI endpoint; only env-based config plumbs an
-                        // override (used by the e2e suite + self-hosted users).
-                        base_url: None,
+                        // An OpenAI-compatible endpoint the tenant names,
+                        // only when the operator allowlist admits it.
+                        base_url: endpoint_policy::tenant_base_url(
+                            config,
+                            config_keys::LLM_BASE_URL,
+                            &endpoint_policy::allowlist_from_env(),
+                        )?,
                     }),
                     ..Default::default()
                 }
             }
-            "google" | "vertex" | "vertex_ai" | "vertexai" | "gemini" => {
+            p if endpoint_policy::GOOGLE_PROVIDER_ALIASES.contains(&p) => {
                 let project_id = get_field_str(config, config_keys::LLM_GOOGLE_PROJECT_ID)
                     .ok_or_else(|| anyhow::anyhow!("Google project_id not configured"))?
                     .to_string();
@@ -686,7 +789,7 @@ impl TenantProviderRegistry {
                     ..Default::default()
                 }
             }
-            "bedrock" | "aws_bedrock" | "aws-bedrock" => {
+            p if endpoint_policy::BEDROCK_PROVIDER_ALIASES.contains(&p) => {
                 let region = get_field_str(config, config_keys::LLM_BEDROCK_REGION)
                     .ok_or_else(|| anyhow::anyhow!("Bedrock region not configured"))?
                     .to_string();
@@ -721,8 +824,8 @@ impl TenantProviderRegistry {
                         api_key,
                         // Empty: the provider default model.
                         model,
-                        // Like OpenAI, tenant-configured providers always use
-                        // the public endpoint; only env config overrides it.
+                        // Tenant-configured Anthropic always uses the public
+                        // endpoint (`llm_base_url` is read for OpenAI only).
                         base_url: None,
                         max_tokens: None,
                         effort: None,
@@ -775,16 +878,17 @@ impl TenantProviderRegistry {
                             model
                         },
                         api_key,
-                        // Per-tenant DB-stored providers always use the public
-                        // OpenAI endpoint; only env-based config plumbs an
-                        // override (used by the e2e suite + self-hosted users).
-                        base_url: None,
+                        base_url: endpoint_policy::tenant_base_url(
+                            config,
+                            config_keys::EMBEDDING_BASE_URL,
+                            &endpoint_policy::allowlist_from_env(),
+                        )?,
                         dimension: None,
                     }),
                     ..Default::default()
                 }
             }
-            "google" | "vertex" | "vertex_ai" | "vertexai" | "gemini" => {
+            p if endpoint_policy::GOOGLE_PROVIDER_ALIASES.contains(&p) => {
                 let project_id = get_field_str(config, config_keys::EMBEDDING_GOOGLE_PROJECT_ID)
                     .ok_or_else(|| anyhow::anyhow!("Google embedding project_id not configured"))?
                     .to_string();
@@ -804,7 +908,7 @@ impl TenantProviderRegistry {
                     ..Default::default()
                 }
             }
-            "bedrock" | "aws_bedrock" | "aws-bedrock" => {
+            p if endpoint_policy::BEDROCK_PROVIDER_ALIASES.contains(&p) => {
                 let region = get_field_str(config, config_keys::EMBEDDING_BEDROCK_REGION)
                     .ok_or_else(|| anyhow::anyhow!("Bedrock embedding region not configured"))?
                     .to_string();
@@ -1106,6 +1210,80 @@ mod tests {
 
         let llm = registry.get_llm_service(&tenant_id, &provider).await;
         assert!(llm.is_none(), "Should fall back to platform default (None)");
+    }
+
+    /// The endpoint allowlist matches on URL boundaries: scheme, host and
+    /// port exactly, and the path by whole segments.
+    #[test]
+    fn endpoint_allowlist_matches_on_url_boundaries() {
+        use super::endpoint_policy::endpoint_allowed;
+        let list = vec![
+            "https://api.openai.com".to_string(),
+            "https://h.example/v1/".to_string(),
+        ];
+        assert!(endpoint_allowed("https://api.openai.com/v1", &list));
+        assert!(endpoint_allowed("https://API.openai.com/", &list));
+        assert!(endpoint_allowed("https://h.example/v1/embeddings", &list));
+        assert!(!endpoint_allowed(
+            "https://api.openai.com.evil.example/",
+            &list
+        ));
+        assert!(!endpoint_allowed("https://api.openai.com:8443/", &list));
+        assert!(!endpoint_allowed("http://api.openai.com/", &list));
+        assert!(!endpoint_allowed("https://user:pw@api.openai.com/", &list));
+        assert!(!endpoint_allowed("https://h.example/v10", &list));
+        assert!(!endpoint_allowed("https://h.example/v1", &list));
+        assert!(!endpoint_allowed("not a url", &list));
+        assert!(!endpoint_allowed("https://api.openai.com/", &[]));
+        let no_slash = vec!["https://h.example/v1".to_string()];
+        assert!(endpoint_allowed("https://h.example/v1", &no_slash));
+        assert!(endpoint_allowed("https://h.example/v1/x", &no_slash));
+        assert!(!endpoint_allowed("https://h.example/v10", &no_slash));
+    }
+
+    /// Every spelling the registry accepts for a provider that runs on the
+    /// platform's cloud credentials is recognised as such.
+    #[test]
+    fn ambient_credential_providers_include_every_alias() {
+        use super::endpoint_policy::is_ambient_credential_provider;
+        for kind in [
+            "google",
+            "vertex",
+            "vertex_ai",
+            "vertexai",
+            "gemini",
+            "VertexAI",
+            "bedrock",
+            "aws_bedrock",
+            "aws-bedrock",
+            "Bedrock",
+        ] {
+            assert!(is_ambient_credential_provider(kind), "{kind}");
+        }
+        for kind in ["openai", "anthropic", "unknown_ai"] {
+            assert!(!is_ambient_credential_provider(kind), "{kind}");
+        }
+    }
+
+    /// The tenant base URL is read, and only when the allowlist admits it.
+    #[test]
+    fn tenant_base_url_is_read_only_when_allowed() {
+        use super::endpoint_policy::tenant_base_url;
+        let tenant_id = test_tenant_id();
+        let config = make_config_doc(
+            &tenant_id,
+            vec![(config_keys::EMBEDDING_BASE_URL, "https://h.example/v1")],
+        );
+        let allow = vec!["https://h.example/".to_string()];
+        assert_eq!(
+            tenant_base_url(&config, config_keys::EMBEDDING_BASE_URL, &allow).unwrap(),
+            Some("https://h.example/v1".to_string())
+        );
+        assert!(tenant_base_url(&config, config_keys::EMBEDDING_BASE_URL, &[]).is_err());
+        assert_eq!(
+            tenant_base_url(&config, config_keys::LLM_BASE_URL, &[]).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
