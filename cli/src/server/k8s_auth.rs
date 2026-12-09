@@ -249,6 +249,18 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// A bearer shaped like a service-account token (a JWT whose header is
+    /// `{"alg":"RS256"}`, payload `{"iss":"kubernetes"}`, signature "sig"):
+    /// a test value that signs nothing.
+    fn jwt_shaped() -> String {
+        [
+            "eyJhbGciOiJSUzI1NiJ9",
+            "eyJpc3MiOiJrdWJlcm5ldGVzIn0",
+            "c2ln",
+        ]
+        .join(".")
+    }
+
     /// An API server that would accept any token, reached over plain HTTP
     /// with no CA bundle: only development mode may ask it.
     #[tokio::test]
@@ -278,8 +290,8 @@ mod tests {
         };
 
         // JWT-shaped, so only the TLS rule can refuse it.
-        let token = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJrdWJlcm5ldGVzIn0.c2ln";
-        assert!(validate_with(token, &cfg, false).await.is_none());
+        let shaped = jwt_shaped();
+        assert!(validate_with(&shaped, &cfg, false).await.is_none());
         assert!(
             server
                 .received_requests()
@@ -288,7 +300,7 @@ mod tests {
                 .is_empty(),
             "the reviewer token was sent to an unverified server"
         );
-        assert!(validate_with(token, &cfg, true).await.is_some());
+        assert!(validate_with(&shaped, &cfg, true).await.is_some());
     }
 
     /// A bearer that is not even shaped like a service-account token (a
@@ -325,8 +337,7 @@ mod tests {
             "a garbage bearer reached the API server"
         );
         // A JWT-shaped token is reviewed (development mode, plain HTTP).
-        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJrdWJlcm5ldGVzIn0.c2ln";
-        assert!(validate_with(jwt, &cfg, true).await.is_some());
+        assert!(validate_with(&jwt_shaped(), &cfg, true).await.is_some());
     }
 
     #[tokio::test]
