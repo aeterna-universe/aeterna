@@ -583,11 +583,30 @@ pub fn e2e_auth_backend() -> String {
     std::env::var("AETERNA_E2E_AUTH_BACKEND").unwrap_or_else(|_| "cedar".to_string())
 }
 
+/// A port no other test in this process has been given and nothing holds.
+///
+/// Asking the kernel for port 0 and closing the socket is a race: the
+/// kernel may hand the same port to another test, or to an outgoing
+/// connection, before the server binds it ("Address already in use"). So
+/// ports come from a process-wide counter over a range below the kernel's
+/// ephemeral range (32768 and up on Linux), which outgoing connections and
+/// Docker's published ports never use. The start depends on the process id
+/// so that test binaries running side by side begin apart.
 pub fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .expect("free port")
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const FIRST: u16 = 12_000;
+    const SPAN: u16 = 18_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    static START: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(|| (std::process::id() % u32::from(SPAN)) as u16);
+    for _ in 0..SPAN {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed) % SPAN;
+        let port = FIRST + (start + offset) % SPAN;
+        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port between {FIRST} and {}", FIRST + SPAN);
 }
 
 pub fn read_tail(path: &Path) -> String {
