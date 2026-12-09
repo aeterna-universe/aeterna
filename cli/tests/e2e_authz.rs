@@ -2987,167 +2987,24 @@ async fn r3_f11_project_knowledge_is_scoped_to_its_project() {
 // Structural: every non-public route checks membership of the named tenant
 // ---------------------------------------------------------------------------
 
-/// How a router function is mounted by `cli/src/server/router.rs`.
+/// How a router function is mounted, as `cli/src/server/router.rs`
+/// `build_router` mounts it.
+#[derive(Debug, Clone)]
 struct Mount {
-    /// `file::function` of the router.
-    router: &'static str,
+    /// `file::function` of the router (`sync::websocket` etc. for routers
+    /// of other crates).
+    router: String,
+    /// Source file that declares its routes.
+    file: std::path::PathBuf,
+    /// Function in that file.
+    function: String,
     /// Path prefix it is nested under.
-    prefix: &'static str,
-    /// Reachable without authentication (and then authenticated by its
-    /// own means, e.g. an OAuth exchange or a webhook signature).
-    public: bool,
+    prefix: String,
+    /// Behind the server's authentication layer (membership gate).
+    gated: bool,
+    /// Mounted only when an optional subsystem is configured.
+    conditional: bool,
 }
-
-/// Every router function of the server and where it is mounted. A router
-/// function missing here fails [`declared_routes`], so a new one must be
-/// classified.
-const MOUNTS: &[Mount] = &[
-    Mount {
-        router: "health::router",
-        prefix: "",
-        public: true,
-    },
-    Mount {
-        router: "plugin_auth::router",
-        prefix: "/api/v1",
-        public: true,
-    },
-    Mount {
-        router: "plugin_auth::web_oauth_router",
-        prefix: "/api/v1",
-        public: true,
-    },
-    Mount {
-        router: "webhooks::router",
-        prefix: "/api/v1",
-        public: true,
-    },
-    Mount {
-        router: "metrics::router",
-        prefix: "",
-        public: true,
-    },
-    Mount {
-        router: "plugin_auth::admin_session_router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "knowledge_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "governance_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "sessions::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "admin_sync::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "bootstrap_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "tenant_wiring_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "tenant_events_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "manifest_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "tenant_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "org_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "team_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "project_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "user_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "role_grants::router",
-        prefix: "/api/v1/admin",
-        public: false,
-    },
-    Mount {
-        router: "service_tokens::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "govern_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "sync::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "backup_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "gdpr_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "lifecycle_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "graph_digest_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "memory_api::router",
-        prefix: "/api/v1",
-        public: false,
-    },
-    Mount {
-        router: "mcp_transport::router",
-        prefix: "/mcp",
-        public: false,
-    },
-];
 
 /// `text` up to its test module (a `#[cfg(test)]` at the start of a line).
 fn production_part(text: &str) -> &str {
@@ -3155,15 +3012,275 @@ fn production_part(text: &str) -> &str {
         .map_or(text, |at| &text[..at])
 }
 
-/// The routes the server declares: `(method, path, public)`, read from the
-/// router functions in `cli/src/server/` (every `.route(...)` call).
-fn declared_routes() -> Vec<(String, String, bool)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server");
+/// The production text of `build_router`.
+fn build_router_source(root: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(root.join("cli/src/server/router.rs")).expect("router.rs");
+    let text = production_part(&text);
+    let start = text.find("pub fn build_router(").expect("build_router");
+    let rest = &text[start..];
+    let end = rest.find("\n}\n").expect("build_router end");
+    // Without line comments: their text is not code.
+    let comment = regex::Regex::new(r"(?m)//.*$").expect("regex");
+    comment.replace_all(&rest[..end], "").into_owned()
+}
+
+/// Split `build_router` into its `let` statements (`name -> text`) and the
+/// statements that extend `app` afterwards.
+fn router_statements(body: &str) -> Vec<(String, String)> {
+    let let_re = regex::Regex::new(r"(?m)^\s*let (?:mut )?(\w+)\s*=").expect("regex");
+    let mut out = Vec::new();
+    let starts: Vec<(usize, String)> = let_re
+        .captures_iter(body)
+        .map(|c| (c.get(0).map_or(0, |m| m.end()), c[1].to_string()))
+        .collect();
+    for (at, name) in starts {
+        // The statement ends at the first `;` outside brackets.
+        let mut depth = 0i32;
+        let mut end = body.len();
+        for (i, ch) in body[at..].char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth == 0 => {
+                    end = at + i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.push((name, body[at..end].to_string()));
+    }
+    // `app = app.nest(...)` extensions (e.g. the IdP webhooks).
+    let ext_re = regex::Regex::new(r"(?s)\bapp = app(\..*?);\n").expect("regex");
+    for c in ext_re.captures_iter(body) {
+        out.push(("app".to_string(), c[1].to_string()));
+    }
+    out
+}
+
+/// Every router `build_router` mounts, read from `build_router` itself: no
+/// hand-kept list. A router of `cli/src/server` that declares routes but is
+/// not mounted fails [`r4_route_table_is_derived_from_the_router`].
+fn router_mounts() -> Vec<Mount> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let body = build_router_source(&root);
+    let statements = router_statements(&body);
+    let call_re = regex::Regex::new(
+        r#"(?:\.nest\(\s*"([^"]*)"\s*,\s*)?\b([a-z_0-9]+)::([a-z_0-9]+)\(\s*(?:state|&idp_config)"#,
+    )
+    .expect("regex");
+    let group_nest_re =
+        regex::Regex::new(r#"\.nest\(\s*"([^"]*)"\s*,\s*(\w+)\s*\)"#).expect("regex");
+    let ws_re = regex::Regex::new(r#"\.nest\(\s*"([^"]*)"\s*,\s*state\.ws_server"#).expect("regex");
+    // Where each group variable is nested in `app`.
+    let mut group_prefix: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (name, text) in &statements {
+        if name != "app" {
+            continue;
+        }
+        for c in group_nest_re.captures_iter(text) {
+            group_prefix.insert(c[2].to_string(), c[1].to_string());
+        }
+    }
+    let mut mounts = Vec::new();
+    let module_file = |module: &str, function: &str| -> (String, std::path::PathBuf, bool) {
+        match (module, function) {
+            ("agent_a2a", "create_router") => (
+                "agent_a2a::create_router".into(),
+                root.join("agent-a2a/src/lib.rs"),
+                true,
+            ),
+            ("idp_sync", "webhook_router") => (
+                "idp_sync::webhook_router".into(),
+                root.join("idp-sync/src/webhook.rs"),
+                true,
+            ),
+            _ => (
+                format!("{module}::{function}"),
+                root.join(format!("cli/src/server/{module}.rs")),
+                false,
+            ),
+        }
+    };
+    for (name, text) in &statements {
+        if !call_re.is_match(text) && !ws_re.is_match(text) {
+            continue;
+        }
+        let (outer, gated) = match name.as_str() {
+            "app" | "unauthenticated" => (String::new(), false),
+            group => (
+                group_prefix
+                    .get(group)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("group {group} is not nested in app")),
+                true,
+            ),
+        };
+        for c in call_re.captures_iter(text) {
+            let (module, function) = (&c[2], &c[3]);
+            let (router, file, external) = module_file(module, function);
+            if !file.exists() {
+                continue;
+            }
+            let inner = c.get(1).map_or("", |m| m.as_str());
+            // Calls inside `app` that carry no prefix are not routers.
+            if name == "app" && c.get(1).is_none() {
+                continue;
+            }
+            mounts.push(Mount {
+                router,
+                file,
+                function: if external && module == "idp_sync" {
+                    "router".to_string()
+                } else {
+                    function.to_string()
+                },
+                prefix: format!("{outer}{inner}"),
+                gated: gated && !external,
+                conditional: module == "idp_sync",
+            });
+        }
+        for c in ws_re.captures_iter(text) {
+            mounts.push(Mount {
+                router: "sync::websocket::router".into(),
+                file: root.join("sync/src/websocket.rs"),
+                function: "router".into(),
+                prefix: c[1].to_string(),
+                gated: false,
+                conditional: false,
+            });
+        }
+    }
+    mounts
+}
+
+/// A route of the server: method, full path, the mount it comes from.
+#[derive(Debug, Clone)]
+struct DeclaredRoute {
+    method: String,
+    path: String,
+    mount: Mount,
+}
+
+/// The routes the server declares: every `.route(...)` of every router
+/// function [`router_mounts`] finds, under each of its mounts.
+fn declared_route_table() -> Vec<DeclaredRoute> {
     let route_re = regex::Regex::new(r#"\.route\(\s*"([^"]+)""#).expect("regex");
     let method_re = regex::Regex::new(r"\b(get|post|put|delete|patch)\s*\(").expect("regex");
-    let fn_re = regex::Regex::new(r"(?m)^pub fn (\w+)\(").expect("regex");
+    let fn_re = regex::Regex::new(r"(?m)^\s*pub fn (\w+)\(").expect("regex");
     let mut routes = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    for mount in router_mounts() {
+        let text = std::fs::read_to_string(&mount.file).expect("router source");
+        let text = production_part(&text);
+        let fns: Vec<(usize, String)> = fn_re
+            .captures_iter(text)
+            .map(|c| (c.get(0).map_or(0, |m| m.start()), c[1].to_string()))
+            .collect();
+        let Some(i) = fns.iter().position(|(_, n)| *n == mount.function) else {
+            panic!("{}: no fn {}", mount.file.display(), mount.function);
+        };
+        let start = fns[i].0;
+        let end = fns.get(i + 1).map_or(text.len(), |(s, _)| *s);
+        let body = &text[start..end];
+        let starts: Vec<(usize, String)> = route_re
+            .captures_iter(body)
+            .map(|c| (c.get(0).map_or(0, |m| m.end()), c[1].to_string()))
+            .collect();
+        assert!(!starts.is_empty(), "{} declares no route", mount.router);
+        for (j, (at, route)) in starts.iter().enumerate() {
+            let until = starts.get(j + 1).map_or(body.len(), |(s, _)| *s);
+            let handlers = &body[*at..until];
+            let handlers = handlers.split(".with_state(").next().unwrap_or_default();
+            for m in method_re.captures_iter(handlers) {
+                let path = format!("{}{}", mount.prefix, route);
+                let path = if path.len() > 1 {
+                    path.trim_end_matches('/').to_string()
+                } else {
+                    path
+                };
+                routes.push(DeclaredRoute {
+                    method: m[1].to_uppercase(),
+                    path,
+                    mount: mount.clone(),
+                });
+            }
+        }
+    }
+    routes.sort_by(|a, b| (&a.path, &a.method).cmp(&(&b.path, &b.method)));
+    routes.dedup_by(|a, b| a.path == b.path && a.method == b.method);
+    routes
+}
+
+/// `(method, path, public)` of every route, for the membership walk.
+fn declared_routes() -> Vec<(String, String, bool)> {
+    declared_route_table()
+        .into_iter()
+        .map(|r| (r.method, r.path, !r.mount.gated))
+        .collect()
+}
+
+/// The path parameter names of the routes, and the World value each takes
+/// in the walk. A new name must be classified here.
+fn route_param_value<'a>(w: &'a World, name: &str) -> Option<&'a str> {
+    Some(match name {
+        "tenant" | "tenant_id" | "slug" | "tenant_slug" | "tenantId" => &w.acme,
+        "org_id" | "orgId" => &w.org1,
+        "team_id" | "teamId" => &w.team1,
+        "project_id" | "projectId" | "project" | "unit_id" | "id" | "unit" => &w.p1,
+        "user_id" | "userId" | "principal" | "account" => &w.alice,
+        // Names of things that are not tenant resources by themselves, or
+        // whose owner the handler resolves from the stored row.
+        "job_id" | "promo_id" | "promotion_id" | "proposal_id" | "suppression_id"
+        | "request_id" | "conn_id" | "connection_id" | "layer" | "key" | "name" | "path"
+        | "ref_name" | "logical_name" | "provider" | "role" | "token_id" | "operation"
+        | "table" | "wire" | "kind" | "item_id" | "memory_id" => "x",
+        _ => return None,
+    })
+}
+
+/// Every path parameter name of `path`.
+fn path_params(path: &str) -> Vec<String> {
+    regex::Regex::new(r"\{\*?(\w+)\}")
+        .expect("regex")
+        .captures_iter(path)
+        .map(|c| c[1].to_string())
+        .collect()
+}
+
+/// Routers of `cli/src/server` that `build_router` does not mount, and where
+/// they are served instead.
+const UNMOUNTED_ROUTERS: &[(&str, &str)] = &[(
+    "metrics::router",
+    "the separate metrics listener (--metrics-port): Prometheus text, no tenant data",
+)];
+
+/// The route table is derived from `build_router` and covers every mount:
+/// each router of `cli/src/server` that declares routes is mounted, the
+/// knowledge router under both of its prefixes, and `/ws`, `/a2a` and the
+/// IdP webhooks are in the table.
+#[test]
+fn r4_route_table_is_derived_from_the_router() {
+    let mounts = router_mounts();
+    let prefixes = |router: &str| -> Vec<String> {
+        mounts
+            .iter()
+            .filter(|m| m.router == router)
+            .map(|m| m.prefix.clone())
+            .collect()
+    };
+    let mut knowledge = prefixes("knowledge_api::router");
+    knowledge.sort();
+    assert_eq!(knowledge, vec!["/api/v1", "/openspec/v1"], "{mounts:#?}");
+    assert_eq!(prefixes("role_grants::router"), vec!["/api/v1/admin"]);
+    assert_eq!(prefixes("sync::websocket::router"), vec!["/ws"]);
+    assert_eq!(prefixes("agent_a2a::create_router"), vec!["/a2a"]);
+    assert_eq!(prefixes("idp_sync::webhook_router"), vec!["/webhooks"]);
+    assert_eq!(prefixes("mcp_transport::router"), vec!["/mcp"]);
+
+    // Every router function of the server that declares routes is mounted.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server");
+    let fn_re = regex::Regex::new(r"(?m)^pub fn (\w+)\(").expect("regex");
     for entry in std::fs::read_dir(&dir).expect("server dir").flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "rs") {
@@ -3172,10 +3289,11 @@ fn declared_routes() -> Vec<(String, String, bool)> {
         let module = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
+            .unwrap_or_default();
+        if module == "router" {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).expect("read");
-        // Production code only: stop at the test module.
         let text = production_part(&text);
         let fns: Vec<(usize, String)> = fn_re
             .captures_iter(text)
@@ -3183,44 +3301,90 @@ fn declared_routes() -> Vec<(String, String, bool)> {
             .collect();
         for (i, (start, name)) in fns.iter().enumerate() {
             let end = fns.get(i + 1).map_or(text.len(), |(s, _)| *s);
-            let body = &text[*start..end];
-            if !body.contains(".route(") {
-                continue;
-            }
-            let key = format!("{module}::{name}");
-            let mount = MOUNTS
-                .iter()
-                .find(|m| m.router == key)
-                .unwrap_or_else(|| panic!("router {key} is not classified in MOUNTS"));
-            seen.insert(key);
-            let starts: Vec<(usize, String)> = route_re
-                .captures_iter(body)
-                .map(|c| (c.get(0).map_or(0, |m| m.end()), c[1].to_string()))
-                .collect();
-            for (j, (at, route)) in starts.iter().enumerate() {
-                let until = starts.get(j + 1).map_or(body.len(), |(s, _)| *s);
-                let handlers = &body[*at..until];
-                let handlers = handlers.split(".with_state(").next().unwrap_or_default();
-                for m in method_re.captures_iter(handlers) {
-                    routes.push((
-                        m[1].to_uppercase(),
-                        format!("{}{}", mount.prefix, route),
-                        mount.public,
-                    ));
+            if text[*start..end].contains(".route(") {
+                let key = format!("{module}::{name}");
+                if UNMOUNTED_ROUTERS.iter().any(|(r, _)| *r == key) {
+                    continue;
                 }
+                assert!(
+                    mounts.iter().any(|m| m.router == key),
+                    "router {key} declares routes but build_router does not mount it"
+                );
             }
         }
     }
-    for m in MOUNTS {
+
+    let table = declared_route_table();
+    assert!(table.len() > 150, "route table parsed: {}", table.len());
+    for needle in [
+        "/ws",
+        "/a2a/tasks/send",
+        "/webhooks/okta",
+        "/openspec/v1/knowledge/query",
+    ] {
         assert!(
-            seen.contains(m.router),
-            "MOUNTS names {} but no such router declares routes",
-            m.router
+            table.iter().any(|r| r.path == needle),
+            "{needle} missing from the route table"
         );
     }
-    routes.sort();
-    routes.dedup();
-    routes
+    let w_names: Vec<String> = table
+        .iter()
+        .flat_map(|r| path_params(&r.path))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let known = [
+        "tenant",
+        "tenant_id",
+        "slug",
+        "tenant_slug",
+        "tenantId",
+        "org_id",
+        "orgId",
+        "team_id",
+        "teamId",
+        "project_id",
+        "projectId",
+        "project",
+        "unit_id",
+        "id",
+        "unit",
+        "user_id",
+        "userId",
+        "job_id",
+        "promo_id",
+        "promotion_id",
+        "proposal_id",
+        "suppression_id",
+        "request_id",
+        "conn_id",
+        "connection_id",
+        "layer",
+        "key",
+        "name",
+        "path",
+        "ref_name",
+        "logical_name",
+        "provider",
+        "role",
+        "token_id",
+        "operation",
+        "table",
+        "wire",
+        "kind",
+        "item_id",
+        "memory_id",
+        "principal",
+        "account",
+    ];
+    let unknown: Vec<&String> = w_names
+        .iter()
+        .filter(|n| !known.contains(&n.as_str()))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "unclassified path parameters: {unknown:?}"
+    );
 }
 
 /// Routes whose path parameter names no tenant resource.
@@ -3236,7 +3400,7 @@ const STATELESS_PATH_ROUTES: &[&str] = &[
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r3_every_route_checks_membership_of_the_named_tenant() {
     let routes = declared_routes();
-    assert!(routes.len() > 100, "route table parsed: {}", routes.len());
+    assert!(routes.len() > 150, "route table parsed: {}", routes.len());
     let w = World::build("r3_route_walk").await;
     let params = |path: &str| -> String {
         let mut out = String::new();
@@ -3245,14 +3409,10 @@ async fn r3_every_route_checks_membership_of_the_named_tenant() {
             out.push_str(&rest[..open]);
             let close = rest[open..].find('}').map_or(rest.len(), |c| open + c);
             let name = rest[open + 1..close].trim_start_matches('*');
-            out.push_str(match name {
-                "tenant" | "tenant_id" | "slug" | "tenant_slug" | "tenantId" => &w.acme,
-                "org_id" | "orgId" => &w.org1,
-                "team_id" | "teamId" => &w.team1,
-                "project_id" | "projectId" | "project" | "unit_id" | "id" | "unit" => &w.p1,
-                "user_id" | "userId" => &w.alice,
-                _ => "x",
-            });
+            out.push_str(
+                route_param_value(&w, name)
+                    .unwrap_or_else(|| panic!("unclassified path parameter {name} in {path}")),
+            );
             rest = &rest[(close + 1).min(rest.len())..];
         }
         out.push_str(rest);
@@ -3298,6 +3458,95 @@ async fn r3_every_route_checks_membership_of_the_named_tenant() {
         failures.is_empty(),
         "routes reachable without membership:\n{}",
         failures.join("\n")
+    );
+
+    // The table is the server's: every route of it is matched by the
+    // running router (neither the "Route not found" fallback nor 405).
+    // Mounts of optional subsystems not configured here are skipped.
+    let mut missing = Vec::new();
+    let no_redirects = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    for route in declared_route_table() {
+        if route.mount.conditional {
+            continue;
+        }
+        let url = format!("{}{}", w.server.base, params(&route.path));
+        let method = Method::from_bytes(route.method.as_bytes()).expect("method");
+        let resp = no_redirects
+            .request(method.clone(), &url)
+            .send()
+            .await
+            .expect("request");
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if status == StatusCode::METHOD_NOT_ALLOWED
+            || (status == StatusCode::NOT_FOUND && body["message"] == "Route not found")
+        {
+            missing.push(format!("{method} {} -> {status}", route.path));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "routes of the table the server does not serve:\n{}",
+        missing.join("\n")
+    );
+
+    // Every MCP tool the server registers: an identity without membership
+    // of the tenant it names gets nothing from any of them.
+    let list = http
+        .post(format!("{}/mcp/message", w.server.base))
+        .bearer_auth(mint_token(ADMIN_LOGIN))
+        .header("X-Tenant-ID", "acme")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await
+        .expect("tools/list");
+    let list: Value = list.json().await.expect("tools/list body");
+    // `result` is the tool array (or `{tools: [...]}`).
+    let tools: Vec<String> = list["result"]
+        .as_array()
+        .or_else(|| list["result"]["tools"].as_array())
+        .map(|t| {
+            t.iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(tools.len() >= 50, "tools/list: {list}");
+    let mut mcp_failures = Vec::new();
+    for tool in &tools {
+        for login in ["nobody", "dave"] {
+            let resp = http
+                .post(format!("{}/mcp/message", w.server.base))
+                .bearer_auth(mint_token(login))
+                .header("X-Tenant-ID", "acme")
+                .json(&json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": tool,
+                        "tenantContext": ctx("acme"),
+                        "arguments": {"tenant_id": w.acme, "project_id": w.p1,
+                                      "projectId": w.p1, "query": "q", "id": w.p1},
+                    }
+                }))
+                .send()
+                .await
+                .expect("tools/call");
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let refused_rpc = body.get("error").is_some_and(|e| !e.is_null())
+                || body["result"]["isError"] == true;
+            if !refused(status) && !refused_rpc {
+                mcp_failures.push(format!("{login}@acme {tool} -> {status} {body}"));
+            }
+        }
+    }
+    assert!(
+        mcp_failures.is_empty(),
+        "MCP tools reachable without membership:\n{}",
+        mcp_failures.join("\n")
     );
     w.teardown().await;
 }
