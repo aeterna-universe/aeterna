@@ -4154,3 +4154,87 @@ async fn r4_r4_a_tenant_config_write_never_undoes_a_platform_change() {
     drop(b_server);
     w.teardown().await;
 }
+
+/// R5: nothing the request supplies reaches the login redirect unencoded:
+/// an `error` carrying a fragment cannot plant tokens in the admin UI's
+/// URL, and the login nonce the UI keeps must be well-formed.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn r4_r5_web_login_redirects_encode_what_the_request_supplies() {
+    let w = World::build_with(
+        "r4_r5_web_login",
+        &ServerOpts {
+            extra_env: vec![
+                (
+                    "AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_ID".into(),
+                    "e2e-client".into(),
+                ),
+                (
+                    "AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_SECRET".into(),
+                    "e2e-client-secret".into(),
+                ),
+                (
+                    "AETERNA_GITHUB_OAUTH_BASE_URL".into(),
+                    "http://127.0.0.1:9".into(),
+                ),
+                (
+                    "AETERNA_PLUGIN_AUTH_REDIRECT_BASE_URL".into(),
+                    "http://ui.example.test".into(),
+                ),
+            ],
+            ..ServerOpts::default()
+        },
+    )
+    .await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let resp = http
+        .get(format!(
+            "{}/api/v1/auth/web/callback?error=x%23access_token%3DATTACKER%26refresh_token%3DR",
+            w.server.base
+        ))
+        .send()
+        .await
+        .expect("callback");
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(resp.status().is_redirection(), "{}", resp.status());
+    assert!(
+        !location.contains('#') && !location.contains("access_token="),
+        "the error planted a fragment: {location}"
+    );
+    assert!(
+        location.contains("error=x%23access_token%3DATTACKER"),
+        "{location}"
+    );
+    // The login nonce is a short token of URL-safe characters.
+    let resp = http
+        .get(format!(
+            "{}/api/v1/auth/web/authorize?nonce=%3Cscript%3E",
+            w.server.base
+        ))
+        .send()
+        .await
+        .expect("authorize");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "a malformed nonce was kept"
+    );
+    let resp = http
+        .get(format!(
+            "{}/api/v1/auth/web/authorize?nonce=0123456789abcdef0123456789abcdef",
+            w.server.base
+        ))
+        .send()
+        .await
+        .expect("authorize");
+    assert!(resp.status().is_redirection(), "{}", resp.status());
+    w.teardown().await;
+}

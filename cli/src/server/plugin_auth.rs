@@ -1372,14 +1372,17 @@ fn oauth_state_redis_key(state: &str) -> String {
     format!("oauth:state:{state}")
 }
 
-async fn oauth_state_insert(
+/// Keep an OAuth `state` in Redis (single use, short TTL) with `value`: the
+/// admin UI's login nonce, or `"1"`.
+async fn oauth_state_insert_with(
     redis_conn: &mut redis::aio::ConnectionManager,
     state: &str,
+    value: &str,
 ) -> Result<(), ()> {
     let key = oauth_state_redis_key(state);
     let result: Option<String> = redis::cmd("SET")
         .arg(&key)
-        .arg("1")
+        .arg(value)
         .arg("EX")
         .arg(OAUTH_STATE_TTL_SECS)
         .arg("NX")
@@ -1396,16 +1399,37 @@ async fn oauth_state_insert(
     }
 }
 
-async fn oauth_state_consume(redis_conn: &mut redis::aio::ConnectionManager, state: &str) -> bool {
+/// Consume the state of a web login, returning what was kept with it (the
+/// admin UI's login nonce, or `"1"`). `None` when the state is unknown,
+/// expired or already used.
+async fn oauth_state_take(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    state: &str,
+) -> Option<String> {
     let key = oauth_state_redis_key(state);
-    let deleted: i64 = match redis::cmd("DEL").arg(&key).query_async(redis_conn).await {
-        Ok(n) => n,
+    match redis::cmd("GETDEL").arg(&key).query_async(redis_conn).await {
+        Ok(value) => value,
         Err(e) => {
-            tracing::error!(error = %e, "Redis DEL failed for OAuth state");
-            return false;
+            tracing::error!(error = %e, "Redis GETDEL failed for OAuth state");
+            None
         }
-    };
-    deleted == 1
+    }
+}
+
+/// Whether `nonce` is a well-formed admin UI login nonce: 16 to 128 URL-safe
+/// characters.
+fn valid_login_nonce(nonce: &str) -> bool {
+    (16..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Deserialize)]
+struct WebAuthorizeQuery {
+    /// The admin UI's login nonce, kept with the OAuth state and returned
+    /// with the tokens so the UI accepts only a login it started.
+    nonce: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1423,8 +1447,22 @@ pub fn web_oauth_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn web_authorize_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WebAuthorizeQuery>,
+) -> impl IntoResponse {
     let cfg = &state.plugin_auth_state.config;
+    if let Some(nonce) = query.nonce.as_deref()
+        && !valid_login_nonce(nonce)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_nonce",
+                "message": "nonce must be 16 to 128 URL-safe characters"
+            })),
+        ));
+    }
 
     if !cfg.enabled {
         return Err((
@@ -1468,9 +1506,13 @@ async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     };
 
     let csrf_state = Uuid::new_v4().to_string();
-    if oauth_state_insert(&mut redis_conn, &csrf_state)
-        .await
-        .is_err()
+    if oauth_state_insert_with(
+        &mut redis_conn,
+        &csrf_state,
+        query.nonce.as_deref().unwrap_or("1"),
+    )
+    .await
+    .is_err()
     {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1536,7 +1578,10 @@ async fn web_callback(
     if let Some(err) = params.error {
         let desc = params.error_description.unwrap_or_default();
         tracing::warn!(error = %err, description = %desc, "GitHub OAuth callback error");
-        return Redirect::to(&format!("{error_redirect}?error={err}"));
+        return Redirect::to(&format!(
+            "{error_redirect}?error={}",
+            urlencoding_encode(&err)
+        ));
     }
 
     let code = match params.code {
@@ -1560,18 +1605,17 @@ async fn web_callback(
         return Redirect::to(&format!("{error_redirect}?error=invalid_state"));
     }
 
-    let state_valid = if let Some(c) = state.redis_conn.as_ref() {
+    let kept = if let Some(c) = state.redis_conn.as_ref() {
         let mut conn = c.as_ref().clone();
-        oauth_state_consume(&mut conn, &incoming_state).await
+        oauth_state_take(&mut conn, &incoming_state).await
     } else {
         tracing::error!("Redis not available for OAuth state validation");
-        false
+        None
     };
-
-    if !state_valid {
+    let Some(kept) = kept else {
         tracing::warn!("Web callback state mismatch or expired");
         return Redirect::to(&format!("{error_redirect}?error=invalid_state"));
-    }
+    };
 
     let client_id = if let Some(id) = &cfg.github_client_id {
         id.clone()
@@ -1660,8 +1704,15 @@ async fn web_callback(
     let encoded_login = urlencoding_encode(&github_user.login);
     let expires_in = access_ttl;
 
+    // The admin UI's nonce comes back with the tokens: the UI accepts them
+    // only for a login it started (`admin-ui/src/auth/login-nonce.ts`).
+    let nonce_part = if valid_login_nonce(&kept) {
+        format!("&nonce={}", urlencoding_encode(&kept))
+    } else {
+        String::new()
+    };
     let admin_url = format!(
-        "{redirect_base}/admin/login#access_token={encoded_access}&refresh_token={encoded_refresh}&expires_in={expires_in}&github_login={encoded_login}"
+        "{redirect_base}/admin/login#access_token={encoded_access}&refresh_token={encoded_refresh}&expires_in={expires_in}&github_login={encoded_login}{nonce_part}"
     );
 
     Redirect::to(&admin_url)
@@ -1704,20 +1755,38 @@ async fn exchange_github_code(
         .ok_or_else(|| anyhow::anyhow!("GitHub response missing access_token"))
 }
 
+/// Percent-encode every byte of `s` (UTF-8) but the unreserved characters.
 fn urlencoding_encode(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
-                vec![c]
-            } else {
-                format!("%{:02X}", c as u32).chars().collect()
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn urlencoding_encode_encodes_utf8_bytes_and_fragment_characters() {
+        assert_eq!(super::urlencoding_encode("a#b&c=d"), "a%23b%26c%3Dd");
+        assert_eq!(super::urlencoding_encode("é"), "%C3%A9");
+        assert_eq!(super::urlencoding_encode("Az09-_.~"), "Az09-_.~");
+    }
+
+    #[test]
+    fn login_nonces_are_url_safe_and_bounded() {
+        assert!(super::valid_login_nonce("0123456789abcdef"));
+        assert!(!super::valid_login_nonce("short"));
+        assert!(!super::valid_login_nonce("<script>alert(1)</script>"));
+        assert!(!super::valid_login_nonce(&"a".repeat(129)));
+        assert!(!super::valid_login_nonce("1"));
+    }
+
     use super::*;
     use serial_test::serial;
 
