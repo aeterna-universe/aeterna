@@ -1482,6 +1482,7 @@ mod tests {
                 org_id: Some("o1".to_string()),
                 all_owners: false,
                 service_principal: false,
+                agent_capabilities: Vec::new(),
                 write_grant: None,
             },
         }

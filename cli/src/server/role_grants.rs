@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
 
-use super::{AppState, authenticated_tenant_context};
+use mk_core::authz::{AuthzError, GrantScope};
+
+use super::{AppState, authenticated_tenant_context, authz};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,19 +74,59 @@ pub fn cedar_role_entity_id(
     format!("{role}@{resource_type}::{resource_id}")
 }
 
+/// Which resource types a role may be held on: PlatformAdmin only (and
+/// alone) in the instance scope, TenantAdmin only on the tenant.
 pub fn validate_scope(role: &Role, resource_type: &ResourceType) -> Result<(), String> {
     match role {
         Role::PlatformAdmin if *resource_type != ResourceType::Instance => {
             Err("PlatformAdmin can only be granted at instance scope".to_string())
         }
-        Role::TenantAdmin
-            if *resource_type != ResourceType::Tenant
-                && *resource_type != ResourceType::Instance =>
-        {
-            Err("TenantAdmin can only be granted at tenant or instance scope".to_string())
+        Role::TenantAdmin if *resource_type != ResourceType::Tenant => {
+            Err("TenantAdmin can only be granted at tenant scope".to_string())
+        }
+        Role::PlatformAdmin => Ok(()),
+        _ if *resource_type == ResourceType::Instance => {
+            Err("Only PlatformAdmin is held at instance scope".to_string())
         }
         _ => Ok(()),
     }
+}
+
+/// The policy engine's `AssignRoles` check, an additional layer after the
+/// code check.
+async fn policy_allows_assign_roles(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+) -> Result<(), axum::response::Response> {
+    let authz_resource = format!("Aeterna::Tenant::\"{}\"", ctx.tenant_id.as_str());
+    match state
+        .auth_service
+        .check_permission(ctx, "AssignRoles", &authz_resource)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "AssignRoles permission required",
+        )),
+        Err(e) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "authz_check_failed",
+            &e.to_string(),
+        )),
+    }
+}
+
+/// The admin context used to write instance-scope (`__root__`) rows.
+fn instance_admin_ctx(ctx: &mk_core::types::TenantContext) -> mk_core::types::TenantContext {
+    let mut admin = mk_core::types::TenantContext::system_ctx();
+    admin.user_id = ctx.user_id.clone();
+    admin
+}
+
+fn instance_tenant() -> mk_core::types::TenantId {
+    mk_core::types::TenantContext::system_ctx().tenant_id
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -131,29 +173,6 @@ async fn handle_grant_role(
         }
     };
 
-    let authz_resource = format!("Aeterna::Tenant::\"{}\"", ctx.tenant_id.as_str());
-    match state
-        .auth_service
-        .check_permission(&ctx, "AssignRoles", &authz_resource)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_response(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "AssignRoles permission required",
-            );
-        }
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "authz_check_failed",
-                &e.to_string(),
-            );
-        }
-    }
-
     let known_role = match &req.role {
         RoleIdentifier::Known(role) => role,
         RoleIdentifier::Custom(_) => {
@@ -191,11 +210,42 @@ async fn handle_grant_role(
         }
     }
 
-    match state
-        .postgres
-        .assign_role_scoped(&ctx, &user_id, &req.resource_id, req.role.clone())
+    // Decide on the caller's stored roles, then let the policy engine
+    // restrict further.
+    let caller = match authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
+    let scope = match caller
+        .authorize_grant(state.postgres.as_ref(), &req.resource_id, &req.role)
         .await
     {
+        Ok(scope) => scope,
+        Err(e) => return authz::authz_response(&e),
+    };
+    if let Err(resp) = policy_allows_assign_roles(&state, &ctx).await {
+        return resp;
+    }
+
+    let written = if scope == GrantScope::Instance {
+        state
+            .postgres
+            .assign_role_admin(
+                &instance_admin_ctx(&ctx),
+                "grant_platform_admin",
+                &instance_tenant(),
+                &user_id,
+                &req.resource_id,
+                req.role.clone(),
+            )
+            .await
+    } else {
+        state
+            .postgres
+            .assign_role_scoped(&ctx, &user_id, &req.resource_id, req.role.clone())
+            .await
+    };
+    match written {
         Ok(()) => Json(ScopedRoleGrant {
             user_id: req.user_id,
             role: req.role,
@@ -247,32 +297,34 @@ async fn handle_revoke_role(
         }
     };
 
-    let authz_resource = format!("Aeterna::Tenant::\"{}\"", ctx.tenant_id.as_str());
-    match state
-        .auth_service
-        .check_permission(&ctx, "AssignRoles", &authz_resource)
+    let caller = match authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
+    let scope = match caller
+        .authorize_revoke(
+            state.postgres.as_ref(),
+            user_id.as_str(),
+            &req.resource_id,
+            &req.role,
+        )
         .await
     {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_response(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "AssignRoles permission required",
-            );
-        }
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "authz_check_failed",
-                &e.to_string(),
-            );
-        }
+        Ok(scope) => scope,
+        Err(e) => return authz::authz_response(&e),
+    };
+    if let Err(resp) = policy_allows_assign_roles(&state, &ctx).await {
+        return resp;
     }
+    let row_tenant = if scope == GrantScope::Instance {
+        instance_tenant()
+    } else {
+        ctx.tenant_id.clone()
+    };
 
     let existing = match state
         .postgres
-        .get_user_roles_scoped(&ctx, &user_id, &ctx.tenant_id)
+        .get_user_roles_scoped(&ctx, &user_id, &row_tenant)
         .await
     {
         Ok(roles) => roles
@@ -295,11 +347,25 @@ async fn handle_revoke_role(
         );
     }
 
-    match state
-        .postgres
-        .remove_role_scoped(&ctx, &user_id, &req.resource_id, req.role)
-        .await
-    {
+    let removed = if scope == GrantScope::Instance {
+        state
+            .postgres
+            .remove_role_admin(
+                &instance_admin_ctx(&ctx),
+                "revoke_platform_admin",
+                &row_tenant,
+                &user_id,
+                &req.resource_id,
+                req.role,
+            )
+            .await
+    } else {
+        state
+            .postgres
+            .remove_role_scoped(&ctx, &user_id, &req.resource_id, req.role)
+            .await
+    };
+    match removed {
         Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
         Err(err) => error_response(
             StatusCode::BAD_REQUEST,
@@ -325,6 +391,20 @@ async fn handle_list_grants(
             "invalid_filters",
             "At least one filter required",
         );
+    }
+
+    // The subject sees their own grants; a TenantAdmin sees all; a unit
+    // Admin sees the grants on the units it administers; nobody else
+    // lists grants.
+    let caller = match authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
+    let own_only = query.user_id.as_deref() == Some(ctx.user_id.as_str());
+    if !own_only && !caller.administers_anything() {
+        return authz::authz_response(&AuthzError::Forbidden(
+            "listing others' grants requires TenantAdmin or a unit Admin role".into(),
+        ));
     }
 
     let rows = if let Some(user_id_value) = query.user_id.clone() {
@@ -391,6 +471,15 @@ async fn handle_list_grants(
             && resource_id_filter != &resource_id
         {
             continue;
+        }
+
+        match caller
+            .may_view_grant(state.postgres.as_ref(), &user_id, &resource_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return authz::authz_response(&e),
         }
 
         let resolved_type = match resolve_resource_type(&state, &ctx.tenant_id, &resource_id).await
@@ -553,7 +642,7 @@ mod tests {
 
     #[test]
     fn test_scope_validation_tenant_admin() {
-        assert!(validate_scope(&Role::TenantAdmin, &ResourceType::Instance).is_ok());
+        assert!(validate_scope(&Role::TenantAdmin, &ResourceType::Instance).is_err());
         assert!(validate_scope(&Role::TenantAdmin, &ResourceType::Tenant).is_ok());
         assert!(validate_scope(&Role::TenantAdmin, &ResourceType::Organization).is_err());
         assert!(validate_scope(&Role::TenantAdmin, &ResourceType::Team).is_err());
@@ -563,7 +652,7 @@ mod tests {
 
     #[test]
     fn test_scope_validation_developer() {
-        assert!(validate_scope(&Role::Developer, &ResourceType::Instance).is_ok());
+        assert!(validate_scope(&Role::Developer, &ResourceType::Instance).is_err());
         assert!(validate_scope(&Role::Developer, &ResourceType::Tenant).is_ok());
         assert!(validate_scope(&Role::Developer, &ResourceType::Organization).is_ok());
         assert!(validate_scope(&Role::Developer, &ResourceType::Team).is_ok());

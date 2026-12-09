@@ -93,10 +93,17 @@ Policies flow **down**; projects can override with `Merge` or `Override` strateg
 
 Every operation scoped to: `tenant → org → team → project → user → agent`
 
-### Authorization (Cedar + OPAL)
+### Authorization
 
-- **Cedar files** hold authorization rules (not OPAL)
-- **OPAL + Cedar Agent** synchronize and evaluate at runtime
+- **Every privileged operation is checked in code** on the caller's roles as
+  stored by the server (`mk_core::authz::Caller`: role grants, units,
+  policies, governance config, audit, tenant admin, backups, knowledge
+  curation). Never trust roles from headers or payloads, and never make the
+  policy engine the only gate.
+- **Cedar files** (default backend) or Permit are an additional layer
+  (`AETERNA_AUTH_BACKEND`); OPAL optionally supplies Cedar entities. An allow
+  from the policy layer grants nothing the code check refuses; `allow-all`
+  is refused unless `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`.
 - **Postgres-backed Aeterna** stores memberships, assignments, hierarchy
 - **Okta** is the identity authority; Google/GitHub only via Okta federation
 
@@ -316,7 +323,8 @@ Aeterna runs as a Kubernetes ReplicaSet with N replicas. Every feature MUST work
 - **Singleton tasks** -> Redis distributed lock before execution
 - **Caches** -> DashMap with TTL only (read-through, tolerate staleness)
 - **File output** -> S3/object storage (never local filesystem as final destination)
-- **Tokens** -> Redis with TTL (never in-process store)
+- **Tokens** -> Redis with TTL (never in-process store); service tokens are
+  checked against PostgreSQL on every request, so a revocation applies at once
 
 Before implementing any new feature, ask: "Does this work with 3 replicas behind a load balancer?"
 

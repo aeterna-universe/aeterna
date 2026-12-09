@@ -315,8 +315,8 @@ async fn list_users(
         context::ListDispatch::Response(r) => return r,
     }
 
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let variant = match detect_user_table_variant(&state).await {
@@ -338,6 +338,11 @@ async fn list_users(
                 u.updated_at
             FROM users u
             WHERE u.deleted_at IS NULL
+              AND EXISTS (
+                    SELECT 1 FROM user_roles ur
+                    WHERE ur.tenant_id = $4
+                      AND ur.user_id IN (u.id::text, u.email)
+              )
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur
                     WHERE ur.tenant_id = $4
@@ -387,6 +392,11 @@ async fn list_users(
                 u.updated_at
             FROM users u
             WHERE TRUE
+              AND EXISTS (
+                    SELECT 1 FROM user_roles ur
+                    WHERE ur.tenant_id = $4
+                      AND ur.user_id IN (u.id::text, u.email)
+              )
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur
                     WHERE ur.tenant_id = $4
@@ -635,11 +645,16 @@ async fn show_user(
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
-    if !is_self_or_admin(&ctx, &user_id) {
+    let caller = match super::authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let is_self = ctx.user_id.as_str() == user_id;
+    if !is_self && !caller.is_tenant_admin() {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Admin, PlatformAdmin, or the target user is required",
+            "TenantAdmin, PlatformAdmin, or the target user is required",
         );
     }
 
@@ -666,6 +681,15 @@ async fn show_user(
         Ok(roles) => roles,
         Err(response) => return response,
     };
+    // A user record is instance-wide; a tenant admin sees only the users
+    // that belong to their tenant.
+    if !is_self && roles.is_empty() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "user_not_found",
+            "Requested user was not found",
+        );
+    }
 
     Json(json!({
         "id": db_user_id,
@@ -701,8 +725,8 @@ async fn register_user(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    let ctx = match tenant_scoped_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if !looks_like_email(&req.email) {
@@ -711,6 +735,24 @@ async fn register_user(
             "invalid_email",
             "Email must be a valid email address",
         );
+    }
+    // Registering a user places them in units: the caller must be allowed
+    // to grant Developer there; with no unit, the tenant (TenantAdmin).
+    let targets: Vec<&str> = [req.org.as_deref(), req.team.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if targets.is_empty()
+        && let Err(e) = caller.require_tenant_admin()
+    {
+        return super::authz::authz_response(&e);
+    }
+    for unit in &targets {
+        if let Err(response) =
+            super::authz::require_grant(&state, &caller, unit, &Role::Developer.into()).await
+        {
+            return response;
+        }
     }
 
     let variant = match detect_user_table_variant(&state).await {
@@ -789,8 +831,8 @@ async fn invite_user(
     headers: HeaderMap,
     Json(req): Json<InviteUserRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if !looks_like_email(&req.email) {
@@ -804,6 +846,15 @@ async fn invite_user(
         Ok(role) => role,
         Err(response) => return response,
     };
+    let target_unit = req
+        .team
+        .as_deref()
+        .or(req.org.as_deref())
+        .unwrap_or(ctx.tenant_id.as_str())
+        .to_string();
+    if let Err(response) = super::authz::require_grant(&state, &caller, &target_unit, &role).await {
+        return response;
+    }
 
     let variant = match detect_user_table_variant(&state).await {
         Ok(variant) => variant,
@@ -861,6 +912,22 @@ async fn invite_user(
         }
         format!("org:{org}")
     } else {
+        if let Err(err) = state
+            .postgres
+            .assign_role_scoped(
+                &ctx,
+                &membership_user_id,
+                ctx.tenant_id.as_str(),
+                role.clone(),
+            )
+            .await
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "user_invite_failed",
+                &err.to_string(),
+            );
+        }
         "tenant".to_string()
     };
 
@@ -920,10 +987,15 @@ async fn list_user_roles(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
+    if ctx.user_id.as_str() != user_id && !caller.administers_anything() {
+        return super::authz::authz_response(&mk_core::authz::AuthzError::Forbidden(
+            "Admin role, or the target user, required".into(),
+        ));
+    }
     let Some(user_id) = mk_core::types::UserId::new(user_id) else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -947,6 +1019,14 @@ async fn list_user_roles(
     };
     let mut out = Vec::new();
     for (unit_id, role) in roles {
+        match caller
+            .may_view_grant(state.postgres.as_ref(), user_id.as_str(), &unit_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return super::authz::authz_response(&e),
+        }
         let scope = match resolve_unit_scope(&state, &ctx, &unit_id).await {
             Ok(scope) => scope,
             Err(response) => return response,
@@ -966,8 +1046,8 @@ async fn grant_user_role(
     Path(user_id): Path<String>,
     Json(req): Json<GrantRoleRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(user_id) = mk_core::types::UserId::new(user_id) else {
@@ -985,6 +1065,9 @@ async fn grant_user_role(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if let Err(response) = super::authz::require_grant(&state, &caller, &unit_id, &role).await {
+        return response;
+    }
 
     match state
         .postgres
@@ -1008,8 +1091,8 @@ async fn revoke_user_role(
     headers: HeaderMap,
     Path((user_id, role_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_any_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(user_id) = mk_core::types::UserId::new(user_id) else {
@@ -1065,6 +1148,11 @@ async fn revoke_user_role(
             })),
         )
             .into_response();
+    }
+    if let Err(response) =
+        super::authz::require_revoke(&state, &caller, user_id.as_str(), &matches[0], &role).await
+    {
+        return response;
     }
     match state.postgres.remove_role_scoped(&ctx, &user_id, &matches[0], role.clone()).await {
         Ok(()) => Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response(),
@@ -1175,10 +1263,10 @@ async fn insert_or_update_user(
             r"
             INSERT INTO users (id, email, name, status, settings, created_at, updated_at)
             VALUES ($1, $2, $3, $4, '{}'::jsonb, NOW(), NOW())
-            ON CONFLICT (email) DO UPDATE SET
-                name = COALESCE(EXCLUDED.name, users.name),
-                status = EXCLUDED.status,
-                updated_at = NOW()
+            -- A user record is shared by every tenant the user belongs to:
+            -- an existing one is returned unchanged, never renamed or
+            -- (de)activated from one tenant's invite or registration.
+            ON CONFLICT (email) DO UPDATE SET email = users.email
             RETURNING
                 id::text AS user_id,
                 email,
@@ -1210,10 +1298,8 @@ async fn insert_or_update_user(
                 idp_provider, idp_subject, is_active, created_at, updated_at
             )
             VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, NOW(), NOW())
-            ON CONFLICT (email) DO UPDATE SET
-                display_name = COALESCE(EXCLUDED.display_name, users.display_name),
-                is_active = EXCLUDED.is_active,
-                updated_at = NOW()
+            -- See the Main variant: an existing user is returned unchanged.
+            ON CONFLICT (email) DO UPDATE SET email = users.email
             RETURNING
                 id::text AS user_id,
                 email,
@@ -1306,12 +1392,6 @@ fn derive_name_from_email(email: &str) -> String {
         .join(" ")
 }
 
-fn is_self_or_admin(ctx: &TenantContext, target: &str) -> bool {
-    ctx.user_id.as_str() == target
-        || ctx.has_known_role(&Role::PlatformAdmin)
-        || ctx.has_known_role(&Role::Admin)
-}
-
 async fn ensure_unit_type(
     state: &AppState,
     ctx: &TenantContext,
@@ -1335,22 +1415,6 @@ async fn ensure_unit_type(
             "unit_lookup_failed",
             &err.to_string(),
         )),
-    }
-}
-
-async fn require_admin_context(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
     }
 }
 

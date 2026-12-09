@@ -2152,11 +2152,14 @@ async fn s9_backup_round_trip_through_the_cli() {
     let note_content = || {
         let pool = env.pool.clone();
         let note = note.clone();
+        let tenant_a = tenant_a.clone();
         async move {
             sqlx::query_as::<_, (String, String, Option<String>)>(
-                "SELECT tenant_id, content, user_id FROM memory_entries WHERE id = $1",
+                "SELECT tenant_id, content, user_id FROM memory_entries \
+                 WHERE id = $1 AND tenant_id = $2",
             )
             .bind(note)
+            .bind(tenant_a)
             .fetch_one(&pool)
             .await
             .expect("sync entry")
@@ -2277,7 +2280,8 @@ async fn s9_backup_round_trip_through_the_cli() {
     assert_eq!(note_content().await.1, "sync note newest");
 
     // Another tenant's admin imports tenant-a's archive into tenant-b:
-    // nothing of tenant-a changes, and every taken id is a conflict.
+    // nothing of tenant-a changes. Sync entry ids are per tenant, so the
+    // note becomes tenant-b's own copy; every other taken id is a conflict.
     let tenant_b = admin.create_tenant("tenant-b").await;
     let uid_c = provision_user(&env.pool, "user-c").await;
     let (status, body) = admin
@@ -2301,15 +2305,28 @@ async fn s9_backup_round_trip_through_the_cli() {
     assert!(foreign.success, "foreign import: {foreign:?}");
     let foreign = foreign.json();
     let conflicts = foreign["conflicts"].as_array().cloned().unwrap_or_default();
-    for id in [note.as_str(), memory_id.as_str()] {
-        assert!(
-            conflicts.iter().any(|c| c["entityId"] == id
-                && c["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("another tenant"))),
-            "{id} not reported as another tenant's: {foreign}"
-        );
-    }
+    assert!(
+        !conflicts.iter().any(|c| c["entityId"]
+            .as_str()
+            .is_some_and(|e| e.ends_with(note.as_str()))),
+        "sync ids are per tenant: {foreign}"
+    );
+    let copied: String =
+        sqlx::query_scalar("SELECT content FROM memory_entries WHERE id = $1 AND tenant_id = $2")
+            .bind(&note)
+            .bind(&tenant_b)
+            .fetch_one(&env.pool)
+            .await
+            .expect("tenant-b copy");
+    assert_eq!(copied, "sync note original", "the archived version");
+    let id = memory_id.as_str();
+    assert!(
+        conflicts.iter().any(|c| c["entityId"] == id
+            && c["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("another tenant"))),
+        "{id} not reported as another tenant's: {foreign}"
+    );
     assert_eq!(foreign["entityCounts"]["vectorMemories"], 0, "{foreign}");
     let (tenant, content, owner) = note_content().await;
     assert_eq!(
@@ -2506,7 +2523,18 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
         "{erased}"
     );
 
-    let after = a
+    // user-a held roles in tenant-a only, so the identity is erased too:
+    // its token no longer authenticates.
+    let (status, body) = a
+        .send(
+            reqwest::Method::POST,
+            "/memory/search",
+            Some("tenant-a"),
+            Some(json!({"query": "okapi", "projectId": px})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let after = admin
         .search(
             "tenant-a",
             json!({"query": "okapi", "limit": 10, "projectId": px}),
@@ -2567,10 +2595,15 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
         async move { Api::with_token(server, &admin.mint_service_token(&tenant_id, caps).await) }
     };
     let reader = token(&["tenants:read"]).await;
+    let instance_reader = token(&["instance", "tenants:read"]).await;
     let differ = token(&["tenants:diff"]).await;
     let memory_only = token(&["memory:read"]).await;
 
-    let (list, listed) = reader
+    // Listing every tenant is instance-wide: a tenant token is refused.
+    let (own_list, own_listed) = reader
+        .send(reqwest::Method::GET, "/admin/tenants", None, None)
+        .await;
+    let (list, listed) = instance_reader
         .send(reqwest::Method::GET, "/admin/tenants", None, None)
         .await;
     let (show, shown) = reader
@@ -2609,6 +2642,8 @@ async fn s9_service_tokens_reach_only_the_tenant_lifecycle_routes() {
     drop(server);
     env.teardown().await;
 
+    assert_eq!(own_list, StatusCode::FORBIDDEN, "{own_listed}");
+    assert_eq!(own_listed["error"], "forbidden_tenant", "{own_listed}");
     assert_eq!(list, StatusCode::OK, "{listed}");
     assert!(listed.to_string().contains("tenant-a"), "{listed}");
     assert_eq!(show, StatusCode::OK, "{shown}");
@@ -2743,10 +2778,16 @@ async fn s9_export_jobs_and_archives_are_shared_by_replicas() {
             "no-bucket",
             &ServerOpts {
                 no_redis: true,
-                extra_env: vec![(
-                    "AETERNA_BACKUP_LOCAL_DIR".to_string(),
-                    scratch("no-bucket").display().to_string(),
-                )],
+                extra_env: vec![
+                    (
+                        "AETERNA_BACKUP_LOCAL_DIR".to_string(),
+                        scratch("no-bucket").display().to_string(),
+                    ),
+                    (
+                        "AETERNA_BACKUP_SIGNING_KEY".to_string(),
+                        "e2e-backup-signing-key".to_string(),
+                    ),
+                ],
             },
         )
         .await;

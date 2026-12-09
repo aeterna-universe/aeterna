@@ -112,29 +112,29 @@ mod rbac_matrix {
 
     const ROLE_BASED_POLICIES: &str = r#"
         // Agent (precedence 0) - minimal permissions
-        permit(principal == User::"agent", action == Action::"View", resource);
+        permit(principal == Aeterna::User::"agent", action == Aeterna::Action::"View", resource);
         
         // Developer (precedence 1) - view + create + edit own
-        permit(principal == User::"developer", action == Action::"View", resource);
-        permit(principal == User::"developer", action == Action::"Create", resource == Memory::"user-layer");
-        permit(principal == User::"developer", action == Action::"Edit", resource == Memory::"user-layer");
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"View", resource);
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Create", resource == Memory::"user-layer");
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
         
         // TechLead (precedence 2) - developer + team management
-        permit(principal == User::"techlead", action == Action::"View", resource);
-        permit(principal == User::"techlead", action == Action::"Create", resource);
-        permit(principal == User::"techlead", action == Action::"Edit", resource);
-        permit(principal == User::"techlead", action == Action::"Promote", resource == Memory::"team-layer");
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"View", resource);
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Create", resource);
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Edit", resource);
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Promote", resource == Memory::"team-layer");
         
         // Architect (precedence 3) - techlead + knowledge management
-        permit(principal == User::"architect", action == Action::"View", resource);
-        permit(principal == User::"architect", action == Action::"Create", resource);
-        permit(principal == User::"architect", action == Action::"Edit", resource);
-        permit(principal == User::"architect", action == Action::"Delete", resource == Knowledge::"draft");
-        permit(principal == User::"architect", action == Action::"Promote", resource);
-        permit(principal == User::"architect", action == Action::"Approve", resource == Knowledge::"pending");
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"View", resource);
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Create", resource);
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Edit", resource);
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Delete", resource == Knowledge::"draft");
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Promote", resource);
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Approve", resource == Knowledge::"pending");
         
         // Admin (precedence 4) - full access
-        permit(principal == User::"admin", action, resource);
+        permit(principal == Aeterna::User::"admin", action, resource);
     "#;
 
     #[tokio::test]
@@ -397,9 +397,9 @@ mod privilege_escalation_prevention {
     use super::*;
 
     const ROLE_POLICIES: &str = r#"
-        permit(principal == User::"developer", action == Action::"View", resource);
-        permit(principal == User::"developer", action == Action::"Edit", resource == Memory::"user-layer");
-        permit(principal == User::"admin", action, resource);
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"View", resource);
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
+        permit(principal == Aeterna::User::"admin", action, resource);
     "#;
 
     #[tokio::test]
@@ -433,9 +433,9 @@ mod privilege_escalation_prevention {
     #[tokio::test]
     async fn test_agent_cannot_escalate_to_user_permissions() {
         let policies = r#"
-            permit(principal == User::"agent-x", action == Action::"ActAs", resource == User::"developer");
-            permit(principal == User::"developer", action == Action::"Edit", resource == Memory::"user-layer");
-            permit(principal == User::"admin", action, resource);
+            permit(principal == Aeterna::Agent::"agent-x", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
+            permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
+            permit(principal == Aeterna::User::"admin", action, resource);
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, ROLE_SCHEMA).unwrap();
@@ -446,7 +446,7 @@ mod privilege_escalation_prevention {
                 .check_permission(&ctx, "Edit", "Memory::\"user-layer\"")
                 .await
                 .unwrap(),
-            "Agent with delegation SHOULD have delegated user's permissions"
+            "Agent SHOULD have the permissions granted to it"
         );
 
         assert!(
@@ -461,7 +461,7 @@ mod privilege_escalation_prevention {
     #[tokio::test]
     async fn test_cannot_bypass_via_resource_manipulation() {
         let policies = r#"
-            permit(principal == User::"developer", action == Action::"Edit", resource == Memory::"user-layer");
+            permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Edit", resource == Memory::"user-layer");
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, ROLE_SCHEMA).unwrap();
@@ -479,8 +479,8 @@ mod privilege_escalation_prevention {
     #[tokio::test]
     async fn test_forbid_blocks_escalation_attempt() {
         let policies = r#"
-            permit(principal, action == Action::"View", resource);
-            forbid(principal == User::"developer", action == Action::"Admin", resource);
+            permit(principal, action == Aeterna::Action::"View", resource);
+            forbid(principal == Aeterna::User::"developer", action == Aeterna::Action::"Admin", resource);
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, ROLE_SCHEMA).unwrap();
@@ -525,13 +525,13 @@ mod role_hierarchy_enforcement {
     #[tokio::test]
     async fn test_higher_role_has_superset_permissions() {
         let policies = r#"
-            permit(principal == User::"developer", action == Action::"View", resource);
-            permit(principal == User::"techlead", action == Action::"View", resource);
-            permit(principal == User::"techlead", action == Action::"Edit", resource);
-            permit(principal == User::"architect", action == Action::"View", resource);
-            permit(principal == User::"architect", action == Action::"Edit", resource);
-            permit(principal == User::"architect", action == Action::"Delete", resource);
-            permit(principal == User::"admin", action, resource);
+            permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"View", resource);
+            permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"View", resource);
+            permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Edit", resource);
+            permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"View", resource);
+            permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Edit", resource);
+            permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Delete", resource);
+            permit(principal == Aeterna::User::"admin", action, resource);
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, ROLE_SCHEMA).unwrap();
@@ -576,8 +576,8 @@ mod role_hierarchy_enforcement {
     #[tokio::test]
     async fn test_lower_role_lacks_higher_permissions() {
         let policies = r#"
-            permit(principal == User::"developer", action == Action::"View", resource);
-            permit(principal == User::"admin", action == Action::"Admin", resource);
+            permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"View", resource);
+            permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"Admin", resource);
         "#;
 
         let authorizer = CedarAuthorizer::new(policies, ROLE_SCHEMA).unwrap();
@@ -605,28 +605,28 @@ mod resource_action_matrix {
 
     const COMPREHENSIVE_POLICIES: &str = r#"
         // Memory resources
-        permit(principal == User::"developer", action == Action::"View", resource == Memory::"user");
-        permit(principal == User::"developer", action == Action::"Create", resource == Memory::"user");
-        permit(principal == User::"developer", action == Action::"Edit", resource == Memory::"user");
-        permit(principal == User::"techlead", action == Action::"View", resource == Memory::"team");
-        permit(principal == User::"techlead", action == Action::"Create", resource == Memory::"team");
-        permit(principal == User::"techlead", action == Action::"Edit", resource == Memory::"team");
-        permit(principal == User::"techlead", action == Action::"Promote", resource == Memory::"team");
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"View", resource == Memory::"user");
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Create", resource == Memory::"user");
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"Edit", resource == Memory::"user");
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"View", resource == Memory::"team");
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Create", resource == Memory::"team");
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Edit", resource == Memory::"team");
+        permit(principal == Aeterna::User::"techlead", action == Aeterna::Action::"Promote", resource == Memory::"team");
         
         // Knowledge resources
-        permit(principal == User::"developer", action == Action::"View", resource == Knowledge::"spec");
-        permit(principal == User::"architect", action == Action::"View", resource == Knowledge::"spec");
-        permit(principal == User::"architect", action == Action::"Create", resource == Knowledge::"spec");
-        permit(principal == User::"architect", action == Action::"Edit", resource == Knowledge::"spec");
-        permit(principal == User::"architect", action == Action::"Approve", resource == Knowledge::"spec");
+        permit(principal == Aeterna::User::"developer", action == Aeterna::Action::"View", resource == Knowledge::"spec");
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"View", resource == Knowledge::"spec");
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Create", resource == Knowledge::"spec");
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Edit", resource == Knowledge::"spec");
+        permit(principal == Aeterna::User::"architect", action == Aeterna::Action::"Approve", resource == Knowledge::"spec");
         
         // Governance
-        permit(principal == User::"admin", action == Action::"View", resource == GovernanceEvent::"event");
-        permit(principal == User::"admin", action == Action::"Approve", resource == GovernanceEvent::"event");
+        permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"View", resource == GovernanceEvent::"event");
+        permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"Approve", resource == GovernanceEvent::"event");
         
         // Unit admin
-        permit(principal == User::"admin", action == Action::"Admin", resource == Unit::"org");
-        permit(principal == User::"admin", action == Action::"ManageRoles", resource == Unit::"org");
+        permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"Admin", resource == Unit::"org");
+        permit(principal == Aeterna::User::"admin", action == Aeterna::Action::"ManageRoles", resource == Unit::"org");
     "#;
 
     #[tokio::test]

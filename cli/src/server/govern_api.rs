@@ -6,7 +6,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use mk_core::types::{
-    KnowledgeLayer, Policy, PolicyMode, Role, RuleMergeStrategy, SYSTEM_USER_ID, TenantContext,
+    KnowledgeLayer, Policy, PolicyMode, RuleMergeStrategy, SYSTEM_USER_ID, TenantContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,7 +16,7 @@ use storage::governance::{
 };
 use uuid::Uuid;
 
-use super::{AppState, tenant_scoped_context};
+use super::AppState;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,8 +126,8 @@ async fn status(
     Query(scope_q): Query<ScopeQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -143,6 +143,15 @@ async fn status(
             Ok(ids) => ids,
             Err(response) => return response,
         };
+    if let Err(response) = super::authz::require_admin_on(
+        &state,
+        &caller,
+        &scope_unit(&ctx, org_id, team_id, project_id),
+    )
+    .await
+    {
+        return response;
+    }
 
     let config = match storage
         .get_effective_config(tenant_id, org_id, team_id, project_id)
@@ -198,8 +207,8 @@ async fn list_pending(
     headers: HeaderMap,
     Query(query): Query<PendingQuery>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -224,6 +233,15 @@ async fn list_pending(
             Ok(ids) => ids,
             Err(response) => return response,
         };
+    if let Err(response) = super::authz::require_admin_on(
+        &state,
+        &caller,
+        &scope_unit(&ctx, org_id, team_id, project_id),
+    )
+    .await
+    {
+        return response;
+    }
     let requestor_id = if query.mine.unwrap_or(false) {
         Some(actor_uuid(ctx.user_id.as_str()))
     } else {
@@ -260,8 +278,8 @@ async fn approve_request(
     Path(request_id): Path<String>,
     Json(body): Json<ApproveRejectBody>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -275,6 +293,11 @@ async fn approve_request(
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Err(response) =
+        authorize_request_decision(&state, &ctx, &caller, storage, request_id).await
+    {
+        return response;
+    }
 
     let decision = match storage
         .add_decision(&CreateDecision {
@@ -345,8 +368,8 @@ async fn reject_request(
     Path(request_id): Path<String>,
     Json(body): Json<ApproveRejectBody>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -367,6 +390,11 @@ async fn reject_request(
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Err(response) =
+        authorize_request_decision(&state, &ctx, &caller, storage, request_id).await
+    {
+        return response;
+    }
 
     let _ = storage
         .add_decision(&CreateDecision {
@@ -417,8 +445,8 @@ async fn show_config(
     Query(scope_q): Query<ScopeQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -433,6 +461,15 @@ async fn show_config(
             Ok(ids) => ids,
             Err(response) => return response,
         };
+    if let Err(response) = super::authz::require_admin_on(
+        &state,
+        &caller,
+        &scope_unit(&ctx, org_id, team_id, project_id),
+    )
+    .await
+    {
+        return response;
+    }
 
     match storage
         .get_effective_config(tenant_id, org_id, team_id, project_id)
@@ -453,8 +490,8 @@ async fn update_config(
     headers: HeaderMap,
     Json(req): Json<UpdateGovernConfigRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -469,6 +506,15 @@ async fn update_config(
             Ok(ids) => ids,
             Err(response) => return response,
         };
+    if let Err(response) = super::authz::require_admin_on(
+        &state,
+        &caller,
+        &scope_unit(&ctx, org_id, team_id, project_id),
+    )
+    .await
+    {
+        return response;
+    }
 
     let mut config = match storage
         .get_effective_config(tenant_id, org_id, team_id, project_id)
@@ -587,9 +633,15 @@ async fn list_audit(
         super::context::ListDispatch::Response(resp) => return resp,
     };
 
-    let _ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
-        Err(response) => return response,
+    // Cross-tenant scopes were authorised (PlatformAdmin) by
+    // `resolve_list_scope`; the tenant-scoped listing needs TenantAdmin and
+    // shows this tenant's rows only.
+    let ctx = match &scope {
+        AuditScope::Legacy => match super::authz::require_tenant_admin(&state, &headers).await {
+            Ok((ctx, _)) => Some(ctx),
+            Err(response) => return response,
+        },
+        AuditScope::All | AuditScope::Single(_) => None,
     };
     let Some(storage) = &state.governance_storage else {
         return error_response(
@@ -613,8 +665,21 @@ async fn list_audit(
     // This is the §2.5 "compose" requirement from tasks.md.
     let acting_as_tenant_id = match &scope {
         AuditScope::Single(t) => Uuid::parse_str(t.id.as_str()).ok(),
-        AuditScope::All | AuditScope::Legacy => None,
+        AuditScope::Legacy => match ctx.as_ref().map(resolve_tenant_scope_uuid) {
+            Some(Ok(id)) => Some(id),
+            Some(Err(response)) => return response,
+            None => None,
+        },
+        AuditScope::All => None,
     };
+    if matches!(scope, AuditScope::Legacy | AuditScope::Single(_)) && acting_as_tenant_id.is_none()
+    {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_tenant_id",
+            "Tenant id must be a UUID for governance operations",
+        );
+    }
     let entries = match storage
         .list_audit_logs(&AuditFilters {
             action: query.action,
@@ -717,8 +782,8 @@ async fn list_audit(
 }
 
 async fn list_roles(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -762,8 +827,8 @@ async fn assign_role(
     headers: HeaderMap,
     Json(req): Json<AssignGovernRoleRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -800,6 +865,16 @@ async fn assign_role(
             Ok(scope) => scope,
             Err(response) => return response,
         };
+    if let Err(response) = super::authz::require_grant(
+        &state,
+        &caller,
+        &scope_unit(&ctx, org_id, team_id, project_id),
+        &mk_core::types::RoleIdentifier::from_str_flexible(&req.role),
+    )
+    .await
+    {
+        return response;
+    }
     let granted_by = actor_uuid(ctx.user_id.as_str());
     let create = CreateGovernanceRole {
         principal_type,
@@ -823,8 +898,8 @@ async fn revoke_role(
     headers: HeaderMap,
     Path((principal, role)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(storage) = &state.governance_storage else {
@@ -874,20 +949,56 @@ async fn revoke_role(
     }
 }
 
-async fn require_admin_context(
+/// The most specific unit of a governance scope; the tenant itself when
+/// no org/team/project is named.
+fn scope_unit(
+    ctx: &TenantContext,
+    org_id: Option<Uuid>,
+    team_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+) -> String {
+    project_id
+        .or(team_id)
+        .or(org_id)
+        .map_or_else(|| ctx.tenant_id.as_str().to_string(), |id| id.to_string())
+}
+
+/// Require that the approval request belongs to the caller's tenant (`404`
+/// otherwise) and that the caller administers its scope.
+async fn authorize_request_decision(
     state: &AppState,
-    headers: &HeaderMap,
-) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
+    ctx: &TenantContext,
+    caller: &mk_core::authz::Caller,
+    storage: &storage::governance::GovernanceStorage,
+    request_id: Uuid,
+) -> Result<(), axum::response::Response> {
+    let not_found = || {
+        error_response(
+            StatusCode::NOT_FOUND,
+            "request_not_found",
+            "Approval request was not found",
+        )
+    };
+    let request = storage
+        .get_request(request_id)
+        .await
+        .map_err(|err| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "request_lookup_failed",
+                &err.to_string(),
+            )
+        })?
+        .ok_or_else(not_found)?;
+    if request.tenant_id != Uuid::parse_str(ctx.tenant_id.as_str()).ok() {
+        return Err(not_found());
     }
+    super::authz::require_admin_on(
+        state,
+        caller,
+        &scope_unit(ctx, request.org_id, request.team_id, request.project_id),
+    )
+    .await
 }
 
 async fn current_scope_ids(
@@ -1053,7 +1164,12 @@ async fn resolve_govern_scope(
         )
     })?;
     match kind {
-        "tenant" => Ok((parsed, None, None, None, format!("tenant:{id}"))),
+        "tenant" if parsed == tenant_id => Ok((parsed, None, None, None, format!("tenant:{id}"))),
+        "tenant" => Err(error_response(
+            StatusCode::NOT_FOUND,
+            "resource_not_found",
+            "Scope tenant is not the caller's tenant",
+        )),
         "org" => Ok((tenant_id, Some(parsed), None, None, format!("org:{id}"))),
         "team" => Ok((tenant_id, None, Some(parsed), None, format!("team:{id}"))),
         "project" => Ok((tenant_id, None, None, Some(parsed), format!("project:{id}"))),
@@ -1096,8 +1212,8 @@ async fn list_policies(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_any_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let tenant_id = match resolve_tenant_scope_uuid(&ctx) {
@@ -1123,8 +1239,8 @@ async fn create_policy(
     headers: HeaderMap,
     Json(body): Json<CreatePolicyRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let tenant_id = match resolve_tenant_scope_uuid(&ctx) {

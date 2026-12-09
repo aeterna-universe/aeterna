@@ -473,6 +473,10 @@ pub struct MemoryScope {
     /// own Agent-layer memories and the Tenant layer. Set by the server when
     /// it authenticates a service token, never from a payload.
     pub service_principal: bool,
+    /// The capabilities of a service principal's token, for the policy
+    /// engine's `Aeterna::Agent` principal. Set by the server with
+    /// `service_principal`, never from a payload.
+    pub agent_capabilities: Vec<String>,
     /// What a request's caller may change in the shared layers
     /// ([`crate::visibility::may_write`]). Set by the server when it resolves
     /// a request's scope; `None` for internal and system callers (jobs that

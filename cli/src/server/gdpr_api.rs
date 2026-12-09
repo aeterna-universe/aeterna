@@ -6,19 +6,30 @@
 //!
 //! Both need TenantAdmin of the tenant (or PlatformAdmin). `userId` is the
 //! id memories are stamped with (`user_id`, the caller's user id at write
-//! time). They cover every store holding the user's data:
+//! time).
+//!
+//! Erasure, in the tenant:
 //!
 //! - the vector store: every memory the user wrote, in every layer, with
-//!   its graph node and compaction state on erasure
-//!   ([`memory::owner_data`]);
-//! - Postgres: the sync store (`memory_entries` rows stamped with the
-//!   user), knowledge items authored by the user, the user's trajectory
-//!   history, and (export only) the user's role assignments and consents
-//!   ([`storage::gdpr`]);
-//! - Redis: the user's cached keys (erasure, when Redis is configured).
+//!   its graph node and compaction state ([`memory::owner_data`]);
+//! - Postgres ([`storage::gdpr`]): deletes the sync store rows
+//!   (`memory_entries`), knowledge items the user authored, the trajectory
+//!   history, the graph link jobs of the user's memories, the hindsight
+//!   notes and error signatures derived from the user's episodes, consents
+//!   and role assignments; the `users` identity itself once the user holds
+//!   no role in any tenant;
+//! - audit and governance records (`governance_events`,
+//!   `governance_audit_log`, `approval_requests`, `gdpr_audit_logs`, and
+//!   `referential_audit_log` once the identity is erased) keep their trail,
+//!   but every occurrence of the user's id is replaced by a random pseudonym
+//!   drawn for this erasure (the same within it, so records still link, and
+//!   linked to nothing else); the erasure is logged under the pseudonym;
+//! - Redis: the user's cached keys (when Redis is configured).
 //!
-//! Backup jobs hold no user data; backup archives may, and expire with the
-//! archive retention (`AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS`).
+//! Not covered: hindsight notes written before their owner was recorded
+//! (migration 057), free text in which another user typed the subject's
+//! name, and backup archives, which expire with the archive retention
+//! (`AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS`).
 
 use std::sync::Arc;
 

@@ -162,4 +162,110 @@ async fn export_anonymise_and_erase_one_users_data() {
     .await
     .expect("count");
     assert_eq!(trajectories, 0);
+
+    let roles_in_other: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE tenant_id = $1 AND user_id = $2")
+            .bind(&other_tenant)
+            .bind(&alice)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(roles_in_other, 1, "alice's role in another tenant stays");
+}
+
+/// Text derived from a user's episodes (hindsight notes and their error
+/// signatures) goes with the user; audit records of the tenant keep their
+/// trail under a pseudonym; another tenant's records are untouched.
+#[tokio::test]
+async fn erasure_removes_derived_text_and_pseudonymises_audit_records() {
+    let Some((gdpr, pool)) = storage().await else {
+        eprintln!("skipping: requires Docker (Postgres)");
+        return;
+    };
+    let tenant = unique_id("gdpr-derived");
+    let other_tenant = unique_id("gdpr-derived-other");
+    let alice = unique_id("alice");
+    let bob = unique_id("bob");
+    for (owner, sig) in [(&alice, unique_id("sig-a")), (&bob, unique_id("sig-b"))] {
+        sqlx::query(
+            "INSERT INTO error_signatures (id, tenant_id, error_type, message_pattern, \
+             first_seen_at, last_seen_at, created_at, updated_at, user_id) \
+             VALUES ($1, $2, 'e', 'pattern', 1, 1, 1, 1, $3)",
+        )
+        .bind(&sig)
+        .bind(&tenant)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("seed signature");
+        sqlx::query(
+            "INSERT INTO hindsight_notes (id, tenant_id, error_signature_id, content, \
+             created_at, updated_at, user_id) VALUES ($1, $2, $3, 'derived text', 1, 1, $4)",
+        )
+        .bind(format!("note-{sig}"))
+        .bind(&tenant)
+        .bind(&sig)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("seed note");
+    }
+    for t in [&tenant, &other_tenant] {
+        gdpr.log_data_access(t, &alice, "export", "user_data", Some(&alice), None, None)
+            .await
+            .expect("audit");
+    }
+
+    gdpr.delete_user_data(&tenant, &alice, None)
+        .await
+        .expect("erase");
+
+    let notes: Vec<String> =
+        sqlx::query_scalar("SELECT user_id FROM hindsight_notes WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_all(&pool)
+            .await
+            .expect("notes");
+    assert_eq!(notes, vec![bob.clone()], "only bob's derived text stays");
+    let signatures: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM error_signatures WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&alice)
+    .fetch_one(&pool)
+    .await
+    .expect("signatures");
+    assert_eq!(signatures, 0);
+    let naming = |t: String| {
+        let pool = pool.clone();
+        let alice = alice.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM gdpr_audit_logs t \
+                 WHERE tenant_id = $1 AND strpos(t::text, $2) > 0",
+            )
+            .bind(t)
+            .bind(alice)
+            .fetch_one(&pool)
+            .await
+            .expect("audit count")
+        }
+    };
+    assert_eq!(
+        naming(tenant.clone()).await,
+        0,
+        "the tenant's audit names alice"
+    );
+    let trail: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM gdpr_audit_logs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await
+            .expect("trail");
+    assert_eq!(trail, 2, "the access and the erasure stay logged");
+    assert_eq!(
+        naming(other_tenant.clone()).await,
+        1,
+        "another tenant's audit is not changed"
+    );
 }

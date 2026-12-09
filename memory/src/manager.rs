@@ -154,6 +154,19 @@ impl mk_core::traits::LlmService for AnyhowLlmWrapper {
             .map_err(|e| anyhow::anyhow!("{}", e))
     }
 }
+/// Most results one search returns; a larger requested `limit` (from an
+/// HTTP body or an MCP argument) is clamped to it.
+pub const MAX_SEARCH_LIMIT: usize = 100;
+
+/// Most entries one list page returns.
+pub const MAX_LIST_LIMIT: usize = 1000;
+
+/// `limit` within `1..=max`.
+#[must_use]
+pub fn clamp_limit(limit: usize, max: usize) -> usize {
+    limit.clamp(1, max)
+}
+
 /// How far in the future an add's `timestamp` may lie (clock skew between
 /// client and server).
 pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
@@ -799,6 +812,7 @@ impl MemoryManager {
         options: SearchOptions,
     ) -> Result<(Vec<MemoryEntry>, Option<ReasoningTrace>), Box<dyn std::error::Error + Send + Sync>>
     {
+        let limit = clamp_limit(limit, MAX_SEARCH_LIMIT);
         let SearchOptions {
             graph_mode,
             as_of,
@@ -1250,7 +1264,7 @@ impl MemoryManager {
 
     fn calculate_adjusted_limit(&self, trace: &ReasoningTrace, base_limit: usize) -> usize {
         match trace.strategy {
-            ReasoningStrategy::Exhaustive => base_limit * 2,
+            ReasoningStrategy::Exhaustive => base_limit.saturating_mul(2),
             ReasoningStrategy::Targeted => base_limit,
             ReasoningStrategy::SemanticOnly => base_limit / 2,
         }
@@ -1462,6 +1476,7 @@ impl MemoryManager {
         limit: usize,
         filters: HashMap<String, serde_json::Value>,
     ) -> Result<Vec<MemoryEntry>, Box<dyn std::error::Error + Send + Sync>> {
+        let limit = clamp_limit(limit, MAX_SEARCH_LIMIT);
         let providers = self.providers.read().await;
         let mut all_results = Vec::new();
 
@@ -1485,6 +1500,7 @@ impl MemoryManager {
         query: &str,
         limit: usize,
     ) -> Result<Vec<mk_core::types::Entity>, Box<dyn std::error::Error + Send + Sync>> {
+        let limit = clamp_limit(limit, MAX_SEARCH_LIMIT);
         if let Some(store) = &self.graph_store {
             let nodes = store.search_nodes(ctx, query, limit).await.map_err(|e| {
                 Box::new(std::io::Error::other(e.to_string()))
@@ -1899,6 +1915,7 @@ impl MemoryManager {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<(Vec<MemoryEntry>, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
+        let limit = clamp_limit(limit, MAX_LIST_LIMIT);
         let providers = self.providers.read().await;
         let provider = providers
             .get(&layer)
@@ -1948,6 +1965,14 @@ impl MemoryManager {
 pub mod tests {
     use super::*;
     use async_trait::async_trait;
+
+    #[test]
+    fn requested_limits_are_clamped() {
+        assert_eq!(clamp_limit(usize::MAX, MAX_SEARCH_LIMIT), MAX_SEARCH_LIMIT);
+        assert_eq!(clamp_limit(0, MAX_SEARCH_LIMIT), 1);
+        assert_eq!(clamp_limit(7, MAX_SEARCH_LIMIT), 7);
+        assert_eq!(clamp_limit(usize::MAX, MAX_LIST_LIMIT), MAX_LIST_LIMIT);
+    }
     use mk_core::types::{TenantContext, TenantId, UserId};
     use std::time::Duration;
     use storage::graph::{EdgeRelation, GraphEdge, GraphNode, GraphStore};

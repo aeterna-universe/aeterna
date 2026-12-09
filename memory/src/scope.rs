@@ -121,6 +121,7 @@ pub fn owner_context(base: &TenantContext, entry: &MemoryEntry) -> TenantContext
         org_id: owned(ORG_KEY),
         all_owners: false,
         service_principal: false,
+        agent_capabilities: Vec::new(),
         // A system job acting for the owner: visibility alone limits it.
         write_grant: None,
     };

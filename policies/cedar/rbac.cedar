@@ -1085,6 +1085,31 @@ when {
 // DEVELOPER ROLE - Standard Access
 // =============================================================================
 
+// Work on the developer's own memories and proposals. Which memory, graph
+// edge or proposal a developer may touch is decided by the server
+// (ownership and unit membership); this grants the action itself.
+permit (
+    principal is Aeterna::User,
+    action in [
+        Aeterna::Action::"DeleteMemory",
+        Aeterna::Action::"CloseMemory",
+        Aeterna::Action::"ReasonMemory",
+        Aeterna::Action::"OptimizeMemory",
+        Aeterna::Action::"PromoteMemory",
+        Aeterna::Action::"BatchKnowledge",
+        Aeterna::Action::"ModifyGraph",
+        Aeterna::Action::"TriggerSync",
+        Aeterna::Action::"ResolveConflict"
+    ],
+    resource
+)
+when {
+    (principal in Aeterna::Role::"Developer" ||
+     principal in Aeterna::Role::"TechLead" ||
+     principal in Aeterna::Role::"Architect") &&
+    principal.status == "active"
+};
+
 permit (
     principal is Aeterna::User,
     action in [

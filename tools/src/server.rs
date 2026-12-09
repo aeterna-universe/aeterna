@@ -101,7 +101,7 @@ pub fn tool_to_cedar_action(tool_name: &str) -> &'static str {
         "governance_role_list" => "ViewGovernanceRequest",
 
         "aeterna_policy_propose" => "EditPolicy",
-        "aeterna_policy_list_pending" => "ViewGovernance",
+        "aeterna_policy_list_pending" => "ViewGovernanceRequest",
 
         "codesearch_search" => "InvokeMcpTool",
         "codesearch_trace_callers" => "InvokeMcpTool",

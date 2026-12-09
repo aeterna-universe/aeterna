@@ -453,6 +453,9 @@ async fn create_handler(
             );
         }
     };
+    if let Some(response) = require_curation(&state, &ctx, layer).await {
+        return response;
+    }
 
     let entry = mk_core::types::KnowledgeEntry {
         content: req.content,
@@ -523,6 +526,10 @@ async fn update_handler(
         }
     };
 
+    if let Some(response) = require_curation(&state, &ctx, entry.layer).await {
+        return response;
+    }
+
     if let Some(content) = req.content {
         entry.content = content;
     }
@@ -591,6 +598,9 @@ async fn delete_handler(
     let existing = find_entry_by_id(&state, &ctx, &id).await;
     match existing {
         Some(entry) => {
+            if let Some(response) = require_curation(&state, &ctx, entry.layer).await {
+                return response;
+            }
             match state
                 .knowledge_repository
                 .delete(ctx, entry.layer, &entry.path, "Deleted via Knowledge API")
@@ -633,6 +643,19 @@ async fn batch_handler(
             BatchOperation::Create(create_req) => {
                 let layer = parse_layer(Some(&create_req.layer))
                     .unwrap_or(mk_core::types::KnowledgeLayer::Project);
+                if let Err(e) = state
+                    .knowledge_manager
+                    .authorize_curation(&ctx, layer)
+                    .await
+                {
+                    results.push(BatchOperationResult {
+                        index,
+                        success: false,
+                        id: None,
+                        error: Some(e.to_string()),
+                    });
+                    continue;
+                }
                 let entry = mk_core::types::KnowledgeEntry {
                     content: create_req.content,
                     path: create_req.path,
@@ -667,6 +690,19 @@ async fn batch_handler(
             }
             BatchOperation::Delete { id } => match find_entry_by_id(&state, &ctx, &id).await {
                 Some(entry) => {
+                    if let Err(e) = state
+                        .knowledge_manager
+                        .authorize_curation(&ctx, entry.layer)
+                        .await
+                    {
+                        results.push(BatchOperationResult {
+                            index,
+                            success: false,
+                            id: Some(id),
+                            error: Some(e.to_string()),
+                        });
+                        continue;
+                    }
                     match state
                         .knowledge_repository
                         .delete(
@@ -1316,6 +1352,23 @@ async fn create_relation_handler(
 ///
 /// Returns a `403 Forbidden` response when the caller lacks permission.
 /// Used by approve, reject, and retarget handlers (all reviewer actions).
+/// Require that the caller may write knowledge items of `layer` directly
+/// ([`knowledge::manager::KnowledgeManager::authorize_curation`]).
+async fn require_curation(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    layer: mk_core::types::KnowledgeLayer,
+) -> Option<axum::response::Response> {
+    match state.knowledge_manager.authorize_curation(ctx, layer).await {
+        Ok(()) => None,
+        Err(e) => Some(error_response(
+            StatusCode::FORBIDDEN,
+            "curation_forbidden",
+            &e.to_string(),
+        )),
+    }
+}
+
 async fn check_reviewer_permission(
     state: &AppState,
     ctx: &mk_core::types::TenantContext,
@@ -1979,7 +2032,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -2077,6 +2129,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/knowledge/create")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2127,6 +2180,7 @@ mod tests {
                 Request::builder()
                     .method("PUT")
                     .uri("/knowledge/specs%2Fnew.md")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2180,6 +2234,7 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri("/knowledge/specs%2Fnew.md")
+                    .header("x-user-role", "developer")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2212,6 +2267,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/knowledge/batch")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2459,6 +2515,7 @@ mod tests {
                 Request::builder()
                     .method("PUT")
                     .uri("/knowledge/specs%2Fmutate.md")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2583,7 +2640,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,

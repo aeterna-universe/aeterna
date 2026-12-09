@@ -181,7 +181,8 @@ pub trait Tool: Send + Sync + 'static {
 Tools are registered in the `ToolRegistry` which provides:
 
 - JSON Schema validation of inputs
-- Cedar authorization check before execution
+- Policy-backend check before execution (an extra layer; tools that change
+  roles, units, policies or knowledge also check the caller's stored roles)
 - Timeout enforcement
 - Error classification (InvalidInput, NotFound, ProviderError, RateLimited, InternalError)
 
@@ -326,12 +327,24 @@ Agents can also use the REST API directly:
 
 ## Authorization for Agents
 
-All tool invocations go through Cedar policy evaluation:
+Privileged operations are authorised in code on the roles the server has
+stored for the caller (`mk_core::authz::Caller`), never on roles the caller
+claims in a header or payload, and never on the policy engine alone:
 
-1. Tool name is mapped to a Cedar action (e.g., `memory_add` -> `AddMemory`)
-2. The agent's `TenantContext` (tenant, user/agent ID, roles) is extracted
-3. Cedar policy is evaluated against the action + principal + resource
-4. If denied, the tool returns an authorization error
+- Role grants and revokes, unit creation, policy changes, governance
+  configuration, audit reads, tenant administration and backups need
+  TenantAdmin of the tenant (PlatformAdmin only from an instance-scope row)
+  or Admin on the unit or one of its ancestors, as the operation requires.
+- Knowledge curation (create, update, delete, approve, reject) needs a role
+  at or above the item's layer: TenantAdmin for every layer, Architect for
+  Org/Team/Project, TechLead for Team/Project, Developer for Project; Viewer
+  and Agent curate nothing.
+- Memories are scoped to their owner and unit.
+
+The policy backend (`AETERNA_AUTH_BACKEND`: Cedar by default, or Permit) is
+an additional layer: each tool name maps to an action (e.g. `memory_add` ->
+`AddMemory`) that the backend may deny, but an allow from it never grants
+anything the code check refuses.
 
 Agents with the `Agent` role have a restricted permission set focused on memory and knowledge read/write operations. Governance and admin operations require higher roles.
 

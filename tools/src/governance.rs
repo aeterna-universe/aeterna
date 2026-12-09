@@ -2,6 +2,7 @@ use crate::tools::Tool;
 use async_trait::async_trait;
 use knowledge::governance::GovernanceEngine;
 use knowledge::manager::KnowledgeManager;
+use mk_core::authz::{AuthzError, Caller, GrantScope, GrantStore};
 use mk_core::types::PromotionRequestStatus;
 use mk_core::types::{GovernanceEvent, OrganizationalUnit, Role, TenantContext, UnitType};
 use schemars::JsonSchema;
@@ -10,6 +11,82 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use validator::Validate;
+
+type ToolError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The role store of `backend`; fails closed when it has none.
+fn grant_store_of(
+    backend: &dyn mk_core::traits::StorageBackend<Error = storage::postgres::PostgresError>,
+) -> Result<&dyn GrantStore, ToolError> {
+    backend
+        .grant_store()
+        .ok_or_else(|| AuthzError::Store("no role store configured".into()).into())
+}
+
+/// The caller's stored roles in its tenant (never the payload's roles).
+async fn load_caller(store: &dyn GrantStore, ctx: &TenantContext) -> Result<Caller, ToolError> {
+    Ok(Caller::load(store, ctx.user_id.as_str(), ctx.tenant_id.as_str()).await?)
+}
+
+/// The most specific unit a governance scope names, in the caller's
+/// tenant. A `tenant_id` other than the caller's is refused.
+fn scope_unit(
+    ctx: &TenantContext,
+    tenant_id: Option<&String>,
+    org_id: Option<&String>,
+    team_id: Option<&String>,
+    project_id: Option<&String>,
+) -> Result<String, ToolError> {
+    if let Some(t) = tenant_id
+        && t != ctx.tenant_id.as_str()
+    {
+        return Err(AuthzError::Forbidden("scope names another tenant".into()).into());
+    }
+    Ok(project_id
+        .or(team_id)
+        .or(org_id)
+        .cloned()
+        .unwrap_or_else(|| ctx.tenant_id.as_str().to_string()))
+}
+
+/// Require Admin on `unit` (or an ancestor), TenantAdmin for the tenant.
+async fn require_admin_of(
+    store: &dyn GrantStore,
+    ctx: &TenantContext,
+    unit: &str,
+) -> Result<Caller, ToolError> {
+    let caller = load_caller(store, ctx).await?;
+    caller.require_unit_admin(store, unit).await?;
+    Ok(caller)
+}
+
+/// The caller's tenant id as a UUID (governance tables key on UUIDs).
+fn tenant_uuid(ctx: &TenantContext) -> Result<uuid::Uuid, ToolError> {
+    uuid::Uuid::parse_str(ctx.tenant_id.as_str())
+        .map_err(|_| "tenant id is not a UUID; governance storage needs one".into())
+}
+
+/// The most specific unit of an approval request's scope; a request of
+/// another tenant reads as not found.
+fn request_scope_unit(
+    ctx: &TenantContext,
+    request: &storage::governance::ApprovalRequest,
+) -> Result<String, ToolError> {
+    if request.tenant_id.map(|t| t.to_string()).as_deref() != Some(ctx.tenant_id.as_str()) {
+        return Err("Request not found".into());
+    }
+    Ok(request
+        .project_id
+        .or(request.team_id)
+        .or(request.org_id)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| ctx.tenant_id.as_str().to_string()))
+}
+
+/// The caller's user id as a UUID (actor columns key on UUIDs).
+fn caller_uuid(ctx: &TenantContext) -> Result<uuid::Uuid, ToolError> {
+    uuid::Uuid::parse_str(ctx.user_id.as_str()).map_err(|_| "caller id is not a UUID".into())
+}
 
 /// Tool to create a new organizational unit.
 pub struct UnitCreateTool {
@@ -73,6 +150,15 @@ impl Tool for UnitCreateTool {
         p.validate()?;
 
         let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+
+        // An organization hangs off the tenant (TenantAdmin); a team or
+        // project needs Admin on its parent or an ancestor.
+        let store = grant_store_of(self.backend.as_ref())?;
+        let parent = p
+            .parent_id
+            .clone()
+            .unwrap_or_else(|| ctx.tenant_id.as_str().to_string());
+        require_admin_of(store, &ctx, &parent).await?;
 
         let unit_type = match p.unit_type.as_str() {
             "tenant" | "organization" => UnitType::Organization,
@@ -166,6 +252,8 @@ impl Tool for UnitPolicyAddTool {
         p.validate()?;
 
         let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let store = grant_store_of(self.backend.as_ref())?;
+        require_admin_of(store, &ctx, &p.unit_id).await?;
 
         self.backend
             .add_unit_policy(&ctx, &p.unit_id, &p.policy)
@@ -250,8 +338,14 @@ impl Tool for UserRoleAssignTool {
         let user_id = mk_core::types::UserId::new(p.user_id).ok_or("Invalid user ID")?;
         let role: Role = p.role.parse()?;
 
+        let store = grant_store_of(self.backend.as_ref())?;
+        let caller = load_caller(store, &ctx).await?;
+        let scope = caller
+            .authorize_grant(store, &p.unit_id, &role.clone().into())
+            .await?;
+        let tenant = role_row_tenant(&ctx, &scope)?;
         self.backend
-            .assign_role(&user_id, &ctx.tenant_id, &p.unit_id, role.clone().into())
+            .assign_role(&user_id, &tenant, &p.unit_id, role.clone().into())
             .await?;
 
         let _ = self
@@ -268,6 +362,21 @@ impl Tool for UserRoleAssignTool {
         Ok(json!({
             "success": true
         }))
+    }
+}
+
+/// The `user_roles.tenant_id` an authorised grant is stored under: the
+/// instance scope for PlatformAdmin, else the caller's tenant.
+fn role_row_tenant(
+    ctx: &TenantContext,
+    scope: &GrantScope,
+) -> Result<mk_core::types::TenantId, ToolError> {
+    match scope {
+        GrantScope::Instance => {
+            mk_core::types::TenantId::new(mk_core::types::INSTANCE_SCOPE_TENANT_ID.to_string())
+                .ok_or_else(|| "invalid instance scope id".into())
+        }
+        GrantScope::Tenant | GrantScope::Unit(_) => Ok(ctx.tenant_id.clone()),
     }
 }
 
@@ -333,8 +442,14 @@ impl Tool for UserRoleRemoveTool {
         let user_id = mk_core::types::UserId::new(p.user_id).ok_or("Invalid user ID")?;
         let role: Role = p.role.parse()?;
 
+        let store = grant_store_of(self.backend.as_ref())?;
+        let caller = load_caller(store, &ctx).await?;
+        let scope = caller
+            .authorize_revoke(store, user_id.as_str(), &p.unit_id, &role.clone().into())
+            .await?;
+        let tenant = role_row_tenant(&ctx, &scope)?;
         self.backend
-            .remove_role(&user_id, &ctx.tenant_id, &p.unit_id, role.clone().into())
+            .remove_role(&user_id, &tenant, &p.unit_id, role.clone().into())
             .await?;
 
         let _ = self
@@ -405,6 +520,8 @@ impl Tool for HierarchyNavigateTool {
         p.validate()?;
 
         let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let store = grant_store_of(self.backend.as_ref())?;
+        require_admin_of(store, &ctx, &p.unit_id).await?;
 
         let units = match p.direction.as_str() {
             "ancestors" => self.backend.get_ancestors(ctx, &p.unit_id).await?,
@@ -526,12 +643,21 @@ impl Tool for GovernanceConfigureTool {
         p.validate()?;
 
         let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let unit = scope_unit(
+            &ctx,
+            p.tenant_id.as_ref(),
+            p.org_id.as_ref(),
+            p.team_id.as_ref(),
+            p.project_id.as_ref(),
+        )?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
+        let tenant = tenant_uuid(&ctx)?;
 
         // Get existing config or use defaults
         let existing = self
             .storage
             .get_effective_config(
-                p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+                Some(tenant),
                 p.org_id.as_ref().and_then(|s| s.parse().ok()),
                 p.team_id.as_ref().and_then(|s| s.parse().ok()),
                 p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -542,7 +668,7 @@ impl Tool for GovernanceConfigureTool {
         // Build new config with overrides
         let config = GovernanceConfig {
             id: existing.id,
-            tenant_id: p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+            tenant_id: Some(tenant),
             org_id: p.org_id.as_ref().and_then(|s| s.parse().ok()),
             team_id: p.team_id.as_ref().and_then(|s| s.parse().ok()),
             project_id: p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -637,11 +763,21 @@ impl Tool for GovernanceConfigGetTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: GovernanceConfigGetParams = serde_json::from_value(params)?;
         p.validate()?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let unit = scope_unit(
+            &ctx,
+            p.tenant_id.as_ref(),
+            p.org_id.as_ref(),
+            p.team_id.as_ref(),
+            p.project_id.as_ref(),
+        )?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
+        let tenant = tenant_uuid(&ctx)?;
 
         let config = self
             .storage
             .get_effective_config(
-                p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+                Some(tenant),
                 p.org_id.as_ref().and_then(|s| s.parse().ok()),
                 p.team_id.as_ref().and_then(|s| s.parse().ok()),
                 p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -745,12 +881,29 @@ impl Tool for GovernanceRequestCreateTool {
         p.validate()?;
 
         let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let unit = scope_unit(
+            &ctx,
+            p.tenant_id.as_ref(),
+            p.org_id.as_ref(),
+            p.team_id.as_ref(),
+            p.project_id.as_ref(),
+        )?;
+        let store: &dyn GrantStore = self.storage.as_ref();
+        let caller = load_caller(store, &ctx).await?;
+        let chain = caller.chain_of(store, &unit).await?;
+        if !caller.is_member_of(&chain) {
+            return Err(
+                AuthzError::Forbidden("a role in the request's scope is required".into()).into(),
+            );
+        }
+        let tenant = tenant_uuid(&ctx)?;
+        let requestor = caller_uuid(&ctx)?;
 
         // Get effective config to determine required approvals
         let config = self
             .storage
             .get_effective_config(
-                p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+                Some(tenant),
                 p.org_id.as_ref().and_then(|s| s.parse().ok()),
                 p.team_id.as_ref().and_then(|s| s.parse().ok()),
                 p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -771,7 +924,7 @@ impl Tool for GovernanceRequestCreateTool {
                 request_type: p.request_type.parse().map_err(|e: String| e)?,
                 target_type: p.target_type,
                 target_id: p.target_id,
-                tenant_id: p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+                tenant_id: Some(tenant),
                 org_id: p.org_id.as_ref().and_then(|s| s.parse().ok()),
                 team_id: p.team_id.as_ref().and_then(|s| s.parse().ok()),
                 project_id: p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -780,7 +933,7 @@ impl Tool for GovernanceRequestCreateTool {
                 payload: p.payload,
                 risk_level,
                 requestor_type: PrincipalType::User,
-                requestor_id: p.requestor_id.parse()?,
+                requestor_id: requestor,
                 requestor_email: p.requestor_email,
                 required_approvals: 0, // Auto-approved
                 timeout_hours: Some(config.timeout_hours),
@@ -800,7 +953,7 @@ impl Tool for GovernanceRequestCreateTool {
             request_type: p.request_type.parse().map_err(|e: String| e)?,
             target_type: p.target_type,
             target_id: p.target_id,
-            tenant_id: p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+            tenant_id: Some(tenant),
             org_id: p.org_id.as_ref().and_then(|s| s.parse().ok()),
             team_id: p.team_id.as_ref().and_then(|s| s.parse().ok()),
             project_id: p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -809,7 +962,7 @@ impl Tool for GovernanceRequestCreateTool {
             payload: p.payload,
             risk_level,
             requestor_type: PrincipalType::User,
-            requestor_id: p.requestor_id.parse()?,
+            requestor_id: requestor,
             requestor_email: p.requestor_email,
             required_approvals: config.min_approvers,
             timeout_hours: Some(config.timeout_hours),
@@ -907,6 +1060,8 @@ impl Tool for GovernanceApproveTool {
                 .await?
                 .ok_or("Request not found")?
         };
+        let unit = request_scope_unit(&ctx, &request)?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
 
         // Validate request is pending
         if request.status != RequestStatus::Pending {
@@ -915,7 +1070,7 @@ impl Tool for GovernanceApproveTool {
             );
         }
 
-        let approver_id: uuid::Uuid = p.approver_id.parse()?;
+        let approver_id = caller_uuid(&ctx)?;
         if approver_id == request.requestor_id {
             return Err("Requestor cannot approve their own governance request".into());
         }
@@ -1057,6 +1212,8 @@ impl Tool for GovernanceRejectTool {
                 .await?
                 .ok_or("Request not found")?
         };
+        let unit = request_scope_unit(&ctx, &request)?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
 
         if request.status != RequestStatus::Pending {
             return Err(
@@ -1064,7 +1221,7 @@ impl Tool for GovernanceRejectTool {
             );
         }
 
-        let rejector_id: uuid::Uuid = p.rejector_id.parse()?;
+        let rejector_id = caller_uuid(&ctx)?;
         if rejector_id == request.requestor_id {
             return Err("Requestor cannot reject their own governance request".into());
         }
@@ -1188,10 +1345,21 @@ impl Tool for GovernanceRequestListTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: GovernanceRequestListParams = serde_json::from_value(params)?;
         p.validate()?;
+        let ctx = crate::tools::caller_context(p.tenant_context.clone())
+            .ok_or("Missing tenant context")?;
+        let unit = scope_unit(
+            &ctx,
+            p.tenant_id.as_ref(),
+            p.org_id.as_ref(),
+            p.team_id.as_ref(),
+            p.project_id.as_ref(),
+        )?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
+        let tenant = tenant_uuid(&ctx)?;
 
         let filters = RequestFilters {
             request_type: p.request_type.as_ref().and_then(|s| s.parse().ok()),
-            tenant_id: p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+            tenant_id: Some(tenant),
             org_id: p.org_id.as_ref().and_then(|s| s.parse().ok()),
             team_id: p.team_id.as_ref().and_then(|s| s.parse().ok()),
             project_id: p.project_id.as_ref().and_then(|s| s.parse().ok()),
@@ -1277,6 +1445,7 @@ impl Tool for GovernanceRequestGetTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: GovernanceRequestGetParams = serde_json::from_value(params)?;
         p.validate()?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         // Find request
         let request = if p.request_id.starts_with("REQ-") {
@@ -1290,6 +1459,8 @@ impl Tool for GovernanceRequestGetTool {
                 .await?
                 .ok_or("Request not found")?
         };
+        let unit = request_scope_unit(&ctx, &request)?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
 
         // Get all decisions
         let decisions = self.storage.get_decisions(request.id).await?;
@@ -1361,6 +1532,11 @@ impl Tool for GovernanceAuditListTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: GovernanceAuditListParams = serde_json::from_value(params)?;
         p.validate()?;
+        let ctx = crate::tools::caller_context(p.tenant_context.clone())
+            .ok_or("Missing tenant context")?;
+        let store: &dyn GrantStore = self.storage.as_ref();
+        load_caller(store, &ctx).await?.require_tenant_admin()?;
+        let tenant = tenant_uuid(&ctx)?;
 
         let days = p.days_back.unwrap_or(30);
         let since = chrono::Utc::now() - chrono::Duration::days(days);
@@ -1371,9 +1547,8 @@ impl Tool for GovernanceAuditListTool {
             target_type: p.target_type,
             since,
             limit: p.limit,
-            // #44.d §2.5 — tools-layer audit queries are instance-scoped:
-            // no request-time tenant filter applied here.
-            acting_as_tenant_id: None,
+            // A tenant admin reads its own tenant's audit rows only.
+            acting_as_tenant_id: Some(tenant),
             // B2 §11.1 — MCP tool callers don't surface the new filter
             // dimensions today; leaving them None preserves pre-migration
             // list behaviour. Expose via dedicated params once the tool
@@ -1471,8 +1646,17 @@ impl Tool for GovernanceRoleAssignTool {
         let p: GovernanceRoleAssignParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let _ctx =
-            crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let unit = scope_unit(
+            &ctx,
+            p.tenant_id.as_ref(),
+            p.org_id.as_ref(),
+            p.team_id.as_ref(),
+            p.project_id.as_ref(),
+        )?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
+        let tenant = tenant_uuid(&ctx)?;
+        let granted_by = caller_uuid(&ctx)?;
 
         let expires_at = p
             .expires_in_days
@@ -1482,11 +1666,11 @@ impl Tool for GovernanceRoleAssignTool {
             principal_type: p.principal_type.parse().map_err(|e: String| e)?,
             principal_id: p.principal_id.parse()?,
             role: p.role.clone(),
-            tenant_id: p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+            tenant_id: Some(tenant),
             org_id: p.org_id.as_ref().and_then(|s| s.parse().ok()),
             team_id: p.team_id.as_ref().and_then(|s| s.parse().ok()),
             project_id: p.project_id.as_ref().and_then(|s| s.parse().ok()),
-            granted_by: p.granted_by.parse()?,
+            granted_by,
             expires_at,
         };
 
@@ -1508,7 +1692,7 @@ impl Tool for GovernanceRoleAssignTool {
                     "principal_type": p.principal_type,
                     "principal_id": p.principal_id
                 }),
-                None, // #44.d §2.5 — tools-layer (see approve path).
+                Some(tenant),
             )
             .await;
 
@@ -1566,11 +1750,15 @@ impl Tool for GovernanceRoleRevokeTool {
         let p: GovernanceRoleRevokeParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let _ctx =
-            crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
+        let store: &dyn GrantStore = self.storage.as_ref();
+        load_caller(store, &ctx).await?.require_tenant_admin()?;
+        let tenant = tenant_uuid(&ctx)?;
+        let revoked_by = caller_uuid(&ctx)?;
 
+        // Only this tenant's grants are revoked.
         self.storage
-            .revoke_role(p.principal_id.parse()?, &p.role, p.revoked_by.parse()?)
+            .revoke_role_in_tenant(p.principal_id.parse()?, &p.role, tenant, revoked_by)
             .await?;
 
         // Log audit
@@ -1582,13 +1770,13 @@ impl Tool for GovernanceRoleRevokeTool {
                 Some("role"),
                 None,
                 PrincipalType::User,
-                Some(p.revoked_by.parse()?),
+                Some(revoked_by),
                 None,
                 json!({
                     "role": p.role,
                     "principal_id": p.principal_id
                 }),
-                None, // #44.d §2.5 — tools-layer (see approve path).
+                Some(tenant),
             )
             .await;
 
@@ -1643,11 +1831,22 @@ impl Tool for GovernanceRoleListTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: GovernanceRoleListParams = serde_json::from_value(params)?;
         p.validate()?;
+        let ctx = crate::tools::caller_context(p.tenant_context.clone())
+            .ok_or("Missing tenant context")?;
+        let unit = scope_unit(
+            &ctx,
+            p.tenant_id.as_ref(),
+            p.org_id.as_ref(),
+            p.team_id.as_ref(),
+            None,
+        )?;
+        require_admin_of(self.storage.as_ref(), &ctx, &unit).await?;
+        let tenant = tenant_uuid(&ctx)?;
 
         let roles = self
             .storage
             .list_roles(
-                p.tenant_id.as_ref().and_then(|s| s.parse().ok()),
+                Some(tenant),
                 p.org_id.as_ref().and_then(|s| s.parse().ok()),
                 p.team_id.as_ref().and_then(|s| s.parse().ok()),
             )
@@ -1689,8 +1888,105 @@ mod tests {
         Arc::new(GovernanceEngine::new())
     }
 
+    /// A mock whose test callers are TenantAdmins of the tenants they act in.
     fn make_backend() -> Arc<MockStorageBackend> {
-        MockStorageBackend::arc()
+        let backend = MockStorageBackend::arc();
+        for (tenant, user) in [
+            ("acme", "user-1"),
+            ("t", "u"),
+            ("t1", "alice"),
+            ("t1", "bob"),
+        ] {
+            backend.roles.insert(
+                format!("{user}:{tenant}:{tenant}"),
+                vec![Role::TenantAdmin.into()],
+            );
+        }
+        backend
+    }
+
+    fn seed_unit(backend: &MockStorageBackend, id: &str, tenant: &str) {
+        backend.units.insert(
+            id.to_string(),
+            OrganizationalUnit {
+                id: id.to_string(),
+                name: id.to_string(),
+                unit_type: UnitType::Project,
+                parent_id: None,
+                tenant_id: tenant.parse().unwrap(),
+                metadata: HashMap::new(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                source_owner: RecordSource::Admin,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn role_assign_by_a_developer_is_refused() {
+        let backend = MockStorageBackend::arc();
+        backend
+            .roles
+            .insert("dev:t1:p1".into(), vec![Role::Developer.into()]);
+        let tool = UserRoleAssignTool::new(backend.clone(), make_engine());
+        for (unit, role) in [
+            ("__root__", "PlatformAdmin"),
+            ("t1", "TenantAdmin"),
+            ("p1", "Admin"),
+        ] {
+            let res = tool
+                .call(serde_json::json!({
+                    "user_id": "dev", "unit_id": unit, "role": role,
+                    "tenantContext": tenant_ctx_json("t1", "dev")
+                }))
+                .await;
+            assert!(res.is_err(), "developer assigned {role} on {unit}");
+        }
+        assert_eq!(backend.roles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tenant_admin_cannot_grant_platform_admin() {
+        let backend = make_backend();
+        let tool = UserRoleAssignTool::new(backend.clone(), make_engine());
+        let res = tool
+            .call(serde_json::json!({
+                "user_id": "alice", "unit_id": "__root__", "role": "PlatformAdmin",
+                "tenantContext": tenant_ctx_json("t1", "alice")
+            }))
+            .await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn last_tenant_admin_cannot_be_removed() {
+        let backend = MockStorageBackend::arc();
+        backend
+            .roles
+            .insert("solo:t9:t9".into(), vec![Role::TenantAdmin.into()]);
+        let tool = UserRoleRemoveTool::new(backend.clone(), make_engine());
+        let res = tool
+            .call(serde_json::json!({
+                "user_id": "solo", "unit_id": "t9", "role": "TenantAdmin",
+                "tenantContext": tenant_ctx_json("t9", "solo")
+            }))
+            .await;
+        assert!(res.is_err());
+        assert_eq!(backend.roles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unit_create_by_a_developer_is_refused() {
+        let backend = MockStorageBackend::arc();
+        let tool = UnitCreateTool::new(backend.clone(), make_engine());
+        let res = tool
+            .call(serde_json::json!({
+                "name": "rogue", "unit_type": "organization",
+                "tenantContext": tenant_ctx_json("t1", "nobody")
+            }))
+            .await;
+        assert!(res.is_err());
+        assert!(backend.units.is_empty());
     }
 
     fn tenant_ctx_json(tenant: &str, user: &str) -> Value {
@@ -1819,6 +2115,7 @@ mod tests {
     #[tokio::test]
     async fn test_unit_policy_add_tool_call_succeeds() {
         let backend = make_backend();
+        seed_unit(&backend, "unit-abc", "t");
         let tool = UnitPolicyAddTool::new(backend.clone(), make_engine());
 
         let result = tool
@@ -1875,6 +2172,7 @@ mod tests {
     #[tokio::test]
     async fn test_user_role_assign_tool_call_succeeds() {
         let backend = make_backend();
+        seed_unit(&backend, "unit-x", "t1");
         let tool = UserRoleAssignTool::new(backend.clone(), make_engine());
 
         let result = tool
@@ -1928,6 +2226,7 @@ mod tests {
     #[tokio::test]
     async fn test_user_role_remove_tool_call_removes_role() {
         let backend = make_backend();
+        seed_unit(&backend, "unit-y", "t1");
         let assign_tool = UserRoleAssignTool::new(backend.clone(), make_engine());
         let remove_tool = UserRoleRemoveTool::new(backend.clone(), make_engine());
 

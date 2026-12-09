@@ -643,6 +643,13 @@ impl Server {
                 "AETERNA_ADMIN_BOOTSTRAP_PROVIDER_SUBJECT",
                 ADMIN_LOGIN.to_string(),
             ),
+            // The policy engine: the server's default (the shipped Cedar
+            // policies) unless `AETERNA_E2E_AUTH_BACKEND` names another,
+            // e.g. `allow-all` (development only, hence the dev flag).
+            (
+                "AETERNA_AUTH_BACKEND",
+                std::env::var("AETERNA_E2E_AUTH_BACKEND").unwrap_or_else(|_| "cedar".to_string()),
+            ),
             ("AETERNA_ALLOW_PERMISSIVE_AUTH", "dev".to_string()),
             // Dev/CI KMS: base64 of 32 fixed test bytes.
             (
@@ -969,6 +976,48 @@ impl Api {
         (status, value)
     }
 
+    /// One request with a raw `body` of `content_type`.
+    pub async fn send_bytes(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        tenant: Option<&str>,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let mut req = self
+            .http
+            .request(method, format!("{}/api/v1{path}", self.base))
+            .bearer_auth(&self.token)
+            .header("Content-Type", content_type)
+            .body(body);
+        if let Some(t) = tenant {
+            req = req.header("X-Tenant-ID", t);
+        }
+        let resp = req.send().await.expect("http request");
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, value)
+    }
+
+    /// `GET` `path` and return the raw body.
+    pub async fn get_bytes(&self, path: &str, tenant: Option<&str>) -> (StatusCode, Vec<u8>) {
+        let mut req = self
+            .http
+            .get(format!("{}/api/v1{path}", self.base))
+            .bearer_auth(&self.token);
+        if let Some(t) = tenant {
+            req = req.header("X-Tenant-ID", t);
+        }
+        let resp = req.send().await.expect("http request");
+        let status = resp.status();
+        (
+            status,
+            resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
+        )
+    }
+
     pub async fn post(&self, path: &str, tenant: Option<&str>, body: Value) -> (StatusCode, Value) {
         self.call(reqwest::Method::POST, path, tenant, Some(body))
             .await
@@ -1275,6 +1324,8 @@ impl ObjectStore {
             ("AWS_ACCESS_KEY_ID", S3_ACCESS_KEY),
             ("AWS_SECRET_ACCESS_KEY", S3_SECRET_KEY),
             ("AWS_REGION", "us-east-1"),
+            // The replicas' shared key for signing export manifests.
+            ("AETERNA_BACKUP_SIGNING_KEY", "e2e-backup-signing-key"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

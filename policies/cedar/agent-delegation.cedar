@@ -11,10 +11,10 @@
 // AGENT MEMORY ACCESS - Via Delegation
 // =============================================================================
 
-// Agent: View memory if delegator has capability and agent has memory:read
+// Agent: View and search memory if delegator has capability and agent has memory:read
 permit (
     principal is Aeterna::Agent,
-    action == Aeterna::Action::"ViewMemory",
+    action in [Aeterna::Action::"ViewMemory", Aeterna::Action::"SearchMemory"],
     resource
 )
 when {

@@ -418,6 +418,81 @@ impl PostgresGdprStorage {
     }
 }
 
+/// Audit and governance tables whose records keep the trail of who did
+/// what. An erasure rewrites the subject's id in them to a pseudonym, in
+/// the erasing tenant's records; a table without a `tenant_id` column only
+/// when the subject's identity is erased everywhere.
+const AUDIT_TABLES: [&str; 5] = [
+    "governance_events",
+    "governance_audit_log",
+    "referential_audit_log",
+    "gdpr_audit_logs",
+    "approval_requests",
+];
+
+/// Rewrite every occurrence of `subject` in the audit tables (text, JSON,
+/// text-array and UUID columns) to `pseudonym`.
+async fn pseudonymise_records(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    subject: &str,
+    pseudonym: &str,
+    identity_erased: bool,
+) -> Result<(), GdprError> {
+    let subject_is_uuid = Uuid::parse_str(subject).is_ok();
+    for table in AUDIT_TABLES {
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT column_name::text, udt_name::text FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = $1",
+        )
+        .bind(table)
+        .fetch_all(&mut **tx)
+        .await?;
+        let has_tenant = columns.iter().any(|(c, _)| c == "tenant_id");
+        if columns.is_empty() || (!has_tenant && !identity_erased) {
+            continue;
+        }
+        let tenant_filter = if has_tenant {
+            " AND tenant_id::text = $3"
+        } else {
+            " AND $3::text IS NOT NULL"
+        };
+        for (column, udt) in columns {
+            if column == "tenant_id" || column == "id" {
+                continue;
+            }
+            let col = format!("\"{}\"", column.replace('"', "\"\""));
+            let set = match udt.as_str() {
+                "text" | "varchar" => {
+                    format!("{col} = replace({col}, $1, $2) WHERE strpos({col}, $1) > 0")
+                }
+                "jsonb" | "json" => format!(
+                    "{col} = replace({col}::text, $1, $2)::{udt} WHERE strpos({col}::text, $1) > 0"
+                ),
+                "uuid" if subject_is_uuid => {
+                    format!("{col} = $2::uuid WHERE {col}::text = $1")
+                }
+                "_text" | "_varchar" => format!(
+                    "{col} = array_replace({col}, $1::{elem}, $2::{elem}) WHERE $1::{elem} = ANY({col})",
+                    elem = &udt[1..]
+                ),
+                "_uuid" if subject_is_uuid => format!(
+                    "{col} = array_replace({col}, $1::uuid, $2::uuid) WHERE $1 = ANY({col}::text[])"
+                ),
+                _ => continue,
+            };
+            let sql = format!("UPDATE \"{table}\" SET {set}{tenant_filter}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(subject)
+                .bind(pseudonym)
+                .bind(tenant)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl GdprOperations for PostgresGdprStorage {
     async fn delete_user_data(
@@ -430,31 +505,28 @@ impl GdprOperations for PostgresGdprStorage {
         // Wave 5 (issue #58). Every query below filters by `tenant_id`
         // explicitly, which is the real defense-in-depth mechanism. See the
         // module-level INVARIANT comment for rationale.
-
-        self.log_data_access(
-            tenant_id,
-            user_id,
-            "right_to_be_forgotten",
-            "user_data",
-            Some(user_id),
-            None,
-            None,
-        )
-        .await?;
+        //
+        // One transaction: the subject's rows go, then every audit and
+        // governance record of the tenant that names the subject is
+        // rewritten to a random pseudonym (consistent within this erasure,
+        // so the trail still links, but not linkable to the subject), and
+        // the erasure itself is logged under the pseudonym.
+        let pseudonym = Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin().await?;
 
         let memory_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id::text FROM memory_entries WHERE tenant_id = $1 AND user_id = $2",
         )
         .bind(tenant_id)
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         let deleted_memory_count =
             sqlx::query("DELETE FROM memory_entries WHERE tenant_id = $1 AND user_id = $2")
                 .bind(tenant_id)
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected();
 
@@ -464,7 +536,7 @@ impl GdprOperations for PostgresGdprStorage {
         )
         .bind(tenant_id)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
 
@@ -473,18 +545,54 @@ impl GdprOperations for PostgresGdprStorage {
         )
         .bind(tenant_id)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
 
+        // Rows that exist only because of the subject, each by its owner
+        // column, in this tenant: link jobs of the user's memories, the
+        // hindsight notes and error signatures derived from the user's
+        // episodes, consents and role assignments.
+        for sql in [
+            "DELETE FROM graph_link_jobs WHERE tenant_id = $1 AND user_id = $2",
+            "DELETE FROM hindsight_notes WHERE tenant_id = $1 AND user_id = $2",
+            "DELETE FROM error_signatures WHERE tenant_id = $1 AND user_id = $2",
+            "DELETE FROM gdpr_consents WHERE tenant_id = $1 AND user_id = $2",
+            "DELETE FROM user_roles WHERE tenant_id = $1 AND user_id = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant_id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // The identity itself is shared by every tenant the user belongs
+        // to: it goes once no tenant holds a role of the user.
+        let roles_elsewhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let identity_erased = roles_elsewhere == 0;
+        if identity_erased {
+            sqlx::query("DELETE FROM users WHERE id::text = $1")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        pseudonymise_records(&mut tx, tenant_id, user_id, &pseudonym, identity_erased).await?;
+
         sqlx::query(
-            "UPDATE gdpr_consents SET granted = false, revoked_at = NOW() \
-             WHERE tenant_id = $1 AND user_id = $2 AND granted = true",
+            "INSERT INTO gdpr_audit_logs (tenant_id, user_id, action, resource_type, resource_id) \
+             VALUES ($1, $2, 'right_to_be_forgotten', 'user_data', $2)",
         )
         .bind(tenant_id)
-        .bind(user_id)
-        .execute(&self.pool)
+        .bind(&pseudonym)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         let deleted_cache_key_count = match redis {
             Some(redis) => Self::delete_redis_user_keys(redis, tenant_id, user_id).await?,

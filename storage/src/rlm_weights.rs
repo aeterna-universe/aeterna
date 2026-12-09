@@ -184,7 +184,7 @@ impl RlmWeightStorage for PostgresRlmWeightStorage {
              ORDER BY updated_at DESC
              LIMIT $1",
         )
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 

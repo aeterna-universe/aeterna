@@ -637,6 +637,12 @@ impl GovernanceStorage {
         Self { pool }
     }
 
+    /// The pool this store reads; used by the authorisation store
+    /// (`crate::authz_store`).
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn get_effective_config(
         &self,
         tenant_id: Option<Uuid>,
