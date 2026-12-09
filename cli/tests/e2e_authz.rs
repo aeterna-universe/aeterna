@@ -3959,3 +3959,198 @@ async fn r4_r8_the_last_tenant_admin_is_an_effective_one() {
     );
     w.teardown().await;
 }
+
+/// R3: a provisioning token without `tenants:platform-config` gets what a
+/// TenantAdmin gets: platform-owned config, references to the server's
+/// secrets, ambient-credential providers and `deployment.*` are refused;
+/// with the capability (a platform operator) they apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_r3_provisioning_tokens_set_platform_config_only_with_the_capability() {
+    let w = World::build("r4_r3_provision").await;
+    let (s, mut manifest) = w
+        .admin
+        .send(
+            Method::GET,
+            "/admin/tenants/acme/manifest",
+            Some("acme"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{manifest}");
+    manifest["metadata"] = json!({});
+    // Only the config is under test: roles are left as they are.
+    manifest["roles"] = json!([]);
+    let with_config = |config: Value, providers: Option<Value>| {
+        let mut m = manifest.clone();
+        m["config"] = config;
+        if let Some(p) = providers {
+            m["providers"] = p;
+        }
+        m
+    };
+    let env_ref = json!({"fields": {}, "secretReferences": {
+        "embedding_api_key": {"logicalName": "embedding_api_key", "ownership": "Platform",
+                              "kind": "env", "var": "AETERNA_PLUGIN_AUTH_JWT_SECRET"}}});
+    let file_ref = json!({"fields": {}, "secretReferences": {
+        "jwtfile": {"logicalName": "jwtfile", "ownership": "Platform",
+                    "kind": "file", "path": "/etc/shadow"}}});
+    let tenant_env_ref = json!({"fields": {}, "secretReferences": {
+        "embedding_api_key": {"logicalName": "embedding_api_key", "ownership": "Tenant",
+                              "kind": "env", "var": "AETERNA_PLUGIN_AUTH_JWT_SECRET"}}});
+    let platform_fields = json!({"fields": {
+        "llm_provider": {"ownership": "Platform", "value": "bedrock"},
+        "llm_bedrock_region": {"ownership": "Platform", "value": "us-east-1"}}});
+    let deployment = json!({"fields": {
+        "deployment.namespace": {"ownership": "Tenant", "value": "chosen-by-token"}}});
+    let ambient_tenant = json!({"fields": {
+        "llm_provider": {"ownership": "Tenant", "value": "bedrock"}}});
+    let ambient_provider =
+        json!({"llm": {"kind": "bedrock", "model": "m", "config": {"region": "us-east-1"}}});
+
+    let token = w
+        .admin
+        .mint_service_token("acme", &["tenants:provision"])
+        .await;
+    let svc = Api::with_token(&w.server, &token);
+    for (name, m) in [
+        ("platform env reference", with_config(env_ref.clone(), None)),
+        ("platform file reference", with_config(file_ref, None)),
+        ("tenant env reference", with_config(tenant_env_ref, None)),
+        (
+            "platform bedrock fields",
+            with_config(platform_fields, None),
+        ),
+        ("deployment namespace", with_config(deployment, None)),
+        (
+            "tenant bedrock provider field",
+            with_config(ambient_tenant, None),
+        ),
+        (
+            "bedrock provider block",
+            with_config(json!({"fields": {}}), Some(ambient_provider)),
+        ),
+    ] {
+        let (s, b) = svc
+            .send(Method::POST, "/admin/tenants/provision", None, Some(m))
+            .await;
+        assert!(
+            s == StatusCode::FORBIDDEN || s == StatusCode::UNPROCESSABLE_ENTITY,
+            "tenants:provision token applied {name}: {s} {b}"
+        );
+    }
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT document FROM tenant_config_documents WHERE tenant_id = $1")
+            .bind(&w.acme)
+            .fetch_optional(&w.env.pool)
+            .await
+            .expect("read config");
+    let text = stored.map(|v| v.to_string()).unwrap_or_default();
+    assert!(
+        !text.contains("AETERNA_PLUGIN_AUTH_JWT_SECRET")
+            && !text.contains("/etc/shadow")
+            && !text.contains("bedrock")
+            && !text.contains("chosen-by-token"),
+        "platform config stored: {text}"
+    );
+
+    // A platform operator's token applies the platform reference.
+    let platform = w
+        .admin
+        .mint_service_token("acme", &["tenants:provision", "tenants:platform-config"])
+        .await;
+    let svc = Api::with_token(&w.server, &platform);
+    let (s, b) = svc
+        .send(
+            Method::POST,
+            "/admin/tenants/provision",
+            None,
+            Some(with_config(env_ref, None)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "platform-config token refused: {b}");
+    w.teardown().await;
+}
+
+/// R4: a TenantAdmin's write on another replica never undoes a platform
+/// change: the merge of platform entries reads the stored document under
+/// the tenant's lock, and a writer naming a stale version gets 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_r4_a_tenant_config_write_never_undoes_a_platform_change() {
+    let w = World::build("r4_r4_config").await;
+    let b_server = w.env.server("replica-b", &ServerOpts::default()).await;
+    let pa = &w.admin;
+    let ta_b = Api::new(&b_server, "tadmin").without_default_project();
+    let (s, b) = pa
+        .send(
+            Method::PUT,
+            "/admin/tenants/acme/config",
+            Some("acme"),
+            Some(json!({"fields": {"deployment.namespace": {"ownership": "Platform", "value": "ns-v1"}},
+                        "secretReferences": {"platform_key": {"logicalName": "platform_key",
+                            "ownership": "Platform", "kind": "env", "var": "OLD_PLATFORM_KEY"}}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // Replica b reads (and caches) the document.
+    let (s, b) = ta_b
+        .send(Method::GET, "/admin/tenant-config", Some("acme"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["config"]["fields"]["deployment.namespace"]["value"], "ns-v1",
+        "{b}"
+    );
+    let read_version = b["version"].as_i64();
+    // The platform changes it on replica a.
+    let (s, b) = pa
+        .send(
+            Method::PUT,
+            "/admin/tenants/acme/config",
+            Some("acme"),
+            Some(json!({"fields": {"deployment.namespace": {"ownership": "Platform", "value": "ns-v2"}},
+                        "secretReferences": {}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // The tenant admin writes on replica b at once.
+    let (s, b) = ta_b
+        .send(
+            Method::PUT,
+            "/admin/tenant-config",
+            Some("acme"),
+            Some(json!({"fields": {"team_label": {"ownership": "Tenant", "value": "x"}}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let stored: Value =
+        sqlx::query_scalar("SELECT document FROM tenant_config_documents WHERE tenant_id = $1")
+            .bind(&w.acme)
+            .fetch_one(&w.env.pool)
+            .await
+            .expect("read config");
+    assert_eq!(
+        stored["fields"]["deployment.namespace"]["value"], "ns-v2",
+        "the platform change was undone: {stored}"
+    );
+    assert!(
+        !stored.to_string().contains("OLD_PLATFORM_KEY"),
+        "a removed platform reference came back: {stored}"
+    );
+    assert_eq!(stored["fields"]["team_label"]["value"], "x", "{stored}");
+    // A writer naming the version it read before those changes gets 409.
+    let version = read_version.expect("the config read carries a version");
+    let (s, b) = ta_b
+        .send_with_headers(
+            Method::PUT,
+            "/admin/tenant-config",
+            Some("acme"),
+            Some(json!({"fields": {"team_label": {"ownership": "Tenant", "value": "stale"}}})),
+            &[("if-match", &format!("\"{version}\""))],
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "a stale write was applied: {b}");
+    drop(b_server);
+    w.teardown().await;
+}

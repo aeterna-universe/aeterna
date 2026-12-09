@@ -21,7 +21,7 @@ use serde_json::json;
 use storage::PrincipalType;
 use storage::git_provider_connection_store::GitProviderConnectionError;
 use storage::governance::AuditExtensions;
-use storage::tenant_config_provider::TenantConfigProviderError;
+use storage::tenant_config_provider::{ConfigWriter, TenantConfigProviderError, WriteMode};
 use storage::tenant_store::UpsertTenantRepositoryBinding;
 use uuid::Uuid;
 
@@ -392,6 +392,7 @@ fn tenant_config_from_request(
 fn apply_manifest_providers_to_config(
     providers: &ManifestProviders,
     doc: &mut TenantConfigDocument,
+    ownership: &TenantConfigOwnership,
 ) {
     // Helper closure: write a single provider block under a given key
     // prefix (e.g. "llm_" or "embedding_").
@@ -401,7 +402,7 @@ fn apply_manifest_providers_to_config(
         // `Platform` marker at each insertion site rather than
         // cloning a local. The enum has no payload — construction is
         // free and clearer than `.clone()` noise.
-        let platform = || TenantConfigOwnership::Platform;
+        let platform = || ownership.clone();
 
         doc.fields.insert(
             pf("provider"),
@@ -492,8 +493,28 @@ fn apply_manifest_providers_to_config(
     }
 }
 
+/// The config document a manifest applies: its `config` with its
+/// `providers` flattened in, written with `provider_ownership`.
+fn manifest_config_document(
+    manifest: &TenantManifest,
+    tenant_id: mk_core::types::TenantId,
+    provider_ownership: &TenantConfigOwnership,
+) -> TenantConfigDocument {
+    let cfg = manifest.config.as_ref();
+    let mut doc = TenantConfigDocument {
+        tenant_id,
+        fields: cfg.map(|c| c.fields.clone()).unwrap_or_default(),
+        secret_references: cfg.map(|c| c.secret_references.clone()).unwrap_or_default(),
+    };
+    if let Some(providers) = &manifest.providers {
+        apply_manifest_providers_to_config(providers, &mut doc, provider_ownership);
+    }
+    doc
+}
+
 /// Prefix of the config keys only the platform sets, whatever ownership a
-/// request claims: the backup destination (`backup_s3_bucket`,
+/// request claims (with `deployment.*`, where the platform runs the
+/// tenant): the backup destination (`backup_s3_bucket`,
 /// `_endpoint`, `_region`, `_prefix`). The server reaches it with the
 /// platform's object-store credentials, so a tenant-chosen endpoint or
 /// bucket would send signed requests (and the archives) wherever the
@@ -502,7 +523,7 @@ pub(crate) const PLATFORM_ONLY_CONFIG_PREFIX: &str = "backup_s3_";
 
 /// Whether only the platform may set config field `key`.
 pub(crate) fn is_platform_only_config_key(key: &str) -> bool {
-    key.starts_with(PLATFORM_ONLY_CONFIG_PREFIX)
+    key.starts_with(PLATFORM_ONLY_CONFIG_PREFIX) || key.starts_with("deployment.")
 }
 
 fn platform_only_field_error(key: &str) -> axum::response::Response {
@@ -613,21 +634,56 @@ fn reject_non_tenant_owned_config(
     Ok(())
 }
 
-/// Copy the platform-owned fields and secret references of `existing`
-/// into `document` (a tenant admin's replacement document).
-fn keep_platform_owned(existing: &TenantConfigDocument, document: &mut TenantConfigDocument) {
-    for (key, field) in &existing.fields {
-        if field.ownership == TenantConfigOwnership::Platform {
-            document.fields.insert(key.clone(), field.clone());
-        }
+/// Capability a provisioning service token needs, beyond
+/// `tenants:provision`, to set what only the platform sets in a manifest:
+/// platform-owned fields and secret references (references to the
+/// server's environment, files, Kubernetes or Vault secrets), providers
+/// that run on the platform's cloud credentials, `deployment.*` and the
+/// backup destination. Without it a token gets what a TenantAdmin gets.
+pub const PLATFORM_CONFIG_CAPABILITY: &str = "tenants:platform-config";
+
+/// Whether `principal` writes tenant configuration as the platform: a
+/// PlatformAdmin, or a service token with [`PLATFORM_CONFIG_CAPABILITY`].
+fn writes_as_platform(principal: &AuthPrincipal) -> bool {
+    match principal {
+        AuthPrincipal::User(_) => true,
+        AuthPrincipal::Service(p) => p.scopes.iter().any(|s| s == PLATFORM_CONFIG_CAPABILITY),
     }
-    for (key, reference) in &existing.secret_references {
-        if reference.ownership == TenantConfigOwnership::Platform {
-            document
-                .secret_references
-                .insert(key.clone(), reference.clone());
-        }
-    }
+}
+
+/// The document version a client names in `If-Match` (`"3"` or `3`), for a
+/// compare-and-swap write. `Err` for a malformed header.
+fn if_match_version(headers: &HeaderMap) -> Result<Option<i64>, axum::response::Response> {
+    let Some(value) = headers.get(axum::http::header::IF_MATCH) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .map(|v| v.trim().trim_start_matches("W/").trim_matches('"'))
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_if_match",
+                "If-Match must name a config version, as returned in the ETag header",
+            )
+        })
+}
+
+/// A config response carrying the document's version (body `version`,
+/// `ETag` header).
+fn versioned_config_response(
+    config: Option<&TenantConfigDocument>,
+    version: i64,
+) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::ETAG, format!("\"{version}\""))],
+        Json(json!({ "success": true, "config": config, "version": version })),
+    )
+        .into_response()
 }
 
 fn map_tenant_config_provider_error(
@@ -635,6 +691,11 @@ fn map_tenant_config_provider_error(
     err: TenantConfigProviderError,
 ) -> axum::response::Response {
     match err {
+        TenantConfigProviderError::VersionConflict { .. } => error_response(
+            StatusCode::CONFLICT,
+            &format!("tenant_config_{operation}_conflict"),
+            &format!("{err}; read the document again and retry"),
+        ),
         TenantConfigProviderError::Validation(message) => error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("tenant_config_{operation}_invalid"),
@@ -705,14 +766,10 @@ async fn inspect_tenant_config(
 
     match state
         .tenant_config_provider
-        .get_config(&tenant_record.id)
+        .get_config_versioned(&tenant_record.id)
         .await
     {
-        Ok(config) => (
-            StatusCode::OK,
-            Json(json!({ "success": true, "config": config })),
-        )
-            .into_response(),
+        Ok((config, version)) => versioned_config_response(config.as_ref(), version),
         Err(err) => map_tenant_config_provider_error("inspect", err),
     }
 }
@@ -734,9 +791,22 @@ async fn upsert_tenant_config(
             Err(response) => return response,
         };
     let document = tenant_config_from_request(tenant_record.id.clone(), req);
+    let expected = match if_match_version(&headers) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
 
-    match state.tenant_config_provider.upsert_config(document).await {
-        Ok(config) => {
+    match state
+        .tenant_config_provider
+        .write_config(
+            document,
+            ConfigWriter::Platform,
+            WriteMode::Replace,
+            expected,
+        )
+        .await
+    {
+        Ok((config, version)) => {
             state.provider_registry.invalidate_tenant(&tenant_record.id);
             audit_tenant_action(
                 state.as_ref(),
@@ -750,11 +820,7 @@ async fn upsert_tenant_config(
                 }),
             )
             .await;
-            (
-                StatusCode::OK,
-                Json(json!({ "success": true, "config": config })),
-            )
-                .into_response()
+            versioned_config_response(Some(&config), version)
         }
         Err(err) => map_tenant_config_provider_error("upsert", err),
     }
@@ -926,14 +992,10 @@ async fn inspect_my_tenant_config(
 
     match state
         .tenant_config_provider
-        .get_config(&tenant_record.id)
+        .get_config_versioned(&tenant_record.id)
         .await
     {
-        Ok(config) => (
-            StatusCode::OK,
-            Json(json!({ "success": true, "config": config })),
-        )
-            .into_response(),
+        Ok((config, version)) => versioned_config_response(config.as_ref(), version),
         Err(err) => map_tenant_config_provider_error("inspect", err),
     }
 }
@@ -958,23 +1020,23 @@ async fn upsert_my_tenant_config(
             Ok(record) => record,
             Err(response) => return response,
         };
-    let mut document = tenant_config_from_request(tenant_record.id.clone(), req);
+    let document = tenant_config_from_request(tenant_record.id.clone(), req);
     if let Err(response) = reject_non_tenant_owned_config(&document) {
         return response;
     }
-    // The document replaces the stored one: keep what the platform set.
+    let expected = match if_match_version(&headers) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    // The document replaces the stored one; the platform's entries are
+    // kept from the stored document, read under the tenant's lock in the
+    // same transaction (never from a replica's cache).
     match state
         .tenant_config_provider
-        .get_config(&tenant_record.id)
+        .write_config(document, ConfigWriter::Tenant, WriteMode::Replace, expected)
         .await
     {
-        Ok(Some(existing)) => keep_platform_owned(&existing, &mut document),
-        Ok(None) => {}
-        Err(err) => return map_tenant_config_provider_error("upsert", err),
-    }
-
-    match state.tenant_config_provider.upsert_config(document).await {
-        Ok(config) => {
+        Ok((config, version)) => {
             state.provider_registry.invalidate_tenant(&tenant_record.id);
             audit_tenant_action(
                 state.as_ref(),
@@ -988,11 +1050,7 @@ async fn upsert_my_tenant_config(
                 }),
             )
             .await;
-            (
-                StatusCode::OK,
-                Json(json!({ "success": true, "config": config })),
-            )
-                .into_response()
+            versioned_config_response(Some(&config), version)
         }
         Err(err) => map_tenant_config_provider_error("upsert", err),
     }
@@ -3580,7 +3638,11 @@ async fn set_tenant_llm_provider(
         secret_references: BTreeMap::new(),
     };
 
-    if let Err(err) = state.tenant_config_provider.upsert_config(document).await {
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
         return map_tenant_config_provider_error("provider_llm_set", err);
     }
 
@@ -3716,7 +3778,11 @@ async fn set_tenant_embedding_provider(
         secret_references: BTreeMap::new(),
     };
 
-    if let Err(err) = state.tenant_config_provider.upsert_config(document).await {
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
         return map_tenant_config_provider_error("provider_embedding_set", err);
     }
 
@@ -3810,7 +3876,13 @@ async fn delete_tenant_llm_provider(
         fields,
         secret_references: BTreeMap::new(),
     };
-    let _ = state.tenant_config_provider.upsert_config(document).await;
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
+        return map_tenant_config_provider_error("provider_delete", err);
+    }
 
     // Remove the API key secret
     let _ = state
@@ -3884,7 +3956,13 @@ async fn delete_tenant_embedding_provider(
         fields,
         secret_references: BTreeMap::new(),
     };
-    let _ = state.tenant_config_provider.upsert_config(document).await;
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
+        return map_tenant_config_provider_error("provider_delete", err);
+    }
 
     let _ = state
         .tenant_config_provider
@@ -5214,16 +5292,46 @@ async fn provision_tenant(
     {
         return response;
     }
-    // Only a PlatformAdmin or an instance token sets the platform-only
-    // config keys (the backup destination); a tenant token does not.
-    if let AuthPrincipal::Service(p) = &principal
-        && !p.is_instance()
-        && let Some(key) = manifest
-            .config
-            .as_ref()
-            .and_then(|c| c.fields.keys().find(|k| is_platform_only_config_key(k)))
-    {
-        return platform_only_field_error(key);
+    // What only the platform sets (platform-owned entries, references to
+    // the server's secrets, ambient-credential providers, `deployment.*`,
+    // the backup destination) needs a PlatformAdmin or a token with
+    // `tenants:platform-config`; any other token gets what a TenantAdmin
+    // gets, checked here before anything is applied.
+    let config_writer = if writes_as_platform(&principal) {
+        ConfigWriter::Platform
+    } else {
+        ConfigWriter::Tenant
+    };
+    if config_writer == ConfigWriter::Tenant {
+        let doc = manifest_config_document(
+            &manifest,
+            mk_core::types::TenantId::default(),
+            &TenantConfigOwnership::Tenant,
+        );
+        if let Some(key) = doc.fields.keys().find(|k| is_platform_only_config_key(k)) {
+            return platform_only_field_error(key);
+        }
+        if let Err(response) = reject_non_tenant_owned_config(&doc) {
+            return response;
+        }
+        // A tenant's own reference names a secret it stores (inline in the
+        // manifest, stored on apply); never one the server resolves.
+        if let Some((name, reference)) = doc.secret_references.iter().find(|(_, r)| {
+            !matches!(
+                r.reference,
+                mk_core::SecretReference::Inline { .. } | mk_core::SecretReference::Postgres { .. }
+            )
+        }) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                &format!(
+                    "secret reference '{name}' of kind {} resolves on the server: only the \
+                     platform sets it (tenants:platform-config)",
+                    reference.reference.kind()
+                ),
+            );
+        }
     }
 
     // ── Pre-flight validation ─────────────────────────────────────────────
@@ -5712,17 +5820,19 @@ async fn provision_tenant(
     // this closes (manifest providers were validated but never persisted).
     let has_providers = manifest.providers.is_some();
     if manifest.config.is_some() || has_providers {
-        let cfg = manifest.config.as_ref();
-        let mut doc = TenantConfigDocument {
-            tenant_id: tenant_id.clone(),
-            fields: cfg.map(|c| c.fields.clone()).unwrap_or_default(),
-            secret_references: cfg.map(|c| c.secret_references.clone()).unwrap_or_default(),
+        let ownership = if config_writer == ConfigWriter::Platform {
+            TenantConfigOwnership::Platform
+        } else {
+            TenantConfigOwnership::Tenant
         };
-        if let Some(providers) = &manifest.providers {
-            apply_manifest_providers_to_config(providers, &mut doc);
-        }
+        let doc = manifest_config_document(&manifest, tenant_id.clone(), &ownership);
         if !doc.fields.is_empty() || !doc.secret_references.is_empty() {
-            match state.tenant_config_provider.upsert_config(doc).await {
+            match state
+                .tenant_config_provider
+                .write_config(doc, config_writer, WriteMode::Replace, None)
+                .await
+                .map(|(config, _)| config)
+            {
                 Ok(config) => {
                     audit_tenant_action_ext(
                         state.as_ref(),
@@ -8751,7 +8861,7 @@ mod tests {
             memory_layers: BTreeMap::new(),
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert_eq!(
             doc.fields.get(config_keys::LLM_PROVIDER).map(|f| &f.value),
             Some(&serde_json::json!("openai"))
@@ -8789,7 +8899,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert!(doc.fields.contains_key(config_keys::LLM_PROVIDER));
         assert!(
             !doc.fields.contains_key(config_keys::LLM_MODEL),
@@ -8815,7 +8925,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert_eq!(
             doc.fields
                 .get(config_keys::LLM_GOOGLE_PROJECT_ID)
@@ -8847,7 +8957,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert_eq!(
             doc.fields
                 .get(config_keys::EMBEDDING_BEDROCK_REGION)
@@ -8889,7 +8999,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
 
         assert!(
             doc.secret_references.contains_key("openai_key"),
@@ -8927,7 +9037,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         // Provider key still written; alias NOT fabricated.
         assert!(doc.fields.contains_key(config_keys::LLM_PROVIDER));
         assert!(!doc.secret_references.contains_key(config_keys::LLM_API_KEY));
@@ -8948,7 +9058,11 @@ mod tests {
                 value: serde_json::json!("keep-me"),
             },
         );
-        apply_manifest_providers_to_config(&ManifestProviders::default(), &mut doc);
+        apply_manifest_providers_to_config(
+            &ManifestProviders::default(),
+            &mut doc,
+            &TenantConfigOwnership::Platform,
+        );
         assert_eq!(doc.fields.len(), 1);
         assert_eq!(
             doc.fields.get("existing_key").unwrap().value,
@@ -8975,7 +9089,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
 
         assert_eq!(
             doc.fields
@@ -9023,7 +9137,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
 
         assert_eq!(
             doc.fields

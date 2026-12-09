@@ -4582,6 +4582,7 @@ mod tests {
             PostgresError::Database(_) => (),
             PostgresError::Serialization(_) => (),
             PostgresError::NotFound(_) => (),
+            PostgresError::NotAMember(_) => (),
         }
     }
 

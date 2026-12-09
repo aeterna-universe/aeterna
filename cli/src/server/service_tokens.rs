@@ -73,6 +73,10 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "tenants:provision",
     // With `tenants:provision`: a manifest may make someone TenantAdmin.
     crate::server::tenant_api::ASSIGN_TENANT_ADMIN_CAPABILITY,
+    // With `tenants:provision`: a manifest may set what only the platform
+    // sets (platform-owned config, server secret references, ambient
+    // credential providers, `deployment.*`).
+    crate::server::tenant_api::PLATFORM_CONFIG_CAPABILITY,
     "tenants:diff",
     "tenants:render",
     "tenants:watch",
