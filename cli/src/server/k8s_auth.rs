@@ -75,6 +75,10 @@ async fn validate_with(
     cfg: &KubernetesAuthConfig,
     allow_insecure: bool,
 ) -> Option<K8sIdentity> {
+    if !looks_like_service_account_token(token) {
+        debug!("k8s auth: bearer is not a JWT; not reviewed");
+        return None;
+    }
     let reviewer_token_path = cfg
         .sa_token_path
         .as_deref()
@@ -145,6 +149,35 @@ async fn validate_with(
     parse_token_review_response(body)
 }
 
+/// Largest bearer sent for review (service-account tokens are a few KB).
+const MAX_REVIEWED_TOKEN_LEN: usize = 8 * 1024;
+
+/// Whether `token` is shaped like a service-account token: a JWT of three
+/// base64url segments whose header is a JSON object naming `alg`. Anything
+/// else is refused without calling the API server, so garbage bearers cost
+/// no TokenReview. (This is not verification: TokenReview decides.)
+fn looks_like_service_account_token(token: &str) -> bool {
+    if token.len() > MAX_REVIEWED_TOKEN_LEN {
+        return false;
+    }
+    let segments: Vec<&str> = token.split('.').collect();
+    if segments.len() != 3
+        || segments.iter().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        return false;
+    }
+    // The header decodes as a JWT header (base64url JSON with `alg`).
+    jsonwebtoken::decode_header(token).is_ok()
+}
+
+/// The HTTP client for the API server. With a CA bundle, it trusts only
+/// that bundle (every certificate in it), not the built-in roots: the
+/// bundle pins the API server.
 async fn build_client(cfg: &KubernetesAuthConfig, allow_insecure: bool) -> Option<Client> {
     let ca_bundle_path = cfg
         .ca_bundle_path
@@ -155,11 +188,13 @@ async fn build_client(cfg: &KubernetesAuthConfig, allow_insecure: bool) -> Optio
     let mut builder = Client::builder();
     if ca_path.exists() {
         match tokio::fs::read(ca_path).await {
-            Ok(ca_bytes) => match Certificate::from_pem(&ca_bytes)
-                .or_else(|_| Certificate::from_der(&ca_bytes))
+            Ok(ca_bytes) => match Certificate::from_pem_bundle(&ca_bytes)
+                .ok()
+                .filter(|certs| !certs.is_empty())
+                .map_or_else(|| Certificate::from_der(&ca_bytes).map(|c| vec![c]), Ok)
             {
-                Ok(certificate) => {
-                    builder = builder.add_root_certificate(certificate);
+                Ok(certificates) => {
+                    builder = builder.tls_certs_only(certificates);
                 }
                 Err(error) => {
                     debug!(path = %ca_bundle_path, error = %error, "k8s CA bundle could not be parsed");
@@ -242,7 +277,9 @@ mod tests {
             ..KubernetesAuthConfig::default()
         };
 
-        assert!(validate_with("any-token", &cfg, false).await.is_none());
+        // JWT-shaped, so only the TLS rule can refuse it.
+        let token = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJrdWJlcm5ldGVzIn0.c2ln";
+        assert!(validate_with(token, &cfg, false).await.is_none());
         assert!(
             server
                 .received_requests()
@@ -251,7 +288,45 @@ mod tests {
                 .is_empty(),
             "the reviewer token was sent to an unverified server"
         );
-        assert!(validate_with("any-token", &cfg, true).await.is_some());
+        assert!(validate_with(token, &cfg, true).await.is_some());
+    }
+
+    /// A bearer that is not even shaped like a service-account token (a
+    /// JWT) never causes a TokenReview call: an unauthenticated client
+    /// cannot make the server call the API server for every garbage token.
+    #[tokio::test]
+    async fn a_token_that_is_not_a_jwt_is_not_reviewed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "status": {"authenticated": true, "user": {"username": "u"}}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let reviewer = dir.path().join("token");
+        std::fs::write(&reviewer, "reviewer-token").unwrap();
+        let cfg = KubernetesAuthConfig {
+            enabled: true,
+            api_server_url: Some(server.uri()),
+            sa_token_path: Some(reviewer.to_string_lossy().into_owned()),
+            ca_bundle_path: Some(dir.path().join("none").to_string_lossy().into_owned()),
+            ..KubernetesAuthConfig::default()
+        };
+        for garbage in ["any-token", "a.b.c", "x".repeat(10_000).as_str()] {
+            assert!(validate_with(garbage, &cfg, true).await.is_none());
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a garbage bearer reached the API server"
+        );
+        // A JWT-shaped token is reviewed (development mode, plain HTTP).
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJrdWJlcm5ldGVzIn0.c2ln";
+        assert!(validate_with(jwt, &cfg, true).await.is_some());
     }
 
     #[tokio::test]

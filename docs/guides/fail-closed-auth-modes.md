@@ -57,7 +57,13 @@ and only with a CA bundle to verify the API server
 (`AETERNA_K8S_AUTH_CA_BUNDLE_PATH`, default the in-cluster service account
 CA). Without one the token is refused, so the reviewer's own token is
 never sent to an unverified server; plain HTTP or an unverified
-certificate is accepted only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`.
+certificate is accepted only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`. The
+bundle pins the API server: the client trusts every certificate in it and
+nothing else (not the built-in public roots). A bearer that is not shaped
+like a service-account token (a JWT, at most 8 KB) is refused without a
+TokenReview call. Token reviews are not cached: a cache would not reduce the
+calls forged tokens cause (each differs), and would keep a deleted service
+account's token valid on each replica until it expired.
 
 ### Required configuration
 
