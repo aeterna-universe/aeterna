@@ -2191,36 +2191,91 @@ async fn r3_mcp_tools_enforce_a_role_floor_in_code() {
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r3_f12_mcp_graph_tools_ignore_an_argument_tenant() {
     let w = World::build("r3_f12_graph").await;
+    // The victim's graph: edges in tenant `other`, written by its admin.
+    let eve = w.api("eve");
+    for (source, target, edge) in [
+        ("victim-src", "victim-tgt", "violates"),
+        ("victim-impl", "victim-spec", "implements"),
+        ("victim-tgt", "victim-end", "related_to"),
+    ] {
+        let resp = eve
+            .mcp_call(
+                "graph_link",
+                ctx("other"),
+                json!({"source_id": source, "target_id": target, "edge_type": edge}),
+            )
+            .await;
+        assert!(!mcp_refused(&resp), "seeding {source}->{target}: {resp}");
+    }
+    // Control: the victim's own tenant sees its graph, so the checks below
+    // can fail.
+    let own = eve
+        .mcp_call(
+            "graph_traverse",
+            ctx("other"),
+            json!({"node_id": "victim-src"}),
+        )
+        .await;
+    assert!(
+        own.to_string().contains("victim-tgt"),
+        "the seeded graph is not readable in its own tenant: {own}"
+    );
+    let own = eve
+        .mcp_call("graph_violations", ctx("other"), json!({}))
+        .await;
+    assert!(own.to_string().contains("victim-src"), "{own}");
+
+    // victor (acme) names the victim tenant and its nodes in the arguments:
+    // nothing of it comes back.
     let victor = w.api("victor");
     for (tool, args) in [
         (
             "graph_traverse",
-            json!({"start_node_id": "n", "tenant_id": w.other}),
+            json!({"node_id": "victim-src", "tenant_id": w.other}),
         ),
         (
             "graph_find_path",
-            json!({"source_id": "a", "target_id": "b", "tenant_id": w.other}),
+            json!({"start_id": "victim-src", "end_id": "victim-end", "tenant_id": w.other}),
         ),
         ("graph_violations", json!({"tenant_id": w.other})),
         (
             "graph_implementations",
-            json!({"spec_id": "s", "tenant_id": w.other}),
+            json!({"knowledge_id": "victim-spec", "tenant_id": w.other}),
         ),
         (
             "graph_context",
-            json!({"node_id": "n", "tenant_id": w.other}),
+            json!({"file_path": "victim-src", "tenant_id": w.other}),
         ),
         (
             "graph_related",
-            json!({"node_id": "n", "tenant_id": w.other}),
+            json!({"node_id": "victim-tgt", "tenant_id": w.other}),
         ),
     ] {
-        let resp = victor.mcp_call(tool, ctx("acme"), args).await;
+        let resp = victor.mcp_call(tool, ctx("acme"), args.clone()).await;
         let text = resp.to_string();
         assert!(
             !text.contains(&w.other) && !text.contains("Catalog Error"),
             "{tool} leaked the argument tenant or a storage error: {resp}"
         );
+        // Ids of the victim's graph the arguments do not name: any of them
+        // in the answer came from the victim's tenant.
+        let named = args.to_string();
+        for victim in [
+            "victim-src",
+            "victim-tgt",
+            "victim-end",
+            "victim-impl",
+            "victim-spec",
+        ] {
+            if !named.contains(victim) {
+                assert!(
+                    !text.contains(victim),
+                    "{tool} returned the victim's {victim}: {resp}"
+                );
+            }
+        }
+        // The tool ran (a refusal would prove nothing about the query).
+        assert!(!mcp_refused(&resp), "{tool} was refused: {resp}");
     }
     w.teardown().await;
 }
