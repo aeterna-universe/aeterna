@@ -3302,29 +3302,99 @@ async fn r3_every_route_checks_membership_of_the_named_tenant() {
     w.teardown().await;
 }
 
-/// Lint: no request handler reads identity headers itself; they are read
-/// only by the shared identity resolution (`context.rs`, `mod.rs`,
-/// `auth_middleware.rs`) and only in dev-header mode.
+/// The identity header names: a request that sets one of them must never
+/// choose who it is or which tenant it acts in.
+const IDENTITY_HEADERS: [&str; 4] = ["x-tenant-id", "x-user-id", "x-user-role", "x-agent-id"];
+
+/// Files that may name an identity header, and why. Everything else in the
+/// production code of every workspace crate must not, by any means: a
+/// `.get("x-…")`, a helper call, a header-name constant.
+const IDENTITY_HEADER_ALLOWED: [(&str, &str); 10] = [
+    // The server's one identity extractor (dev-header mode only).
+    ("cli/src/server/context.rs", "server identity extractor"),
+    ("cli/src/server/mod.rs", "server identity extractor"),
+    (
+        "cli/src/server/auth_middleware.rs",
+        "server identity extractor",
+    ),
+    // Puts the JSON-RPC payload's tenant on the request for the extractor,
+    // which checks membership.
+    ("cli/src/server/mcp_transport.rs", "feeds the extractor"),
+    // The A2A agent's one identity extractor: headers only with
+    // authentication off; otherwise the proxy-verified identity.
+    ("agent-a2a/src/auth.rs", "A2A identity extractor"),
+    (
+        "agent-a2a/src/config.rs",
+        "trusted-proxy header name setting",
+    ),
+    // Outbound clients: they send the headers, they do not trust them.
+    ("cli/src/client.rs", "outbound client"),
+    ("knowledge/src/governance_client.rs", "outbound client"),
+    ("bench/src/api.rs", "outbound client"),
+    // Trace labels only; never an authorization input.
+    ("observability/src/trace_correlation.rs", "trace labels"),
+];
+
+/// Whether `text` names an identity header in a string literal, in any case.
+fn names_identity_header(text: &str) -> bool {
+    let re = regex::Regex::new(r#"(?i)"x-(tenant-id|user-id|user-role|agent-id)""#).expect("regex");
+    re.is_match(text)
+}
+
+/// The workspace members, read from the root `Cargo.toml`.
+fn workspace_members(root: &std::path::Path) -> Vec<String> {
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest");
+    let start = manifest.find("members = [").expect("members list");
+    let end = start + manifest[start..].find(']').expect("members end");
+    regex::Regex::new(r#""([^"]+)""#)
+        .expect("regex")
+        .captures_iter(&manifest[start..end])
+        .map(|c| c[1].to_string())
+        .collect()
+}
+
+/// The detector itself catches the shapes that slipped past the first
+/// version of this lint.
+#[test]
+fn r4_identity_header_detector_catches_helpers_and_constants() {
+    assert!(names_identity_header(
+        r#"header_value(headers, "x-tenant-id")"#
+    ));
+    assert!(names_identity_header(r#"const H: &str = "X-User-Role";"#));
+    assert!(names_identity_header(
+        r#"HeaderName::from_static("x-agent-id")"#
+    ));
+    assert!(names_identity_header(r#".get("X-User-ID")"#));
+    assert!(!names_identity_header(r#".get("x-trace-id")"#));
+    assert_eq!(IDENTITY_HEADERS.len(), 4);
+}
+
+/// Lint: no code of any workspace crate (every crate that serves requests,
+/// `agent-a2a` included) reads identity headers itself; they are named only
+/// by the files in [`IDENTITY_HEADER_ALLOWED`]. Test modules are exempt.
 #[test]
 fn r3_no_handler_reads_identity_headers() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let allowed = [
-        "cli/src/server/context.rs",
-        "cli/src/server/mod.rs",
-        "cli/src/server/auth_middleware.rs",
-    ];
-    let re = regex::Regex::new(r#"(?i)\.get\(\s*"x-(tenant-id|user-id|user-role)"\s*\)"#)
-        .expect("regex");
-    let mut offenders = Vec::new();
-    for dir in [
-        "cli/src",
-        "knowledge/src",
-        "tools/src",
-        "sync/src",
-        "memory/src",
-        "storage/src",
+    let members = workspace_members(&root);
+    for serving in [
+        "cli",
+        "agent-a2a",
+        "knowledge",
+        "tools",
+        "sync",
+        "memory",
+        "storage",
+        "idp-sync",
     ] {
-        let mut stack = vec![root.join(dir)];
+        assert!(
+            members.iter().any(|m| m == serving),
+            "workspace member {serving} is missing from the lint"
+        );
+    }
+    let mut offenders = Vec::new();
+    let mut allowed_seen = std::collections::HashSet::new();
+    for member in &members {
+        let mut stack = vec![root.join(member).join("src")];
         while let Some(d) = stack.pop() {
             for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 let p = entry.path();
@@ -3340,11 +3410,13 @@ fn r3_no_handler_reads_identity_headers() {
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                if allowed.iter().any(|a| rel == *a) {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                if !names_identity_header(production_part(&text)) {
                     continue;
                 }
-                let text = std::fs::read_to_string(&p).unwrap_or_default();
-                if re.is_match(production_part(&text)) {
+                if IDENTITY_HEADER_ALLOWED.iter().any(|(a, _)| rel == *a) {
+                    allowed_seen.insert(rel);
+                } else {
                     offenders.push(rel);
                 }
             }
@@ -3352,8 +3424,16 @@ fn r3_no_handler_reads_identity_headers() {
     }
     assert!(
         offenders.is_empty(),
-        "identity headers read outside the extractor: {offenders:?}"
+        "identity headers named outside the extractors: {offenders:?}"
     );
+    // The extractors are still where the allow-list says (a stale entry
+    // would silently allow a new file of that name).
+    for must in ["cli/src/server/context.rs", "agent-a2a/src/auth.rs"] {
+        assert!(
+            allowed_seen.contains(must),
+            "{must} no longer names the headers"
+        );
+    }
 }
 
 /// Admin-UI web login: the OAuth `state` is bound to the browser that
