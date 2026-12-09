@@ -13,11 +13,7 @@ related:
   - storage
 ---
 
-## Purpose
-
-The Tenant Provider Configuration capability enables per-tenant override of LLM and embedding provider settings in a multi-tenant Aeterna deployment. It bridges the existing tenant config infrastructure (`TenantConfigProvider`, `TenantConfigDocument`, Kubernetes-backed secrets) to the existing provider factory system (`create_llm_service`, `create_embedding_service`) through a caching service registry that lazily initializes and caches provider instances per tenant with TTL-based invalidation. Tenants without provider configuration automatically fall back to the platform default provider configured via environment variables.
-
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Well-Known Config Field Names
 The system SHALL define standardized config field names for per-tenant LLM and embedding provider configuration.

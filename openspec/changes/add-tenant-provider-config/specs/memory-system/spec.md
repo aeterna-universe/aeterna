@@ -1,4 +1,4 @@
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: Tenant-Aware Provider Resolution in Memory Operations
 The memory system SHALL resolve LLM and embedding services per-tenant at request time instead of using boot-time singletons.

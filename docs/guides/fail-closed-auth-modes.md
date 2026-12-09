@@ -60,7 +60,12 @@ its OAuth `state` to the browser that started it with an HttpOnly,
 `SameSite=Lax` cookie (`Secure` when the redirect base is `https://`); a
 callback without that browser's cookie is refused with
 `error=invalid_state`, so a callback link made by someone else cannot log a
-victim into the sender's account.
+victim into the sender's account. Every value the callback puts into the
+redirect is percent-encoded (an `error` from the provider cannot plant a
+token fragment), and the admin UI starts each login with a random nonce
+kept in `sessionStorage` (`/auth/web/authorize?nonce=…`, 16-128 URL-safe
+characters, kept with the OAuth state in Redis): it accepts tokens from the
+fragment only when they come back with that nonce, once.
 
 Kubernetes authentication calls the TokenReview API only over `https://`
 and only with a CA bundle to verify the API server
