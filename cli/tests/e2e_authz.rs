@@ -3036,15 +3036,34 @@ async fn r3_f8_github_webhook_verifies_the_signature_first() {
     assert_eq!(s, StatusCode::CONFLICT, "replayed delivery");
     // Oversized bodies are refused before anything else.
     let big = "x".repeat(30 * 1024 * 1024);
-    let resp = http
+    // The server answers 413 and closes without reading the body, so the
+    // client either sees the 413 or, when it is still writing, a broken
+    // connection. Both are a refusal; a 2xx or any other status is not.
+    match http
         .post(&url)
         .header("X-GitHub-Event", "ping")
         .header("X-GitHub-Delivery", uuid::Uuid::new_v4().to_string())
         .body(big)
         .send()
         .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    {
+        Ok(resp) => assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE),
+        Err(e) => assert!(
+            e.is_request() || e.is_body(),
+            "oversized delivery failed some other way: {e:?}"
+        ),
+    }
+    // The server is still up and still accepts a small signed delivery.
+    let s = signed(
+        http.clone(),
+        uuid::Uuid::new_v4().to_string(),
+        json!({"zen": "again"}).to_string(),
+    )
+    .await;
+    assert!(
+        s.is_success(),
+        "signed delivery after the oversized one: {s}"
+    );
     w.teardown().await;
 }
 
