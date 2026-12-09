@@ -4834,3 +4834,111 @@ async fn r4_r7_a_signed_webhook_body_is_accepted_once() {
     drop(replica);
     w.teardown().await;
 }
+
+/// C8: every path that grants or removes a role writes `role_granted` /
+/// `role_revoked` audit rows naming the subject, unit and role: project,
+/// team and org member routes, the tenant unit-role routes, and the MCP
+/// user-role tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_c8_every_role_change_path_writes_role_audit_rows() {
+    let w = World::build("r4_c8").await;
+    let ta = w.api("tadmin");
+    let audit = |unit: String| {
+        let pool = w.env.pool.clone();
+        let bob = w.bob.clone();
+        async move {
+            // (row id, action, role); ids are UUIDs, so new rows are told
+            // apart by id, not by position.
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT id::text, action, lower(COALESCE(details->>'role', '')) \
+                 FROM governance_audit_log \
+                 WHERE target_id = $1 AND details->>'unitId' = $2 \
+                   AND action IN ('role_granted', 'role_revoked')",
+            )
+            .bind(&bob)
+            .bind(&unit)
+            .fetch_all(&pool)
+            .await
+            .expect("audit rows")
+        }
+    };
+    for (kind, unit) in [("project", &w.p2), ("team", &w.team1), ("org", &w.org1)] {
+        let base = format!("/{kind}/{unit}/members");
+        let before = audit(unit.clone()).await;
+        let (s, b) = ta
+            .post(
+                &base,
+                Some("acme"),
+                json!({"userId": w.bob, "role": "techlead"}),
+            )
+            .await;
+        assert!(s.is_success(), "{kind} member add: {s} {b}");
+        let (s, b) = ta
+            .send(
+                Method::PUT,
+                &format!("{base}/{}/role", w.bob),
+                Some("acme"),
+                Some(json!({"role": "architect"})),
+            )
+            .await;
+        assert!(s.is_success(), "{kind} set role: {s} {b}");
+        let (s, b) = ta
+            .send(
+                Method::DELETE,
+                &format!("{base}/{}", w.bob),
+                Some("acme"),
+                None,
+            )
+            .await;
+        assert!(s.is_success(), "{kind} member remove: {s} {b}");
+        let new: Vec<(String, String)> = audit(unit.clone())
+            .await
+            .into_iter()
+            .filter(|r| !before.contains(r))
+            .map(|(_, a, r)| (a, r))
+            .collect();
+        for expected in [
+            ("role_granted", "techlead"),
+            ("role_revoked", "techlead"),
+            ("role_granted", "architect"),
+            ("role_revoked", "architect"),
+        ] {
+            assert!(
+                new.iter().any(|(a, r)| a == expected.0 && r == expected.1),
+                "{kind}: no {expected:?} audit row in {new:?}"
+            );
+        }
+    }
+
+    // The MCP user-role tools.
+    let before = audit(w.p2.clone()).await;
+    let resp = ta
+        .mcp_call(
+            "governance_role_assign",
+            ctx("acme"),
+            json!({"user_id": w.bob, "unit_id": w.p2, "role": "developer"}),
+        )
+        .await;
+    assert!(!mcp_refused(&resp), "assign: {resp}");
+    let resp = ta
+        .mcp_call(
+            "governance_role_remove",
+            ctx("acme"),
+            json!({"user_id": w.bob, "unit_id": w.p2, "role": "developer"}),
+        )
+        .await;
+    assert!(!mcp_refused(&resp), "remove: {resp}");
+    let new: Vec<(String, String)> = audit(w.p2.clone())
+        .await
+        .into_iter()
+        .filter(|r| !before.contains(r))
+        .map(|(_, a, r)| (a, r))
+        .collect();
+    assert!(
+        new.contains(&("role_granted".into(), "developer".into()))
+            && new.contains(&("role_revoked".into(), "developer".into())),
+        "MCP role tools wrote {new:?}"
+    );
+    w.teardown().await;
+}

@@ -470,6 +470,15 @@ async fn add_member(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                org_id.as_str(),
+                &role.to_string(),
+            )
+            .await;
             persist_event(
                 &state,
                 &ctx,
@@ -562,6 +571,15 @@ async fn remove_member(
         {
             return super::authz::role_removal_failed(&err, "org_member_remove_failed");
         }
+        super::authz::audit_role_change(
+            &state,
+            &ctx,
+            super::authz::RoleChange::Revoked,
+            user_id.as_str(),
+            org_id.as_str(),
+            &role.to_string(),
+        )
+        .await;
     }
 
     audit_action(
@@ -631,6 +649,7 @@ async fn set_member_role(
         }
     }
     for current_role in current_roles {
+        let removed = current_role.to_string();
         if let Err(err) = state
             .postgres
             .remove_role_scoped(&ctx, &user_id, &org_id, current_role)
@@ -638,6 +657,15 @@ async fn set_member_role(
         {
             return super::authz::role_removal_failed(&err, "org_member_set_role_failed");
         }
+        super::authz::audit_role_change(
+            &state,
+            &ctx,
+            super::authz::RoleChange::Revoked,
+            user_id.as_str(),
+            org_id.as_str(),
+            &removed,
+        )
+        .await;
     }
     match state
         .postgres
@@ -645,6 +673,15 @@ async fn set_member_role(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                org_id.as_str(),
+                &role.to_string(),
+            )
+            .await;
             audit_action(
                 &state,
                 &ctx,

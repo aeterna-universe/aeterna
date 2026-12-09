@@ -2585,6 +2585,15 @@ async fn assign_unit_role(
         .await
     {
         Ok(()) => {
+            crate::server::authz::audit_role_change(
+                &state,
+                &ctx,
+                crate::server::authz::RoleChange::Granted,
+                user_id.as_str(),
+                unit.as_str(),
+                &req.role.to_string(),
+            )
+            .await;
             let now = chrono::Utc::now().timestamp();
             persist_governance_event(
                 state.as_ref(),
@@ -2710,6 +2719,15 @@ async fn remove_unit_role(
         .await
     {
         Ok(()) => {
+            crate::server::authz::audit_role_change(
+                &state,
+                &ctx,
+                crate::server::authz::RoleChange::Revoked,
+                user_id.as_str(),
+                unit.as_str(),
+                &role.to_string(),
+            )
+            .await;
             let now = chrono::Utc::now().timestamp();
             persist_governance_event(
                 state.as_ref(),
@@ -6136,6 +6154,15 @@ async fn provision_tenant(
                         org.name, member.user_id
                     ));
                 } else {
+                    crate::server::authz::audit_role_change(
+                        &state,
+                        &tenant_ctx,
+                        crate::server::authz::RoleChange::Granted,
+                        user_id.as_str(),
+                        org_id.as_str(),
+                        &member.role.to_string(),
+                    )
+                    .await;
                     persist_governance_event(
                         state.as_ref(),
                         &ctx,
@@ -6220,6 +6247,15 @@ async fn provision_tenant(
                             team.name, member.user_id
                         ));
                     } else {
+                        crate::server::authz::audit_role_change(
+                            &state,
+                            &tenant_ctx,
+                            crate::server::authz::RoleChange::Granted,
+                            user_id.as_str(),
+                            team_id.as_str(),
+                            &member.role.to_string(),
+                        )
+                        .await;
                         persist_governance_event(
                             state.as_ref(),
                             &ctx,
@@ -6380,6 +6416,15 @@ async fn provision_tenant(
                 .await
             {
                 Ok(()) => {
+                    crate::server::authz::audit_role_change(
+                        &state,
+                        &tenant_ctx,
+                        crate::server::authz::RoleChange::Granted,
+                        user_id.as_str(),
+                        unit_id.as_str(),
+                        &assignment.role.to_string(),
+                    )
+                    .await;
                     persist_governance_event(
                         state.as_ref(),
                         &ctx,
