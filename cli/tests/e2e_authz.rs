@@ -4997,3 +4997,47 @@ async fn r4_c8_every_role_change_path_writes_role_audit_rows() {
     );
     w.teardown().await;
 }
+
+/// Left-over: the GitHub sync locks are shared by every replica (Postgres
+/// advisory locks), not per process: a sync held anywhere makes another
+/// replica answer 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn r4_github_sync_locks_are_shared_between_replicas() {
+    let w = World::build("r4_sync_locks").await;
+    // Another replica (here: a plain session) holds the tenant's sync lock.
+    let mut holder = w.env.pool.acquire().await.expect("connection");
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtextextended('aeterna:github-sync:' || $1, 0))",
+    )
+    .bind(&w.acme)
+    .fetch_one(&mut *holder)
+    .await
+    .expect("lock");
+    assert!(locked);
+    let (s, b) = w
+        .admin
+        .post(
+            &format!("/admin/tenants/{}/sync/github", w.acme),
+            Some("acme"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "tenant sync while another replica syncs: {b}"
+    );
+    // The all-tenants sync skips (reports) the tenant being synced.
+    let locked_all: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtextextended('aeterna:github-sync:all', 0))",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .expect("lock");
+    assert!(locked_all);
+    let (s, b) = w.admin.post("/admin/sync/github", None, json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "second all-tenants sync: {b}");
+    drop(holder);
+    w.teardown().await;
+}

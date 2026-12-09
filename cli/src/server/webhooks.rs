@@ -419,7 +419,7 @@ async fn trigger_incremental_sync(state: &Arc<AppState>, org_name: &str) {
             // already running may have read the organisation before this
             // delivery's change, so this one waits for it rather than being
             // dropped (deliveries meanwhile are debounced into this one).
-            let Some(lock) = SyncLock::acquire_waiting(&pool).await else {
+            let Some(lock) = acquire_sync_lock_waiting(&pool, &tenant_id).await else {
                 tracing::warn!("GitHub org sync lock not available; webhook sync skipped");
                 return;
             };
@@ -442,44 +442,22 @@ async fn trigger_incremental_sync(state: &Arc<AppState>, org_name: &str) {
     });
 }
 
-/// Advisory-lock key of the GitHub org sync.
-const GITHUB_SYNC_LOCK_KEY: i64 = 0x6165_7465_7267_6873;
-
-/// The session-level advisory lock that serialises GitHub org syncs across
-/// replicas. It holds its own connection, taken out of the pool, so the lock
-/// goes with the session when the connection is closed or dropped.
-struct SyncLock {
-    conn: sqlx::PgConnection,
-}
-
-impl SyncLock {
-    async fn try_acquire(pool: &sqlx::PgPool) -> Option<Self> {
-        let mut conn = pool.acquire().await.ok()?.detach();
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(GITHUB_SYNC_LOCK_KEY)
-            .fetch_one(&mut conn)
-            .await
-            .ok()?;
-        locked.then_some(Self { conn })
-    }
-
-    /// [`Self::try_acquire`], retried for up to ten minutes.
-    async fn acquire_waiting(pool: &sqlx::PgPool) -> Option<Self> {
-        for _ in 0..300 {
-            if let Some(lock) = Self::try_acquire(pool).await {
-                return Some(lock);
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+/// The tenant sync lock ([`super::admin_sync::tenant_sync_lock_name`]),
+/// shared with the admin sync routes, retried for up to ten minutes.
+async fn acquire_sync_lock_waiting(
+    pool: &sqlx::PgPool,
+    tenant: &uuid::Uuid,
+) -> Option<super::admin_sync::PgAdvisoryLock> {
+    let name = super::admin_sync::tenant_sync_lock_name(tenant);
+    for _ in 0..300 {
+        match super::admin_sync::PgAdvisoryLock::try_acquire(pool, &name).await {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "org sync lock attempt failed"),
         }
-        None
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
-
-    async fn release(self) {
-        use sqlx::Connection;
-        if let Err(err) = self.conn.close().await {
-            tracing::warn!(error = %err, "closing the org sync lock connection failed");
-        }
-    }
+    None
 }
 
 /// Derive the `TenantContext` for webhook-triggered governance events.
