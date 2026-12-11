@@ -4,7 +4,7 @@
  * Shared types for the plugin, matching the Aeterna Rust backend API.
  */
 /** Memory layers in Aeterna's 7-layer hierarchy (most specific to least) */
-export type MemoryLayer = "agent" | "user" | "session" | "project" | "team" | "org" | "company";
+export type MemoryLayer = "agent" | "user" | "session" | "project" | "team" | "org" | "tenant";
 /** Memory entry as stored in Aeterna */
 export interface MemoryEntry {
     id: string;
@@ -68,10 +68,21 @@ export interface SyncConflictEntry {
     remote_content: string;
     remote_updated_at: string;
 }
+/** Layer of an add that names none. The server registers no Session-layer
+ * provider, and the User layer needs no project. */
+export declare const DEFAULT_MEMORY_LAYER: MemoryLayer;
+export interface SyncRejectedEntry {
+    id: string;
+    /** e.g. `not_found` (an id the caller cannot see or did not write),
+     * `forbidden_layer` (no role to write that layer). */
+    reason: string;
+}
 export interface SyncPushResponse {
     cursor: string;
     conflicts: SyncConflictEntry[];
     embeddings: Record<string, number[]>;
+    /** Entries the server did not store. */
+    rejected?: SyncRejectedEntry[];
 }
 export interface SyncPullParams {
     sinceCursor?: string;
@@ -95,7 +106,7 @@ export interface SyncPullResponse {
     has_more: boolean;
 }
 /** Knowledge scope levels */
-export type KnowledgeScope = "project" | "team" | "org" | "company";
+export type KnowledgeScope = "project" | "team" | "org" | "tenant";
 /** Knowledge item types */
 export type KnowledgeType = "adr" | "pattern" | "policy" | "reference";
 /** Knowledge entry from the repository */
@@ -153,13 +164,15 @@ export interface SyncStatus {
     syncHealth: "healthy" | "degraded" | "error";
     errors?: string[];
 }
-/** Governance status for the project/team/org */
+/** Governance status of the caller's scope (`GET /api/v1/govern/status`) */
 export interface GovernanceStatus {
-    activePolicies: number;
-    pendingProposals: number;
-    recentViolations: number;
-    driftDetected: boolean;
-    notifications: GovernanceEvent[];
+    /** False when the server refused or failed the request (`error` says why). */
+    available: boolean;
+    pendingRequests: number;
+    yourPendingApprovals: number;
+    scope?: string;
+    config?: Record<string, unknown>;
+    error?: string;
 }
 /** Session context for Aeterna operations */
 export interface SessionContext {
@@ -168,7 +181,7 @@ export interface SessionContext {
     project?: string;
     team?: string;
     org?: string;
-    company?: string;
+    tenant?: string;
     startedAt: string;
 }
 /** Tool execution record for capture */
@@ -257,8 +270,14 @@ export interface PluginAuthTokens {
 }
 /** Configuration for the Aeterna client */
 export interface AeternaClientConfig {
-    /** Project name for context */
+    /**
+     * Aeterna project name. Sent as `projectName` on memory calls when no
+     * `projectId` is configured; the server resolves it to the one project of
+     * that name in the tenant and checks the caller's role on it.
+     */
     project: string;
+    /** Aeterna project id (`AETERNA_PROJECT_ID`); preferred over the name. */
+    projectId?: string;
     /** Working directory */
     directory: string;
     /** Aeterna server URL (defaults to AETERNA_SERVER_URL env var) */
@@ -427,15 +446,16 @@ export interface GraphEdge {
     target: string;
     relation: string;
     weight?: number;
+    /** RFC3339 time the relationship became true (valid time). */
+    validFrom?: string;
+    /** RFC3339 time the relationship stopped being true; absent/null while valid. */
+    invalidAt?: string | null;
     properties?: Record<string, unknown>;
 }
-/** Parameters for graph query */
+/** Parameters for graph query (`graph_query` tool) */
 export interface GraphQueryParams {
-    startNodeId: string;
-    relations?: string[];
-    depth?: number;
+    query: string;
     limit?: number;
-    direction?: "outgoing" | "incoming" | "both";
 }
 /** Graph query result */
 export interface GraphQueryResult {
@@ -447,19 +467,20 @@ export interface GraphQueryResult {
         totalWeight: number;
     }>;
 }
-/** Parameters for finding graph neighbors */
+/** Parameters for finding graph neighbors (`graph_neighbors` tool) */
 export interface GraphNeighborsParams {
     nodeId: string;
-    relations?: string[];
     depth?: number;
-    limit?: number;
+    /** RFC3339 instant; only edges valid then (default: now). */
+    asOf?: string;
 }
-/** Parameters for finding graph path */
+/** Parameters for finding graph path (`graph_path` tool) */
 export interface GraphPathParams {
     sourceId: string;
     targetId: string;
-    maxDepth?: number;
-    relations?: string[];
+    maxHops?: number;
+    /** RFC3339 instant; only edges valid then (default: now). */
+    asOf?: string;
 }
 /** Graph path result */
 export interface GraphPath {

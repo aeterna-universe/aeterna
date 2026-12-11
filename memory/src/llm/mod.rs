@@ -5,6 +5,8 @@ pub mod mock;
 
 #[cfg(feature = "llm-integration")]
 pub mod aisdk;
+#[cfg(feature = "anthropic-provider")]
+pub mod anthropic;
 #[cfg(feature = "bedrock-provider")]
 pub mod bedrock;
 #[cfg(feature = "llm-integration")]
@@ -17,6 +19,8 @@ pub mod openai;
 
 #[cfg(feature = "llm-integration")]
 pub use aisdk::AisdkLlmService;
+#[cfg(feature = "anthropic-provider")]
+pub use anthropic::AnthropicLlmService;
 #[cfg(feature = "bedrock-provider")]
 pub use bedrock::BedrockLlmService;
 #[cfg(feature = "llm-integration")]

@@ -1,6 +1,7 @@
 import { LocalDatabase } from "./db.js";
+import { DEFAULT_MEMORY_LAYER } from "../types.js";
 const LOCAL_LAYERS = ["agent", "user", "session"];
-const SHARED_LAYERS = ["project", "team", "org", "company"];
+const SHARED_LAYERS = ["project", "team", "org", "tenant"];
 export class LocalMemoryManager {
     localDb;
     db;
@@ -16,7 +17,7 @@ export class LocalMemoryManager {
     add(params) {
         const now = Date.now();
         const id = crypto.randomUUID();
-        const layer = params.layer ?? "session";
+        const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
         if (!LOCAL_LAYERS.includes(layer)) {
             throw new Error(`Layer ${layer} is not local-owned`);
         }
@@ -258,7 +259,7 @@ export class LocalMemoryManager {
           FROM memories
           WHERE ownership = 'cached'
             AND deleted_at IS NULL
-            AND layer IN ('project', 'team', 'org', 'company')
+            AND layer IN ('project', 'team', 'org', 'tenant')
             AND content LIKE @pattern
           ORDER BY updated_at DESC
           LIMIT @limit
@@ -284,7 +285,7 @@ export class LocalMemoryManager {
         FROM memories
         WHERE ownership = 'cached'
           AND deleted_at IS NULL
-          AND layer IN ('project', 'team', 'org', 'company')
+          AND layer IN ('project', 'team', 'org', 'tenant')
         ORDER BY updated_at DESC
         LIMIT @limit
         `)

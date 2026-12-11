@@ -334,6 +334,11 @@ describe("AeternaClient.logoutAuth", () => {
     expect(url).toBe("http://localhost:18080/api/v1/auth/plugin/logout");
     const body = JSON.parse(opts.body as string);
     expect(body.refresh_token).toBe("refresh-uuid-1234");
+    // The access token goes as bearer, so the server ends the session's
+    // access tokens too.
+    expect((opts.headers as Record<string, string>).Authorization).toBe(
+      "Bearer aeterna.access.jwt",
+    );
 
     expect(client.getAccessToken()).toBe("");
     expect(client.hasRefreshToken()).toBe(false);

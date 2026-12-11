@@ -1,5 +1,6 @@
+import { DEFAULT_MEMORY_LAYER } from "../types.js";
 const PERSONAL_LAYERS = ["agent", "user", "session"];
-const SHARED_LAYERS = ["project", "team", "org", "company"];
+const SHARED_LAYERS = ["project", "team", "org", "tenant"];
 export class MemoryRouter {
     localManager;
     client;
@@ -19,7 +20,7 @@ export class MemoryRouter {
                 "project",
                 "team",
                 "org",
-                "company",
+                "tenant",
             ];
         const localLayers = allLayers.filter((layer) => PERSONAL_LAYERS.includes(layer));
         const sharedLayers = allLayers.filter((layer) => SHARED_LAYERS.includes(layer));
@@ -67,7 +68,7 @@ export class MemoryRouter {
         return merged.sort((a, b) => b.score - a.score).slice(0, limit);
     }
     async add(params) {
-        const layer = params.layer ?? "session";
+        const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
         if (PERSONAL_LAYERS.includes(layer)) {
             return this.localManager.add({
                 ...params,

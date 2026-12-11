@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 pub trait StorageBackend: Send + Sync {
     type Error;
 
+    /// The role store used to authorise privileged operations
+    /// ([`crate::authz`]). `None` (the default) makes every privileged
+    /// operation through this backend fail closed.
+    fn grant_store(&self) -> Option<&dyn crate::authz::GrantStore> {
+        None
+    }
+
     async fn store(
         &self,
         ctx: crate::types::TenantContext,
@@ -270,6 +277,56 @@ pub trait MemoryProviderAdapter: Send + Sync {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<(Vec<crate::types::MemoryEntry>, Option<String>), Self::Error>;
+
+    /// Change only the fields named in `patch` on entry `id`; a missing
+    /// entry, or one that fails `patch.condition`, is left alone (`Ok`).
+    ///
+    /// Providers whose store can update fields in place should override
+    /// this so that concurrent patches of different fields cannot overwrite
+    /// each other. The default is a read-modify-write through [`get`] and
+    /// [`update`], which is only safe with a single writer per entry.
+    ///
+    /// [`get`]: MemoryProviderAdapter::get
+    /// [`update`]: MemoryProviderAdapter::update
+    async fn patch(
+        &self,
+        ctx: crate::types::TenantContext,
+        id: &str,
+        patch: crate::types::MemoryPatch,
+    ) -> Result<(), Self::Error> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let Some(mut entry) = self.get(ctx.clone(), id).await? else {
+            return Ok(());
+        };
+        if !patch.matches(&entry) {
+            return Ok(());
+        }
+        patch.apply_to(&mut entry);
+        self.update(ctx, entry).await
+    }
+
+    /// Write an archived memory back for `tenant_id` (backup import),
+    /// keeping the owner stamps it carries. The entry's tenant is set to
+    /// `tenant_id` whatever the archive says, and an id stored for another
+    /// tenant is never overwritten ([`RestoreOutcome::ForeignTenant`]). With
+    /// `dry_run` nothing is written; the outcome says what would happen.
+    ///
+    /// The default reports [`RestoreOutcome::Unsupported`].
+    ///
+    /// [`RestoreOutcome::ForeignTenant`]: crate::types::RestoreOutcome::ForeignTenant
+    /// [`RestoreOutcome::Unsupported`]: crate::types::RestoreOutcome::Unsupported
+    async fn restore(
+        &self,
+        tenant_id: &crate::types::TenantId,
+        entry: crate::types::MemoryEntry,
+        mode: crate::types::RestoreMode,
+        dry_run: bool,
+    ) -> Result<crate::types::RestoreOutcome, Self::Error> {
+        let _ = (tenant_id, entry, mode, dry_run);
+        Ok(crate::types::RestoreOutcome::Unsupported)
+    }
 }
 
 #[async_trait]

@@ -1,5 +1,6 @@
 import type { Database as SqliteDatabase } from "bun:sqlite";
 import { LocalDatabase } from "./db.js";
+import { DEFAULT_MEMORY_LAYER } from "../types.js";
 import type { LocalConfig } from "./config.js";
 import type {
   MemoryAddParams,
@@ -109,7 +110,7 @@ export class LocalMemoryManager {
   add(params: LocalMemoryAddParams): MemoryEntry {
     const now = Date.now();
     const id = crypto.randomUUID();
-    const layer = params.layer ?? "session";
+    const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
 
     if (!LOCAL_LAYERS.includes(layer)) {
       throw new Error(`Layer ${layer} is not local-owned`);

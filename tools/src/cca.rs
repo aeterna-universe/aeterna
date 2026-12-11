@@ -78,6 +78,10 @@ fn parse_layer(s: &str) -> Option<MemoryLayer> {
 
 #[async_trait]
 impl Tool for ContextAssembleTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "context_assemble"
     }
@@ -159,6 +163,10 @@ fn default_tool_name() -> String {
 
 #[async_trait]
 impl Tool for NoteCaptureTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "note_capture"
     }
@@ -253,6 +261,10 @@ pub struct HindsightQueryParams {
 
 #[async_trait]
 impl Tool for HindsightQueryTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "hindsight_query"
     }
@@ -361,6 +373,10 @@ pub struct MetaLoopStatusParams {
 
 #[async_trait]
 impl Tool for MetaLoopStatusTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "meta_loop_status"
     }

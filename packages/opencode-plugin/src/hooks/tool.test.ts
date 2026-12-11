@@ -31,7 +31,6 @@ describe("createToolHooks", () => {
     const client = {
       getSessionContext: vi.fn().mockReturnValue({ sessionId: "sess-1" }),
       captureToolExecution: vi.fn().mockResolvedValue(undefined),
-      flagForPromotion: vi.fn().mockResolvedValue(undefined),
     };
 
     const hooks = createToolHooks(client as never);
@@ -57,11 +56,10 @@ describe("createToolHooks", () => {
     );
   });
 
-  it("records execution history before repeated-pattern detection", async () => {
+  it("records execution history for repeated-pattern detection", async () => {
     const client = {
       getSessionContext: vi.fn().mockReturnValue({ sessionId: "sess-1" }),
       captureToolExecution: vi.fn().mockResolvedValue(undefined),
-      flagForPromotion: vi.fn().mockResolvedValue(undefined),
     };
 
     const hooks = createToolHooks(client as never);
@@ -80,7 +78,6 @@ describe("createToolHooks", () => {
     );
 
     expect(getRepeatedPatterns("sess-1")).toContain("Repeated custom_tool: 3 times");
-    expect(client.flagForPromotion).toHaveBeenCalledTimes(1);
-    expect(client.flagForPromotion).toHaveBeenCalledWith("sess-1", "c3");
+    expect(client.captureToolExecution).toHaveBeenCalledTimes(3);
   });
 });

@@ -21,21 +21,33 @@
 use sqlx::Row;
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use storage::migrations::MIGRATIONS;
-use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use uuid::Uuid;
 
 async fn fresh_container() -> Option<(ContainerAsync<Postgres>, String)> {
     let container = Postgres::default()
         .with_db_name("testdb")
-        .with_user("testuser")
+        .with_user("aeterna")
         .with_password("testpass")
+        // Production runs PostgreSQL 16 (the module's default tag is 11.x,
+        // without gen_random_uuid()); the login role is `aeterna` because
+        // migration 025 grants `FOR ROLE aeterna`.
+        .with_tag("16-alpine")
         .start()
         .await
         .ok()?;
     let port = container.get_host_port_ipv4(5432).await.ok()?;
-    let url = format!("postgres://testuser:testpass@localhost:{}/testdb", port);
+    let url = format!("postgres://aeterna:testpass@localhost:{}/testdb", port);
+    // As in production and in `testing::postgres()`: the inline core schema
+    // (e.g. `organizational_units`, referenced by migration 009) comes first.
+    storage::postgres::PostgresBackend::new(&url)
+        .await
+        .expect("backend")
+        .initialize_schema()
+        .await
+        .expect("initialize_schema");
     Some((container, url))
 }
 

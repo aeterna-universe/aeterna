@@ -769,13 +769,16 @@ async fn run_propose(args: KnowledgeProposeArgs) -> anyhow::Result<()> {
     }
 
     if let Some(client) = get_live_client().await {
-        let body = json!({
-            "title": title,
-            "content": args.description,
-            "type": knowledge_type,
-            "layer": layer,
-            "submit": args.submit,
-        });
+        let body = propose_request_body(
+            &title,
+            &args.description,
+            &knowledge_type,
+            &layer,
+            args.submit,
+            resolved.project_id.as_ref().map(|v| v.value.as_str()),
+            resolved.team_id.as_ref().map(|v| v.value.as_str()),
+            resolved.org_id.as_ref().map(|v| v.value.as_str()),
+        )?;
         let result = client.knowledge_create(&body).await?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&result)?);
@@ -1581,6 +1584,62 @@ fn detect_knowledge_layer(description: &str) -> String {
     "project".to_string()
 }
 
+/// The `POST /api/v1/knowledge/create` body of a proposal: the item path
+/// (`<type>s/<slug of the title>.md`), the layer, the owning unit of a
+/// project/team/org item from the resolved context, and the type, title and
+/// submit flag as metadata.
+///
+/// # Errors
+/// A project, team or org item without that unit in the resolved context.
+#[allow(clippy::too_many_arguments)] // the proposal and its resolved context
+fn propose_request_body(
+    title: &str,
+    description: &str,
+    knowledge_type: &str,
+    layer: &str,
+    submit: bool,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let slug: String = title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() {
+        "proposal".to_string()
+    } else {
+        slug
+    };
+    let mut body = json!({
+        "path": format!("{knowledge_type}s/{slug}.md"),
+        "content": description,
+        "layer": layer,
+        "metadata": {"type": knowledge_type, "title": title, "submit": submit},
+    });
+    let unit = match layer {
+        "project" => Some(project_id.ok_or_else(|| {
+            anyhow::anyhow!("a project proposal needs a project (set one in .aeterna/context.toml)")
+        })?),
+        "team" => Some(team_id.ok_or_else(|| {
+            anyhow::anyhow!("a team proposal needs a team (set one in .aeterna/context.toml)")
+        })?),
+        "org" => Some(org_id.ok_or_else(|| {
+            anyhow::anyhow!("an org proposal needs an org (set one in .aeterna/context.toml)")
+        })?),
+        _ => None,
+    };
+    if let Some(unit) = unit {
+        body["unitId"] = json!(unit);
+    }
+    Ok(body)
+}
+
 fn extract_title(description: &str) -> String {
     let first_sentence = description.split('.').next().unwrap_or(description);
     let cleaned = first_sentence.trim();
@@ -1606,6 +1665,51 @@ fn truncate(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The propose command sends what the create route requires: a `path`
+    /// (it sent none, so every proposal was refused), and the owning unit of
+    /// a project/team/org item from the resolved context.
+    #[test]
+    fn propose_body_names_a_path_and_the_owning_unit() {
+        let body = propose_request_body(
+            "Use Postgres for metadata",
+            "We decided to use Postgres",
+            "adr",
+            "project",
+            false,
+            Some("proj-1"),
+            Some("team-1"),
+            Some("org-1"),
+        )
+        .expect("body");
+        assert_eq!(body["path"], "adrs/use-postgres-for-metadata.md");
+        assert_eq!(body["layer"], "project");
+        assert_eq!(body["unitId"], "proj-1");
+        assert_eq!(body["content"], "We decided to use Postgres");
+        assert_eq!(body["metadata"]["type"], "adr");
+        assert_eq!(body["metadata"]["title"], "Use Postgres for metadata");
+
+        let team = propose_request_body(
+            "T",
+            "d",
+            "pattern",
+            "team",
+            true,
+            None,
+            Some("team-1"),
+            None,
+        )
+        .expect("team body");
+        assert_eq!(team["unitId"], "team-1");
+        assert_eq!(team["path"], "patterns/t.md");
+        let tenant = propose_request_body("T", "d", "policy", "tenant", false, None, None, None)
+            .expect("tenant body");
+        assert!(tenant.get("unitId").is_none());
+        // A project item without a resolved project cannot be proposed.
+        assert!(
+            propose_request_body("T", "d", "spec", "project", false, None, None, None).is_err()
+        );
+    }
 
     // ---- existing tests (unchanged) ----
 

@@ -127,14 +127,14 @@ async fn factory_round_trip_in_development_with_local_kms() {
         .await
         .expect("first secret put after provisioning");
 
-    let fetched = backend.get(&reference).await.expect("get");
+    let fetched = backend.get(tid, &reference).await.expect("get");
     assert_eq!(fetched.expose(), plaintext.as_slice());
 
     let listed = backend.list(tid).await.expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].0, "git_token");
 
-    backend.delete(&reference).await.expect("delete");
+    backend.delete(tid, &reference).await.expect("delete");
     let after = backend.list(tid).await.expect("list-after-delete");
     assert!(after.is_empty(), "list must be empty after delete");
 

@@ -119,3 +119,26 @@ pub fn mock_user_charlie() -> serde_json::Value {
         "updated_at": "2024-08-01T00:00:00Z"
     })
 }
+
+/// Creates a tenant row, as provisioning does before a sync runs for it:
+/// `organizations.tenant_id` references `tenants(id)`.
+pub async fn seed_tenant(pool: &PgPool) -> uuid::Uuid {
+    let tenant_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $2)")
+        .bind(tenant_id)
+        .bind(format!("github-sync-{}", tenant_id.simple()))
+        .execute(pool)
+        .await
+        .expect("seed tenant");
+    tenant_id
+}
+
+/// Removes the GitHub users an earlier test in this binary synced (users are
+/// global identities, so a second sync would find them and create none);
+/// their memberships cascade.
+pub async fn reset_github_users(pool: &PgPool) {
+    sqlx::query("DELETE FROM users WHERE idp_provider = 'github'")
+        .execute(pool)
+        .await
+        .expect("reset github users");
+}

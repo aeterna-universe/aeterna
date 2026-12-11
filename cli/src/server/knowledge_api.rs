@@ -38,6 +38,18 @@ pub struct CreateKnowledgeRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub metadata: serde_json::Value,
+    /// The unit that owns the item: the project, team or organization of a
+    /// Project, Team or Org layer item (`unitId`, or `projectId` /
+    /// `teamId` / `orgId`). Ignored for the Tenant layer. Curation of the
+    /// item later needs a role on this unit or an ancestor.
+    #[serde(
+        default,
+        alias = "unitId",
+        alias = "projectId",
+        alias = "teamId",
+        alias = "orgId"
+    )]
+    pub unit_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +209,10 @@ pub struct MetadataResponse {
     pub updated_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// The user who created the item (a pseudonym once that user's data
+    /// was erased).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -453,24 +469,41 @@ async fn create_handler(
             );
         }
     };
+    let owner = match owner_unit_for(&ctx, layer, req.unit_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "unit_required", &msg),
+    };
+    if let Some(response) = require_item_curation(&state, &ctx, layer, Some(&owner)).await {
+        return response;
+    }
+    // A create never replaces an item: that would hand the existing item
+    // (and its owning unit) to whoever names a unit they curate.
+    match path_taken(&state, &ctx, &req.path).await {
+        Ok(false) => {}
+        Ok(true) => return path_taken_response(&req.path),
+        Err(e) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "create_failed", &e);
+        }
+    }
 
+    let mut metadata = match req.metadata {
+        serde_json::Value::Object(map) => metadata_with_tags(req.tags, map),
+        _ => metadata_with_tags(req.tags, serde_json::Map::new()),
+    };
+    metadata.insert(
+        mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+        serde_json::Value::String(owner),
+    );
     let entry = mk_core::types::KnowledgeEntry {
         content: req.content,
         path: req.path,
         layer,
         kind: mk_core::types::KnowledgeType::Spec,
         status: mk_core::types::KnowledgeStatus::Draft,
-        metadata: if req.metadata.is_null() {
-            metadata_with_tags(req.tags, serde_json::Map::new())
-        } else {
-            match req.metadata {
-                serde_json::Value::Object(map) => metadata_with_tags(req.tags, map),
-                _ => metadata_with_tags(req.tags, serde_json::Map::new()),
-            }
-        },
+        metadata,
         summaries: Default::default(),
         commit_hash: None,
-        author: None,
+        author: Some(ctx.user_id.as_str().to_string()),
         updated_at: 0,
     };
 
@@ -523,15 +556,31 @@ async fn update_handler(
         }
     };
 
+    let owner = knowledge::manager::KnowledgeManager::owner_unit_of(&ctx, &entry);
+    if let Some(response) = require_item_curation(&state, &ctx, entry.layer, owner.as_deref()).await
+    {
+        return response;
+    }
+
     if let Some(content) = req.content {
         entry.content = content;
     }
     if let Some(path) = req.path {
+        // A rename never lands on another item's id.
+        if path != entry.path {
+            match path_taken(&state, &ctx, &path).await {
+                Ok(false) => {}
+                Ok(true) => return path_taken_response(&path),
+                Err(e) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "update_failed", &e);
+                }
+            }
+        }
         entry.path = path;
     }
-    if let Some(tags) = req.tags {
-        set_tags(&mut entry.metadata, tags);
-    }
+    // Tags live in the metadata: the request's tags apply last, and a
+    // metadata replacement without tags keeps the existing ones.
+    let previous_tags = tags_from_metadata(&entry.metadata);
     if let Some(metadata) = req.metadata {
         if metadata.get("status").is_some() || metadata.get("variant_role").is_some() {
             return error_response(
@@ -543,6 +592,26 @@ async fn update_handler(
         if let Ok(m) = serde_json::from_value(metadata) {
             entry.metadata = m;
         }
+        // The owning unit is the server's: a metadata replacement keeps it.
+        entry
+            .metadata
+            .remove(mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY);
+        if let Some(owner) = owner
+            .clone()
+            .filter(|_| entry.layer != mk_core::types::KnowledgeLayer::Tenant)
+        {
+            entry.metadata.insert(
+                mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+                serde_json::Value::String(owner),
+            );
+        }
+    }
+    match req.tags {
+        Some(tags) => set_tags(&mut entry.metadata, tags),
+        None if !entry.metadata.contains_key("tags") => {
+            set_tags(&mut entry.metadata, previous_tags);
+        }
+        None => {}
     }
 
     match state
@@ -584,6 +653,12 @@ async fn delete_handler(
     let existing = find_entry_by_id(&state, &ctx, &id).await;
     match existing {
         Some(entry) => {
+            let owner = knowledge::manager::KnowledgeManager::owner_unit_of(&ctx, &entry);
+            if let Some(response) =
+                require_item_curation(&state, &ctx, entry.layer, owner.as_deref()).await
+            {
+                return response;
+            }
             match state
                 .knowledge_repository
                 .delete(ctx, entry.layer, &entry.path, "Deleted via Knowledge API")
@@ -626,16 +701,55 @@ async fn batch_handler(
             BatchOperation::Create(create_req) => {
                 let layer = parse_layer(Some(&create_req.layer))
                     .unwrap_or(mk_core::types::KnowledgeLayer::Project);
+                let owner = owner_unit_for(&ctx, layer, create_req.unit_id.as_deref());
+                let allowed = match &owner {
+                    Ok(owner) => state
+                        .knowledge_manager
+                        .authorize_item_curation(&ctx, layer, Some(owner))
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(msg) => Err(msg.clone()),
+                };
+                let allowed = match allowed {
+                    Ok(()) => match path_taken(&state, &ctx, &create_req.path).await {
+                        Ok(false) => Ok(()),
+                        Ok(true) => Err(format!(
+                            "already_exists: a knowledge item with id {} already exists",
+                            create_req.path
+                        )),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = allowed {
+                    results.push(BatchOperationResult {
+                        index,
+                        success: false,
+                        id: None,
+                        error: Some(e.to_string()),
+                    });
+                    continue;
+                }
                 let entry = mk_core::types::KnowledgeEntry {
                     content: create_req.content,
                     path: create_req.path,
                     layer,
                     kind: mk_core::types::KnowledgeType::Spec,
                     status: mk_core::types::KnowledgeStatus::Draft,
-                    metadata: metadata_with_tags(create_req.tags, serde_json::Map::new()),
+                    metadata: {
+                        let mut metadata =
+                            metadata_with_tags(create_req.tags, serde_json::Map::new());
+                        if let Ok(owner) = owner {
+                            metadata.insert(
+                                mk_core::authz::KNOWLEDGE_OWNER_UNIT_KEY.to_string(),
+                                serde_json::Value::String(owner),
+                            );
+                        }
+                        metadata
+                    },
                     summaries: Default::default(),
                     commit_hash: None,
-                    author: None,
+                    author: Some(ctx.user_id.as_str().to_string()),
                     updated_at: 0,
                 };
                 let id = entry.path.clone();
@@ -660,6 +774,20 @@ async fn batch_handler(
             }
             BatchOperation::Delete { id } => match find_entry_by_id(&state, &ctx, &id).await {
                 Some(entry) => {
+                    let owner = knowledge::manager::KnowledgeManager::owner_unit_of(&ctx, &entry);
+                    if let Err(e) = state
+                        .knowledge_manager
+                        .authorize_item_curation(&ctx, entry.layer, owner.as_deref())
+                        .await
+                    {
+                        results.push(BatchOperationResult {
+                            index,
+                            success: false,
+                            id: Some(id),
+                            error: Some(e.to_string()),
+                        });
+                        continue;
+                    }
                     match state
                         .knowledge_repository
                         .delete(
@@ -756,6 +884,7 @@ async fn metadata_handler(
                     } else {
                         Some(tags_from_metadata(&entry.metadata))
                     },
+                    author: entry.author,
                 }),
             )
                 .into_response()
@@ -1305,10 +1434,77 @@ async fn create_relation_handler(
 
 // ── Task 7: Security, isolation, and policy helpers ──────────────────────────
 
+/// The unit a new item of `layer` belongs to: the tenant for the Tenant
+/// layer, else the unit the request names.
+fn owner_unit_for(
+    ctx: &mk_core::types::TenantContext,
+    layer: mk_core::types::KnowledgeLayer,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    if layer == mk_core::types::KnowledgeLayer::Tenant {
+        return Ok(ctx.tenant_id.as_str().to_string());
+    }
+    requested
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "a {layer:?} layer item needs the unit that owns it (projectId, teamId or orgId)"
+            )
+        })
+}
+
+/// Require that the caller may curate the item of `layer` owned by
+/// `owner` ([`knowledge::manager::KnowledgeManager::authorize_item_curation`]):
+/// `400` for a unit that is not of the layer or not in the tenant, `403`
+/// without a curating role on it.
+async fn require_item_curation(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    layer: mk_core::types::KnowledgeLayer,
+    owner: Option<&str>,
+) -> Option<axum::response::Response> {
+    match state
+        .knowledge_manager
+        .authorize_item_curation(ctx, layer, owner)
+        .await
+    {
+        Ok(()) => None,
+        Err(knowledge::manager::KnowledgeManagerError::Validation(msg)) => Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_owner_unit",
+            &msg,
+        )),
+        Err(e) => Some(error_response(
+            StatusCode::FORBIDDEN,
+            "curation_forbidden",
+            &e.to_string(),
+        )),
+    }
+}
+
 /// Task 7.4: Verify the caller has the `ApproveKnowledge` Cedar action.
 ///
 /// Returns a `403 Forbidden` response when the caller lacks permission.
 /// Used by approve, reject, and retarget handlers (all reviewer actions).
+/// Require that the caller may write knowledge items of `layer` directly
+/// ([`knowledge::manager::KnowledgeManager::authorize_curation`]).
+async fn require_curation(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    layer: mk_core::types::KnowledgeLayer,
+) -> Option<axum::response::Response> {
+    match state.knowledge_manager.authorize_curation(ctx, layer).await {
+        Ok(()) => None,
+        Err(e) => Some(error_response(
+            StatusCode::FORBIDDEN,
+            "curation_forbidden",
+            &e.to_string(),
+        )),
+    }
+}
+
 async fn check_reviewer_permission(
     state: &AppState,
     ctx: &mk_core::types::TenantContext,
@@ -1482,6 +1678,45 @@ fn knowledge_entry_with_relations_to_item(
         variant_role,
         relations: ewr.relations,
     }
+}
+
+/// Whether an item with id `path` exists at any layer of the tenant. Item ids
+/// are paths across layers ([`find_entry_by_id`]), so a create at another
+/// layer would shadow the existing item. A repository error refuses (500):
+/// a create must never proceed on an unknown answer.
+async fn path_taken(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    path: &str,
+) -> Result<bool, String> {
+    for layer in [
+        mk_core::types::KnowledgeLayer::Project,
+        mk_core::types::KnowledgeLayer::Team,
+        mk_core::types::KnowledgeLayer::Org,
+        mk_core::types::KnowledgeLayer::Tenant,
+    ] {
+        match state
+            .knowledge_repository
+            .get(ctx.clone(), layer, path)
+            .await
+        {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(false)
+}
+
+fn path_taken_response(path: &str) -> axum::response::Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "already_exists",
+        &format!(
+            "A knowledge item with id {path} already exists; a create never replaces one. \
+             Use PUT /knowledge/{{id}} with curation rights on its unit."
+        ),
+    )
 }
 
 async fn find_entry_by_id(
@@ -1876,12 +2111,21 @@ mod tests {
         let fixture = postgres().await?;
         let postgres = Arc::new(PostgresBackend::new(fixture.url()).await.ok()?);
         postgres.initialize_schema().await.ok()?;
+        // Requests without a tenant header act in the dev default tenant,
+        // which must exist like any other tenant.
+        // (Tests share the database: a concurrent create may win the race.)
+        let tenants = TenantStore::new(postgres.pool().clone());
+        if tenants.ensure_tenant("default").await.is_err() {
+            tenants
+                .ensure_tenant("default")
+                .await
+                .expect("default tenant");
+        }
         let governance_engine = Arc::new(GovernanceEngine::new());
+        // The handlers read through the manager and write through
+        // `knowledge_repository`; like production, both use one repository.
         let knowledge_manager = Arc::new(KnowledgeManager::new(
-            Arc::new(
-                knowledge::repository::GitRepository::new(tempfile::tempdir().unwrap().path())
-                    .unwrap(),
-            ),
+            repo.clone(),
             governance_engine.clone(),
         ));
         let memory_manager = Arc::new(MemoryManager::new());
@@ -1963,7 +2207,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -2061,12 +2304,14 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/knowledge/create")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
                             "content": "hello world",
                             "path": "specs/new.md",
                             "layer": "project",
+                            "projectId": "proj-test",
                             "tags": ["alpha"]
                         }))
                         .unwrap(),
@@ -2110,7 +2355,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("PUT")
-                    .uri("/knowledge/specs/new.md")
+                    .uri("/knowledge/specs%2Fnew.md")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2130,7 +2376,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/knowledge/specs/new.md/metadata")
+                    .uri("/knowledge/specs%2Fnew.md/metadata")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2163,7 +2409,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/knowledge/specs/new.md")
+                    .uri("/knowledge/specs%2Fnew.md")
+                    .header("x-user-role", "developer")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2196,6 +2443,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/knowledge/batch")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2204,6 +2452,7 @@ mod tests {
                                 "content": "batched",
                                 "path": "specs/batch.md",
                                 "layer": "project",
+                                "projectId": "proj-test",
                                 "tags": []
                             }]
                         }))
@@ -2271,7 +2520,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/promo.md/promotions/preview")
+                    .uri("/knowledge/specs%2Fpromo.md/promotions/preview")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2291,7 +2540,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/promo.md/promotions")
+                    .uri("/knowledge/specs%2Fpromo.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2345,6 +2594,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promotion_id}/retarget"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2364,6 +2614,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promotion_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2382,7 +2633,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/other.md/promotions")
+                    .uri("/knowledge/specs%2Fother.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2404,7 +2655,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/promo.md/relations")
+                    .uri("/knowledge/specs%2Fpromo.md/relations")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2440,7 +2691,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("PUT")
-                    .uri("/knowledge/specs/mutate.md")
+                    .uri("/knowledge/specs%2Fmutate.md")
+                    .header("x-user-role", "developer")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2465,12 +2717,21 @@ mod tests {
         let fixture = postgres().await?;
         let postgres = Arc::new(PostgresBackend::new(fixture.url()).await.ok()?);
         postgres.initialize_schema().await.ok()?;
+        // Requests without a tenant header act in the dev default tenant,
+        // which must exist like any other tenant.
+        // (Tests share the database: a concurrent create may win the race.)
+        let tenants = TenantStore::new(postgres.pool().clone());
+        if tenants.ensure_tenant("default").await.is_err() {
+            tenants
+                .ensure_tenant("default")
+                .await
+                .expect("default tenant");
+        }
         let governance_engine = Arc::new(GovernanceEngine::new());
+        // The handlers read through the manager and write through
+        // `knowledge_repository`; like production, both use one repository.
         let knowledge_manager = Arc::new(KnowledgeManager::new(
-            Arc::new(
-                knowledge::repository::GitRepository::new(tempfile::tempdir().unwrap().path())
-                    .unwrap(),
-            ),
+            repo.clone(),
             governance_engine.clone(),
         ));
         let memory_manager = Arc::new(MemoryManager::new());
@@ -2556,7 +2817,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -2687,7 +2947,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/reject-test.md/promotions")
+                    .uri("/knowledge/specs%2Freject-test.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2716,6 +2976,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/reject"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2733,7 +2994,7 @@ mod tests {
             .unwrap();
         let reject_json: serde_json::Value = serde_json::from_slice(&reject_body).unwrap();
         assert_eq!(
-            reject_json["status"], "rejected",
+            reject_json["status"], "Rejected",
             "status must be 'rejected' after reject endpoint"
         );
         assert_eq!(reject_json["id"], promo_id);
@@ -2771,7 +3032,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/approve-shape.md/promotions")
+                    .uri("/knowledge/specs%2Fapprove-shape.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2799,6 +3060,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2820,7 +3082,7 @@ mod tests {
             "response must include the promotion id"
         );
         assert_eq!(
-            approve_json["status"], "approved",
+            approve_json["status"], "Approved",
             "status must be 'approved' after approve endpoint"
         );
     }
@@ -2874,6 +3136,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2941,6 +3204,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/reject"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -2994,7 +3258,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/secret-item.md/promotions")
+                    .uri("/knowledge/specs%2Fsecret-item.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3053,7 +3317,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/api-key-item.md/promotions")
+                    .uri("/knowledge/specs%2Fapi-key-item.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3110,7 +3374,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/idempotent.md/promotions")
+                    .uri("/knowledge/specs%2Fidempotent.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3143,6 +3407,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(approve_body.clone()))
                     .unwrap(),
@@ -3162,6 +3427,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(approve_body))
                     .unwrap(),
@@ -3228,7 +3494,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/conflict.md/promotions")
+                    .uri("/knowledge/specs%2Fconflict.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3259,6 +3525,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3317,7 +3584,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/knowledge/specs/stale-src.md/promotions")
+                    .uri("/knowledge/specs%2Fstale-src.md/promotions")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({
@@ -3366,6 +3633,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(format!("/knowledge/promotions/{promo_id}/approve"))
+                    .header("x-user-role", "TenantAdmin")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&serde_json::json!({

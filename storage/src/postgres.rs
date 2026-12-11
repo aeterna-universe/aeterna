@@ -17,6 +17,28 @@ pub enum PostgresError {
     Serialization(#[from] serde_json::Error),
     #[error("Unit not found: {0}")]
     NotFound(String),
+    /// A role grant to a user who is not a member of the tenant
+    /// ([`PostgresBackend::admit_member`], migration 064).
+    #[error("user {0} is not a member of this tenant")]
+    NotAMember(String),
+}
+
+/// SQLSTATE raised by the `user_roles_keep_a_tenant_admin` trigger
+/// (migration 059) when a transaction would leave a tenant without a
+/// TenantAdmin.
+pub const LAST_TENANT_ADMIN_SQLSTATE: &str = "AE409";
+
+/// Whether `err` is the database refusing to remove a tenant's last
+/// TenantAdmin.
+pub fn is_last_tenant_admin(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some(LAST_TENANT_ADMIN_SQLSTATE))
+}
+
+impl PostgresError {
+    /// Whether the database refused to remove a tenant's last TenantAdmin.
+    pub fn is_last_tenant_admin(&self) -> bool {
+        matches!(self, Self::Database(e) if is_last_tenant_admin(e))
+    }
 }
 
 /// Application-facing Postgres backend.
@@ -352,7 +374,7 @@ impl PostgresBackend {
             "CREATE TABLE IF NOT EXISTS user_roles (
                 user_id TEXT NOT NULL,
                 tenant_id TEXT NOT NULL,
-                unit_id TEXT NOT NULL REFERENCES organizational_units(id),
+                unit_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (user_id, tenant_id, unit_id, role)
@@ -364,7 +386,7 @@ impl PostgresBackend {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS unit_policies (
                 id TEXT PRIMARY KEY,
-                unit_id TEXT NOT NULL REFERENCES organizational_units(id),
+                unit_id TEXT NOT NULL,
                 policy JSONB NOT NULL,
                 created_at BIGINT NOT NULL,
                 updated_at BIGINT NOT NULL
@@ -512,6 +534,8 @@ impl PostgresBackend {
 
         // NOTE: No `embedding VECTOR(N)` column here — semantic vectors live in
         // Qdrant (see `memory::backends::qdrant`). Postgres stores only metadata.
+        // Migration 056 re-keys the table on `(tenant_id, id)`; the legacy key
+        // here keeps migration 007's foreign key valid when this runs first.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS memory_entries ( id TEXT PRIMARY KEY, tenant_id TEXT NOT \
              NULL, content TEXT NOT NULL, memory_layer TEXT NOT NULL, \
@@ -547,6 +571,18 @@ impl PostgresBackend {
         .execute(&self.pool)
         .await
         .ok();
+        // Owner identifiers (migration 048): the sync routes apply the
+        // memory visibility rule with them.
+        for statement in [
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS user_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS agent_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS session_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS project_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS team_id TEXT",
+            "ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS org_id TEXT",
+        ] {
+            sqlx::query(statement).execute(&self.pool).await.ok();
+        }
         sqlx::query("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS last_accessed_at BIGINT")
             .execute(&self.pool)
             .await
@@ -643,6 +679,14 @@ impl PostgresBackend {
         )
         .execute(&self.pool)
         .await?;
+
+        // Owner of the derived text (migration 057), for data-subject erasure.
+        for sql in [
+            "ALTER TABLE error_signatures ADD COLUMN IF NOT EXISTS user_id TEXT",
+            "ALTER TABLE hindsight_notes ADD COLUMN IF NOT EXISTS user_id TEXT",
+        ] {
+            sqlx::query(sql).execute(&self.pool).await?;
+        }
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_hindsight_notes_tenant ON hindsight_notes(tenant_id)",
@@ -975,10 +1019,13 @@ impl PostgresBackend {
         Ok(())
     }
 
+    /// Inserts `unit`, or refreshes the unit of the same tenant, parent and
+    /// name, and returns the id of the stored unit (the existing one's id on
+    /// re-apply, never `unit.id` then).
     pub async fn create_unit(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         unit: &OrganizationalUnit,
-    ) -> Result<(), PostgresError> {
+    ) -> Result<String, PostgresError> {
         Self::validate_unit_invariants(tx, unit, None).await?;
 
         // Idempotent on (tenant_id, COALESCE(parent_id,''), name) — re-applying
@@ -993,7 +1040,8 @@ impl PostgresBackend {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (tenant_id, COALESCE(parent_id, ''), name) DO UPDATE SET
                  metadata   = EXCLUDED.metadata,
-                 updated_at = EXCLUDED.updated_at",
+                 updated_at = EXCLUDED.updated_at
+             RETURNING id",
         )
         .bind(&unit.id)
         .bind(&unit.name)
@@ -1003,10 +1051,10 @@ impl PostgresBackend {
         .bind(serde_json::to_value(&unit.metadata)?)
         .bind(unit.created_at)
         .bind(unit.updated_at)
-        .execute(&mut **tx)
-        .await?;
-
-        Ok(())
+        .fetch_one(&mut **tx)
+        .await
+        .map(|row: sqlx::postgres::PgRow| sqlx::Row::get::<String, _>(&row, "id"))
+        .map_err(PostgresError::from)
     }
 
     fn row_to_persistent_event(
@@ -1368,12 +1416,17 @@ impl PostgresBackend {
         unit_id: &str,
         policy: &mk_core::types::Policy,
     ) -> Result<(), PostgresError> {
-        let exists: Option<(i32,)> =
+        // A tenant-level policy is stored on the tenant itself (migration
+        // 055); any other unit id must name a unit of this tenant.
+        let exists: Option<(i32,)> = if unit_id == tenant_id.as_str() {
+            Some((1,))
+        } else {
             sqlx::query_as("SELECT 1 FROM organizational_units WHERE id = $1 AND tenant_id = $2")
                 .bind(unit_id)
                 .bind(tenant_id.as_str())
                 .fetch_optional(&mut **tx)
-                .await?;
+                .await?
+        };
 
         if exists.is_none() {
             return Err(PostgresError::NotFound(unit_id.to_string()));
@@ -1400,10 +1453,10 @@ impl PostgresBackend {
         unit_id: &str,
     ) -> Result<Vec<mk_core::types::Policy>, PostgresError> {
         let rows = sqlx::query(
-            "SELECT p.policy 
+            "SELECT p.policy
              FROM unit_policies p
-             JOIN organizational_units u ON p.unit_id = u.id
-             WHERE p.unit_id = $1 AND u.tenant_id = $2",
+             LEFT JOIN organizational_units u ON p.unit_id = u.id
+             WHERE p.unit_id = $1 AND (u.tenant_id = $2 OR p.unit_id = $2)",
         )
         .bind(unit_id)
         .bind(tenant_id.as_str())
@@ -1418,6 +1471,85 @@ impl PostgresBackend {
         Ok(policies)
     }
 
+    /// Whether `user_id` is a member of `tenant_id`: a membership record
+    /// (migration 064) or a role already held in the tenant.
+    ///
+    /// # Errors
+    /// The membership tables cannot be read.
+    pub async fn is_tenant_member(
+        conn: &mut sqlx::PgConnection,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2)
+                 OR EXISTS (SELECT 1 FROM user_roles WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_one(conn)
+        .await
+    }
+
+    /// Record `user_id` as a member of `tenant_id`, through `source`
+    /// (`registered`, `invited`, `idp_sync`, `platform`, `role`). Only paths
+    /// the user or their home tenant controls call this: never a plain role
+    /// grant by a tenant's administrator.
+    ///
+    /// # Errors
+    /// The membership table cannot be written.
+    pub async fn admit_member(
+        conn: &mut sqlx::PgConnection,
+        tenant_id: &str,
+        user_id: &str,
+        source: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO tenant_members (tenant_id, user_id, source) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, user_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(source)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// [`Self::admit_member`] on the admin pool.
+    ///
+    /// # Errors
+    /// The membership table cannot be written.
+    pub async fn admit_member_admin(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        source: &str,
+    ) -> Result<(), PostgresError> {
+        let mut conn = self.admin_pool().acquire().await?;
+        Self::admit_member(&mut conn, tenant_id, user_id, source).await?;
+        Ok(())
+    }
+
+    /// [`Self::is_tenant_member`] on the admin pool.
+    ///
+    /// # Errors
+    /// The membership tables cannot be read.
+    pub async fn is_tenant_member_admin(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> Result<bool, PostgresError> {
+        let mut conn = self.admin_pool().acquire().await?;
+        Ok(Self::is_tenant_member(&mut conn, tenant_id, user_id).await?)
+    }
+
+    /// Grant `role` on `unit_id` to `user_id`, who must already be a member
+    /// of the tenant ([`Self::is_tenant_member`]); otherwise
+    /// [`PostgresError::NotAMember`]. A grant never creates membership.
+    ///
+    /// # Errors
+    /// [`PostgresError::NotAMember`], or a database error.
     pub async fn assign_role(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: &mk_core::types::UserId,
@@ -1425,6 +1557,10 @@ impl PostgresBackend {
         unit_id: &str,
         role: RoleIdentifier,
     ) -> Result<(), PostgresError> {
+        if !Self::is_tenant_member(tx, tenant_id.as_str(), user_id.as_str()).await? {
+            return Err(PostgresError::NotAMember(user_id.as_str().to_string()));
+        }
+        Self::admit_member(tx, tenant_id.as_str(), user_id.as_str(), "role").await?;
         sqlx::query(
             "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at)
              VALUES ($1, $2, $3, $4, $5)
@@ -1527,11 +1663,13 @@ impl PostgresBackend {
     // ---------------------------------------------------------------------
 
     /// Create a unit inside an existing tenant context (RLS-scoped).
+    /// Creates `unit` in the caller's tenant and returns the stored unit's
+    /// id, which is the existing unit's on re-apply ([`Self::create_unit`]).
     pub async fn create_unit_scoped(
         &self,
         ctx: &TenantContext,
         unit: &OrganizationalUnit,
-    ) -> Result<(), PostgresError> {
+    ) -> Result<String, PostgresError> {
         let unit = unit.clone();
         self.with_tenant_context(ctx, move |tx| {
             Box::pin(async move { Self::create_unit(tx, &unit).await })
@@ -1550,7 +1688,7 @@ impl PostgresBackend {
     ) -> Result<(), PostgresError> {
         let unit = unit.clone();
         self.with_admin_context(admin_ctx, action, move |tx| {
-            Box::pin(async move { Self::create_unit(tx, &unit).await })
+            Box::pin(async move { Self::create_unit(tx, &unit).await.map(|_| ()) })
         })
         .await
     }
@@ -1577,6 +1715,31 @@ impl PostgresBackend {
         let tenant_id = ctx.tenant_id.clone();
         self.with_tenant_context(ctx, move |tx| {
             Box::pin(async move { Self::list_children(tx, &tenant_id, &parent_id).await })
+        })
+        .await
+    }
+
+    /// Ids of the projects named `name` in `ctx`'s tenant, in id order.
+    pub async fn project_ids_named_scoped(
+        &self,
+        ctx: &TenantContext,
+        name: &str,
+    ) -> Result<Vec<String>, PostgresError> {
+        let name = name.to_string();
+        let tenant_id = ctx.tenant_id.clone();
+        self.with_tenant_context(ctx, move |tx| {
+            Box::pin(async move {
+                let ids = sqlx::query_scalar(
+                    "SELECT id FROM organizational_units
+                     WHERE tenant_id = $1 AND type = 'project' AND name = $2
+                     ORDER BY id",
+                )
+                .bind(tenant_id.as_str())
+                .bind(&name)
+                .fetch_all(&mut **tx)
+                .await?;
+                Ok(ids)
+            })
         })
         .await
     }
@@ -1714,6 +1877,27 @@ impl PostgresBackend {
         .await
     }
 
+    /// Admin variant of [`Self::remove_role_scoped`] (instance-scope rows).
+    pub async fn remove_role_admin(
+        &self,
+        admin_ctx: &TenantContext,
+        action: &str,
+        tenant_id: &mk_core::types::TenantId,
+        user_id: &mk_core::types::UserId,
+        unit_id: &str,
+        role: RoleIdentifier,
+    ) -> Result<(), PostgresError> {
+        let user_id = user_id.clone();
+        let tenant_id = tenant_id.clone();
+        let unit_id = unit_id.to_string();
+        self.with_admin_context(admin_ctx, action, move |tx| {
+            Box::pin(
+                async move { Self::remove_role(tx, &user_id, &tenant_id, &unit_id, role).await },
+            )
+        })
+        .await
+    }
+
     pub async fn remove_role_scoped(
         &self,
         ctx: &TenantContext,
@@ -1759,7 +1943,8 @@ impl PostgresBackend {
     ) -> Result<Option<String>, PostgresError> {
         use sqlx::Row;
         let row = sqlx::query(
-            "SELECT id::text FROM users WHERE idp_provider = $1 AND idp_subject = $2 LIMIT 1",
+            "SELECT id::text FROM users WHERE idp_provider = $1 AND idp_subject = $2 \
+               AND status = 'active' AND is_active AND deleted_at IS NULL LIMIT 1",
         )
         .bind(idp_provider)
         .bind(idp_subject)
@@ -1771,7 +1956,13 @@ impl PostgresBackend {
     /// Returns the deduplicated list of roles for a user within a specific tenant, **plus**
     /// any instance-scoped roles stored under [`mk_core::types::INSTANCE_SCOPE_TENANT_ID`] (`"__root__"`).
     ///
-    /// This is the authoritative role lookup for authentication context construction.
+    /// PlatformAdmin is recognised only from instance-scope rows: a
+    /// `PlatformAdmin` row stored in a tenant is ignored.
+    ///
+    /// The result is the union over all units; it says nothing about
+    /// *where* a role is held. Privileged operations decide with
+    /// [`mk_core::authz::Caller`], which evaluates roles on the target unit
+    /// and its ancestors.
     pub async fn get_user_roles_for_auth(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: &str,
@@ -1780,7 +1971,9 @@ impl PostgresBackend {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT DISTINCT role FROM user_roles
-             WHERE user_id = $1 AND (tenant_id = $2 OR tenant_id = $3)",
+             WHERE user_id = $1
+               AND (tenant_id = $3
+                    OR (tenant_id = $2 AND lower(role) <> 'platformadmin'))",
         )
         .bind(user_id)
         .bind(tenant_id)
@@ -1931,6 +2124,62 @@ impl PostgresBackend {
         .await
     }
 
+    /// Revoke the access token `jti` until it expires at `expires_at`
+    /// (unix seconds): every replica refuses it from now on
+    /// ([`Self::is_access_token_revoked`]). Expired revocations are purged.
+    ///
+    /// # Errors
+    /// The revocation cannot be stored.
+    pub async fn revoke_access_token(
+        &self,
+        jti: &str,
+        expires_at: i64,
+    ) -> Result<(), PostgresError> {
+        sqlx::query("DELETE FROM revoked_access_tokens WHERE expires_at < now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO revoked_access_tokens (jti, expires_at) VALUES ($1, to_timestamp($2)) \
+             ON CONFLICT (jti) DO NOTHING",
+        )
+        .bind(jti)
+        .bind(expires_at as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether the access token `jti` was revoked ([`Self::revoke_access_token`]).
+    ///
+    /// # Errors
+    /// The revocations cannot be read (callers fail closed).
+    pub async fn is_access_token_revoked(&self, jti: &str) -> Result<bool, PostgresError> {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM revoked_access_tokens WHERE jti = $1")
+                .bind(jti)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
+    }
+
+    /// Whether any of `keys` (an access token `jti`, or a session key) was
+    /// revoked ([`Self::revoke_access_token`]).
+    ///
+    /// # Errors
+    /// The revocations cannot be read (callers fail closed).
+    pub async fn is_any_access_token_revoked(
+        &self,
+        keys: &[String],
+    ) -> Result<bool, PostgresError> {
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM revoked_access_tokens WHERE jti = ANY($1) AND expires_at >= now() LIMIT 1",
+        )
+        .bind(keys)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// Bootstrap variant of [`Self::get_user_roles_for_auth`].
     pub async fn get_user_roles_for_auth_bootstrap(
         &self,
@@ -2048,7 +2297,7 @@ impl PostgresBackend {
         tx: &mut sqlx::Transaction<'_, Postgres>,
         event: &mk_core::types::GovernanceEvent,
     ) -> Result<(), PostgresError> {
-        let (event_type, tenant_id, _timestamp) = match event {
+        let (event_type, tenant_id, timestamp) = match event {
             mk_core::types::GovernanceEvent::UnitCreated {
                 unit_id: _,
                 unit_type: _,
@@ -2215,12 +2464,15 @@ impl PostgresBackend {
         };
 
         sqlx::query(
-            "INSERT INTO governance_events (event_type, tenant_id, payload)
-             VALUES ($1, $2, $3)",
+            "INSERT INTO governance_events (event_type, tenant_id, payload, created_at)
+             VALUES ($1, $2, $3, to_timestamp($4))",
         )
         .bind(event_type)
         .bind(tenant_id.as_str())
         .bind(serde_json::to_value(event)?)
+        // Replay filters on `created_at`, so it is the event's own time,
+        // not the time of the insert.
+        .bind(timestamp as f64)
         .execute(&mut **tx)
         .await?;
 
@@ -2240,7 +2492,7 @@ impl PostgresBackend {
         )
         .bind(ctx.tenant_id.as_str())
         .bind(since_timestamp)
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
@@ -2407,7 +2659,7 @@ impl crate::graph::GraphStore for PostgresBackend {
         )
         .bind(ctx.tenant_id.as_str())
         .bind(format!("%{}%", query))
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -2498,6 +2750,10 @@ impl mk_core::traits::EventPublisher for PostgresBackend {
 impl StorageBackend for PostgresBackend {
     type Error = PostgresError;
 
+    fn grant_store(&self) -> Option<&dyn mk_core::authz::GrantStore> {
+        Some(self)
+    }
+
     async fn store(&self, ctx: TenantContext, key: &str, value: &[u8]) -> Result<(), Self::Error> {
         sqlx::query(
             "INSERT INTO sync_state (id, tenant_id, data, updated_at)
@@ -2582,7 +2838,7 @@ impl StorageBackend for PostgresBackend {
     async fn create_unit(&self, unit: &OrganizationalUnit) -> Result<(), Self::Error> {
         let unit = unit.clone();
         self.with_bootstrap_context(move |tx| {
-            Box::pin(async move { Self::create_unit(tx, &unit).await })
+            Box::pin(async move { Self::create_unit(tx, &unit).await.map(|_| ()) })
         })
         .await
     }
@@ -3140,7 +3396,7 @@ impl StorageBackend for PostgresBackend {
              LIMIT $2",
         )
         .bind(ctx.tenant_id.as_str())
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
@@ -3228,7 +3484,7 @@ impl StorageBackend for PostgresBackend {
              LIMIT $2",
         )
         .bind(ctx.tenant_id.as_str())
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
 
@@ -3342,6 +3598,27 @@ impl StorageBackend for PostgresBackend {
         .await?;
 
         Ok(())
+    }
+}
+
+impl PostgresBackend {
+    /// The project a drift suppression of `tenant_id` belongs to, or
+    /// `None` when the tenant has no suppression `suppression_id`.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn suppression_project(
+        &self,
+        tenant_id: &str,
+        suppression_id: &str,
+    ) -> Result<Option<String>, PostgresError> {
+        Ok(sqlx::query_scalar(
+            "SELECT project_id FROM drift_suppressions WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(suppression_id)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 }
 
@@ -4288,6 +4565,7 @@ mod tests {
             PostgresError::Database(_) => (),
             PostgresError::Serialization(_) => (),
             PostgresError::NotFound(_) => (),
+            PostgresError::NotAMember(_) => (),
         }
     }
 

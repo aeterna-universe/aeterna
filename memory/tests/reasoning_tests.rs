@@ -4,7 +4,9 @@ use memory::embedding::mock::MockEmbeddingService;
 use memory::manager::MemoryManager;
 use memory::providers::MockProvider;
 use memory::reasoning::ReflectiveReasoner;
-use mk_core::types::{MemoryEntry, MemoryLayer, ReasoningStrategy, ReasoningTrace, TenantContext};
+use mk_core::types::{
+    MemoryEntry, MemoryLayer, MemoryScope, ReasoningStrategy, ReasoningTrace, TenantContext,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -140,8 +142,19 @@ impl ReflectiveReasoner for SemanticOnlyReasoner {
     }
 }
 
+/// A user in session `s1` of project `p1`: the seeded Session, Project and
+/// User memories are visible and writable only with those identifiers.
+fn scoped(mut ctx: TenantContext) -> TenantContext {
+    ctx.scope = MemoryScope {
+        session_id: Some("s1".to_string()),
+        project_id: Some("p1".to_string()),
+        ..MemoryScope::default()
+    };
+    ctx
+}
+
 fn test_ctx() -> TenantContext {
-    TenantContext::default()
+    scoped(TenantContext::default())
 }
 
 fn create_reasoning_config(enabled: bool) -> config::ReasoningConfig {
@@ -940,14 +953,14 @@ async fn test_reasoning_cache_different_tenants_separate_cache() {
     let manager = setup_manager_with_reasoner(reasoner, true).await;
 
     // Create two different tenant contexts
-    let ctx1 = TenantContext::new(
+    let ctx1 = scoped(TenantContext::new(
         mk_core::types::TenantId::new("tenant-1".to_string()).unwrap(),
         mk_core::types::UserId::new("user-1".to_string()).unwrap(),
-    );
-    let ctx2 = TenantContext::new(
+    ));
+    let ctx2 = scoped(TenantContext::new(
         mk_core::types::TenantId::new("tenant-2".to_string()).unwrap(),
         mk_core::types::UserId::new("user-2".to_string()).unwrap(),
-    );
+    ));
 
     add_test_memories(&manager, ctx1.clone()).await;
     add_test_memories(&manager, ctx2.clone()).await;

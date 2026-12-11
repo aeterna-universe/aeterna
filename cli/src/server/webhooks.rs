@@ -16,10 +16,84 @@ use serde_json::json;
 use super::AppState;
 use super::plugin_auth::resolve_tenant_for_github_user;
 
+/// Largest webhook body accepted (GitHub caps deliveries at 25 MB).
+pub(crate) const MAX_WEBHOOK_BODY: usize = 25 * 1024 * 1024;
+
+/// The GitHub webhook. It is mounted outside the bearer-token layer (GitHub
+/// cannot present a token): every delivery is authenticated by its
+/// `X-Hub-Signature-256` HMAC over the raw body, checked before anything
+/// else is read. The signature covers only the body (`X-GitHub-Delivery` and
+/// `X-GitHub-Event` are unsigned), so a delivery is accepted once by its
+/// delivery id and once by the SHA-256 of its body, for a week, on every
+/// replica (Postgres): a captured body cannot be replayed under a new
+/// delivery id or another event type.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/webhooks/github", post(handle_github_webhook))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_WEBHOOK_BODY))
         .with_state(state)
+}
+
+/// Whether `signature` (`sha256=<hex>`) is the HMAC-SHA256 of `body` under
+/// `secret` (constant-time comparison).
+fn github_signature_is_valid(secret: &str, signature: Option<&str>, body: &[u8]) -> bool {
+    use hmac::{KeyInit, Mac};
+    let Some(hex_sig) = signature.and_then(|s| s.strip_prefix("sha256=")) else {
+        return false;
+    };
+    let Ok(expected) = hex::decode(hex_sig) else {
+        return false;
+    };
+    let Ok(mut mac) = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    mac.verify_slice(&expected).is_ok()
+}
+
+/// Record delivery `id` of `provider` and the SHA-256 of its `body`;
+/// `false` when either was seen before (a replay), and then nothing is
+/// recorded. Deliveries older than a week are forgotten.
+async fn first_delivery(
+    state: &AppState,
+    provider: &str,
+    id: &str,
+    body: &[u8],
+) -> Result<bool, sqlx::Error> {
+    use sha2::Digest;
+    let body_key = format!("{provider}:body");
+    let body_hash = hex::encode(sha2::Sha256::digest(body));
+    let pool = state.postgres.pool();
+    sqlx::query(
+        "DELETE FROM webhook_deliveries WHERE received_at < NOW() - INTERVAL '7 days' \
+         AND provider NOT LIKE '%:sync-pending'",
+    )
+    .execute(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let mut first = true;
+    for (provider, key) in [(provider, id), (body_key.as_str(), body_hash.as_str())] {
+        first &= sqlx::query(
+            "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
+             ON CONFLICT (provider, delivery_id) DO NOTHING",
+        )
+        .bind(provider)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+    }
+    if first {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(first)
+}
+
+fn webhook_error(status: StatusCode, message: &str) -> axum::response::Response {
+    (status, Json(json!({"error": message}))).into_response()
 }
 
 #[tracing::instrument(skip_all, fields(event_type))]
@@ -28,28 +102,35 @@ async fn handle_github_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if state.webhook_secret.is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Webhooks not configured"})),
-        )
-            .into_response();
-    }
-
-    let event_type = match headers
-        .get("X-GitHub-Event")
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(value) => value,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Missing X-GitHub-Event header"})),
-            )
-                .into_response();
-        }
+    let Some(secret) = state.webhook_secret.as_deref().filter(|s| !s.is_empty()) else {
+        return webhook_error(StatusCode::NOT_FOUND, "Webhooks not configured");
     };
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
 
+    // Authenticate first: nothing of an unsigned body is parsed or logged.
+    if !github_signature_is_valid(secret, header("X-Hub-Signature-256"), &body) {
+        return webhook_error(StatusCode::UNAUTHORIZED, "Invalid webhook signature");
+    }
+    let Some(event_type) = header("X-GitHub-Event") else {
+        return webhook_error(StatusCode::BAD_REQUEST, "Missing X-GitHub-Event header");
+    };
+    let Some(delivery) = header("X-GitHub-Delivery").filter(|d| !d.is_empty() && d.len() <= 128)
+    else {
+        return webhook_error(StatusCode::BAD_REQUEST, "Missing X-GitHub-Delivery header");
+    };
+    match first_delivery(&state, "github", delivery, &body).await {
+        Ok(true) => {}
+        Ok(false) => return webhook_error(StatusCode::CONFLICT, "Delivery already received"),
+        Err(err) => {
+            tracing::error!(error = %err, "recording a webhook delivery failed");
+            return webhook_error(StatusCode::INTERNAL_SERVER_ERROR, "Webhook storage failed");
+        }
+    }
+    tracing::Span::current().record("event_type", event_type);
+
+    if event_type == "ping" {
+        return (StatusCode::OK, Json(json!({"status": "pong"}))).into_response();
+    }
     if matches!(
         event_type,
         "organization" | "team" | "membership" | "member"
@@ -57,30 +138,21 @@ async fn handle_github_webhook(
         return handle_org_sync_webhook(&state, event_type, &body).await;
     }
 
-    let signature = headers
-        .get("X-Hub-Signature-256")
-        .and_then(|value| value.to_str().ok());
-
     let Some(git_provider) = &state.git_provider else {
-        return (
+        return webhook_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "Git provider not configured"})),
-        )
-            .into_response();
+            "Git provider not configured",
+        );
     };
 
     let event = match git_provider
-        .parse_webhook(event_type, signature, &body)
+        .parse_webhook(event_type, header("X-Hub-Signature-256"), &body)
         .await
     {
         Ok(event) => event,
         Err(err) => {
             tracing::warn!("Webhook parse error: {:?}", err);
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "Invalid webhook signature"})),
-            )
-                .into_response();
+            return webhook_error(StatusCode::BAD_REQUEST, "Invalid webhook payload");
         }
     };
 
@@ -242,13 +314,78 @@ async fn handle_org_sync_webhook(
         }
     }
 
-    trigger_incremental_sync(state, org_name).await;
+    let sync = match schedule_org_sync(state, org_name).await {
+        Ok(true) => "triggered",
+        Ok(false) => "coalesced",
+        Err(err) => {
+            tracing::error!(error = %err, "scheduling the org sync failed");
+            return webhook_error(StatusCode::INTERNAL_SERVER_ERROR, "Webhook storage failed");
+        }
+    };
 
-    (
-        StatusCode::OK,
-        Json(json!({"status": "ok", "sync": "triggered"})),
+    (StatusCode::OK, Json(json!({"status": "ok", "sync": sync}))).into_response()
+}
+
+/// Provider key of the pending org-sync markers in `webhook_deliveries`.
+const SYNC_PENDING: &str = "github:sync-pending";
+
+/// How long a webhook-triggered org sync waits for more deliveries of the
+/// same organisation (`AETERNA_WEBHOOK_SYNC_DEBOUNCE_SECS`, default 10).
+fn sync_debounce() -> std::time::Duration {
+    let secs = std::env::var("AETERNA_WEBHOOK_SYNC_DEBOUNCE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Schedule one org sync for `org_name`, debounced across replicas: the
+/// first delivery records a pending marker (Postgres) and starts a sync
+/// after the debounce window; later deliveries while it is pending are
+/// covered by it (`Ok(false)`). The marker is removed just before the sync
+/// reads the organisation, so a change after that schedules another sync:
+/// nothing is lost. A marker left by a replica that died is dropped after
+/// the window plus a minute.
+async fn schedule_org_sync(state: &Arc<AppState>, org_name: &str) -> Result<bool, sqlx::Error> {
+    let pool = state.postgres.pool();
+    let debounce = sync_debounce();
+    sqlx::query(
+        "DELETE FROM webhook_deliveries WHERE provider = $1 \
+         AND received_at < NOW() - make_interval(secs => $2)",
     )
-        .into_response()
+    .bind(SYNC_PENDING)
+    .bind(debounce.as_secs_f64() + 60.0)
+    .execute(pool)
+    .await?;
+    let scheduled = sqlx::query(
+        "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
+         ON CONFLICT (provider, delivery_id) DO NOTHING",
+    )
+    .bind(SYNC_PENDING)
+    .bind(org_name)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    if scheduled {
+        let state = state.clone();
+        let org_name = org_name.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(debounce).await;
+            if let Err(err) = sqlx::query(
+                "DELETE FROM webhook_deliveries WHERE provider = $1 AND delivery_id = $2",
+            )
+            .bind(SYNC_PENDING)
+            .bind(&org_name)
+            .execute(state.postgres.pool())
+            .await
+            {
+                tracing::warn!(error = %err, "clearing the pending org sync failed");
+            }
+            trigger_incremental_sync(&state, &org_name).await;
+        });
+    }
+    Ok(scheduled)
 }
 
 #[tracing::instrument(skip_all, fields(org_name))]
@@ -278,6 +415,14 @@ async fn trigger_incremental_sync(state: &Arc<AppState>, org_name: &str) {
     tokio::spawn({
         let pool = state.postgres.pool().clone();
         async move {
+            // One sync at a time across every replica. A sync that is
+            // already running may have read the organisation before this
+            // delivery's change, so this one waits for it rather than being
+            // dropped (deliveries meanwhile are debounced into this one).
+            let Some(lock) = acquire_sync_lock_waiting(&pool, &tenant_id).await else {
+                tracing::warn!("GitHub org sync lock not available; webhook sync skipped");
+                return;
+            };
             match idp_sync::github::run_github_sync(&github_config, &pool, tenant_id).await {
                 Ok(report) => {
                     tracing::info!(
@@ -292,14 +437,34 @@ async fn trigger_incremental_sync(state: &Arc<AppState>, org_name: &str) {
                     tracing::warn!("Webhook-triggered GitHub org sync failed: {err:?}");
                 }
             }
+            lock.release().await;
         }
     });
 }
 
+/// The tenant sync lock ([`super::admin_sync::tenant_sync_lock_name`]),
+/// shared with the admin sync routes, retried for up to ten minutes.
+async fn acquire_sync_lock_waiting(
+    pool: &sqlx::PgPool,
+    tenant: &uuid::Uuid,
+) -> Option<super::admin_sync::PgAdvisoryLock> {
+    let name = super::admin_sync::tenant_sync_lock_name(tenant);
+    for _ in 0..300 {
+        match super::admin_sync::PgAdvisoryLock::try_acquire(pool, &name).await {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "org sync lock attempt failed"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    None
+}
+
 /// Derive the `TenantContext` for webhook-triggered governance events.
 ///
-/// Webhook requests are authenticated via HMAC signature at the HTTP layer
-/// (`parse_webhook` enforces signature validity), not via per-user bearer tokens.
+/// Webhook requests are authenticated by the HMAC signature over the raw
+/// body, checked before any event is parsed ([`handle_github_webhook`]), not
+/// by per-user bearer tokens.
 /// The tenant for webhook events is resolved from the server's plugin auth
 /// configuration in the same order as bootstrap: explicit `default_tenant_id`,
 /// then the `AETERNA_DEFAULT_TENANT_ID` environment variable.
@@ -780,7 +945,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -807,78 +971,98 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn valid_signature_returns_200() {
-        let state = test_state(
-            Some(Arc::new(MockGitProvider)),
-            Some("configured-secret".to_string()),
-        )
-        .await;
-        let app = router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/webhooks/github")
-                    .header("X-GitHub-Event", "pull_request")
-                    .header("X-Hub-Signature-256", "sha256=valid")
-                    .body(Body::from(r#"{"action":"opened"}"#))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
+    fn sign(secret: &str, body: &str) -> String {
+        use hmac::{KeyInit, Mac};
+        let mut mac =
+            hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+        mac.update(body.as_bytes());
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
     }
 
-    #[tokio::test]
-    async fn invalid_signature_returns_401() {
-        let state = test_state(
-            Some(Arc::new(MockGitProvider)),
-            Some("configured-secret".to_string()),
-        )
-        .await;
-        let app = router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/webhooks/github")
-                    .header("X-GitHub-Event", "pull_request")
-                    .header("X-Hub-Signature-256", "sha256=invalid")
-                    .body(Body::from(r#"{"action":"opened"}"#))
-                    .expect("request"),
-            )
+    async fn post(state: Arc<AppState>, headers: &[(&str, String)], body: &str) -> StatusCode {
+        let mut request = Request::builder().method("POST").uri("/webhooks/github");
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        router(state)
+            .oneshot(request.body(Body::from(body.to_string())).expect("request"))
             .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            .expect("response")
+            .status()
     }
 
+    /// F8: every event type, the org-sync ones included, needs a valid
+    /// signature over the body before anything is parsed.
     #[tokio::test]
-    async fn missing_event_header_returns_400() {
+    async fn every_event_needs_a_valid_signature() {
+        let body = r#"{"action":"added"}"#;
+        for event in [
+            "pull_request",
+            "membership",
+            "member",
+            "team",
+            "organization",
+        ] {
+            for signature in [
+                None,
+                Some("sha256=invalid".to_string()),
+                Some(sign("wrong", body)),
+            ] {
+                let state = test_state(
+                    Some(Arc::new(MockGitProvider)),
+                    Some("configured-secret".to_string()),
+                )
+                .await;
+                let mut headers = vec![
+                    ("X-GitHub-Event", event.to_string()),
+                    ("X-GitHub-Delivery", "d-1".to_string()),
+                ];
+                if let Some(signature) = signature.clone() {
+                    headers.push(("X-Hub-Signature-256", signature));
+                }
+                assert_eq!(
+                    post(state, &headers, body).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{event} with {signature:?}"
+                );
+            }
+        }
+    }
+
+    /// A correctly signed delivery passes authentication and is then
+    /// checked for its event and delivery id.
+    #[tokio::test]
+    async fn a_signed_delivery_needs_an_event_and_a_delivery_id() {
+        let body = r#"{"action":"opened"}"#;
         let state = test_state(
             Some(Arc::new(MockGitProvider)),
             Some("configured-secret".to_string()),
         )
         .await;
-        let app = router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/webhooks/github")
-                    .header("X-Hub-Signature-256", "sha256=valid")
-                    .body(Body::from(r#"{"action":"opened"}"#))
-                    .expect("request"),
+        let signature = sign("configured-secret", body);
+        assert_eq!(
+            post(
+                state.clone(),
+                &[("X-Hub-Signature-256", signature.clone())],
+                body
             )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            .await,
+            StatusCode::BAD_REQUEST,
+            "no event"
+        );
+        assert_eq!(
+            post(
+                state,
+                &[
+                    ("X-Hub-Signature-256", signature),
+                    ("X-GitHub-Event", "pull_request".to_string()),
+                ],
+                body
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "no delivery id"
+        );
     }
 
     #[tokio::test]

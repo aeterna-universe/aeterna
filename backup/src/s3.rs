@@ -88,6 +88,37 @@ pub async fn upload_archive(
     Ok(())
 }
 
+/// Stream the archive `key` of `bucket` in chunks (never the whole object
+/// in memory).
+///
+/// # Errors
+/// Returns an error if the object cannot be fetched; a failure while
+/// reading the body ends the stream with an error.
+pub async fn stream_archive(
+    client: &S3Client,
+    bucket: &str,
+    key: &str,
+) -> anyhow::Result<impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + use<>>
+{
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .context("Failed to download archive from S3")?;
+    Ok(futures_util::stream::unfold(
+        resp.body,
+        |mut body| async move {
+            match body.try_next().await {
+                Ok(Some(chunk)) => Some((Ok(chunk.to_vec()), body)),
+                Ok(None) => None,
+                Err(e) => Some((Err(std::io::Error::other(e)), body)),
+            }
+        },
+    ))
+}
+
 /// Download an archive from S3 to a local file.
 ///
 /// Creates parent directories if they do not exist.
@@ -98,16 +129,20 @@ pub async fn upload_archive(
 /// * `bucket` - Source bucket name.
 /// * `key` - Object key to download.
 /// * `local_path` - Local path where the archive will be written.
+/// * `max_bytes` - Largest archive accepted; the body is streamed to disk.
 ///
 /// # Errors
 ///
-/// Returns an error if the download fails or the file cannot be written.
+/// Returns an error if the download fails, the archive exceeds
+/// `max_bytes`, or the file cannot be written.
 pub async fn download_archive(
     client: &S3Client,
     bucket: &str,
     key: &str,
     local_path: &Path,
+    max_bytes: u64,
 ) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let resp = client
         .get_object()
         .bucket(bucket)
@@ -115,16 +150,27 @@ pub async fn download_archive(
         .send()
         .await
         .context("Failed to download archive from S3")?;
-
-    let body = resp
-        .body
-        .collect()
+    if let Some(parent) = local_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut file = tokio::fs::File::create(local_path)
         .await
-        .context("Failed to read S3 response body")?;
-
-    std::fs::create_dir_all(local_path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(local_path, body.into_bytes())
-        .context("Failed to write downloaded archive to disk")?;
+        .context("Failed to create the local archive file")?;
+    let mut body = resp.body;
+    let mut received = 0u64;
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .context("Failed to read S3 response body")?
+    {
+        received = received.saturating_add(chunk.len() as u64);
+        anyhow::ensure!(
+            received <= max_bytes,
+            "the archive exceeds {max_bytes} bytes"
+        );
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
 
     tracing::info!(bucket, key, path = %local_path.display(), "Archive downloaded from S3");
     Ok(())
@@ -203,6 +249,63 @@ pub async fn delete_archive(client: &S3Client, bucket: &str, key: &str) -> anyho
     Ok(())
 }
 
+/// Whether the object `key`, last modified at `modified_secs` (Unix
+/// seconds), is an export or import archive older than `cutoff_secs`.
+/// Only `…/exports/*.tar.gz` and `…/imports/*.tar.gz` objects are archives;
+/// anything else in the bucket is never a candidate.
+#[must_use]
+pub fn is_expired_archive(key: &str, modified_secs: i64, cutoff_secs: i64) -> bool {
+    let in_archive_dir = key.contains("/exports/")
+        || key.contains("/imports/")
+        || key.starts_with("exports/")
+        || key.starts_with("imports/");
+    in_archive_dir && key.ends_with(".tar.gz") && modified_secs < cutoff_secs
+}
+
+/// Delete the export and import archives under `key_prefix` (e.g.
+/// `"{prefix}/{tenant_id}/"`) last modified before `cutoff_secs` (Unix
+/// seconds). Returns the number deleted.
+///
+/// # Errors
+///
+/// Returns an error if listing fails; a failed deletion is logged and the
+/// sweep goes on.
+pub async fn delete_expired_archives(
+    client: &S3Client,
+    bucket: &str,
+    key_prefix: &str,
+    cutoff_secs: i64,
+) -> anyhow::Result<u64> {
+    let mut deleted = 0u64;
+    let mut token: Option<String> = None;
+    loop {
+        let mut req = client.list_objects_v2().bucket(bucket).prefix(key_prefix);
+        if let Some(t) = &token {
+            req = req.continuation_token(t);
+        }
+        let resp = req.send().await.context("Failed to list archives in S3")?;
+        for obj in resp.contents() {
+            let (Some(key), Some(modified)) = (obj.key(), obj.last_modified()) else {
+                continue;
+            };
+            if !is_expired_archive(key, modified.secs(), cutoff_secs) {
+                continue;
+            }
+            match delete_archive(client, bucket, key).await {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    tracing::warn!(bucket, key, error = %format!("{e:#}"), "deleting an expired archive failed")
+                }
+            }
+        }
+        match resp.next_continuation_token() {
+            Some(t) if resp.is_truncated() == Some(true) => token = Some(t.to_string()),
+            _ => break,
+        }
+    }
+    Ok(deleted)
+}
+
 /// Metadata for an archive object stored in S3.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveEntry {
@@ -217,6 +320,16 @@ pub struct ArchiveEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_export_and_import_archives_expire() {
+        let cutoff = 1_000;
+        assert!(is_expired_archive("p/t1/exports/a.tar.gz", 999, cutoff));
+        assert!(is_expired_archive("t1/imports/j.tar.gz", 10, cutoff));
+        assert!(!is_expired_archive("p/t1/exports/a.tar.gz", 1_000, cutoff));
+        assert!(!is_expired_archive("p/t1/other/a.tar.gz", 10, cutoff));
+        assert!(!is_expired_archive("p/t1/exports/notes.txt", 10, cutoff));
+    }
 
     #[test]
     fn archive_entry_serde_round_trip() {

@@ -64,7 +64,14 @@ async fn test_qdrant_backend_upsert_and_get() {
     assert!(retrieved.is_some());
     let retrieved = retrieved.unwrap();
     assert_eq!(retrieved.id, "vec-1");
-    assert_eq!(retrieved.vector, vec![0.1, 0.2, 0.3]);
+    // The collection uses cosine distance, for which Qdrant stores the
+    // vector normalised to unit length.
+    let norm = (0.1_f32 * 0.1 + 0.2 * 0.2 + 0.3 * 0.3).sqrt();
+    let expected = [0.1 / norm, 0.2 / norm, 0.3 / norm];
+    assert_eq!(retrieved.vector.len(), expected.len());
+    for (got, want) in retrieved.vector.iter().zip(expected) {
+        assert!((got - want).abs() < 1e-5, "{:?}", retrieved.vector);
+    }
     assert_eq!(
         retrieved.metadata.get("type"),
         Some(&serde_json::json!("memory"))

@@ -102,8 +102,11 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         }
     });
 
-    let app_server =
-        axum::serve(app_listener, app).with_graceful_shutdown(await_shutdown(shutdown_rx_http));
+    let app_server = axum::serve(
+        app_listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(await_shutdown(shutdown_rx_http));
 
     let metrics_server = axum::serve(metrics_listener, metrics_app)
         .with_graceful_shutdown(await_shutdown(shutdown_rx_metrics));

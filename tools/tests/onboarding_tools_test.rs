@@ -321,9 +321,9 @@ mod organizational_unit_tests {
     #[tokio::test]
     async fn test_cannot_create_non_company_as_root() {
         let storage = MockOnboardingStorage::new();
-        let org = create_test_unit("org-1", "Engineering", UnitType::Organization, None);
+        let team = create_test_unit("team-1", "API Team", UnitType::Team, None);
 
-        let result = storage.create_unit(org).await;
+        let result = storage.create_unit(team).await;
         assert!(result.is_err());
         assert!(
             result
@@ -395,13 +395,16 @@ mod organizational_unit_tests {
     }
 
     #[tokio::test]
-    async fn test_invalid_hierarchy_team_under_company() {
+    async fn test_invalid_hierarchy_team_under_team() {
         let storage = MockOnboardingStorage::new();
         let tenant = create_test_unit("root-org-1", "Acme Root Org", UnitType::Organization, None);
         storage.create_unit(tenant).await.unwrap();
 
         let team = create_test_unit("team-1", "API Team", UnitType::Team, Some("root-org-1"));
-        let result = storage.create_unit(team).await;
+        storage.create_unit(team).await.unwrap();
+
+        let nested = create_test_unit("team-2", "Sub Team", UnitType::Team, Some("team-1"));
+        let result = storage.create_unit(nested).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid hierarchy"));
     }

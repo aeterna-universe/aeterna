@@ -315,8 +315,8 @@ async fn list_users(
         context::ListDispatch::Response(r) => return r,
     }
 
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let variant = match detect_user_table_variant(&state).await {
@@ -338,6 +338,11 @@ async fn list_users(
                 u.updated_at
             FROM users u
             WHERE u.deleted_at IS NULL
+              AND EXISTS (
+                    SELECT 1 FROM user_roles ur
+                    WHERE ur.tenant_id = $4
+                      AND ur.user_id IN (u.id::text, u.email)
+              )
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur
                     WHERE ur.tenant_id = $4
@@ -387,6 +392,11 @@ async fn list_users(
                 u.updated_at
             FROM users u
             WHERE TRUE
+              AND EXISTS (
+                    SELECT 1 FROM user_roles ur
+                    WHERE ur.tenant_id = $4
+                      AND ur.user_id IN (u.id::text, u.email)
+              )
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur
                     WHERE ur.tenant_id = $4
@@ -491,7 +501,7 @@ async fn list_users_cross_tenant(
                 t.name             AS tenant_name
             FROM users u
             INNER JOIN user_roles ur ON ur.user_id IN (u.id::text, u.email)
-            INNER JOIN tenants   t  ON t.id = ur.tenant_id
+            INNER JOIN tenants   t  ON t.id::text = ur.tenant_id
             WHERE u.deleted_at IS NULL
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur2
@@ -535,7 +545,7 @@ async fn list_users_cross_tenant(
                 t.name             AS tenant_name
             FROM users u
             INNER JOIN user_roles ur ON ur.user_id IN (u.id::text, u.email)
-            INNER JOIN tenants   t  ON t.id = ur.tenant_id
+            INNER JOIN tenants   t  ON t.id::text = ur.tenant_id
             WHERE TRUE
               AND ($1::text IS NULL OR EXISTS (
                     SELECT 1 FROM user_roles ur2
@@ -635,11 +645,16 @@ async fn show_user(
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
-    if !is_self_or_admin(&ctx, &user_id) {
+    let caller = match super::authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let is_self = ctx.user_id.as_str() == user_id;
+    if !is_self && !caller.is_tenant_admin() {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Admin, PlatformAdmin, or the target user is required",
+            "TenantAdmin, PlatformAdmin, or the target user is required",
         );
     }
 
@@ -666,6 +681,15 @@ async fn show_user(
         Ok(roles) => roles,
         Err(response) => return response,
     };
+    // A user record is instance-wide; a tenant admin sees only the users
+    // that belong to their tenant.
+    if !is_self && roles.is_empty() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "user_not_found",
+            "Requested user was not found",
+        );
+    }
 
     Json(json!({
         "id": db_user_id,
@@ -685,7 +709,9 @@ async fn register_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    Json(req): Json<RegisterUserRequest>,
+    // Extracted as a Result so the §5.8 scope guard runs before body
+    // validation: a malformed body must not mask the write rejection.
+    body: Result<Json<RegisterUserRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     // #44.d §5.8 — block write-with-?tenant=*. The `?tenant=` param is
     // strictly a read-side broadening; attempting to write under it is
@@ -695,8 +721,12 @@ async fn register_user(
     if let Some(resp) = context::reject_cross_tenant_write(raw_query.as_deref(), "/user") {
         return resp;
     }
-    let ctx = match tenant_scoped_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if !looks_like_email(&req.email) {
@@ -705,6 +735,24 @@ async fn register_user(
             "invalid_email",
             "Email must be a valid email address",
         );
+    }
+    // Registering a user places them in units: the caller must be allowed
+    // to grant Developer there; with no unit, the tenant (TenantAdmin).
+    let targets: Vec<&str> = [req.org.as_deref(), req.team.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if targets.is_empty()
+        && let Err(e) = caller.require_tenant_admin()
+    {
+        return super::authz::authz_response(&e);
+    }
+    for unit in &targets {
+        if let Err(response) =
+            super::authz::require_grant(&state, &caller, unit, &Role::Developer.into()).await
+        {
+            return response;
+        }
     }
 
     let variant = match detect_user_table_variant(&state).await {
@@ -721,14 +769,20 @@ async fn register_user(
             Ok(row) => row,
             Err(response) => return response,
         };
+    if let Err(response) = admit_new_user(&state, &ctx, &created, "registered").await {
+        return response;
+    }
 
-    let membership_user_id = match mk_core::types::UserId::new(req.email.clone()) {
+    // Roles are held by the user's id (what authentication resolves), not
+    // by the email string.
+    let membership_user_id = match mk_core::types::UserId::new(created.get::<String, _>("user_id"))
+    {
         Some(id) => id,
         None => {
             return error_response(
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "invalid_user_id",
-                "Registered email cannot be represented as a user id",
+                "Registered user has no usable id",
             );
         }
     };
@@ -783,8 +837,8 @@ async fn invite_user(
     headers: HeaderMap,
     Json(req): Json<InviteUserRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if !looks_like_email(&req.email) {
@@ -798,6 +852,15 @@ async fn invite_user(
         Ok(role) => role,
         Err(response) => return response,
     };
+    let target_unit = req
+        .team
+        .as_deref()
+        .or(req.org.as_deref())
+        .unwrap_or(ctx.tenant_id.as_str())
+        .to_string();
+    if let Err(response) = super::authz::require_grant(&state, &caller, &target_unit, &role).await {
+        return response;
+    }
 
     let variant = match detect_user_table_variant(&state).await {
         Ok(variant) => variant,
@@ -810,14 +873,20 @@ async fn invite_user(
             Ok(row) => row,
             Err(response) => return response,
         };
+    if let Err(response) = admit_new_user(&state, &ctx, &created, "invited").await {
+        return response;
+    }
 
-    let membership_user_id = match mk_core::types::UserId::new(req.email.clone()) {
+    // Roles are held by the user's id (what authentication resolves), not
+    // by the email string.
+    let membership_user_id = match mk_core::types::UserId::new(created.get::<String, _>("user_id"))
+    {
         Some(id) => id,
         None => {
             return error_response(
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "invalid_user_id",
-                "Invited email cannot be represented as a user id",
+                "Invited user has no usable id",
             );
         }
     };
@@ -855,6 +924,22 @@ async fn invite_user(
         }
         format!("org:{org}")
     } else {
+        if let Err(err) = state
+            .postgres
+            .assign_role_scoped(
+                &ctx,
+                &membership_user_id,
+                ctx.tenant_id.as_str(),
+                role.clone(),
+            )
+            .await
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "user_invite_failed",
+                &err.to_string(),
+            );
+        }
         "tenant".to_string()
     };
 
@@ -914,10 +999,15 @@ async fn list_user_roles(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
+    if ctx.user_id.as_str() != user_id && !caller.administers_anything() {
+        return super::authz::authz_response(&mk_core::authz::AuthzError::Forbidden(
+            "Admin role, or the target user, required".into(),
+        ));
+    }
     let Some(user_id) = mk_core::types::UserId::new(user_id) else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -941,6 +1031,14 @@ async fn list_user_roles(
     };
     let mut out = Vec::new();
     for (unit_id, role) in roles {
+        match caller
+            .may_view_grant(state.postgres.as_ref(), user_id.as_str(), &unit_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return super::authz::authz_response(&e),
+        }
         let scope = match resolve_unit_scope(&state, &ctx, &unit_id).await {
             Ok(scope) => scope,
             Err(response) => return response,
@@ -960,8 +1058,8 @@ async fn grant_user_role(
     Path(user_id): Path<String>,
     Json(req): Json<GrantRoleRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::tenant_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(user_id) = mk_core::types::UserId::new(user_id) else {
@@ -979,16 +1077,35 @@ async fn grant_user_role(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if let Err(response) = super::authz::require_grant(&state, &caller, &unit_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
 
     match state
         .postgres
         .assign_role_scoped(&ctx, &user_id, &unit_id, role.clone())
         .await
     {
-        Ok(()) => Json(
-            json!({"userId": user_id.as_str(), "role": role, "scope": scope, "unitId": unit_id}),
-        )
-        .into_response(),
+        Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                &unit_id,
+                &role.to_string(),
+            )
+            .await;
+            Json(
+                json!({"userId": user_id.as_str(), "role": role, "scope": scope, "unitId": unit_id}),
+            )
+            .into_response()
+        }
         Err(err) => error_response(
             StatusCode::BAD_REQUEST,
             "user_role_grant_failed",
@@ -1002,8 +1119,8 @@ async fn revoke_user_role(
     headers: HeaderMap,
     Path((user_id, role_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_any_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let Some(user_id) = mk_core::types::UserId::new(user_id) else {
@@ -1060,9 +1177,29 @@ async fn revoke_user_role(
         )
             .into_response();
     }
-    match state.postgres.remove_role_scoped(&ctx, &user_id, &matches[0], role.clone()).await {
-        Ok(()) => Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response(),
-        Err(err) => error_response(StatusCode::BAD_REQUEST, "user_role_revoke_failed", &err.to_string()),
+    if let Err(response) =
+        super::authz::require_revoke(&state, &caller, user_id.as_str(), &matches[0], &role).await
+    {
+        return response;
+    }
+    match state
+        .postgres
+        .remove_role_scoped(&ctx, &user_id, &matches[0], role.clone())
+        .await
+    {
+        Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Revoked,
+                user_id.as_str(),
+                &matches[0],
+                &role.to_string(),
+            )
+            .await;
+            Json(json!({"success": true, "userId": user_id.as_str(), "role": role, "unitId": matches[0]})).into_response()
+        }
+        Err(err) => super::authz::role_removal_failed(&err, "user_role_revoke_failed"),
     }
 }
 
@@ -1156,6 +1293,57 @@ async fn get_user_row(
         })
 }
 
+/// Membership of a user returned by [`insert_or_update_user`] in the tenant
+/// of `ctx`. A user this call created belongs to the tenant (its home
+/// tenant, source `source`). An existing user must already be a member:
+/// registering or inviting an email that belongs to another tenant's user
+/// never pulls that user in (`409 not_a_member`).
+async fn admit_new_user(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    created: &sqlx::postgres::PgRow,
+    source: &str,
+) -> Result<(), axum::response::Response> {
+    let user_id: String = created.get("user_id");
+    let tenant = ctx.tenant_id.as_str();
+    let fail = |err: sqlx::Error| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "membership_failed",
+            &err.to_string(),
+        )
+    };
+    if created.try_get::<bool, _>("created").unwrap_or(false) {
+        let mut conn = state.postgres.admin_pool().acquire().await.map_err(fail)?;
+        sqlx::query(
+            "UPDATE users SET home_tenant_id = $2 WHERE id::text = $1 AND home_tenant_id IS NULL",
+        )
+        .bind(&user_id)
+        .bind(tenant)
+        .execute(&mut *conn)
+        .await
+        .map_err(fail)?;
+        storage::postgres::PostgresBackend::admit_member(&mut conn, tenant, &user_id, source)
+            .await
+            .map_err(fail)?;
+        return Ok(());
+    }
+    let mut conn = state.postgres.admin_pool().acquire().await.map_err(fail)?;
+    if storage::postgres::PostgresBackend::is_tenant_member(&mut conn, tenant, &user_id)
+        .await
+        .map_err(fail)?
+    {
+        Ok(())
+    } else {
+        Err(error_response(
+            StatusCode::CONFLICT,
+            "not_a_member",
+            "A user with this email exists and is not a member of this tenant; \
+             they join through the tenant's identity provider or a platform administrator",
+        ))
+    }
+}
+
 async fn insert_or_update_user(
     state: &AppState,
     variant: UserTableVariant,
@@ -1169,12 +1357,13 @@ async fn insert_or_update_user(
             r"
             INSERT INTO users (id, email, name, status, settings, created_at, updated_at)
             VALUES ($1, $2, $3, $4, '{}'::jsonb, NOW(), NOW())
-            ON CONFLICT (email) DO UPDATE SET
-                name = COALESCE(EXCLUDED.name, users.name),
-                status = EXCLUDED.status,
-                updated_at = NOW()
+            -- A user record is shared by every tenant the user belongs to:
+            -- an existing one is returned unchanged, never renamed or
+            -- (de)activated from one tenant's invite or registration.
+            ON CONFLICT (email) DO UPDATE SET email = users.email
             RETURNING
                 id::text AS user_id,
+                (xmax = 0) AS created,
                 email,
                 COALESCE(name, email) AS display_name,
                 status,
@@ -1204,12 +1393,11 @@ async fn insert_or_update_user(
                 idp_provider, idp_subject, is_active, created_at, updated_at
             )
             VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, NOW(), NOW())
-            ON CONFLICT (email) DO UPDATE SET
-                display_name = COALESCE(EXCLUDED.display_name, users.display_name),
-                is_active = EXCLUDED.is_active,
-                updated_at = NOW()
+            -- See the Main variant: an existing user is returned unchanged.
+            ON CONFLICT (email) DO UPDATE SET email = users.email
             RETURNING
                 id::text AS user_id,
+                (xmax = 0) AS created,
                 email,
                 COALESCE(display_name, email) AS display_name,
                 CASE WHEN is_active THEN 'active' ELSE 'inactive' END AS status,
@@ -1300,12 +1488,6 @@ fn derive_name_from_email(email: &str) -> String {
         .join(" ")
 }
 
-fn is_self_or_admin(ctx: &TenantContext, target: &str) -> bool {
-    ctx.user_id.as_str() == target
-        || ctx.has_known_role(&Role::PlatformAdmin)
-        || ctx.has_known_role(&Role::Admin)
-}
-
 async fn ensure_unit_type(
     state: &AppState,
     ctx: &TenantContext,
@@ -1332,22 +1514,6 @@ async fn ensure_unit_type(
     }
 }
 
-async fn require_admin_context(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
-    }
-}
-
 fn parse_tenant_role(value: &str) -> Result<RoleIdentifier, axum::response::Response> {
     let role = RoleIdentifier::from_str_flexible(value);
     if matches!(role, RoleIdentifier::Known(Role::PlatformAdmin)) {
@@ -1365,6 +1531,10 @@ async fn resolve_unit_scope(
     ctx: &TenantContext,
     unit_id: &str,
 ) -> Result<String, axum::response::Response> {
+    // A tenant-scope grant is held on the tenant itself, which has no unit.
+    if unit_id == ctx.tenant_id.as_str() {
+        return Ok("tenant".to_string());
+    }
     match state.postgres.get_unit_scoped(ctx, unit_id).await {
         Ok(Some(unit)) => Ok(match unit.unit_type {
             UnitType::Organization => format!("org:{}", unit.id),

@@ -157,8 +157,11 @@ fn default_proxy_header() -> String {
     "x-auth-request-email".to_string()
 }
 
+/// No default: the operator sets a value only the trusted proxy sends
+/// (`AGENT_A2A_AUTH_TRUSTED_PROXY_HEADER_VALUE`); trusted identity refuses
+/// to start without one.
 fn default_proxy_header_value() -> String {
-    "*".to_string()
+    String::new()
 }
 
 fn default_tenant_header() -> String {

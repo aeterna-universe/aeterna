@@ -21,13 +21,11 @@ use serde_json::json;
 use storage::PrincipalType;
 use storage::git_provider_connection_store::GitProviderConnectionError;
 use storage::governance::AuditExtensions;
-use storage::tenant_config_provider::TenantConfigProviderError;
+use storage::tenant_config_provider::{ConfigWriter, TenantConfigProviderError, WriteMode};
 use storage::tenant_store::UpsertTenantRepositoryBinding;
 use uuid::Uuid;
 
-use super::{
-    AppState, authenticated_tenant_context, manifest_render, tenant_diff, tenant_scoped_context,
-};
+use super::{AppState, manifest_render, tenant_diff};
 
 const OWNERSHIP_PLATFORM: &str = "platform";
 
@@ -394,6 +392,7 @@ fn tenant_config_from_request(
 fn apply_manifest_providers_to_config(
     providers: &ManifestProviders,
     doc: &mut TenantConfigDocument,
+    ownership: &TenantConfigOwnership,
 ) {
     // Helper closure: write a single provider block under a given key
     // prefix (e.g. "llm_" or "embedding_").
@@ -403,7 +402,7 @@ fn apply_manifest_providers_to_config(
         // `Platform` marker at each insertion site rather than
         // cloning a local. The enum has no payload — construction is
         // free and clearer than `.clone()` noise.
-        let platform = || TenantConfigOwnership::Platform;
+        let platform = || ownership.clone();
 
         doc.fields.insert(
             pf("provider"),
@@ -494,9 +493,119 @@ fn apply_manifest_providers_to_config(
     }
 }
 
+/// The config document a manifest applies: its `config` with its
+/// `providers` flattened in, written with `provider_ownership`.
+fn manifest_config_document(
+    manifest: &TenantManifest,
+    tenant_id: mk_core::types::TenantId,
+    provider_ownership: &TenantConfigOwnership,
+) -> TenantConfigDocument {
+    let cfg = manifest.config.as_ref();
+    let mut doc = TenantConfigDocument {
+        tenant_id,
+        fields: cfg.map(|c| c.fields.clone()).unwrap_or_default(),
+        secret_references: cfg.map(|c| c.secret_references.clone()).unwrap_or_default(),
+    };
+    if let Some(providers) = &manifest.providers {
+        apply_manifest_providers_to_config(providers, &mut doc, provider_ownership);
+    }
+    doc
+}
+
+/// Prefix of the config keys only the platform sets, whatever ownership a
+/// request claims (with `deployment.*`, where the platform runs the
+/// tenant): the backup destination (`backup_s3_bucket`,
+/// `_endpoint`, `_region`, `_prefix`). The server reaches it with the
+/// platform's object-store credentials, so a tenant-chosen endpoint or
+/// bucket would send signed requests (and the archives) wherever the
+/// tenant likes.
+pub(crate) const PLATFORM_ONLY_CONFIG_PREFIX: &str = "backup_s3_";
+
+/// Whether only the platform may set config field `key`.
+pub(crate) fn is_platform_only_config_key(key: &str) -> bool {
+    key.starts_with(PLATFORM_ONLY_CONFIG_PREFIX) || key.starts_with("deployment.")
+}
+
+fn platform_only_field_error(key: &str) -> axum::response::Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        &format!("config field '{key}' is set by the platform only"),
+    )
+}
+
+/// Config keys naming where a platform cloud account runs a model (Google
+/// project and location, Bedrock region). Providers configured with them run
+/// on the platform's ambient cloud credentials, so only the platform sets
+/// them.
+fn is_ambient_credential_key(key: &str) -> bool {
+    ["google_project_id", "google_location", "bedrock_region"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+/// Config keys naming an endpoint the server would call.
+fn is_endpoint_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["url", "endpoint", "base_url", "host"]
+        .iter()
+        .any(|suffix| key.ends_with(&format!("_{suffix}")) || key.ends_with(&format!(".{suffix}")))
+}
+
+/// Whether `value` is an endpoint URL `allowlist` admits, matched on URL
+/// boundaries ([`memory::provider_registry::endpoint_policy::endpoint_allowed`]).
+fn endpoint_admitted(value: &serde_json::Value, allowlist: &[String]) -> bool {
+    value.as_str().is_some_and(|url| {
+        memory::provider_registry::endpoint_policy::endpoint_allowed(url, allowlist)
+    })
+}
+
+/// Operator allowlist of endpoints a tenant may configure
+/// (`AETERNA_TENANT_ENDPOINT_ALLOWLIST`, comma-separated URL prefixes such as
+/// `https://api.openai.com/`). Empty by default: tenants configure no
+/// endpoint. The provider registry applies the same check when it reads
+/// `llm_base_url` / `embedding_base_url`.
+fn tenant_endpoint_allowed(value: &serde_json::Value) -> bool {
+    endpoint_admitted(
+        value,
+        &memory::provider_registry::endpoint_policy::allowlist_from_env(),
+    )
+}
+
+/// Why a tenant admin may not set field `key` to `field`, if not.
+fn tenant_field_refusal(key: &str, field: &TenantConfigField) -> Option<String> {
+    if is_platform_only_config_key(key) || is_ambient_credential_key(key) {
+        return Some(format!("config field '{key}' is set by the platform only"));
+    }
+    if key.ends_with("provider")
+        && field
+            .value
+            .as_str()
+            .is_some_and(memory::provider_registry::endpoint_policy::is_ambient_credential_provider)
+    {
+        return Some(format!(
+            "config field '{key}': providers that run on the platform's cloud credentials \
+             are configured by the platform only"
+        ));
+    }
+    if is_endpoint_key(key) && !tenant_endpoint_allowed(&field.value) {
+        return Some(format!(
+            "config field '{key}': the endpoint is not on the operator's allowlist"
+        ));
+    }
+    None
+}
+
 fn reject_non_tenant_owned_config(
     doc: &TenantConfigDocument,
 ) -> Result<(), axum::response::Response> {
+    if let Some(message) = doc
+        .fields
+        .iter()
+        .find_map(|(key, field)| tenant_field_refusal(key, field))
+    {
+        return Err(error_response(StatusCode::FORBIDDEN, "forbidden", &message));
+    }
     let platform_field = doc
         .fields
         .iter()
@@ -526,11 +635,68 @@ fn reject_non_tenant_owned_config(
     Ok(())
 }
 
+/// Capability a provisioning service token needs, beyond
+/// `tenants:provision`, to set what only the platform sets in a manifest:
+/// platform-owned fields and secret references (references to the
+/// server's environment, files, Kubernetes or Vault secrets), providers
+/// that run on the platform's cloud credentials, `deployment.*` and the
+/// backup destination. Without it a token gets what a TenantAdmin gets.
+pub const PLATFORM_CONFIG_CAPABILITY: &str = "tenants:platform-config";
+
+/// Whether `principal` writes tenant configuration as the platform: a
+/// PlatformAdmin, or a service token with [`PLATFORM_CONFIG_CAPABILITY`].
+fn writes_as_platform(principal: &AuthPrincipal) -> bool {
+    match principal {
+        AuthPrincipal::User(_) => true,
+        AuthPrincipal::Service(p) => p.scopes.iter().any(|s| s == PLATFORM_CONFIG_CAPABILITY),
+    }
+}
+
+/// The document version a client names in `If-Match` (`"3"` or `3`), for a
+/// compare-and-swap write. `Err` for a malformed header.
+fn if_match_version(headers: &HeaderMap) -> Result<Option<i64>, axum::response::Response> {
+    let Some(value) = headers.get(axum::http::header::IF_MATCH) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .map(|v| v.trim().trim_start_matches("W/").trim_matches('"'))
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_if_match",
+                "If-Match must name a config version, as returned in the ETag header",
+            )
+        })
+}
+
+/// A config response carrying the document's version (body `version`,
+/// `ETag` header).
+fn versioned_config_response(
+    config: Option<&TenantConfigDocument>,
+    version: i64,
+) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::ETAG, format!("\"{version}\""))],
+        Json(json!({ "success": true, "config": config, "version": version })),
+    )
+        .into_response()
+}
+
 fn map_tenant_config_provider_error(
     operation: &str,
     err: TenantConfigProviderError,
 ) -> axum::response::Response {
     match err {
+        TenantConfigProviderError::VersionConflict { .. } => error_response(
+            StatusCode::CONFLICT,
+            &format!("tenant_config_{operation}_conflict"),
+            &format!("{err}; read the document again and retry"),
+        ),
         TenantConfigProviderError::Validation(message) => error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("tenant_config_{operation}_invalid"),
@@ -551,6 +717,14 @@ fn map_tenant_config_provider_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("tenant_config_{operation}_failed"),
                 "tenant secret backend is unavailable",
+            )
+        }
+        TenantConfigProviderError::Store(err) => {
+            tracing::error!(operation, error = %err, "tenant config store failure");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("tenant_config_{operation}_failed"),
+                "tenant config store is unavailable",
             )
         }
     }
@@ -593,14 +767,10 @@ async fn inspect_tenant_config(
 
     match state
         .tenant_config_provider
-        .get_config(&tenant_record.id)
+        .get_config_versioned(&tenant_record.id)
         .await
     {
-        Ok(config) => (
-            StatusCode::OK,
-            Json(json!({ "success": true, "config": config })),
-        )
-            .into_response(),
+        Ok((config, version)) => versioned_config_response(config.as_ref(), version),
         Err(err) => map_tenant_config_provider_error("inspect", err),
     }
 }
@@ -622,9 +792,22 @@ async fn upsert_tenant_config(
             Err(response) => return response,
         };
     let document = tenant_config_from_request(tenant_record.id.clone(), req);
+    let expected = match if_match_version(&headers) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
 
-    match state.tenant_config_provider.upsert_config(document).await {
-        Ok(config) => {
+    match state
+        .tenant_config_provider
+        .write_config(
+            document,
+            ConfigWriter::Platform,
+            WriteMode::Replace,
+            expected,
+        )
+        .await
+    {
+        Ok((config, version)) => {
             state.provider_registry.invalidate_tenant(&tenant_record.id);
             audit_tenant_action(
                 state.as_ref(),
@@ -638,11 +821,7 @@ async fn upsert_tenant_config(
                 }),
             )
             .await;
-            (
-                StatusCode::OK,
-                Json(json!({ "success": true, "config": config })),
-            )
-                .into_response()
+            versioned_config_response(Some(&config), version)
         }
         Err(err) => map_tenant_config_provider_error("upsert", err),
     }
@@ -757,30 +936,8 @@ async fn delete_tenant_secret(
             Err(response) => return response,
         };
 
-    // Guard: TenantAdmin cannot delete a platform-owned secret entry.
-    // Resolve the existing config to check ownership before proceeding.
-    if !ctx.has_known_role(&Role::PlatformAdmin) {
-        match state
-            .tenant_config_provider
-            .get_config(&tenant_record.id)
-            .await
-        {
-            Ok(Some(existing)) => {
-                if let Some(ref_entry) = existing.secret_references.get(&logical_name)
-                    && ref_entry.ownership == TenantConfigOwnership::Platform
-                {
-                    return error_response(
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        "TenantAdmin cannot delete a platform-owned secret entry",
-                    );
-                }
-            }
-            Ok(None) => {}
-            Err(err) => return map_tenant_config_provider_error("secret_delete", err),
-        }
-    }
-
+    // Only a PlatformAdmin reaches this point (`require_platform_admin`),
+    // so platform-owned entries may be deleted here.
     match state
         .tenant_config_provider
         .delete_secret_entry(&tenant_record.id, &logical_name)
@@ -836,14 +993,10 @@ async fn inspect_my_tenant_config(
 
     match state
         .tenant_config_provider
-        .get_config(&tenant_record.id)
+        .get_config_versioned(&tenant_record.id)
         .await
     {
-        Ok(config) => (
-            StatusCode::OK,
-            Json(json!({ "success": true, "config": config })),
-        )
-            .into_response(),
+        Ok((config, version)) => versioned_config_response(config.as_ref(), version),
         Err(err) => map_tenant_config_provider_error("inspect", err),
     }
 }
@@ -872,9 +1025,19 @@ async fn upsert_my_tenant_config(
     if let Err(response) = reject_non_tenant_owned_config(&document) {
         return response;
     }
-
-    match state.tenant_config_provider.upsert_config(document).await {
-        Ok(config) => {
+    let expected = match if_match_version(&headers) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    // The document replaces the stored one; the platform's entries are
+    // kept from the stored document, read under the tenant's lock in the
+    // same transaction (never from a replica's cache).
+    match state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Tenant, WriteMode::Replace, expected)
+        .await
+    {
+        Ok((config, version)) => {
             state.provider_registry.invalidate_tenant(&tenant_record.id);
             audit_tenant_action(
                 state.as_ref(),
@@ -888,11 +1051,7 @@ async fn upsert_my_tenant_config(
                 }),
             )
             .await;
-            (
-                StatusCode::OK,
-                Json(json!({ "success": true, "config": config })),
-            )
-                .into_response()
+            versioned_config_response(Some(&config), version)
         }
         Err(err) => map_tenant_config_provider_error("upsert", err),
     }
@@ -1014,8 +1173,8 @@ async fn delete_my_tenant_secret(
     headers: HeaderMap,
     Path(logical_name): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_tenant_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match require_tenant_admin_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -1044,7 +1203,7 @@ async fn delete_my_tenant_secret(
         .as_ref()
         .and_then(|config| config.secret_references.get(&logical_name))
         && reference.ownership == TenantConfigOwnership::Platform
-        && !ctx.has_known_role(&Role::PlatformAdmin)
+        && !caller.is_platform_admin()
     {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -1124,7 +1283,10 @@ async fn list_accounts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1148,7 +1310,10 @@ async fn show_account(
     headers: HeaderMap,
     Path(account): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1270,7 +1435,10 @@ async fn list_account_tenants(
     headers: HeaderMap,
     Path(account): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1446,7 +1614,10 @@ async fn list_tenants(
     // B2 §10.5 — accept either a PlatformAdmin user OR a service token
     // carrying the `tenants:read` scope. Read-only endpoint, no audit
     // rows, so the principal is discarded after the gate.
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) =
+        require_platform_admin_or_scope(&state, &headers, "tenants:read", ServiceTarget::Instance)
+            .await
+    {
         return response;
     }
 
@@ -1481,7 +1652,14 @@ async fn show_tenant(
     Path(tenant): Path<String>,
 ) -> impl IntoResponse {
     // B2 §10.5 — PA user OR service token with `tenants:read`.
-    if let Err(response) = require_platform_admin_or_scope(&state, &headers, "tenants:read").await {
+    if let Err(response) = require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:read",
+        ServiceTarget::Tenant(&tenant),
+    )
+    .await
+    {
         return response;
     }
 
@@ -2073,7 +2251,7 @@ async fn create_hierarchy_unit(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_governance_event(
                 state.as_ref(),
                 &ctx,
@@ -2329,8 +2507,8 @@ async fn assign_unit_role(
     Path(unit): Path<String>,
     Json(req): Json<AssignUnitRoleRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_tenant_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match require_tenant_admin_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -2395,12 +2573,27 @@ async fn assign_unit_role(
         }
     };
 
+    if let Err(response) =
+        crate::server::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
+
     match state
         .postgres
         .assign_role_scoped(&ctx, &user_id, &unit, req.role.clone())
         .await
     {
         Ok(()) => {
+            crate::server::authz::audit_role_change(
+                &state,
+                &ctx,
+                crate::server::authz::RoleChange::Granted,
+                user_id.as_str(),
+                unit.as_str(),
+                &req.role.to_string(),
+            )
+            .await;
             let now = chrono::Utc::now().timestamp();
             persist_governance_event(
                 state.as_ref(),
@@ -2526,6 +2719,15 @@ async fn remove_unit_role(
         .await
     {
         Ok(()) => {
+            crate::server::authz::audit_role_change(
+                &state,
+                &ctx,
+                crate::server::authz::RoleChange::Revoked,
+                user_id.as_str(),
+                unit.as_str(),
+                &role.to_string(),
+            )
+            .await;
             let now = chrono::Utc::now().timestamp();
             persist_governance_event(
                 state.as_ref(),
@@ -2554,11 +2756,7 @@ async fn remove_unit_role(
 
             (StatusCode::OK, Json(json!({ "success": true }))).into_response()
         }
-        Err(err) => error_response(
-            StatusCode::BAD_REQUEST,
-            "membership_remove_failed",
-            &err.to_string(),
-        ),
+        Err(err) => super::authz::role_removal_failed(&err, "membership_remove_failed"),
     }
 }
 
@@ -2615,8 +2813,8 @@ async fn require_platform_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
-    let ctx = authenticated_tenant_context(state, headers).await?;
-    if !ctx.has_known_role(&Role::PlatformAdmin) {
+    let (ctx, caller) = crate::server::authz::tenant_caller(state, headers).await?;
+    if !caller.is_platform_admin() {
         return Err(error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -2654,6 +2852,7 @@ pub(super) async fn require_platform_admin_or_scope(
     state: &AppState,
     headers: &HeaderMap,
     required_scope: &str,
+    target: ServiceTarget<'_>,
 ) -> Result<AuthPrincipal, axum::response::Response> {
     // 1. Service-token path — short-circuits the role check entirely.
     match crate::server::service_token_validator::validate_service_token_from_headers(
@@ -2669,6 +2868,19 @@ pub(super) async fn require_platform_admin_or_scope(
                 Some(&principal),
                 required_scope,
             )?;
+            match target {
+                ServiceTarget::Instance if !principal.is_instance() => {
+                    return Err(error_response(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_tenant",
+                        "instance-wide operation: requires an instance-scoped service token",
+                    ));
+                }
+                ServiceTarget::Tenant(tenant) => {
+                    require_service_tenant(state, &principal, tenant).await?;
+                }
+                ServiceTarget::Instance | ServiceTarget::CheckedByHandler => {}
+            }
             Ok(AuthPrincipal::Service(principal))
         }
         Ok(None) => {
@@ -2685,32 +2897,80 @@ pub(super) async fn require_platform_admin_or_scope(
     }
 }
 
+/// What a service-token request acts on, for
+/// [`require_platform_admin_or_scope`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ServiceTarget<'a> {
+    /// Instance-wide (every tenant or account): instance tokens only.
+    Instance,
+    /// One tenant, by slug or id: that tenant's token or an instance token.
+    Tenant(&'a str),
+    /// The tenant is in the request body; the handler calls
+    /// [`require_service_tenant`] (or [`AuthPrincipal::require_tenant`])
+    /// once it has parsed it.
+    CheckedByHandler,
+}
+
+/// Require that a service token may act on `tenant` (slug or id): the
+/// token's own tenant, or any tenant for an instance token. A tenant that
+/// does not exist (a create) is instance-wide.
+///
+/// # Errors
+/// `403 forbidden_tenant` otherwise; `500` when the tenant store fails.
+pub(crate) async fn require_service_tenant(
+    state: &AppState,
+    principal: &crate::server::service_token_validator::ServicePrincipal,
+    tenant: &str,
+) -> Result<(), axum::response::Response> {
+    if principal.is_instance() {
+        return Ok(());
+    }
+    let forbidden = || {
+        error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_tenant",
+            "service token is not valid for this tenant",
+        )
+    };
+    match state.tenant_store.get_tenant(tenant).await {
+        Ok(Some(record)) if record.id.as_str() == principal.tenant_id.to_string() => Ok(()),
+        Ok(_) => Err(forbidden()),
+        Err(err) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tenant_lookup_failed",
+            &err.to_string(),
+        )),
+    }
+}
+
+/// TenantAdmin of the request's tenant (or PlatformAdmin), decided on the
+/// caller's stored roles by [`crate::server::authz`]. A unit `Admin` is
+/// not a tenant admin.
 async fn require_tenant_admin_context(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) {
-        Ok(ctx)
-    } else if ctx.has_known_role(&Role::Admin) {
-        // TenantAdmin is self-scoped: they MUST NOT target a different tenant.
-        if let Some(ref target) = ctx.target_tenant_id
-            && target != &ctx.tenant_id
-        {
-            return Err(error_response(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "TenantAdmin cannot target a different tenant",
-            ));
-        }
-        Ok(ctx)
-    } else {
-        Err(error_response(
+    Ok(require_tenant_admin_caller(state, headers).await?.0)
+}
+
+/// [`require_tenant_admin_context`], with the caller's stored roles.
+async fn require_tenant_admin_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(TenantContext, mk_core::authz::Caller), axum::response::Response> {
+    let (ctx, caller) = crate::server::authz::require_tenant_admin(state, headers).await?;
+    // A TenantAdmin is self-scoped: it MUST NOT target a different tenant.
+    if !caller.is_platform_admin()
+        && let Some(ref target) = ctx.target_tenant_id
+        && target != &ctx.tenant_id
+    {
+        return Err(error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
+            "TenantAdmin cannot target a different tenant",
+        ));
     }
+    Ok((ctx, caller))
 }
 
 /// B2 §11.4 — unified audit-attribution actor.
@@ -2746,6 +3006,46 @@ impl<'a> From<&'a crate::server::service_token_validator::ServicePrincipal> for 
     }
 }
 
+/// Capability a provisioning service token needs, beyond
+/// `tenants:provision`, to make someone TenantAdmin through a manifest:
+/// that is the tenant's highest role, so a token able to apply manifests
+/// does not confer it by default.
+pub const ASSIGN_TENANT_ADMIN_CAPABILITY: &str = "tenants:assign-admin";
+
+/// Why a manifest role assignment may not be applied by `principal`, if
+/// it may not: PlatformAdmin is never provisioned; TenantAdmin only on the
+/// tenant itself, and by a service token only with
+/// [`ASSIGN_TENANT_ADMIN_CAPABILITY`].
+fn provisioned_role_refusal(
+    principal: &AuthPrincipal,
+    role: &RoleIdentifier,
+    unit_id: &str,
+    tenant_id: &str,
+) -> Result<(), String> {
+    match role {
+        RoleIdentifier::Known(Role::PlatformAdmin) => {
+            Err("PlatformAdmin cannot be provisioned".to_string())
+        }
+        RoleIdentifier::Known(Role::TenantAdmin) => {
+            if unit_id != tenant_id {
+                return Err("TenantAdmin can only be assigned on the tenant itself".to_string());
+            }
+            match principal {
+                AuthPrincipal::Service(p)
+                    if !p.scopes.iter().any(|s| s == ASSIGN_TENANT_ADMIN_CAPABILITY) =>
+                {
+                    Err(format!(
+                        "assigning TenantAdmin needs the {ASSIGN_TENANT_ADMIN_CAPABILITY} capability"
+                    ))
+                }
+                _ => Ok(()),
+            }
+        }
+        RoleIdentifier::Known(_) => Ok(()),
+        RoleIdentifier::Custom(name) => Err(format!("unknown role '{name}'")),
+    }
+}
+
 /// Owned counterpart to [`AuditActor`], returned by
 /// [`require_platform_admin_or_scope`] so handlers can thread the
 /// authenticated principal through the full request lifetime and
@@ -2758,6 +3058,23 @@ pub(super) enum AuthPrincipal {
 }
 
 impl AuthPrincipal {
+    /// For a service token, require that it may act on `tenant` (see
+    /// [`require_service_tenant`]); a user principal was authorised as
+    /// PlatformAdmin already.
+    ///
+    /// # Errors
+    /// `403 forbidden_tenant` for a token of another tenant.
+    pub(crate) async fn require_tenant(
+        &self,
+        state: &AppState,
+        tenant: &str,
+    ) -> Result<(), axum::response::Response> {
+        match self {
+            AuthPrincipal::User(_) => Ok(()),
+            AuthPrincipal::Service(p) => require_service_tenant(state, p, tenant).await,
+        }
+    }
+
     /// Borrow this principal as an [`AuditActor`] for passing to the
     /// `audit_tenant_action*` helpers.
     pub(crate) fn as_audit_actor(&self) -> AuditActor<'_> {
@@ -2803,6 +3120,7 @@ impl AuthPrincipal {
                 roles: ctx.roles.clone(),
                 target_tenant_id: Some(target_tenant_id),
                 agent_id: ctx.agent_id.clone(),
+                scope: Default::default(),
             },
             AuthPrincipal::Service(p) => {
                 let agent_str = p.agent_id.to_string();
@@ -2815,6 +3133,7 @@ impl AuthPrincipal {
                     roles: Vec::new(),
                     target_tenant_id: Some(target_tenant_id),
                     agent_id: Some(agent_str),
+                    scope: Default::default(),
                 }
             }
         }
@@ -2853,6 +3172,7 @@ impl AuthPrincipal {
                     roles: Vec::new(),
                     target_tenant_id: None,
                     agent_id: Some(agent_str),
+                    scope: Default::default(),
                 }
             }
         }
@@ -3337,7 +3657,11 @@ async fn set_tenant_llm_provider(
         secret_references: BTreeMap::new(),
     };
 
-    if let Err(err) = state.tenant_config_provider.upsert_config(document).await {
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
         return map_tenant_config_provider_error("provider_llm_set", err);
     }
 
@@ -3473,7 +3797,11 @@ async fn set_tenant_embedding_provider(
         secret_references: BTreeMap::new(),
     };
 
-    if let Err(err) = state.tenant_config_provider.upsert_config(document).await {
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
         return map_tenant_config_provider_error("provider_embedding_set", err);
     }
 
@@ -3567,7 +3895,13 @@ async fn delete_tenant_llm_provider(
         fields,
         secret_references: BTreeMap::new(),
     };
-    let _ = state.tenant_config_provider.upsert_config(document).await;
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
+        return map_tenant_config_provider_error("provider_delete", err);
+    }
 
     // Remove the API key secret
     let _ = state
@@ -3641,7 +3975,13 @@ async fn delete_tenant_embedding_provider(
         fields,
         secret_references: BTreeMap::new(),
     };
-    let _ = state.tenant_config_provider.upsert_config(document).await;
+    if let Err(err) = state
+        .tenant_config_provider
+        .write_config(document, ConfigWriter::Platform, WriteMode::Merge, None)
+        .await
+    {
+        return map_tenant_config_provider_error("provider_delete", err);
+    }
 
     let _ = state
         .tenant_config_provider
@@ -3818,8 +4158,10 @@ async fn get_effective_permissions(
     headers: HeaderMap,
     Query(query): Query<EffectivePermissionsQuery>,
 ) -> impl IntoResponse {
-    let admin_ctx = match require_platform_or_admin(&state, &headers).await {
-        Ok(ctx) => ctx,
+    // Inspecting another user's effective permissions reads their grants
+    // across the tenant: TenantAdmin.
+    let admin_ctx = match crate::server::authz::require_tenant_admin(&state, &headers).await {
+        Ok((ctx, _)) => ctx,
         Err(response) => return response,
     };
 
@@ -3941,24 +4283,14 @@ async fn get_effective_permissions(
         .into_response()
 }
 
-/// Require PlatformAdmin **or** Admin (tenant-scoped) role.
+/// Require Admin on some unit of the tenant, TenantAdmin, or PlatformAdmin.
 async fn require_platform_or_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, axum::response::Response> {
-    let ctx = match super::tenant_scoped_context(state, headers).await {
-        Ok(ctx) => ctx,
-        Err(response) => return Err(response),
-    };
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
-    }
+    crate::server::authz::require_any_admin(state, headers)
+        .await
+        .map(|(ctx, _)| ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -4104,11 +4436,17 @@ async fn grant_git_provider_connection_to_tenant(
     // (user vs agent) and so the admin-pool write path
     // (`persist_governance_event`) gets a synthesized ctx for service
     // callers — same pattern as `provision_tenant`.
-    let principal =
-        match require_platform_admin_or_scope(&state, &headers, "connections:manage").await {
-            Ok(p) => p,
-            Err(response) => return response,
-        };
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "connections:manage",
+        ServiceTarget::Tenant(&tenant),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
     let ctx = principal.to_admin_pool_context();
 
     let tenant_record =
@@ -4161,11 +4499,17 @@ async fn revoke_git_provider_connection_from_tenant(
     Path((connection_id, tenant)): Path<(String, String)>,
 ) -> impl IntoResponse {
     // B2 §10.5 — see `grant_git_provider_connection_to_tenant`.
-    let principal =
-        match require_platform_admin_or_scope(&state, &headers, "connections:manage").await {
-            Ok(p) => p,
-            Err(response) => return response,
-        };
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "connections:manage",
+        ServiceTarget::Tenant(&tenant),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
     let ctx = principal.to_admin_pool_context();
 
     let tenant_record =
@@ -4218,8 +4562,8 @@ async fn list_tenant_git_provider_connections(
     Path(tenant): Path<String>,
 ) -> impl IntoResponse {
     // Both PlatformAdmin (full list) and TenantAdmin (own-tenant view) are allowed.
-    let ctx = match require_tenant_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match require_tenant_admin_caller(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -4230,7 +4574,7 @@ async fn list_tenant_git_provider_connections(
         };
 
     // TenantAdmin can only list for their own tenant.
-    if !ctx.has_known_role(&Role::PlatformAdmin) && tenant_record.id != ctx.tenant_id {
+    if !caller.is_platform_admin() && tenant_record.id != ctx.tenant_id {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -4912,11 +5256,17 @@ async fn provision_tenant(
     // provisioning audit rows therefore link cause (which principal)
     // to effect (target tenant + manifest hash + generation) whether
     // the apply came from a CI pipeline or a PA operator.
-    let principal =
-        match require_platform_admin_or_scope(&state, &headers, "tenants:provision").await {
-            Ok(p) => p,
-            Err(response) => return response,
-        };
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:provision",
+        ServiceTarget::CheckedByHandler,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
 
     // B2 §11.4 — synthesize a `TenantContext` from the authenticated
     // principal so helpers that still require a ctx (notably
@@ -4952,6 +5302,56 @@ async fn provision_tenant(
                 .into_response();
         }
     };
+
+    // A tenant token provisions only its own, existing tenant; creating a
+    // tenant or applying another's manifest needs an instance token (F6).
+    if let Err(response) = principal
+        .require_tenant(&state, &manifest.tenant.slug)
+        .await
+    {
+        return response;
+    }
+    // What only the platform sets (platform-owned entries, references to
+    // the server's secrets, ambient-credential providers, `deployment.*`,
+    // the backup destination) needs a PlatformAdmin or a token with
+    // `tenants:platform-config`; any other token gets what a TenantAdmin
+    // gets, checked here before anything is applied.
+    let config_writer = if writes_as_platform(&principal) {
+        ConfigWriter::Platform
+    } else {
+        ConfigWriter::Tenant
+    };
+    if config_writer == ConfigWriter::Tenant {
+        let doc = manifest_config_document(
+            &manifest,
+            mk_core::types::TenantId::default(),
+            &TenantConfigOwnership::Tenant,
+        );
+        if let Some(key) = doc.fields.keys().find(|k| is_platform_only_config_key(k)) {
+            return platform_only_field_error(key);
+        }
+        if let Err(response) = reject_non_tenant_owned_config(&doc) {
+            return response;
+        }
+        // A tenant's own reference names a secret it stores (inline in the
+        // manifest, stored on apply); never one the server resolves.
+        if let Some((name, reference)) = doc.secret_references.iter().find(|(_, r)| {
+            !matches!(
+                r.reference,
+                mk_core::SecretReference::Inline { .. } | mk_core::SecretReference::Postgres { .. }
+            )
+        }) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                &format!(
+                    "secret reference '{name}' of kind {} resolves on the server: only the \
+                     platform sets it (tenants:platform-config)",
+                    reference.reference.kind()
+                ),
+            );
+        }
+    }
 
     // ── Pre-flight validation ─────────────────────────────────────────────
     let validation_errors = validate_manifest(&manifest);
@@ -5439,17 +5839,19 @@ async fn provision_tenant(
     // this closes (manifest providers were validated but never persisted).
     let has_providers = manifest.providers.is_some();
     if manifest.config.is_some() || has_providers {
-        let cfg = manifest.config.as_ref();
-        let mut doc = TenantConfigDocument {
-            tenant_id: tenant_id.clone(),
-            fields: cfg.map(|c| c.fields.clone()).unwrap_or_default(),
-            secret_references: cfg.map(|c| c.secret_references.clone()).unwrap_or_default(),
+        let ownership = if config_writer == ConfigWriter::Platform {
+            TenantConfigOwnership::Platform
+        } else {
+            TenantConfigOwnership::Tenant
         };
-        if let Some(providers) = &manifest.providers {
-            apply_manifest_providers_to_config(providers, &mut doc);
-        }
+        let doc = manifest_config_document(&manifest, tenant_id.clone(), &ownership);
         if !doc.fields.is_empty() || !doc.secret_references.is_empty() {
-            match state.tenant_config_provider.upsert_config(doc).await {
+            match state
+                .tenant_config_provider
+                .write_config(doc, config_writer, WriteMode::Replace, None)
+                .await
+                .map(|(config, _)| config)
+            {
                 Ok(config) => {
                     audit_tenant_action_ext(
                         state.as_ref(),
@@ -5664,6 +6066,13 @@ async fn provision_tenant(
     // `agent_id=Some(agent_uuid)` so downstream org-hierarchy ops
     // can attribute writes without a user identity.
     let tenant_ctx = principal.to_downstream_tenant_context(tenant_id.clone());
+    // Members named by the manifest join the tenant only when the platform
+    // applies it (a PlatformAdmin, or an instance-bound token): a tenant's
+    // own token cannot pull another tenant's user in (migration 064).
+    let may_admit_members = match &principal {
+        AuthPrincipal::User(_) => true,
+        AuthPrincipal::Service(p) => p.is_instance(),
+    };
 
     if let Some(org_roots) = &manifest.hierarchy {
         // B2 §7.5 — hierarchy upsert loops through every organization /
@@ -5675,7 +6084,7 @@ async fn provision_tenant(
         let now = chrono::Utc::now().timestamp();
 
         for org in org_roots {
-            let org_unit = OrganizationalUnit {
+            let mut org_unit = OrganizationalUnit {
                 id: Uuid::new_v4().to_string(),
                 name: org.name.clone(),
                 unit_type: UnitType::Organization,
@@ -5686,13 +6095,18 @@ async fn provision_tenant(
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             };
-            if let Err(err) = state
+            // On re-apply the org already exists under another id: the
+            // stored id is the one its teams and members attach to.
+            match state
                 .postgres
                 .create_unit_scoped(&tenant_ctx, &org_unit)
                 .await
             {
-                hierarchy_errors.push(format!("org '{}': {err}", org_unit.name));
-                continue;
+                Ok(stored_id) => org_unit.id = stored_id,
+                Err(err) => {
+                    hierarchy_errors.push(format!("org '{}': {err}", org_unit.name));
+                    continue;
+                }
             }
             persist_governance_event(
                 state.as_ref(),
@@ -5722,6 +6136,14 @@ async fn provision_tenant(
                     ));
                     continue;
                 };
+                if may_admit_members
+                    && let Err(err) = state
+                        .postgres
+                        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "platform")
+                        .await
+                {
+                    tracing::warn!(error = %err, "manifest member not admitted");
+                }
                 if let Err(err) = state
                     .postgres
                     .assign_role_scoped(&tenant_ctx, &user_id, &org_id, member.role.clone())
@@ -5732,6 +6154,15 @@ async fn provision_tenant(
                         org.name, member.user_id
                     ));
                 } else {
+                    crate::server::authz::audit_role_change(
+                        &state,
+                        &tenant_ctx,
+                        crate::server::authz::RoleChange::Granted,
+                        user_id.as_str(),
+                        org_id.as_str(),
+                        &member.role.to_string(),
+                    )
+                    .await;
                     persist_governance_event(
                         state.as_ref(),
                         &ctx,
@@ -5748,7 +6179,7 @@ async fn provision_tenant(
             }
 
             for team in org.teams.iter().flatten() {
-                let team_unit = OrganizationalUnit {
+                let mut team_unit = OrganizationalUnit {
                     id: Uuid::new_v4().to_string(),
                     name: team.name.clone(),
                     unit_type: UnitType::Team,
@@ -5759,13 +6190,16 @@ async fn provision_tenant(
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                 };
-                if let Err(err) = state
+                match state
                     .postgres
                     .create_unit_scoped(&tenant_ctx, &team_unit)
                     .await
                 {
-                    hierarchy_errors.push(format!("team '{}': {err}", team_unit.name));
-                    continue;
+                    Ok(stored_id) => team_unit.id = stored_id,
+                    Err(err) => {
+                        hierarchy_errors.push(format!("team '{}': {err}", team_unit.name));
+                        continue;
+                    }
                 }
                 persist_governance_event(
                     state.as_ref(),
@@ -5795,6 +6229,14 @@ async fn provision_tenant(
                             ));
                             continue;
                         };
+                    if may_admit_members
+                        && let Err(err) = state
+                            .postgres
+                            .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "platform")
+                            .await
+                    {
+                        tracing::warn!(error = %err, "manifest member not admitted");
+                    }
                     if let Err(err) = state
                         .postgres
                         .assign_role_scoped(&tenant_ctx, &user_id, &team_id, member.role.clone())
@@ -5805,6 +6247,15 @@ async fn provision_tenant(
                             team.name, member.user_id
                         ));
                     } else {
+                        crate::server::authz::audit_role_change(
+                            &state,
+                            &tenant_ctx,
+                            crate::server::authz::RoleChange::Granted,
+                            user_id.as_str(),
+                            team_id.as_str(),
+                            &member.role.to_string(),
+                        )
+                        .await;
                         persist_governance_event(
                             state.as_ref(),
                             &ctx,
@@ -5944,13 +6395,36 @@ async fn provision_tenant(
                 // No unit specified — scope to tenant root (use tenant_id as unit)
                 tenant_id.as_str().to_string()
             };
+            if let Err(reason) =
+                provisioned_role_refusal(&principal, &assignment.role, &unit_id, tenant_id.as_str())
+            {
+                role_errors.push(format!("user '{}': {reason}", assignment.user_id));
+                continue;
+            }
 
+            if may_admit_members
+                && let Err(err) = state
+                    .postgres
+                    .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "platform")
+                    .await
+            {
+                tracing::warn!(error = %err, "manifest member not admitted");
+            }
             match state
                 .postgres
                 .assign_role_scoped(&tenant_ctx, &user_id, &unit_id, assignment.role.clone())
                 .await
             {
                 Ok(()) => {
+                    crate::server::authz::audit_role_change(
+                        &state,
+                        &tenant_ctx,
+                        crate::server::authz::RoleChange::Granted,
+                        user_id.as_str(),
+                        unit_id.as_str(),
+                        &assignment.role.to_string(),
+                    )
+                    .await;
                     persist_governance_event(
                         state.as_ref(),
                         &ctx,
@@ -6121,8 +6595,15 @@ async fn diff_tenant(
     // `_ctx` is `None` on the service-token path because the diff
     // handler emits no audit rows and therefore needs no user
     // attribution. See `docs/security/tenant-provisioning-security.md` §2.
-    let _ctx = match require_platform_admin_or_scope(&state, &headers, "tenants:diff").await {
-        Ok(ctx) => ctx,
+    let principal = match require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:diff",
+        ServiceTarget::CheckedByHandler,
+    )
+    .await
+    {
+        Ok(principal) => principal,
         Err(response) => return response,
     };
 
@@ -6140,6 +6621,14 @@ async fn diff_tenant(
                 .into_response();
         }
     };
+
+    // A tenant token previews only its own tenant (F6).
+    if let Err(response) = principal
+        .require_tenant(&state, &manifest.tenant.slug)
+        .await
+    {
+        return response;
+    }
 
     let validation_errors = validate_manifest(&manifest);
     if !validation_errors.is_empty() {
@@ -6212,6 +6701,39 @@ async fn diff_tenant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every provider spelling the registry maps to a cloud provider that
+    /// runs on the platform's credentials is refused to a tenant; endpoint
+    /// keys match the allowlist on URL boundaries.
+    #[test]
+    fn tenant_field_refusal_covers_provider_aliases_and_url_boundaries() {
+        let field = |value: &str| TenantConfigField {
+            ownership: TenantConfigOwnership::Tenant,
+            value: serde_json::json!(value),
+        };
+        for alias in [
+            "gemini",
+            "vertex_ai",
+            "VertexAI",
+            "aws-bedrock",
+            "aws_bedrock",
+        ] {
+            assert!(
+                tenant_field_refusal("llm_provider", &field(alias)).is_some(),
+                "{alias} was accepted"
+            );
+        }
+        assert!(tenant_field_refusal("llm_provider", &field("openai")).is_none());
+        let allow = vec!["https://api.openai.com".to_string()];
+        assert!(!endpoint_admitted(
+            &serde_json::json!("https://api.openai.com.evil.example/"),
+            &allow
+        ));
+        assert!(endpoint_admitted(
+            &serde_json::json!("https://api.openai.com/v1"),
+            &allow
+        ));
+    }
     use crate::server::PluginAuthState;
 
     // -------------------------------------------------------------------
@@ -6235,6 +6757,7 @@ mod tests {
             roles: Vec::new(),
             target_tenant_id: None,
             agent_id: None,
+            scope: Default::default(),
         };
 
         let (kind, actor_id, acting_as, envelope) =
@@ -6260,6 +6783,7 @@ mod tests {
             roles: Vec::new(),
             target_tenant_id: Some(mk_core::TenantId::new(target_tenant.to_string()).unwrap()),
             agent_id: None,
+            scope: Default::default(),
         };
 
         let (_, _, acting_as, envelope) = super::audit_actor_fields(super::AuditActor::User(&ctx));
@@ -6655,7 +7179,19 @@ mod tests {
         let tenant_config_provider = Arc::new(
             KubernetesTenantConfigProvider::new_in_memory_for_tests("default".to_string()),
         );
-        let tenant = tenant_store.create_tenant("acme", "Acme Corp").await.ok()?;
+        // The tests send `X-Tenant-ID: default`, which names a tenant that
+        // must exist like any other. (The database is shared between tests:
+        // a concurrent create may win the race, hence one retry.)
+        if tenant_store.ensure_tenant("default").await.is_err() {
+            tenant_store.ensure_tenant("default").await.ok()?;
+        }
+        // A fresh tenant per harness: the slug is unique, so a second
+        // harness in the same database does not fail (and skip its test).
+        let slug = format!("acme-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let tenant = tenant_store
+            .create_tenant(&slug, "Acme Corp")
+            .await
+            .expect("create harness tenant");
 
         let state = Arc::new(AppState {
             config: Arc::new(config::Config::default()),
@@ -6687,7 +7223,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -6800,10 +7335,11 @@ mod tests {
             inspect_json["config"]["fields"]["runtime.logLevel"]["value"],
             "info"
         );
-        assert_eq!(
-            inspect_json["config"]["secretReferences"]["repo.token"]["secretKey"],
-            "repo.token"
-        );
+        let secret_ref = &inspect_json["config"]["secretReferences"]["repo.token"];
+        assert_eq!(secret_ref["logicalName"], "repo.token");
+        // Stored secrets are referenced by their encrypted row, never inline.
+        assert_eq!(secret_ref["kind"], "postgres");
+        assert!(secret_ref["secretId"].is_string());
 
         let delete_response = app
             .oneshot(request_with_headers(
@@ -7197,13 +7733,13 @@ mod tests {
             "should list at least 2 connections, got {}",
             connections.len()
         );
-        // PEM refs must be redacted (REDACTED token) in list output
+        // PEM refs must be redacted ("[redacted]" marker) in list output
         for conn in connections {
             assert!(
                 conn["pemSecretRef"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("REDACTED"),
+                    .contains("[redacted]"),
                 "pemSecretRef must be redacted in list response"
             );
         }
@@ -7253,7 +7789,7 @@ mod tests {
             ))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -7287,7 +7823,7 @@ mod tests {
             ))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
@@ -7317,7 +7853,7 @@ mod tests {
             json["connection"]["pemSecretRef"]
                 .as_str()
                 .unwrap_or("")
-                .contains("REDACTED"),
+                .contains("[redacted]"),
             "show response must redact pemSecretRef"
         );
         // Raw PEM material must never appear
@@ -7501,7 +8037,7 @@ mod tests {
 
         // Tenant binding with ungranted connection id must be rejected
         let bind_req = Request::builder()
-            .method("POST")
+            .method("PUT")
             .uri(format!("/admin/tenants/{tid}/repository-binding"))
             .header("content-type", "application/json")
             .header("x-user-id", "platform-admin-user")
@@ -7509,8 +8045,12 @@ mod tests {
             .header("x-tenant-id", "default")
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
-                    "repoUrl": "https://github.com/acme/repo.git",
-                    "credentialRef": null,
+                    "kind": "GitHub",
+                    "branch": "main",
+                    "branchPolicy": "DirectCommit",
+                    "credentialKind": "GitHubApp",
+                    "githubOwner": "acme",
+                    "githubRepo": "repo",
                     "gitProviderConnectionId": conn_id
                 }))
                 .unwrap(),
@@ -7519,18 +8059,15 @@ mod tests {
         let resp = app.oneshot(bind_req).await.unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
-            "binding with ungranted connection must be rejected with 400"
+            StatusCode::FORBIDDEN,
+            "binding with ungranted connection must be rejected with 403"
         );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            json["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("git_provider_connection"),
+        assert_eq!(
+            json["error"], "connection_not_allowed",
             "error should indicate connection visibility problem, got: {json}"
         );
     }
@@ -7560,7 +8097,7 @@ mod tests {
 
         // Now the binding should succeed
         let bind_req = Request::builder()
-            .method("POST")
+            .method("PUT")
             .uri(format!("/admin/tenants/{tid}/repository-binding"))
             .header("content-type", "application/json")
             .header("x-user-id", "platform-admin-user")
@@ -7568,8 +8105,12 @@ mod tests {
             .header("x-tenant-id", "default")
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
-                    "repoUrl": "https://github.com/acme/repo.git",
-                    "credentialRef": null,
+                    "kind": "GitHub",
+                    "branch": "main",
+                    "branchPolicy": "DirectCommit",
+                    "credentialKind": "GitHubApp",
+                    "githubOwner": "acme",
+                    "githubRepo": "repo",
                     "gitProviderConnectionId": conn_id
                 }))
                 .unwrap(),
@@ -8399,7 +8940,7 @@ mod tests {
             memory_layers: BTreeMap::new(),
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert_eq!(
             doc.fields.get(config_keys::LLM_PROVIDER).map(|f| &f.value),
             Some(&serde_json::json!("openai"))
@@ -8437,7 +8978,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert!(doc.fields.contains_key(config_keys::LLM_PROVIDER));
         assert!(
             !doc.fields.contains_key(config_keys::LLM_MODEL),
@@ -8463,7 +9004,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert_eq!(
             doc.fields
                 .get(config_keys::LLM_GOOGLE_PROJECT_ID)
@@ -8495,7 +9036,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         assert_eq!(
             doc.fields
                 .get(config_keys::EMBEDDING_BEDROCK_REGION)
@@ -8537,7 +9078,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
 
         assert!(
             doc.secret_references.contains_key("openai_key"),
@@ -8575,7 +9116,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
         // Provider key still written; alias NOT fabricated.
         assert!(doc.fields.contains_key(config_keys::LLM_PROVIDER));
         assert!(!doc.secret_references.contains_key(config_keys::LLM_API_KEY));
@@ -8596,7 +9137,11 @@ mod tests {
                 value: serde_json::json!("keep-me"),
             },
         );
-        apply_manifest_providers_to_config(&ManifestProviders::default(), &mut doc);
+        apply_manifest_providers_to_config(
+            &ManifestProviders::default(),
+            &mut doc,
+            &TenantConfigOwnership::Platform,
+        );
         assert_eq!(doc.fields.len(), 1);
         assert_eq!(
             doc.fields.get("existing_key").unwrap().value,
@@ -8623,7 +9168,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = empty_doc();
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
 
         assert_eq!(
             doc.fields
@@ -8671,7 +9216,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        apply_manifest_providers_to_config(&providers, &mut doc);
+        apply_manifest_providers_to_config(&providers, &mut doc, &TenantConfigOwnership::Platform);
 
         assert_eq!(
             doc.fields

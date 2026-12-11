@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use memory::decay::DecayConfig;
-use storage::dead_letter::DeadLetterQueue;
-use storage::remediation_store::RemediationStore;
 use tokio::sync::watch;
 
 use super::AppState;
@@ -70,10 +68,13 @@ impl LifecycleManager {
             self.shutdown_rx.clone(),
             rc.clone(),
             {
-                move || async move {
-                    backup_api::cleanup_expired_export_jobs().await;
-                    backup_api::cleanup_expired_import_jobs().await;
-                    backup_api::cleanup_temp_files().await;
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    async move {
+                        backup_api::cleanup_expired_jobs(state.postgres.pool()).await;
+                        backup_api::cleanup_temp_files().await;
+                    }
                 }
             },
         );
@@ -86,14 +87,20 @@ impl LifecycleManager {
             rc.clone(),
             {
                 move || async move {
-                    let store = RemediationStore::global();
-                    let expired = store.expire_stale(RETENTION_AGE_7_DAYS_SECS as i64).await;
-                    if expired > 0 {
-                        tracing::info!(count = expired, "Expired stale remediation requests");
+                    let store = storage::remediation_store::shared();
+                    match store.expire_stale(RETENTION_AGE_7_DAYS_SECS as i64).await {
+                        Ok(0) => {}
+                        Ok(expired) => {
+                            tracing::info!(count = expired, "Expired stale remediation requests");
+                        }
+                        Err(err) => tracing::error!(error = %err, "remediation expiry failed"),
                     }
-                    let cleaned = store.cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64).await;
-                    if cleaned > 0 {
-                        tracing::info!(count = cleaned, "Cleaned old remediation records");
+                    match store.cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64).await {
+                        Ok(0) => {}
+                        Ok(cleaned) => {
+                            tracing::info!(count = cleaned, "Cleaned old remediation records");
+                        }
+                        Err(err) => tracing::error!(error = %err, "remediation cleanup failed"),
                     }
                 }
             },
@@ -107,16 +114,23 @@ impl LifecycleManager {
             rc.clone(),
             {
                 move || async move {
-                    let dlq = DeadLetterQueue::global();
-                    let cleaned = dlq
+                    let dlq = storage::dead_letter::shared();
+                    match dlq
                         .cleanup_discarded(RETENTION_AGE_30_DAYS_SECS as i64)
-                        .await;
-                    if cleaned > 0 {
-                        tracing::info!(count = cleaned, "Cleaned old dead-letter items");
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(cleaned) => {
+                            tracing::info!(count = cleaned, "Cleaned old dead-letter items");
+                        }
+                        Err(err) => tracing::error!(error = %err, "dead-letter cleanup failed"),
                     }
-                    let active = dlq.active_count().await;
-                    if active > 0 {
-                        tracing::info!(count = active, "Dead-letter queue has active items");
+                    match dlq.active_count().await {
+                        Ok(0) => {}
+                        Ok(active) => {
+                            tracing::info!(count = active, "Dead-letter queue has active items");
+                        }
+                        Err(err) => tracing::error!(error = %err, "dead-letter count failed"),
                     }
                 }
             },
@@ -155,7 +169,49 @@ impl LifecycleManager {
             },
         );
 
-        tracing::info!("Lifecycle manager started (6 tasks)");
+        // Backup job recovery — every half lease, on every replica: takes
+        // over export and import jobs whose replica died (the claim is
+        // atomic, so each job is resumed by exactly one replica).
+        Self::spawn_task(
+            "backup_job_recovery",
+            backup_api::job_recovery_interval(),
+            self.shutdown_rx.clone(),
+            {
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    async move {
+                        backup_api::recover_abandoned_jobs(&state).await;
+                    }
+                }
+            },
+        );
+
+        let mut task_count = 7;
+
+        // Backup archive retention — daily, on one replica: deletes export
+        // and import archives older than AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS
+        // (default 30; 0 keeps them).
+        if backup_api::archive_retention().is_some() {
+            let scheduled = Self::spawn_task_with_required_lock(
+                "backup_archive_retention",
+                backup_api::archive_sweep_interval(),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                {
+                    let state = state.clone();
+                    move || {
+                        let state = state.clone();
+                        async move {
+                            backup_api::sweep_expired_archives(&state).await;
+                        }
+                    }
+                },
+            );
+            task_count += usize::from(scheduled);
+        }
+
+        tracing::info!("Lifecycle manager started ({task_count} tasks)");
     }
 
     /// Signal all spawned tasks to shut down.
@@ -180,6 +236,37 @@ impl LifecycleManager {
         Fut: std::future::Future<Output = ()> + Send,
     {
         Self::spawn_task_with_lock(name, interval, shutdown_rx, None, task_fn);
+    }
+
+    /// Like [`Self::spawn_task_with_lock`], but the task is **never** run
+    /// without the distributed lock: when no Redis connection is available it
+    /// is not scheduled, a warning is logged, and `false` is returned.
+    ///
+    /// Use it for tasks that are not safe or not useful to run on every
+    /// replica (singleton samplers, non-idempotent maintenance). The plain
+    /// variant runs tasks unlocked on every replica when Redis is absent,
+    /// which is only acceptable for idempotent tasks.
+    fn spawn_task_with_required_lock<F, Fut>(
+        name: &'static str,
+        interval: Duration,
+        shutdown_rx: watch::Receiver<bool>,
+        redis_conn: Option<Arc<redis::aio::ConnectionManager>>,
+        task_fn: F,
+    ) -> bool
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        if redis_conn.is_none() {
+            tracing::warn!(
+                task = name,
+                "Lifecycle task not scheduled: it requires a Redis distributed lock and Redis is \
+                 unavailable"
+            );
+            return false;
+        }
+        Self::spawn_task_with_lock(name, interval, shutdown_rx, redis_conn, task_fn);
+        true
     }
 
     /// Spawn a periodic task with optional distributed locking via Redis.
@@ -246,6 +333,18 @@ impl Default for LifecycleManager {
     }
 }
 
+/// Identifier of this process, used as the lock value and ledger owner.
+pub(crate) fn pod_id() -> &'static str {
+    static POD_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    POD_ID.get_or_init(|| {
+        let host = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| "unknown-host".to_string());
+        format!("{host}:{}:{}", std::process::id(), uuid::Uuid::new_v4())
+    })
+}
+
 /// Run the daily retention purge cycle.
 ///
 /// Cleans up old remediation records and — when storage backends are
@@ -254,13 +353,16 @@ async fn run_retention_purge(state: &AppState) {
     let config = storage::retention::RetentionConfig::from_env();
 
     // 1. Remediation request cleanup (30 days for terminal records)
-    let store = RemediationStore::global();
-    let cleaned = store.cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64).await;
-    if cleaned > 0 {
-        tracing::info!(
+    match storage::remediation_store::shared()
+        .cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64)
+        .await
+    {
+        Ok(0) => {}
+        Ok(cleaned) => tracing::info!(
             count = cleaned,
             "Retention purge: removed old remediation records"
-        );
+        ),
+        Err(err) => tracing::error!(error = %err, "retention purge of remediations failed"),
     }
 
     // 2. Export/import job cleanup is handled by the separate job_cleanup task.
@@ -717,7 +819,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -791,6 +892,51 @@ mod tests {
         assert!(
             count >= 1,
             "Task should have run at least once, ran {count} times"
+        );
+    }
+
+    fn counting_task(
+        counter: Arc<std::sync::atomic::AtomicU32>,
+    ) -> impl Fn() -> std::future::Ready<()> + Send + 'static {
+        move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(())
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_lock_variant_runs_unlocked_without_redis() {
+        // Documents the behaviour the required-lock variant exists to avoid.
+        let (_tx, rx) = watch::channel(false);
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        LifecycleManager::spawn_task_with_lock(
+            "plain_task",
+            Duration::from_millis(20),
+            rx,
+            None,
+            counting_task(counter.clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(counter.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn required_lock_variant_refuses_to_run_without_redis() {
+        let (_tx, rx) = watch::channel(false);
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let scheduled = LifecycleManager::spawn_task_with_required_lock(
+            "required_task",
+            Duration::from_millis(20),
+            rx,
+            None,
+            counting_task(counter.clone()),
+        );
+        assert!(!scheduled, "must report that nothing was scheduled");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a lock-required task must never run without a lock"
         );
     }
 

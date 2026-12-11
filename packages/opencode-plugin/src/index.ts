@@ -98,9 +98,13 @@ async function attemptPluginAuth(client: AeternaClient): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export const aeterna: Plugin = async (input: PluginInput): Promise<Hooks> => {
-  // Extract project identifier from worktree path or project ID
-  // OpenCode SDK Project type has: id, worktree, vcsDir, vcs, time
-  const projectName = input.project.id || input.worktree.split("/").pop() || "unknown";
+  // The Aeterna project of memory calls. `AETERNA_PROJECT_ID` names it by
+  // id; otherwise its name is `AETERNA_PROJECT` or the worktree's directory
+  // name, which the server resolves within the tenant. OpenCode's own
+  // project id is a hash of the repository, not an Aeterna project.
+  const projectId = process.env.AETERNA_PROJECT_ID || undefined;
+  const projectName =
+    process.env.AETERNA_PROJECT || input.worktree.split("/").pop() || "unknown";
 
   // Team and org can be configured via environment variables since
   // the OpenCode SDK doesn't provide them in the PluginInput
@@ -109,6 +113,7 @@ export const aeterna: Plugin = async (input: PluginInput): Promise<Hooks> => {
 
   const client = new AeternaClient({
     project: projectName,
+    projectId,
     directory: input.directory,
     serverUrl: process.env.AETERNA_SERVER_URL,
     token: process.env.AETERNA_TOKEN,

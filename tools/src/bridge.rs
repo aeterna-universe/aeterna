@@ -28,6 +28,10 @@ pub struct SyncNowparams {
 
 #[async_trait]
 impl Tool for SyncNowTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "sync_now"
     }
@@ -54,7 +58,7 @@ impl Tool for SyncNowTool {
         let p: SyncNowparams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         if p.force {
             self.sync_manager.sync_all(ctx).await?;
@@ -87,6 +91,10 @@ pub struct SyncStatusParams {
 
 #[async_trait]
 impl Tool for SyncStatusTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "sync_status"
     }
@@ -108,7 +116,7 @@ impl Tool for SyncStatusTool {
         let p: SyncStatusParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let state = self.sync_manager.get_state(&ctx.tenant_id).await?;
 
@@ -151,6 +159,10 @@ pub struct ResolveFederationConflictParams {
 
 #[async_trait]
 impl Tool for ResolveFederationConflictTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::TenantAdmin
+    }
+
     fn name(&self) -> &str {
         "knowledge_resolve_conflict"
     }
@@ -182,7 +194,7 @@ impl Tool for ResolveFederationConflictTool {
         let p: ResolveFederationConflictParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         self.sync_manager
             .resolve_federation_conflict(ctx.tenant_id, &p.upstream_id, &p.resolution)

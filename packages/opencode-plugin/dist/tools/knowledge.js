@@ -5,7 +5,7 @@ export const createKnowledgeTools = (client) => ({
         description: "Query the knowledge repository for project/team/org knowledge",
         args: {
             query: z.string().describe("Search query"),
-            scope: z.enum(["project", "team", "org", "company"]).optional()
+            scope: z.enum(["project", "team", "org", "tenant"]).optional()
                 .describe("Knowledge scope (default: project)"),
             types: z.array(z.enum(["adr", "pattern", "policy", "reference"])).optional()
                 .describe("Knowledge types to include"),
@@ -37,7 +37,7 @@ export const createKnowledgeTools = (client) => ({
                 .describe("Knowledge type: adr, pattern, policy, or reference"),
             title: z.string().describe("Knowledge item title"),
             content: z.string().describe("Knowledge content"),
-            scope: z.enum(["project", "team", "org", "company"])
+            scope: z.enum(["project", "team", "org", "tenant"])
                 .describe("Knowledge scope level"),
             tags: z.array(z.string()).optional()
                 .describe("Tags for categorization"),
@@ -53,7 +53,7 @@ export const createKnowledgeTools = (client) => ({
                 tags: args.tags,
                 metadata: args.metadata,
             });
-            return `Knowledge proposed: ${result.id} (status: ${result.status}, type: ${result.type}) - awaiting governance approval`;
+            return `Knowledge proposed (awaiting governance approval):\n${JSON.stringify(result, null, 2)}`;
         },
     }),
 });

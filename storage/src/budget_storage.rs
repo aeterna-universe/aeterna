@@ -201,7 +201,7 @@ impl BudgetStorage {
             sqlx::query(
                 "SELECT COALESCE(SUM(
                     CASE WHEN window_start >= $3 THEN tokens_used ELSE 0 END
-                ), 0) as total
+                ), 0)::BIGINT as total
                  FROM summarization_usage 
                  WHERE tenant_id = $1 AND layer = $2 AND window_type = $4",
             )
@@ -213,7 +213,7 @@ impl BudgetStorage {
             sqlx::query(
                 "SELECT COALESCE(SUM(
                     CASE WHEN window_start >= $2 THEN tokens_used ELSE 0 END
-                ), 0) as total
+                ), 0)::BIGINT as total
                  FROM summarization_usage 
                  WHERE tenant_id = $1 AND window_type = $3",
             )
@@ -223,7 +223,8 @@ impl BudgetStorage {
         };
 
         let row = query.fetch_one(&self.pool).await?;
-        let total: i64 = row.get("total");
+        // SUM over BIGINT is NUMERIC in Postgres; the query casts it back.
+        let total: i64 = row.try_get("total")?;
         Ok(total)
     }
 
@@ -245,12 +246,9 @@ impl BudgetStorage {
         .fetch_all(&self.pool)
         .await?;
 
-        let results: Vec<(String, i64)> = rows
-            .iter()
-            .map(|row| (row.get("layer"), row.get("tokens")))
-            .collect();
-
-        Ok(results)
+        rows.iter()
+            .map(|row| Ok((row.try_get("layer")?, row.try_get("tokens")?)))
+            .collect()
     }
 
     pub async fn reset_usage(

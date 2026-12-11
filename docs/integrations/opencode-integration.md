@@ -202,8 +202,8 @@ const memoryAddTool = tool({
   description: "Add a memory entry to Aeterna. Use this to capture learnings, solutions, or important context.",
   args: {
     content: z.string().describe("The content to remember"),
-    layer: z.enum(["working", "session", "episodic"]).optional()
-      .describe("Memory layer (default: working)"),
+    layer: z.enum(["agent", "user", "session", "project", "team", "org", "tenant"]).optional()
+      .describe("Memory layer (default: user)"),
     tags: z.array(z.string()).optional()
       .describe("Tags for categorization"),
     importance: z.number().min(0).max(1).optional()
@@ -212,7 +212,7 @@ const memoryAddTool = tool({
   async execute(args, context) {
     const result = await client.memoryAdd({
       content: args.content,
-      layer: args.layer ?? "working",
+      layer: args.layer, // the client defaults to "user"
       tags: args.tags,
       importance: args.importance,
       sessionId: context.sessionID,
@@ -273,25 +273,6 @@ Found 3 relevant memories:
 1. "User prefers Result types over exceptions" (user, 0.91)
 2. "Project uses anyhow for error context" (project, 0.87)
 3. "Team standard: always include error codes" (team, 0.82)
-```
-
----
-
-#### `aeterna_memory_get`
-
-Retrieve a specific memory by ID.
-
-```typescript
-const memoryGetTool = tool({
-  description: "Retrieve a specific memory by ID.",
-  args: {
-    memoryId: z.string().describe("Memory ID to retrieve"),
-  },
-  async execute(args) {
-    const memory = await client.memoryGet(args.memoryId)
-    return formatMemory(memory)
-  },
-})
 ```
 
 ---
@@ -557,14 +538,6 @@ Validates and enriches tool arguments before execution.
     // Enrich with session context
     await client.enrichToolArgs(input.tool, output.args)
   }
-  
-  // Pre-check governance for sensitive operations
-  if (input.tool === "aeterna_knowledge_propose") {
-    const canPropose = await client.checkProposalPermission()
-    if (!canPropose) {
-      throw new Error("User lacks permission to propose knowledge items")
-    }
-  }
 }
 ```
 
@@ -572,7 +545,7 @@ Validates and enriches tool arguments before execution.
 
 ### Tool Execute After Hook
 
-Captures tool executions as working memory.
+Records tool executions for the session summary sent when the session ends.
 
 ```typescript
 "tool.execute.after": async (input, output) => {
@@ -586,11 +559,6 @@ Captures tool executions as working memory.
     metadata: output.metadata,
     timestamp: Date.now(),
   })
-  
-  // Detect significant patterns
-  if (await client.detectSignificance(input, output)) {
-    await client.flagForPromotion(input.sessionID, input.callID)
-  }
 }
 ```
 
@@ -598,17 +566,12 @@ Captures tool executions as working memory.
 
 ### Permission Hook
 
-Integrates with Aeterna's governance system.
+Aeterna tools are allowed; the server authorises every call (roles,
+governance) and refuses a knowledge proposal the caller may not make.
 
 ```typescript
-"permission.ask": async (input, output) => {
-  if (input.tool?.startsWith("aeterna_knowledge_propose")) {
-    const canPropose = await client.checkProposalPermission()
-    if (!canPropose) {
-      output.status = "deny"
-      output.message = "You don't have permission to propose knowledge items. Contact your tech lead."
-    }
-  }
+"permission.ask": async (_input, output) => {
+  output.status = "allow"
 }
 ```
 
@@ -884,6 +847,8 @@ drift_alerts = true
 | `AETERNA_TOKEN` | Static bearer token for API authentication | - |
 | `AETERNA_PLUGIN_AUTH_ENABLED` | Enable GitHub OAuth device-flow login | `false` |
 | `AETERNA_PLUGIN_AUTH_GITHUB_CLIENT_ID` | GitHub OAuth App client ID for device flow | - |
+| `AETERNA_PROJECT_ID` | Aeterna project id of memory calls (`projectId`) | (optional) |
+| `AETERNA_PROJECT` | Aeterna project name of memory calls when no id is set (`projectName`; must name one project of the tenant you hold a role on). If the server does not resolve it, the plugin warns once and continues without a project: only the agent, user, session and tenant layers are then available | worktree directory name |
 | `AETERNA_TEAM` | Team context override | - |
 | `AETERNA_ORG` | Organization context override | - |
 | `AETERNA_USER_ID` | User identity override | - |

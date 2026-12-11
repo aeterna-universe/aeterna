@@ -437,6 +437,81 @@ pub struct TenantContext {
     #[serde(default)]
     pub roles: Vec<RoleIdentifier>,
     pub target_tenant_id: Option<TenantId>,
+    /// Memory scope below the tenant (session, project, team, org).
+    ///
+    /// Resolved and authorised by the server for each request; never read
+    /// from or written to a serialised context, so a client payload that
+    /// deserialises into a `TenantContext` (MCP, A2A) cannot assert it.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub scope: MemoryScope,
+}
+
+/// The identifiers that own a memory below the tenant, carried by a
+/// [`TenantContext`].
+///
+/// A memory is visible only to a context whose identifier for the memory's
+/// layer matches the one stamped on it (`memory::scope`): Agent needs the
+/// same user and agent, User the same user, Session the same user and
+/// session, Project / Team / Org the same project / team / org, Tenant only
+/// the tenant. A layer whose identifier the context lacks is not visible.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MemoryScope {
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+    pub team_id: Option<String>,
+    pub org_id: Option<String>,
+    /// System jobs only: read the memories of every owner in the tenant.
+    ///
+    /// Used to discover which owner a memory belongs to (the graph linker
+    /// loading its subject, compaction listing a layer). Work done on an
+    /// owner's behalf must then use that owner's context
+    /// (`memory::scope::owner_context`). A context with this flag cannot
+    /// write. Never set from a request.
+    pub all_owners: bool,
+    /// A service principal (a service token's agent): it reaches only its
+    /// own Agent-layer memories and the Tenant layer. Set by the server when
+    /// it authenticates a service token, never from a payload.
+    pub service_principal: bool,
+    /// The capabilities of a service principal's token, for the policy
+    /// engine's `Aeterna::Agent` principal. Set by the server with
+    /// `service_principal`, never from a payload.
+    pub agent_capabilities: Vec<String>,
+    /// What a request's caller may change in the shared layers
+    /// ([`crate::visibility::may_write`]). Set by the server when it resolves
+    /// a request's scope; `None` for internal and system callers (jobs that
+    /// write through an owner's context), which visibility alone governs.
+    pub write_grant: Option<WriteGrant>,
+}
+
+/// The shared-layer write rights of a request's caller (beyond
+/// visibility), decided by the server on the caller's stored roles: a
+/// writing role (Developer and up; not Viewer or Agent) on the unit the
+/// layer belongs to, or tenant/platform administration. See
+/// [`crate::visibility::may_write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteGrant {
+    /// A writing role on the request's project, its team or its org.
+    pub project: bool,
+    /// A writing role on the request's team itself.
+    pub team: bool,
+    /// A writing role on the request's org itself.
+    pub org: bool,
+    /// A writing role on some unit of the tenant (Tenant-layer adds).
+    pub tenant: bool,
+    /// The caller is a TenantAdmin of the tenant or a PlatformAdmin.
+    pub admin: bool,
+}
+
+impl MemoryScope {
+    /// The scope of a system job that reads every owner's memories.
+    #[must_use]
+    pub fn all_owners() -> Self {
+        Self {
+            all_owners: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(
@@ -490,6 +565,7 @@ impl TenantContext {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 
@@ -500,6 +576,7 @@ impl TenantContext {
             agent_id: Some(agent_id),
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 
@@ -549,6 +626,7 @@ impl TenantContext {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 
@@ -571,6 +649,7 @@ impl TenantContext {
             agent_id: None,
             roles: Vec::new(),
             target_tenant_id: None,
+            scope: MemoryScope::default(),
         }
     }
 }
@@ -1294,6 +1373,149 @@ impl Default for MemoryEntry {
             metadata: std::collections::HashMap::new(),
             created_at: 0,
             updated_at: 0,
+        }
+    }
+}
+
+/// How a backup restore treats a memory whose id is already stored for the
+/// same tenant.
+///
+/// # Examples
+///
+/// ```
+/// use mk_core::types::RestoreMode;
+/// assert_eq!("skip_existing".parse::<RestoreMode>(), Ok(RestoreMode::SkipExisting));
+/// assert!("upsert".parse::<RestoreMode>().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    /// Keep whichever copy was updated last.
+    Merge,
+    /// The archived copy replaces the stored one.
+    Replace,
+    /// The stored copy is kept.
+    SkipExisting,
+}
+
+impl std::str::FromStr for RestoreMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "merge" => Ok(Self::Merge),
+            "replace" => Ok(Self::Replace),
+            "skip_existing" => Ok(Self::SkipExisting),
+            other => Err(format!(
+                "unknown restore mode {other:?}: expected merge, replace or skip_existing"
+            )),
+        }
+    }
+}
+
+/// What restoring one archived memory did (or, in a dry run, would do).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The archived memory was written; `replaced` when it overwrote a
+    /// stored copy of the same tenant.
+    Written {
+        /// Whether a stored copy was overwritten.
+        replaced: bool,
+    },
+    /// A stored copy of the same tenant was kept (skip mode, or merge with
+    /// a stored copy at least as recent).
+    KeptExisting,
+    /// The id is taken by another tenant's memory, which is never
+    /// overwritten.
+    ForeignTenant,
+    /// The provider cannot restore memories.
+    Unsupported,
+}
+
+/// A partial update of one stored memory: only the named fields change,
+/// every other field of the stored entry is left as it is.
+///
+/// Used where two writers may touch the same entry concurrently (a reward
+/// and the compaction job), so neither overwrites the other's fields.
+///
+/// # Examples
+///
+/// ```
+/// use mk_core::types::MemoryPatch;
+/// let patch = MemoryPatch::default()
+///     .set("compacted_into", serde_json::json!("cmp_0123"))
+///     .only_if("compacted_into", None);
+/// assert!(!patch.is_empty());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemoryPatch {
+    /// Metadata keys to set.
+    pub set_metadata: std::collections::HashMap<String, serde_json::Value>,
+    /// Metadata keys to remove.
+    pub remove_metadata: Vec<String>,
+    /// New importance score.
+    pub importance_score: Option<f32>,
+    /// Apply only when metadata `key` currently equals the value
+    /// (`None` = the key is absent). `None` here means unconditional.
+    pub condition: Option<(String, Option<serde_json::Value>)>,
+}
+
+impl MemoryPatch {
+    /// Set metadata `key` to `value`.
+    #[must_use]
+    pub fn set(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.set_metadata.insert(key.into(), value);
+        self
+    }
+
+    /// Remove metadata `key`.
+    #[must_use]
+    pub fn remove(mut self, key: impl Into<String>) -> Self {
+        self.remove_metadata.push(key.into());
+        self
+    }
+
+    /// Set the importance score.
+    #[must_use]
+    pub fn importance(mut self, score: f32) -> Self {
+        self.importance_score = Some(score);
+        self
+    }
+
+    /// Apply only when metadata `key` equals `value` (`None` = absent).
+    #[must_use]
+    pub fn only_if(mut self, key: impl Into<String>, value: Option<serde_json::Value>) -> Self {
+        self.condition = Some((key.into(), value));
+        self
+    }
+
+    /// `true` when the patch changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.set_metadata.is_empty()
+            && self.remove_metadata.is_empty()
+            && self.importance_score.is_none()
+    }
+
+    /// `true` when `entry` satisfies the condition (or there is none).
+    #[must_use]
+    pub fn matches(&self, entry: &MemoryEntry) -> bool {
+        match &self.condition {
+            None => true,
+            Some((key, expected)) => entry.metadata.get(key) == expected.as_ref(),
+        }
+    }
+
+    /// Apply the patch to `entry` in memory (condition not checked).
+    pub fn apply_to(&self, entry: &mut MemoryEntry) {
+        for key in &self.remove_metadata {
+            entry.metadata.remove(key);
+        }
+        for (key, value) in &self.set_metadata {
+            entry.metadata.insert(key.clone(), value.clone());
+        }
+        if let Some(score) = self.importance_score {
+            entry.importance_score = Some(score);
         }
     }
 }

@@ -237,24 +237,165 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "040_finalize_tenant_schema",
         sql: include_str!("../migrations/040_finalize_tenant_schema.sql"),
     },
+    EmbeddedMigration {
+        version: 46,
+        name: "046_fix_governance_notify_trigger",
+        sql: include_str!("../migrations/046_fix_governance_notify_trigger.sql"),
+    },
+    EmbeddedMigration {
+        version: 47,
+        name: "047_scope_check_security_definer",
+        sql: include_str!("../migrations/047_scope_check_security_definer.sql"),
+    },
+    EmbeddedMigration {
+        version: 48,
+        name: "048_memory_entries_owner",
+        sql: include_str!("../migrations/048_memory_entries_owner.sql"),
+    },
+    EmbeddedMigration {
+        version: 49,
+        name: "049_backup_jobs",
+        sql: include_str!("../migrations/049_backup_jobs.sql"),
+    },
+    EmbeddedMigration {
+        version: 51,
+        name: "051_user_roles_scope_ids",
+        sql: include_str!("../migrations/051_user_roles_scope_ids.sql"),
+    },
+    EmbeddedMigration {
+        version: 52,
+        name: "052_gdpr_tables",
+        sql: include_str!("../migrations/052_gdpr_tables.sql"),
+    },
+    EmbeddedMigration {
+        version: 53,
+        name: "053_request_number_lock",
+        sql: include_str!("../migrations/053_request_number_lock.sql"),
+    },
+    EmbeddedMigration {
+        version: 54,
+        name: "054_governance_roles_scope",
+        sql: include_str!("../migrations/054_governance_roles_scope.sql"),
+    },
+    EmbeddedMigration {
+        version: 55,
+        name: "055_unit_policies_tenant_scope",
+        sql: include_str!("../migrations/055_unit_policies_tenant_scope.sql"),
+    },
+    EmbeddedMigration {
+        version: 56,
+        name: "056_memory_entries_tenant_key",
+        sql: include_str!("../migrations/056_memory_entries_tenant_key.sql"),
+    },
+    EmbeddedMigration {
+        version: 57,
+        name: "057_hindsight_owner",
+        sql: include_str!("../migrations/057_hindsight_owner.sql"),
+    },
+    EmbeddedMigration {
+        version: 58,
+        name: "058_backup_job_leases",
+        sql: include_str!("../migrations/058_backup_job_leases.sql"),
+    },
+    EmbeddedMigration {
+        version: 59,
+        name: "059_last_tenant_admin_guard",
+        sql: include_str!("../migrations/059_last_tenant_admin_guard.sql"),
+    },
+    EmbeddedMigration {
+        version: 60,
+        name: "060_gdpr_erasures",
+        sql: include_str!("../migrations/060_gdpr_erasures.sql"),
+    },
+    EmbeddedMigration {
+        version: 61,
+        name: "061_tenant_config_documents",
+        sql: include_str!("../migrations/061_tenant_config_documents.sql"),
+    },
+    EmbeddedMigration {
+        version: 62,
+        name: "062_webhook_deliveries",
+        sql: include_str!("../migrations/062_webhook_deliveries.sql"),
+    },
+    EmbeddedMigration {
+        version: 63,
+        name: "063_revoked_access_tokens",
+        sql: include_str!("../migrations/063_revoked_access_tokens.sql"),
+    },
+    EmbeddedMigration {
+        version: 64,
+        name: "064_tenant_members",
+        sql: include_str!("../migrations/064_tenant_members.sql"),
+    },
+    EmbeddedMigration {
+        version: 65,
+        name: "065_effective_tenant_admins",
+        sql: include_str!("../migrations/065_effective_tenant_admins.sql"),
+    },
+    EmbeddedMigration {
+        version: 66,
+        name: "066_tenant_config_version",
+        sql: include_str!("../migrations/066_tenant_config_version.sql"),
+    },
 ];
 
-/// Apply every embedded migration in order, transactionally.
+/// Advisory-lock key serialising [`apply_all`] callers on one database.
+const APPLY_ALL_LOCK_KEY: i64 = 0x6165_7465_726e_6100; // "aeterna\0"
+
+/// Apply every embedded migration that is not yet applied, in order, one
+/// transaction per migration.
 ///
-/// Intended for test setup (fresh PostgreSQL container). Every migration
-/// file is idempotent (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF
-/// NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, …), so repeated invocation
-/// on the same database is safe — but the production code path
-/// (`aeterna admin migrate`) uses the `_aeterna_migrations` tracking
-/// table to skip already-applied migrations and verify checksums. Tests
-/// don't need that machinery since they always start from a fresh DB.
+/// Intended for test setup. Applied migrations are recorded in the same
+/// `_aeterna_migrations` table (version, name, SHA-256 checksum) that
+/// `aeterna admin migrate` uses, and skipped on later calls, so calling it
+/// again on an already migrated database (for example the shared test
+/// fixture) is a no-op. That matters because not every historical
+/// migration can be re-run: some reference columns that later migrations
+/// renamed. Concurrent callers are serialised with a transaction-scoped
+/// advisory lock. Checksums are not verified here; the admin runner does
+/// that.
+///
+/// # Errors
+/// Any database error; the failing migration's transaction is rolled back.
 pub async fn apply_all(pool: &PgPool) -> Result<(), sqlx::Error> {
+    use sha2::{Digest, Sha256};
     for migration in MIGRATIONS {
         let mut tx = pool.begin().await?;
-        // `raw_sql` is required here because migration files contain
-        // multiple statements; `sqlx::query()` sends a prepared statement
-        // which allows only one command per call.
-        sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(APPLY_ALL_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS _aeterna_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM _aeterna_migrations WHERE version = $1)",
+        )
+        .bind(migration.version)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !applied {
+            // `raw_sql` is required here because migration files contain
+            // multiple statements; `sqlx::query()` sends a prepared
+            // statement which allows only one command per call.
+            sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO _aeterna_migrations (version, name, checksum) VALUES ($1, $2, $3) \
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(hex::encode(Sha256::digest(migration.sql.as_bytes())))
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
     }
     Ok(())

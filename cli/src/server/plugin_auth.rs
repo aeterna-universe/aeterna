@@ -17,8 +17,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use mk_core::types::{
-    DEFAULT_TENANT_SLUG, PROVIDER_GITHUB, RoleIdentifier, SYSTEM_USER_ID, TenantContext, TenantId,
-    UserId,
+    DEFAULT_TENANT_SLUG, PROVIDER_GITHUB, SYSTEM_USER_ID, TenantContext, TenantId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -43,6 +42,11 @@ pub(super) struct RefreshEntry {
     email: Option<String>,
     expires_at: i64,
     token_kind: String,
+    /// The login session the token belongs to: every access token issued
+    /// with it carries the same `sid`, so a logout can end them all.
+    /// Absent on entries written before sessions existed.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,7 @@ impl RefreshTokenStore {
         email: Option<String>,
         token_kind: String,
         ttl_seconds: u64,
+        session_id: Option<String>,
     ) {
         let expires_at = Utc::now().timestamp() + ttl_seconds as i64;
         self.tokens.write().await.insert(
@@ -84,6 +89,7 @@ impl RefreshTokenStore {
                 email,
                 expires_at,
                 token_kind,
+                session_id,
             },
         );
     }
@@ -115,14 +121,19 @@ impl RefreshTokenStore {
         }
     }
 
-    pub async fn revoke_for_kind(&self, token: &str, expected_kind: &str) {
+    pub(super) async fn revoke_for_kind(
+        &self,
+        token: &str,
+        expected_kind: &str,
+    ) -> Option<RefreshEntry> {
         let mut guard = self.tokens.write().await;
         let should_remove = guard
             .get(token)
-            .map(|entry| entry.token_kind == expected_kind)
-            .unwrap_or(false);
+            .is_some_and(|entry| entry.token_kind == expected_kind);
         if should_remove {
-            guard.remove(token);
+            guard.remove(token)
+        } else {
+            None
         }
     }
 }
@@ -151,6 +162,7 @@ impl RedisRefreshTokenStore {
         email: Option<String>,
         token_kind: String,
         ttl_seconds: u64,
+        session_id: Option<String>,
     ) {
         let expires_at = Utc::now().timestamp() + ttl_seconds as i64;
         let entry = RefreshEntry {
@@ -160,6 +172,7 @@ impl RedisRefreshTokenStore {
             email,
             expires_at,
             token_kind,
+            session_id,
         };
         if let Err(e) = self.store.set(&token, &entry, Some(ttl_seconds)).await {
             tracing::error!("Failed to store refresh token in Redis: {e}");
@@ -196,17 +209,27 @@ impl RedisRefreshTokenStore {
         }
     }
 
-    /// Revoke (delete) a refresh token if it matches the expected token kind.
-    pub async fn revoke_for_kind(&self, token: &str, expected_kind: &str) {
+    /// Revoke (delete) a refresh token if it matches the expected token
+    /// kind, returning what it was.
+    pub(super) async fn revoke_for_kind(
+        &self,
+        token: &str,
+        expected_kind: &str,
+    ) -> Option<RefreshEntry> {
         match self.store.get::<RefreshEntry>(token).await {
             Ok(Some(entry)) if entry.token_kind == expected_kind => {
-                if let Err(e) = self.store.delete(token).await {
-                    tracing::error!("Failed to revoke refresh token in Redis: {e}");
+                match self.store.take::<RefreshEntry>(token).await {
+                    Ok(taken) => taken,
+                    Err(e) => {
+                        tracing::error!("Failed to revoke refresh token in Redis: {e}");
+                        None
+                    }
                 }
             }
-            Ok(_) => {}
+            Ok(_) => None,
             Err(e) => {
                 tracing::error!("Failed to inspect refresh token in Redis: {e}");
+                None
             }
         }
     }
@@ -242,6 +265,7 @@ impl RefreshTokenStoreBackend {
         email: Option<String>,
         token_kind: String,
         ttl_seconds: u64,
+        session_id: Option<String>,
     ) {
         match self {
             Self::InMemory(s) => {
@@ -253,6 +277,7 @@ impl RefreshTokenStoreBackend {
                     email,
                     token_kind,
                     ttl_seconds,
+                    session_id,
                 )
                 .await;
             }
@@ -265,6 +290,7 @@ impl RefreshTokenStoreBackend {
                     email,
                     token_kind,
                     ttl_seconds,
+                    session_id,
                 )
                 .await;
             }
@@ -282,8 +308,13 @@ impl RefreshTokenStoreBackend {
         }
     }
 
-    /// Revoke a refresh token if it matches the expected kind.
-    pub async fn revoke_for_kind(&self, token: &str, expected_kind: &str) {
+    /// Revoke a refresh token if it matches the expected kind, returning
+    /// what it was (`None` when there was no such token of that kind).
+    pub(super) async fn revoke_for_kind(
+        &self,
+        token: &str,
+        expected_kind: &str,
+    ) -> Option<RefreshEntry> {
         match self {
             Self::InMemory(s) => s.revoke_for_kind(token, expected_kind).await,
             Self::Redis(s) => s.revoke_for_kind(token, expected_kind).await,
@@ -364,6 +395,12 @@ pub struct PluginTokenClaims {
     /// to role-based checks — matching the pre-§10 behaviour.
     #[serde(default)]
     pub scopes: Vec<String>,
+
+    /// The login session the token was issued in (bootstrap, then every
+    /// refresh, keep it). A logout revokes the session, which ends every
+    /// access token issued in it. Absent on older tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 impl PluginTokenClaims {
@@ -420,6 +457,45 @@ pub struct PluginIdentity {
     /// Capability scopes carried by the token (§10.5). Empty for
     /// user tokens; populated for service tokens in §10.2.
     pub scopes: Vec<String>,
+
+    /// Expiry of the token (unix seconds): how long a revocation of its
+    /// `jti` must be kept.
+    pub expires_at: i64,
+
+    /// The login session the token was issued in (`sid`), if any.
+    pub session_id: Option<String>,
+}
+
+impl PluginIdentity {
+    /// The revocation keys that refuse this token: its `jti`, and its
+    /// session ([`session_revocation_key`]).
+    #[must_use]
+    pub fn revocation_keys(&self) -> Vec<String> {
+        let mut keys = vec![self.jti.clone()];
+        if let Some(sid) = &self.session_id {
+            keys.push(session_revocation_key(sid));
+        }
+        keys
+    }
+}
+
+/// The revocation key of a login session: revoking it refuses every access
+/// token issued in that session.
+#[must_use]
+pub fn session_revocation_key(session_id: &str) -> String {
+    format!("session:{session_id}")
+}
+
+/// The issuer every token of this server carries (`iss`):
+/// `AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna` (the value the
+/// token minting uses). A token of another issuer is refused.
+#[must_use]
+pub fn configured_issuer() -> String {
+    std::env::var("AETERNA_PLUGIN_AUTH_TOKEN_ISSUER")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "aeterna".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +532,7 @@ fn admin_ui_ttls() -> (u64, u64) {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // every claim of the token is an input
 fn mint_access_token_for_kind(
     jwt_secret: &str,
     issuer: &str,
@@ -464,8 +541,9 @@ fn mint_access_token_for_kind(
     ttl_seconds: u64,
     audience: &str,
     kind: &str,
+    session_id: &str,
 ) -> anyhow::Result<String> {
-    mint_access_token(
+    mint_session_access_token(
         jwt_secret,
         issuer,
         tenant_id,
@@ -473,6 +551,7 @@ fn mint_access_token_for_kind(
         ttl_seconds,
         audience,
         kind,
+        Some(session_id),
     )
 }
 
@@ -555,6 +634,7 @@ async fn bootstrap_for_kind(
             .into_response();
     };
 
+    let session_id = Uuid::new_v4().to_string();
     let access_token = match mint_access_token_for_kind(
         &jwt_secret,
         &issuer,
@@ -563,6 +643,7 @@ async fn bootstrap_for_kind(
         access_ttl,
         audience,
         kind,
+        &session_id,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -590,6 +671,7 @@ async fn bootstrap_for_kind(
             github_user.email.clone(),
             kind.to_string(),
             refresh_ttl,
+            Some(session_id),
         )
         .await;
 
@@ -682,6 +764,40 @@ async fn refresh_for_kind(
         email: entry.email,
     };
 
+    // A session ended by a logout issues nothing more.
+    let session_id = entry
+        .session_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if let Some(postgres) = state.plugin_auth_state.postgres.as_ref() {
+        match postgres
+            .is_any_access_token_revoked(&[session_revocation_key(&session_id)])
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "invalid_refresh_token",
+                        "message": "The session of this refresh token has ended"
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "reading session revocations failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "revocation_lookup_failed",
+                        "message": "Token revocations could not be read"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let access_token = match mint_access_token_for_kind(
         &jwt_secret,
         &issuer,
@@ -690,6 +806,7 @@ async fn refresh_for_kind(
         access_ttl,
         audience,
         kind,
+        &session_id,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -717,6 +834,7 @@ async fn refresh_for_kind(
             user_info.email.clone(),
             kind.to_string(),
             refresh_ttl,
+            Some(session_id),
         )
         .await;
 
@@ -735,17 +853,84 @@ async fn refresh_for_kind(
         .into_response()
 }
 
+/// Logout: end the login session of the bearer and of the refresh token the
+/// request presents. Every access token issued in that session is refused
+/// on every replica (Postgres) until it would have expired, and the refresh
+/// token is gone. A logout that revokes nothing answers 404
+/// `nothing_revoked`.
 async fn revoke_for_kind(
     state: Arc<AppState>,
+    headers: &HeaderMap,
     req: PluginAuthLogoutRequest,
     kind: &str,
+    (access_ttl, refresh_ttl): (u64, u64),
 ) -> axum::response::Response {
-    if let Some(token) = &req.refresh_token {
-        state
+    let now = Utc::now().timestamp();
+    // Every access token of a session expires at most `access_ttl` after its
+    // refresh token was last used, and that refresh token lasts at most
+    // `refresh_ttl`: session revocations are kept that long.
+    let session_horizon = now + access_ttl.max(refresh_ttl) as i64;
+    let mut revocations: Vec<(String, i64)> = Vec::new();
+
+    if let Some(secret) = state.plugin_auth_state.config.jwt_secret.as_deref()
+        && let Some(identity) = validate_plugin_bearer(headers, secret)
+        && identity.kind == kind
+    {
+        revocations.push((identity.jti.clone(), identity.expires_at));
+        if let Some(sid) = &identity.session_id {
+            revocations.push((session_revocation_key(sid), session_horizon));
+        }
+    }
+    let mut refresh_revoked = false;
+    if let Some(token) = &req.refresh_token
+        && let Some(entry) = state
             .plugin_auth_state
             .refresh_store
             .revoke_for_kind(token, kind)
-            .await;
+            .await
+    {
+        refresh_revoked = true;
+        if let Some(sid) = &entry.session_id {
+            let until = entry.expires_at.max(now + access_ttl as i64);
+            revocations.push((session_revocation_key(sid), until));
+        }
+    }
+
+    if revocations.is_empty() && !refresh_revoked {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "nothing_revoked",
+                "message": "The request presented no token of this login to revoke"
+            })),
+        )
+            .into_response();
+    }
+    if !revocations.is_empty() {
+        let Some(postgres) = state.plugin_auth_state.postgres.as_ref() else {
+            tracing::error!("no token revocation store: access tokens stay valid until expiry");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "logout_failed",
+                    "message": "The access tokens could not be revoked"
+                })),
+            )
+                .into_response();
+        };
+        for (key, until) in &revocations {
+            if let Err(e) = postgres.revoke_access_token(key, *until).await {
+                tracing::error!(error = %e, "revoking the access token failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "logout_failed",
+                        "message": "The access token could not be revoked"
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
 
     (
@@ -792,9 +977,11 @@ async fn refresh_handler(
 #[tracing::instrument(skip_all)]
 async fn logout_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, req, PluginTokenClaims::KIND).await
+    let ttls = plugin_access_ttls(&state.plugin_auth_state.config);
+    revoke_for_kind(state, &headers, req, PluginTokenClaims::KIND, ttls).await
 }
 
 #[tracing::instrument(skip_all, fields(provider = %req.provider))]
@@ -834,9 +1021,17 @@ async fn admin_ui_refresh_handler(
 #[tracing::instrument(skip_all)]
 async fn admin_ui_revoke_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<PluginAuthLogoutRequest>,
 ) -> impl IntoResponse {
-    revoke_for_kind(state, req, PluginTokenClaims::ADMIN_UI_KIND).await
+    revoke_for_kind(
+        state,
+        &headers,
+        req,
+        PluginTokenClaims::ADMIN_UI_KIND,
+        admin_ui_ttls(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -939,12 +1134,26 @@ async fn admin_session_handler(
         }
     };
 
-    let is_platform_admin = roles
-        .iter()
-        .any(|r| r == &RoleIdentifier::Known(mk_core::types::Role::PlatformAdmin));
-    let is_tenant_admin = roles
-        .iter()
-        .any(|r| r == &RoleIdentifier::Known(mk_core::types::Role::TenantAdmin));
+    // Decided on the stored roles per unit (TenantAdmin counts on the
+    // tenant itself only), as every route decides.
+    let caller =
+        match mk_core::authz::Caller::load(state.postgres.as_ref(), &user_id, &identity.tenant_id)
+            .await
+        {
+            Ok(caller) => caller,
+            Err(e) => {
+                tracing::error!("Failed to load the caller's roles: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "Failed to fetch user roles"
+                    })),
+                );
+            }
+        };
+    let is_platform_admin = caller.is_platform_admin();
+    let is_tenant_admin = caller.is_tenant_admin();
 
     let default_tenant_id = state
         .postgres
@@ -1033,7 +1242,8 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
         PluginTokenClaims::AUDIENCE,
         PluginTokenClaims::ADMIN_UI_AUDIENCE,
     ]);
-    validation.iss = None;
+    validation.set_issuer(&[configured_issuer()]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
     match decode::<PluginTokenClaims>(token, &key, &validation) {
         Ok(data)
@@ -1050,6 +1260,8 @@ pub fn validate_plugin_token(token: &str, jwt_secret: &str) -> Option<PluginIden
                 kind: data.claims.kind,
                 token_type: data.claims.token_type,
                 scopes: data.claims.scopes,
+                expires_at: data.claims.exp,
+                session_id: data.claims.sid,
             })
         }
         Ok(_) => {
@@ -1170,6 +1382,7 @@ async fn fetch_github_user(
     })
 }
 
+#[cfg(test)]
 fn mint_access_token(
     jwt_secret: &str,
     issuer: &str,
@@ -1178,6 +1391,29 @@ fn mint_access_token(
     ttl_seconds: u64,
     audience: &str,
     kind: &str,
+) -> anyhow::Result<String> {
+    mint_session_access_token(
+        jwt_secret,
+        issuer,
+        tenant_id,
+        user,
+        ttl_seconds,
+        audience,
+        kind,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // every claim of the token is an input
+fn mint_session_access_token(
+    jwt_secret: &str,
+    issuer: &str,
+    tenant_id: &str,
+    user: &GitHubUser,
+    ttl_seconds: u64,
+    audience: &str,
+    kind: &str,
+    session_id: Option<&str>,
 ) -> anyhow::Result<String> {
     let now = Utc::now().timestamp();
     let claims = PluginTokenClaims {
@@ -1196,6 +1432,7 @@ fn mint_access_token(
         // role checks for user tokens; `scopes` is intentionally empty.
         token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
         scopes: Vec::new(),
+        sid: session_id.map(str::to_string),
     };
 
     let key = EncodingKey::from_secret(jwt_secret.as_bytes());
@@ -1290,18 +1527,45 @@ const DEFAULT_GITHUB_OAUTH_BASE: &str = "https://github.com";
 
 const OAUTH_STATE_TTL_SECS: usize = 600;
 
+/// Cookie binding a web login's OAuth `state` to the browser that started
+/// it: the callback is accepted only from that browser, so a callback link
+/// produced by someone else cannot log a victim into the sender's account.
+const OAUTH_STATE_COOKIE: &str = "aeterna_oauth_state";
+
+/// The `Set-Cookie` value carrying `state` (empty with `max_age` 0 clears it).
+fn oauth_state_cookie(state: &str, max_age: usize, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{OAUTH_STATE_COOKIE}={state}; Path=/api/v1/auth/web; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    )
+}
+
+/// Whether the request carries the state cookie for exactly `state`.
+fn oauth_state_cookie_matches(headers: &HeaderMap, state: &str) -> bool {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(name, value)| name == OAUTH_STATE_COOKIE && !value.is_empty() && value == state)
+}
+
 fn oauth_state_redis_key(state: &str) -> String {
     format!("oauth:state:{state}")
 }
 
-async fn oauth_state_insert(
+/// Keep an OAuth `state` in Redis (single use, short TTL) with `value`: the
+/// admin UI's login nonce, or `"1"`.
+async fn oauth_state_insert_with(
     redis_conn: &mut redis::aio::ConnectionManager,
     state: &str,
+    value: &str,
 ) -> Result<(), ()> {
     let key = oauth_state_redis_key(state);
     let result: Option<String> = redis::cmd("SET")
         .arg(&key)
-        .arg("1")
+        .arg(value)
         .arg("EX")
         .arg(OAUTH_STATE_TTL_SECS)
         .arg("NX")
@@ -1318,16 +1582,37 @@ async fn oauth_state_insert(
     }
 }
 
-async fn oauth_state_consume(redis_conn: &mut redis::aio::ConnectionManager, state: &str) -> bool {
+/// Consume the state of a web login, returning what was kept with it (the
+/// admin UI's login nonce, or `"1"`). `None` when the state is unknown,
+/// expired or already used.
+async fn oauth_state_take(
+    redis_conn: &mut redis::aio::ConnectionManager,
+    state: &str,
+) -> Option<String> {
     let key = oauth_state_redis_key(state);
-    let deleted: i64 = match redis::cmd("DEL").arg(&key).query_async(redis_conn).await {
-        Ok(n) => n,
+    match redis::cmd("GETDEL").arg(&key).query_async(redis_conn).await {
+        Ok(value) => value,
         Err(e) => {
-            tracing::error!(error = %e, "Redis DEL failed for OAuth state");
-            return false;
+            tracing::error!(error = %e, "Redis GETDEL failed for OAuth state");
+            None
         }
-    };
-    deleted == 1
+    }
+}
+
+/// Whether `nonce` is a well-formed admin UI login nonce: 16 to 128 URL-safe
+/// characters.
+fn valid_login_nonce(nonce: &str) -> bool {
+    (16..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Deserialize)]
+struct WebAuthorizeQuery {
+    /// The admin UI's login nonce, kept with the OAuth state and returned
+    /// with the tokens so the UI accepts only a login it started.
+    nonce: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1345,8 +1630,22 @@ pub fn web_oauth_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn web_authorize_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WebAuthorizeQuery>,
+) -> impl IntoResponse {
     let cfg = &state.plugin_auth_state.config;
+    if let Some(nonce) = query.nonce.as_deref()
+        && !valid_login_nonce(nonce)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_nonce",
+                "message": "nonce must be 16 to 128 URL-safe characters"
+            })),
+        ));
+    }
 
     if !cfg.enabled {
         return Err((
@@ -1390,9 +1689,13 @@ async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     };
 
     let csrf_state = Uuid::new_v4().to_string();
-    if oauth_state_insert(&mut redis_conn, &csrf_state)
-        .await
-        .is_err()
+    if oauth_state_insert_with(
+        &mut redis_conn,
+        &csrf_state,
+        query.nonce.as_deref().unwrap_or("1"),
+    )
+    .await
+    .is_err()
     {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1406,14 +1709,46 @@ async fn web_authorize_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     let redirect_url = format!(
         "{oauth_base}/login/oauth/authorize?client_id={client_id}&state={csrf_state}&scope=read:user,user:email"
     );
+    let secure = cfg
+        .redirect_base_url
+        .as_deref()
+        .is_some_and(|base| base.starts_with("https://"));
 
-    Ok(Redirect::to(&redirect_url))
+    Ok((
+        [(
+            axum::http::header::SET_COOKIE,
+            oauth_state_cookie(&csrf_state, OAUTH_STATE_TTL_SECS, secure),
+        )],
+        Redirect::to(&redirect_url),
+    ))
 }
 
 async fn web_callback_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<WebCallbackQuery>,
 ) -> impl IntoResponse {
+    let secure = state
+        .plugin_auth_state
+        .config
+        .redirect_base_url
+        .as_deref()
+        .is_some_and(|base| base.starts_with("https://"));
+    // The login is over whatever the outcome: the state cookie is cleared.
+    (
+        [(
+            axum::http::header::SET_COOKIE,
+            oauth_state_cookie("", 0, secure),
+        )],
+        web_callback(state, &headers, params).await,
+    )
+}
+
+async fn web_callback(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    params: WebCallbackQuery,
+) -> Redirect {
     let cfg = &state.plugin_auth_state.config;
 
     let redirect_base = cfg
@@ -1426,7 +1761,10 @@ async fn web_callback_handler(
     if let Some(err) = params.error {
         let desc = params.error_description.unwrap_or_default();
         tracing::warn!(error = %err, description = %desc, "GitHub OAuth callback error");
-        return Redirect::to(&format!("{error_redirect}?error={err}"));
+        return Redirect::to(&format!(
+            "{error_redirect}?error={}",
+            urlencoding_encode(&err)
+        ));
     }
 
     let code = match params.code {
@@ -1445,18 +1783,22 @@ async fn web_callback_handler(
         }
     };
 
-    let state_valid = if let Some(c) = state.redis_conn.as_ref() {
-        let mut conn = c.as_ref().clone();
-        oauth_state_consume(&mut conn, &incoming_state).await
-    } else {
-        tracing::error!("Redis not available for OAuth state validation");
-        false
-    };
-
-    if !state_valid {
-        tracing::warn!("Web callback state mismatch or expired");
+    if !oauth_state_cookie_matches(headers, &incoming_state) {
+        tracing::warn!("Web callback state is not this browser's login");
         return Redirect::to(&format!("{error_redirect}?error=invalid_state"));
     }
+
+    let kept = if let Some(c) = state.redis_conn.as_ref() {
+        let mut conn = c.as_ref().clone();
+        oauth_state_take(&mut conn, &incoming_state).await
+    } else {
+        tracing::error!("Redis not available for OAuth state validation");
+        None
+    };
+    let Some(kept) = kept else {
+        tracing::warn!("Web callback state mismatch or expired");
+        return Redirect::to(&format!("{error_redirect}?error=invalid_state"));
+    };
 
     let client_id = if let Some(id) = &cfg.github_client_id {
         id.clone()
@@ -1509,7 +1851,8 @@ async fn web_callback_handler(
         return Redirect::to(&format!("{error_redirect}?error=tenant_not_configured"));
     };
 
-    let access_token = match mint_access_token(
+    let session_id = Uuid::new_v4().to_string();
+    let access_token = match mint_access_token_for_kind(
         &jwt_secret,
         &issuer,
         &tenant_id,
@@ -1517,6 +1860,7 @@ async fn web_callback_handler(
         access_ttl,
         PluginTokenClaims::ADMIN_UI_AUDIENCE,
         PluginTokenClaims::ADMIN_UI_KIND,
+        &session_id,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -1537,6 +1881,7 @@ async fn web_callback_handler(
             github_user.email.clone(),
             PluginTokenClaims::ADMIN_UI_KIND.to_string(),
             refresh_ttl,
+            Some(session_id),
         )
         .await;
 
@@ -1545,8 +1890,15 @@ async fn web_callback_handler(
     let encoded_login = urlencoding_encode(&github_user.login);
     let expires_in = access_ttl;
 
+    // The admin UI's nonce comes back with the tokens: the UI accepts them
+    // only for a login it started (`admin-ui/src/auth/login-nonce.ts`).
+    let nonce_part = if valid_login_nonce(&kept) {
+        format!("&nonce={}", urlencoding_encode(&kept))
+    } else {
+        String::new()
+    };
     let admin_url = format!(
-        "{redirect_base}/admin/login#access_token={encoded_access}&refresh_token={encoded_refresh}&expires_in={expires_in}&github_login={encoded_login}"
+        "{redirect_base}/admin/login#access_token={encoded_access}&refresh_token={encoded_refresh}&expires_in={expires_in}&github_login={encoded_login}{nonce_part}"
     );
 
     Redirect::to(&admin_url)
@@ -1589,20 +1941,38 @@ async fn exchange_github_code(
         .ok_or_else(|| anyhow::anyhow!("GitHub response missing access_token"))
 }
 
+/// Percent-encode every byte of `s` (UTF-8) but the unreserved characters.
 fn urlencoding_encode(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
-                vec![c]
-            } else {
-                format!("%{:02X}", c as u32).chars().collect()
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn urlencoding_encode_encodes_utf8_bytes_and_fragment_characters() {
+        assert_eq!(super::urlencoding_encode("a#b&c=d"), "a%23b%26c%3Dd");
+        assert_eq!(super::urlencoding_encode("é"), "%C3%A9");
+        assert_eq!(super::urlencoding_encode("Az09-_.~"), "Az09-_.~");
+    }
+
+    #[test]
+    fn login_nonces_are_url_safe_and_bounded() {
+        assert!(super::valid_login_nonce("0123456789abcdef"));
+        assert!(!super::valid_login_nonce("short"));
+        assert!(!super::valid_login_nonce("<script>alert(1)</script>"));
+        assert!(!super::valid_login_nonce(&"a".repeat(129)));
+        assert!(!super::valid_login_nonce("1"));
+    }
+
     use super::*;
     use serial_test::serial;
 
@@ -1642,6 +2012,22 @@ mod tests {
             PluginTokenClaims::ADMIN_UI_KIND,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_oauth_state_cookie_must_name_the_state() {
+        let mut headers = HeaderMap::new();
+        assert!(!oauth_state_cookie_matches(&headers, "s1"));
+        headers.insert(
+            axum::http::header::COOKIE,
+            "other=1; aeterna_oauth_state=s1".parse().unwrap(),
+        );
+        assert!(oauth_state_cookie_matches(&headers, "s1"));
+        assert!(!oauth_state_cookie_matches(&headers, "s2"));
+        assert!(!oauth_state_cookie_matches(&headers, ""));
+        let set = oauth_state_cookie("s1", 600, true);
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Secure"));
+        assert!(!oauth_state_cookie("s1", 600, false).contains("Secure"));
     }
 
     #[test]
@@ -1760,6 +2146,7 @@ mod tests {
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
             scopes: vec!["tenants:read".to_string(), "agents:write".to_string()],
+            sid: None,
         };
         let token = jsonwebtoken::encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),
@@ -1846,6 +2233,7 @@ mod tests {
                 None,
                 PluginTokenClaims::KIND.to_string(),
                 3600,
+                None,
             )
             .await;
 
@@ -1875,6 +2263,7 @@ mod tests {
                 None,
                 PluginTokenClaims::ADMIN_UI_KIND.to_string(),
                 3600,
+                None,
             )
             .await;
 
@@ -1902,6 +2291,7 @@ mod tests {
                 None,
                 PluginTokenClaims::KIND.to_string(),
                 3600,
+                None,
             )
             .await;
         store.revoke_for_kind("tok", PluginTokenClaims::KIND).await;
@@ -1924,6 +2314,7 @@ mod tests {
                 None,
                 PluginTokenClaims::KIND.to_string(),
                 0,
+                None,
             )
             .await;
         assert!(matches!(

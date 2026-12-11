@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { AeternaClient } from "./client.js";
-import type { MemoryEntry, SessionContext, KnowledgeSearchResult } from "./types.js";
+import type { SessionContext, KnowledgeSearchResult } from "./types.js";
 
 function mockFetch(response: unknown, options: { ok?: boolean; status?: number } = {}) {
   const { ok = true, status = 200 } = options;
@@ -130,7 +130,9 @@ describe("AeternaClient", () => {
           status: 200,
           statusText: "OK",
           json: () => Promise.resolve(
-            callCount <= 2 ? { sessionId: "s1", project: "p", startedAt: "" } : memoryEntry
+            callCount <= 2
+              ? { sessionId: "s1", project: "p", startedAt: "" }
+              : { memoryId: memoryEntry.id, layer: memoryEntry.layer }
           ),
         });
       });
@@ -169,9 +171,10 @@ describe("AeternaClient", () => {
 
   describe("memorySearch", () => {
     it("returns search results", async () => {
-      const searchResults = [
-        { memory: { id: "m1", content: "test", layer: "session", importance: 0.5, tags: [], createdAt: "", updatedAt: "" }, score: 0.9 },
-      ];
+      const searchResults = {
+        items: [{ id: "m1", content: "test", layer: "Session", metadata: { score: 0.9 } }],
+        total: 1,
+      };
 
       let callCount = 0;
       globalThis.fetch = vi.fn().mockImplementation(() => {
@@ -191,70 +194,231 @@ describe("AeternaClient", () => {
     });
   });
 
-  describe("memoryGet", () => {
-    it("returns memory entry on success", async () => {
-      const memoryEntry: MemoryEntry = {
-        id: "mem-1",
-        content: "found",
+  describe("memory API wire format", () => {
+    function capture(response: unknown) {
+      const calls: { url: string; headers: Record<string, string>; body: any }[] = [];
+      globalThis.fetch = vi.fn().mockImplementation((url: string, init: any) => {
+        calls.push({ url, headers: init.headers, body: init.body ? JSON.parse(init.body) : undefined });
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(response) });
+      });
+      return calls;
+    }
+
+    it("adds through /api/v1/memory/add with the project name in the body", async () => {
+      const calls = capture({ memoryId: "mem-9", layer: "project" });
+      const entry = await createClient().memoryAddRemote({
+        content: "a fact",
         layer: "project",
-        importance: 0.8,
-        tags: [],
-        createdAt: "",
-        updatedAt: "",
-      };
-      globalThis.fetch = mockFetch(memoryEntry);
-
-      const client = createClient();
-      const result = await client.memoryGet("mem-1");
-
-      expect(result).not.toBeNull();
-      expect(result!.id).toBe("mem-1");
+        tags: ["t"],
+      });
+      expect(calls[0].url).toBe("http://localhost:8080/api/v1/memory/add");
+      expect(calls[0].body).toMatchObject({ content: "a fact", layer: "project", projectName: "test-project" });
+      expect(calls[0].body.projectId).toBeUndefined();
+      expect(calls[0].body.metadata).toMatchObject({ tags: ["t"] });
+      expect(calls[0].headers["X-Aeterna-Project"]).toBeUndefined();
+      expect(entry.id).toBe("mem-9");
+      expect(entry.content).toBe("a fact");
+      expect(entry.layer).toBe("project");
     });
 
-    it("returns null on not found", async () => {
-      globalThis.fetch = mockFetch(
-        { code: "NOT_FOUND", message: "not found" },
-        { ok: false, status: 404 }
-      );
+    it("sends the project id instead of the name when it is configured", async () => {
+      const calls = capture({ memoryId: "mem-9", layer: "project" });
+      const client = new AeternaClient({
+        project: "test-project",
+        projectId: "0b6f6d3e-project",
+        directory: "/tmp/test",
+        serverUrl: "http://localhost:8080",
+        token: "t",
+      });
+      await client.memoryAddRemote({ content: "a fact", layer: "project" });
+      expect(calls[0].body.projectId).toBe("0b6f6d3e-project");
+      expect(calls[0].body.projectName).toBeUndefined();
+    });
+
+    it("searches through /api/v1/memory/search and maps the items", async () => {
+      const calls = capture({
+        items: [
+          {
+            id: "m1",
+            content: "found",
+            layer: "Project",
+            metadata: { score: 0.8, tags: ["x"] },
+            createdAt: 1700000000,
+            updatedAt: 1700000000,
+          },
+        ],
+        total: 1,
+      });
+      const results = await createClient().memorySearchRemote({ query: "q", limit: 3 });
+      expect(calls[0].url).toBe("http://localhost:8080/api/v1/memory/search");
+      expect(calls[0].body).toMatchObject({ query: "q", limit: 3, projectName: "test-project" });
+      expect(results).toHaveLength(1);
+      expect(results[0].score).toBe(0.8);
+      expect(results[0].memory.id).toBe("m1");
+      expect(results[0].memory.layer).toBe("project");
+      expect(results[0].memory.tags).toEqual(["x"]);
+      expect(results[0].memory.createdAt).toBe(new Date(1700000000 * 1000).toISOString());
+    });
+  });
+
+  describe("defaults and an unresolvable project", () => {
+    type Call = { url: string; body: any };
+    function serverWithoutProject(calls: Call[]) {
+      globalThis.fetch = vi.fn().mockImplementation((url: string, init: any) => {
+        const body = init.body ? JSON.parse(init.body) : undefined;
+        calls.push({ url, body });
+        if (body && (body.projectName || body.projectId)) {
+          return Promise.resolve({
+            ok: false,
+            status: 404,
+            statusText: "Not Found",
+            json: () => Promise.resolve({ error: "project_not_found", message: "project not found" }),
+          });
+        }
+        if (url.endsWith("/memory/add")) {
+          return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ memoryId: "m", layer: body.layer }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ items: [], total: 0 }) });
+      });
+    }
+
+    it("adds to the user layer when no layer is given (the server has no session provider)", async () => {
+      const calls: Call[] = [];
+      globalThis.fetch = vi.fn().mockImplementation((url: string, init: any) => {
+        calls.push({ url, body: JSON.parse(init.body) });
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ memoryId: "m", layer: "user" }) });
+      });
+      const entry = await createClient().memoryAdd({ content: "a fact" });
+      expect(calls[0].body.layer).toBe("user");
+      expect(entry.layer).toBe("user");
+    });
+
+    it("degrades to layers that need no project, with a warning, when the project is unknown", async () => {
+      const calls: Call[] = [];
+      serverWithoutProject(calls);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const client = createClient();
+
+      const entry = await client.memoryAddRemote({ content: "a fact", layer: "user" });
+      expect(entry.id).toBe("m");
+      expect(calls.map((c) => c.body.projectName)).toEqual(["test-project", undefined]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain("test-project");
+
+      await client.memorySearchRemote({ query: "q" });
+      expect(calls[2].body.projectName).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await expect(client.memoryAddRemote({ content: "p", layer: "project" })).rejects.toThrow(/project/);
+    });
+
+    it("does not drop a project named by id", async () => {
+      const calls: Call[] = [];
+      serverWithoutProject(calls);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const client = new AeternaClient({
+        project: "test-project",
+        projectId: "0b6f6d3e-project",
+        directory: "/tmp/test",
+        serverUrl: "http://localhost:8080",
+        token: "t",
+      });
+      await expect(client.memoryAddRemote({ content: "a", layer: "user" })).rejects.toThrow(/project/);
+      expect(calls).toHaveLength(1);
+    });
+  });
+
+  describe("callTool", () => {
+    it("posts a JSON-RPC tools/call to /mcp/message and returns the result", async () => {
+      globalThis.fetch = mockFetch({ jsonrpc: "2.0", id: "1", result: { nodes: [] } });
 
       const client = createClient();
-      const result = await client.memoryGet("nonexistent");
+      const result = await client.graphQuery({ query: "postgres" });
 
-      expect(result).toBeNull();
+      expect(result).toEqual({ nodes: [] });
+      const [url, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(url).toBe("http://localhost:8080/mcp/message");
+      const body = JSON.parse(init.body);
+      expect(body.method).toBe("tools/call");
+      expect(body.params).toEqual({
+        name: "graph_query",
+        arguments: { query: "postgres", limit: 10 },
+      });
+    });
+
+    it("throws the JSON-RPC error of the tool", async () => {
+      globalThis.fetch = mockFetch({
+        jsonrpc: "2.0",
+        id: "1",
+        error: { code: -32602, message: "Unknown tool" },
+      });
+
+      const client = createClient();
+      await expect(client.memoryPromote({ memoryId: "m1", targetLayer: "team" }))
+        .rejects.toThrow(/aeterna_memory_promote failed: Unknown tool/);
+    });
+
+    it("throws when the server refuses the call", async () => {
+      globalThis.fetch = mockFetch({ error: "forbidden", message: "nope" }, { ok: false, status: 403 });
+
+      const client = createClient();
+      await expect(client.getSyncStatus()).rejects.toThrow(/sync_status failed: nope/);
+    });
+
+    it("maps the plugin's arguments to the server tools' names", async () => {
+      globalThis.fetch = mockFetch({ jsonrpc: "2.0", id: "1", result: {} });
+      const client = createClient();
+      const args = async (call: () => Promise<unknown>) => {
+        (globalThis.fetch as ReturnType<typeof vi.fn>).mockClear();
+        await call();
+        const [, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+        return JSON.parse(init.body).params;
+      };
+
+      expect(await args(() => client.memoryPromote({ memoryId: "m1", targetLayer: "team", reason: "r" })))
+        .toEqual({ name: "aeterna_memory_promote", arguments: { memoryId: "m1", toLayer: "team", reason: "r" } });
+      expect(await args(() => client.graphPath({ sourceId: "a", targetId: "b" })))
+        .toEqual({ name: "graph_path", arguments: { sourceId: "a", targetId: "b", maxHops: 5 } });
+      expect(await args(() => client.hindsightQuery({ errorType: "E", messagePattern: "m" })))
+        .toEqual({ name: "hindsight_query", arguments: { errorType: "E", messagePattern: "m" } });
+      expect(await args(() => client.knowledgePropose({ type: "adr", title: "t", content: "c", scope: "project" })))
+        .toEqual({
+          name: "aeterna_knowledge_propose",
+          arguments: { title: "t", description: "c", knowledgeType: "adr", layer: "project", proposedBy: "test-user" },
+        });
     });
   });
 
   describe("knowledgeQuery", () => {
     it("returns results and caches them", async () => {
-      const results: KnowledgeSearchResult[] = [
-        {
-          knowledge: {
-            id: "k1",
-            type: "adr",
-            title: "Use Postgres",
-            content: "content",
-            scope: "project",
-            tags: [],
-            createdAt: "",
-            updatedAt: "",
-            status: "approved",
-          },
-          score: 0.9,
-        },
-      ];
-
       globalThis.fetch = vi.fn().mockResolvedValue({
         ok: true,
-        json: () => Promise.resolve(results),
+        json: () =>
+          Promise.resolve({
+            items: [
+              {
+                id: "k1",
+                content: "content",
+                path: "adr/use-postgres.md",
+                layer: "project",
+                metadata: { type: "adr", title: "Use Postgres" },
+              },
+            ],
+            total: 1,
+          }),
       });
 
       const client = createClient();
-      const firstCall = await client.knowledgeQuery({ query: "postgres" });
-      const secondCall = await client.knowledgeQuery({ query: "postgres" });
+      const firstCall: KnowledgeSearchResult[] = await client.knowledgeQuery({ query: "postgres", scope: "project" });
+      const secondCall = await client.knowledgeQuery({ query: "postgres", scope: "project" });
 
       expect(firstCall).toHaveLength(1);
+      expect(firstCall[0].knowledge).toMatchObject({ id: "k1", type: "adr", title: "Use Postgres", scope: "project" });
       expect(secondCall).toHaveLength(1);
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(url).toBe("http://localhost:8080/api/v1/knowledge/query");
+      expect(JSON.parse(init.body)).toEqual({ query: "postgres", limit: 10, layer: "project" });
     });
 
     it("returns empty array on network error with no cache", async () => {
@@ -267,65 +431,32 @@ describe("AeternaClient", () => {
     });
   });
 
-  describe("getSyncStatus", () => {
-    it("returns sync status on success", async () => {
-      const status = {
-        lastSync: "2025-01-01T00:00:00Z",
-        pendingPromotions: 2,
-        pendingProposals: 1,
-        syncHealth: "healthy" as const,
-      };
-      globalThis.fetch = mockFetch(status);
-
-      const client = createClient();
-      const result = await client.getSyncStatus();
-
-      expect(result.syncHealth).toBe("healthy");
-      expect(result.pendingPromotions).toBe(2);
-    });
-
-    it("returns error status on failure", async () => {
-      globalThis.fetch = mockFetch(
-        { code: "ERR", message: "unavailable" },
-        { ok: false, status: 500 }
-      );
-
-      const client = createClient();
-      const result = await client.getSyncStatus();
-
-      expect(result.syncHealth).toBe("error");
-      expect(result.errors).toContain("unavailable");
-    });
-  });
-
   describe("getGovernanceStatus", () => {
-    it("returns governance status on success", async () => {
-      const status = {
-        activePolicies: 5,
-        pendingProposals: 0,
-        recentViolations: 1,
-        driftDetected: false,
-        notifications: [],
-      };
-      globalThis.fetch = mockFetch(status);
+    it("reads GET /api/v1/govern/status", async () => {
+      globalThis.fetch = mockFetch({
+        config: { approvalMode: "single" },
+        metrics: { pendingRequests: 3, yourPendingApprovals: 1, scope: "project" },
+      });
 
       const client = createClient();
       const result = await client.getGovernanceStatus();
 
-      expect(result.activePolicies).toBe(5);
+      expect(result).toMatchObject({ available: true, pendingRequests: 3, yourPendingApprovals: 1, scope: "project" });
+      const [url] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(url).toBe("http://localhost:8080/api/v1/govern/status");
     });
 
-    it("returns empty governance status on failure", async () => {
+    it("reports the refusal", async () => {
       globalThis.fetch = mockFetch(
-        { code: "ERR", message: "err" },
-        { ok: false, status: 500 }
+        { error: "forbidden", message: "admin role required" },
+        { ok: false, status: 403 }
       );
 
       const client = createClient();
       const result = await client.getGovernanceStatus();
 
-      expect(result.activePolicies).toBe(0);
-      expect(result.notifications).toEqual([]);
+      expect(result.available).toBe(false);
+      expect(result.error).toBe("admin role required");
     });
   });
 
@@ -412,34 +543,39 @@ describe("AeternaClient", () => {
   });
 
   describe("contextAssemble", () => {
-    it("returns fallback on server error", async () => {
-      globalThis.fetch = mockFetch(
-        { code: "ERR", message: "err" },
-        { ok: false, status: 500 }
-      );
+    it("calls the context_assemble tool", async () => {
+      globalThis.fetch = mockFetch({ jsonrpc: "2.0", id: "1", result: { context: "c" } });
 
       const client = createClient();
       const result = await client.contextAssemble({ query: "test" });
 
-      expect(result.context).toBe("");
-      expect(result.tokensUsed).toBe(0);
-      expect(result.tokenBudget).toBe(8000);
-      expect(result.truncated).toBe(false);
+      expect(result).toEqual({ context: "c" });
+      const [, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(JSON.parse(init.body).params).toEqual({
+        name: "context_assemble",
+        arguments: { query: "test", tokenBudget: 8000, layers: ["project", "team"] },
+      });
+    });
+
+    it("reports a server error", async () => {
+      globalThis.fetch = mockFetch({ code: "ERR", message: "err" }, { ok: false, status: 500 });
+
+      const client = createClient();
+      await expect(client.contextAssemble({ query: "test" })).rejects.toThrow(/context_assemble failed/);
     });
   });
 
   describe("metaLoopStatus", () => {
-    it("returns idle status on server error", async () => {
-      globalThis.fetch = mockFetch(
-        { code: "ERR", message: "err" },
-        { ok: false, status: 500 }
-      );
+    it("calls the meta_loop_status tool", async () => {
+      globalThis.fetch = mockFetch({ jsonrpc: "2.0", id: "1", result: { phase: "idle" } });
 
       const client = createClient();
-      const result = await client.metaLoopStatus();
-
-      expect(result.phase).toBe("idle");
-      expect(result.iteration).toBe(0);
+      expect(await client.metaLoopStatus("loop-1")).toEqual({ phase: "idle" });
+      const [, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(JSON.parse(init.body).params).toEqual({
+        name: "meta_loop_status",
+        arguments: { loopId: "loop-1", includeDetails: true },
+      });
     });
   });
 
@@ -452,13 +588,15 @@ describe("AeternaClient", () => {
       vi.useRealTimers();
     });
 
-    it("debounces captures and flushes after timeout", async () => {
-      globalThis.fetch = mockFetch({});
+    it("keeps captures for the session summary sent when the session ends", async () => {
+      globalThis.fetch = mockFetch({ sessionId: "s1", startedAt: "" });
 
       const client = createClient();
       client.setPluginConfig({
         capture: { enabled: true, sensitivity: "medium", autoPromote: true, debounceMs: 100 },
       });
+      await client.sessionStart();
+      (globalThis.fetch as ReturnType<typeof vi.fn>).mockClear();
 
       await client.captureToolExecution({
         tool: "test_tool",
@@ -467,12 +605,15 @@ describe("AeternaClient", () => {
         timestamp: Date.now(),
         success: true,
       });
-
+      await vi.advanceTimersByTimeAsync(1000);
       expect(globalThis.fetch).not.toHaveBeenCalled();
 
-      await vi.advanceTimersByTimeAsync(150);
-
-      expect(globalThis.fetch).toHaveBeenCalled();
+      await client.sessionEnd();
+      const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0]).toBe("http://localhost:8080/api/v1/sessions/s1/end");
+      expect(JSON.parse(calls[0][1].body).summary).toContain("1 tool executions");
+      expect(JSON.parse(calls[0][1].body).summary).toContain("test_tool");
     });
 
     it("does nothing when capture is disabled", async () => {

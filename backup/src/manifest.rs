@@ -1,3 +1,4 @@
+use hmac::Mac;
 /// Backup manifest types describing the contents and metadata of an archive.
 ///
 /// The manifest is stored as `manifest.json` at the root of every backup
@@ -6,6 +7,14 @@
 /// live data.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+fn signing_mac(key: &[u8]) -> anyhow::Result<HmacSha256> {
+    use hmac::KeyInit;
+    anyhow::ensure!(!key.is_empty(), "the backup signing key is empty");
+    HmacSha256::new_from_slice(key).map_err(|e| anyhow::anyhow!("backup signing key: {e}"))
+}
 
 /// Current schema version for backup archives produced by this build.
 pub const CURRENT_SCHEMA_VERSION: &str = "1.0.0";
@@ -33,6 +42,12 @@ pub struct BackupManifest {
     pub backend_snapshots: BackendSnapshots,
     /// The embedding model used to produce any vectors in the archive.
     pub embedding_model: Option<String>,
+    /// HMAC-SHA256 (hex) of [`BackupManifest::signing_payload`], keyed by the
+    /// replicas' shared `AETERNA_BACKUP_SIGNING_KEY`: set by the server that
+    /// exported the archive. An archive without a valid signature is
+    /// treated as client-made on import.
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 /// The scope of data captured by a backup.
@@ -76,6 +91,10 @@ pub struct EntityCounts {
     pub promotion_requests: u64,
     /// Number of governance audit events.
     pub governance_events: u64,
+    /// Number of vector-store memories (with embeddings and owner stamps).
+    /// Absent in archives written before vector memories were exported.
+    #[serde(default)]
+    pub vector_memories: u64,
 }
 
 /// Point-in-time identifiers captured from each backend during export.
@@ -103,7 +122,56 @@ impl BackupManifest {
             file_checksums: HashMap::new(),
             backend_snapshots: BackendSnapshots::default(),
             embedding_model: None,
+            signature: None,
         }
+    }
+
+    /// What the signature covers: the schema version, the scope (with the
+    /// source tenant of a tenant archive), the creation time and the
+    /// checksum of every data file (sorted by name), so no data file can be
+    /// changed, added or removed, and the archive cannot be attributed to
+    /// another tenant or time, without invalidating it.
+    #[must_use]
+    pub fn signing_payload(&self) -> Vec<u8> {
+        let mut payload = format!(
+            "aeterna-backup-v2\nschema {}\nscope {}\ncreated {}\n",
+            self.schema_version,
+            serde_json::to_string(&self.scope).unwrap_or_default(),
+            self.created_at
+        );
+        let mut files: Vec<_> = self.file_checksums.iter().collect();
+        files.sort();
+        for (name, hash) in files {
+            payload.push_str(&format!("file {name} {hash}\n"));
+        }
+        payload.into_bytes()
+    }
+
+    /// Sign the manifest with `key` (see [`BackupManifest::signature`]).
+    ///
+    /// # Errors
+    /// An empty key.
+    pub fn sign(&mut self, key: &[u8]) -> anyhow::Result<()> {
+        let mut mac = signing_mac(key)?;
+        mac.update(&self.signing_payload());
+        self.signature = Some(hex::encode(mac.finalize().into_bytes()));
+        Ok(())
+    }
+
+    /// Whether the manifest carries a valid signature under `key`.
+    #[must_use]
+    pub fn signature_is_valid(&self, key: &[u8]) -> bool {
+        let Some(sig) = self.signature.as_deref() else {
+            return false;
+        };
+        let Ok(sig) = hex::decode(sig) else {
+            return false;
+        };
+        let Ok(mut mac) = signing_mac(key) else {
+            return false;
+        };
+        mac.update(&self.signing_payload());
+        mac.verify_slice(&sig).is_ok()
     }
 
     /// Returns `true` if this archive's schema version is compatible with the
@@ -139,6 +207,7 @@ mod tests {
                 role_assignments: 6,
                 promotion_requests: 0,
                 governance_events: 7,
+                vector_memories: 8,
             },
             file_checksums: HashMap::from([("memories.ndjson".to_string(), "abc123".to_string())]),
             backend_snapshots: BackendSnapshots {
@@ -147,6 +216,7 @@ mod tests {
                 duckdb_read_at: None,
             },
             embedding_model: Some("text-embedding-3-small".to_string()),
+            signature: None,
         }
     }
 
@@ -232,5 +302,50 @@ mod tests {
         assert_eq!(c.knowledge_items, 0);
         assert_eq!(c.graph_nodes, 0);
         assert_eq!(c.policies, 0);
+    }
+
+    #[test]
+    fn a_signature_covers_every_checksum_and_the_scope() {
+        let key = b"replica-shared-test-key";
+        let mut m = sample_manifest();
+        assert!(!m.signature_is_valid(key), "unsigned");
+        m.sign(key).expect("sign");
+        assert!(m.signature_is_valid(key));
+        assert!(!m.signature_is_valid(b"another-key"));
+
+        let mut changed = m.clone();
+        changed
+            .file_checksums
+            .insert("memories.ndjson".into(), "def456".into());
+        assert!(!changed.signature_is_valid(key), "changed checksum");
+        let mut added = m.clone();
+        added
+            .file_checksums
+            .insert("vector_memories.ndjson".into(), "0".into());
+        assert!(!added.signature_is_valid(key), "added file");
+        let mut rescoped = m.clone();
+        rescoped.scope = ExportScope::Tenant {
+            tenant_id: "t".into(),
+        };
+        assert!(!rescoped.signature_is_valid(key), "changed scope");
+        // F9: the creation time is covered, so an archive cannot be passed
+        // off as newer (or older) than it is.
+        let mut redated = m.clone();
+        redated.created_at = "2030-01-01T00:00:00Z".into();
+        assert!(!redated.signature_is_valid(key), "changed creation time");
+        let mut tenant_a = m.clone();
+        tenant_a.scope = ExportScope::Tenant {
+            tenant_id: "a".into(),
+        };
+        tenant_a.sign(key).expect("sign");
+        let mut as_b = tenant_a.clone();
+        as_b.scope = ExportScope::Tenant {
+            tenant_id: "b".into(),
+        };
+        assert!(!as_b.signature_is_valid(key), "changed source tenant");
+        let json = serde_json::to_string(&m).expect("serialize");
+        let back: BackupManifest = serde_json::from_str(&json).expect("deserialize");
+        assert!(back.signature_is_valid(key), "survives serialisation");
+        assert!(m.clone().sign(b"").is_err(), "empty key");
     }
 }

@@ -1,4 +1,4 @@
-import { detectSignificance, recordExecution } from "../utils/detect.js";
+import { recordExecution } from "../utils/detect.js";
 export const createToolHooks = (client) => ({
     before: async (input, output) => {
         if (!input.tool.startsWith("aeterna_"))
@@ -25,10 +25,6 @@ export const createToolHooks = (client) => ({
             success: true,
         });
         recordExecution(sessionContext.sessionId, input.tool, "success");
-        const isSignificant = detectSignificance(input, output);
-        if (isSignificant) {
-            await client.flagForPromotion(sessionContext.sessionId, input.callID);
-        }
     },
 });
 //# sourceMappingURL=tool.js.map

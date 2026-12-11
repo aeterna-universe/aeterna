@@ -21,13 +21,14 @@ use memory::embedding::create_embedding_service_from_env;
 use memory::llm::create_llm_service_from_env;
 use memory::manager::MemoryManager;
 use memory::provider_registry::TenantProviderRegistry;
+use memory::providers::qdrant::QdrantProvider;
 use memory::reasoning::{DefaultReflectiveReasoner, ReflectiveReasoner};
 use mk_core::secret::SecretReference;
 use mk_core::traits::{AuthorizationService, GitProviderConnectionRegistry};
 use mk_core::types::{
     DEFAULT_TENANT_SLUG, GitProviderConnection, GitProviderKind, INSTANCE_SCOPE_TENANT_ID,
-    PROVIDER_GITHUB, ReasoningStrategy, ReasoningTrace, Role, RoleIdentifier, TenantContext,
-    TenantId, UserId,
+    MemoryLayer, PROVIDER_GITHUB, ReasoningStrategy, ReasoningTrace, Role, RoleIdentifier,
+    TenantContext, TenantId, UserId,
 };
 use serde::Deserialize;
 use storage::git_provider_connection_store::{
@@ -45,7 +46,6 @@ use sync::websocket::{AuthToken, TokenValidator, WsResult, WsServer};
 use tools::server::McpServer;
 
 use super::plugin_auth::{RefreshTokenStore, RefreshTokenStoreBackend};
-use super::service_token_validator;
 use super::{AppState, PluginAuthState, bootstrap_tracker};
 
 const DEFAULT_K8S_NAMESPACE: &str = "default";
@@ -232,6 +232,11 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     validate_required_env()?;
 
     let config = Arc::new(config::load_from_env()?);
+    require_authentication_provider(
+        config.plugin_auth.enabled,
+        config.k8s_auth.enabled,
+        std::env::var(ENV_ALLOW_PERMISSIVE_AUTH).ok().as_deref(),
+    )?;
     bootstrap_tracker.complete("env_and_config");
 
     bootstrap_tracker.begin("database");
@@ -316,8 +321,8 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     bootstrap_tracker.complete("knowledge_git");
 
     bootstrap_tracker.begin("memory_and_providers");
-    let auth_for_memory = build_boxed_auth_service()?;
     let auth_service = build_anyhow_auth_service()?;
+    let auth_for_memory = build_boxed_auth_service(auth_service.clone());
 
     let features = RuntimeFeatures::from_env();
 
@@ -361,10 +366,15 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
             .await
             .map_err(|e| anyhow::anyhow!("failed to build tenant secret backend: {e}"))?;
 
-    let tenant_config_provider = Arc::new(KubernetesTenantConfigProvider::new(
-        tenant_config_provider_namespace_from_config(&config.k8s_auth),
-        secret_backend.clone(),
-    ));
+    // Tenant configuration documents are shared state: Postgres, read
+    // through a short-lived per-replica cache.
+    let tenant_config_provider = Arc::new(
+        KubernetesTenantConfigProvider::new(
+            tenant_config_provider_namespace_from_config(&config.k8s_auth),
+            secret_backend.clone(),
+        )
+        .with_postgres(postgres.pool().clone()),
+    );
 
     let mut registry =
         TenantProviderRegistry::new(platform_llm.clone(), platform_embedding.clone());
@@ -448,6 +458,8 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         .with_auth_service(auth_for_memory)
         .with_provider_registry(provider_registry.clone());
 
+    let platform_embedding_dimension = platform_embedding.as_ref().map(|e| e.dimension());
+
     if let Some(embedding_service) = platform_embedding {
         memory_manager = memory_manager.with_embedding_service(embedding_service.clone());
     }
@@ -464,16 +476,69 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         memory_manager = memory_manager.with_graph_store(graph_store.clone());
     }
 
+    {
+        let host = std::env::var("QD_HOST")
+            .ok()
+            .filter(|h| !h.trim().is_empty());
+        match (host, platform_embedding_dimension) {
+            (Some(host), Some(dim)) => {
+                let url =
+                    qdrant_grpc_endpoint(&host, std::env::var("QD_GRPC_PORT").ok().as_deref());
+                let api_key = std::env::var("AETERNA_VECTOR_STORE_API_KEY")
+                    .ok()
+                    .filter(|k| !k.is_empty());
+                match register_qdrant_providers(
+                    &memory_manager,
+                    &config.providers.qdrant.collection,
+                    &url,
+                    api_key,
+                    dim,
+                )
+                .await
+                {
+                    Ok(plan) => {
+                        tracing::info!(
+                            qdrant_host = %host,
+                            dimension = dim,
+                            layers = ?plan.qdrant.iter().map(|(l, _)| l).collect::<Vec<_>>(),
+                            "Registered Qdrant memory providers"
+                        );
+                        for (layer, backend) in &plan.unregistered {
+                            tracing::warn!(
+                                ?layer,
+                                intended_backend = backend,
+                                "No memory provider for layer: backend not implemented; \
+                                 add/search on this layer will fail"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Qdrant memory providers not registered");
+                    }
+                }
+            }
+            (host, dim) => {
+                tracing::warn!(
+                    qdrant_host_set = host.is_some(),
+                    platform_embedding_dimension = ?dim,
+                    "No memory providers registered: set QD_HOST and configure a platform \
+                     embedding provider (its dimension sizes the Qdrant collections); \
+                     memory add/search will fail for every layer"
+                );
+            }
+        }
+    }
+
     let governance_engine = Arc::new(build_governance_engine(
         postgres.clone(),
         knowledge_repository.clone(),
         llm_service,
     ));
 
-    let knowledge_manager = Arc::new(KnowledgeManager::new(
-        knowledge_repository.clone(),
-        governance_engine.clone(),
-    ));
+    let knowledge_manager = Arc::new(
+        KnowledgeManager::new(knowledge_repository.clone(), governance_engine.clone())
+            .with_grant_store(postgres.clone()),
+    );
     memory_manager = memory_manager.with_knowledge_manager(knowledge_manager.clone());
 
     let memory_manager = Arc::new(memory_manager);
@@ -585,6 +650,14 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         }
     }
 
+    // Remediation requests and dead-letter items are shared by every
+    // replica when Redis is there (without Redis the server is a single
+    // instance and keeps them in memory).
+    if let Some(conn) = &redis_conn {
+        storage::remediation_store::install_shared_redis(conn.clone());
+        storage::dead_letter::install_shared_redis(conn.clone());
+    }
+
     let refresh_store = match &redis_conn {
         Some(conn) => {
             let store = storage::RedisStore::new(conn.clone(), "aeterna:refresh_tokens");
@@ -600,21 +673,21 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     });
     let k8s_auth_config = config.k8s_auth.clone();
 
-    // Initialize backup job stores (export/import) with Redis when available.
-    super::backup_api::init_job_stores(redis_conn.as_ref());
     bootstrap_tracker.complete("redis_and_auth_stores");
 
     bootstrap_tracker.begin("assemble_state");
     let (idp_config, idp_client, idp_sync_service) = build_optional_idp_services(postgres.clone())?;
-    let ws_server = Arc::new(WsServer::new(Arc::new(AllowAllTokenValidator {
-        access_token_ttl_seconds: config.plugin_auth.access_token_ttl_seconds.unwrap_or(3600),
-    })));
     let webhook_secret = config.knowledge_repo.webhook_secret.clone();
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
 
     // Tenant stores and repository resolver
     let tenant_store = Arc::new(TenantStore::new(postgres.pool().clone()));
+    let ws_server = Arc::new(WsServer::new(Arc::new(PluginWsTokenValidator {
+        jwt_secret: config.plugin_auth.jwt_secret.clone(),
+        postgres: postgres.clone(),
+        tenant_store: tenant_store.clone(),
+    })));
     let tenant_repository_binding_store =
         Arc::new(TenantRepositoryBindingStore::new(postgres.pool().clone()));
     // Build the SecretProvider used by `TenantRepositoryResolver` to fetch
@@ -669,9 +742,6 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         a2a_config,
         a2a_auth_state,
         plugin_auth_state,
-        revocation_cache: Arc::new(service_token_validator::RevocationCache::new(
-            redis_conn.clone(),
-        )),
         k8s_auth_config,
         idp_config,
         idp_sync_service,
@@ -717,6 +787,80 @@ impl RuntimeFeatures {
             reflective: feature_enabled("AETERNA_FEATURE_REFLECTIVE", true),
         }
     }
+}
+
+/// Memory layers known to the manager, fastest/narrowest first.
+const MEMORY_LAYERS: [MemoryLayer; 7] = [
+    MemoryLayer::Agent,
+    MemoryLayer::Session,
+    MemoryLayer::User,
+    MemoryLayer::Project,
+    MemoryLayer::Team,
+    MemoryLayer::Org,
+    MemoryLayer::Tenant,
+];
+
+/// Outcome of mapping memory layers to storage backends.
+#[derive(Debug, PartialEq, Eq)]
+struct LayerProviderPlan {
+    /// Layers served by Qdrant, each with its own collection.
+    qdrant: Vec<(MemoryLayer, String)>,
+    /// Layers with no backend implemented, with the intended backend.
+    unregistered: Vec<(MemoryLayer, &'static str)>,
+}
+
+/// Decides which backend serves each layer (pure; no I/O).
+///
+/// Qdrant holds one collection per layer (`{base}_{layer}`): the provider's
+/// search filters on tenant only, so sharing one collection across layers
+/// would return every hit once per layer. `Session` is intended for Redis
+/// (see CLAUDE.md), for which no provider exists yet, so it stays unregistered.
+fn plan_layer_providers(base_collection: &str) -> LayerProviderPlan {
+    let mut plan = LayerProviderPlan {
+        qdrant: Vec::new(),
+        unregistered: Vec::new(),
+    };
+    for layer in MEMORY_LAYERS {
+        match layer {
+            MemoryLayer::Session => plan.unregistered.push((layer, "redis")),
+            _ => plan.qdrant.push((
+                layer,
+                format!("{base_collection}_{}", layer.to_string().to_lowercase()),
+            )),
+        }
+    }
+    plan
+}
+
+/// gRPC endpoint of Qdrant. `QD_PORT` is the REST port, but the Rust client
+/// speaks gRPC, so the port comes from `QD_GRPC_PORT` (default 6334).
+fn qdrant_grpc_endpoint(host: &str, grpc_port: Option<&str>) -> String {
+    let port = grpc_port
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .unwrap_or(6334);
+    format!("http://{host}:{port}")
+}
+
+/// Registers a `QdrantProvider` for each Qdrant-backed layer.
+///
+/// Clients connect lazily and collections are created on first use, so this
+/// succeeds while Qdrant is down.
+async fn register_qdrant_providers(
+    manager: &MemoryManager,
+    base_collection: &str,
+    url: &str,
+    api_key: Option<String>,
+    dimension: usize,
+) -> anyhow::Result<LayerProviderPlan> {
+    let plan = plan_layer_providers(base_collection);
+    for (layer, collection) in &plan.qdrant {
+        let provider =
+            QdrantProvider::from_url(url, api_key.clone(), collection.clone(), dimension)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .with_context(|| format!("building Qdrant provider for layer {layer:?}"))?;
+        manager.register_provider(*layer, Arc::new(provider)).await;
+    }
+    Ok(plan)
 }
 
 fn feature_enabled(key: &str, default: bool) -> bool {
@@ -866,21 +1010,103 @@ fn build_governance_engine(
     engine
 }
 
+/// Env var that, set to `dev`, permits the allow-all authoriser and
+/// running without an authentication provider (dev-header mode).
+const ENV_ALLOW_PERMISSIVE_AUTH: &str = "AETERNA_ALLOW_PERMISSIVE_AUTH";
+
+/// Refuse to serve without an authentication provider unless the operator
+/// opted into development mode.
+///
+/// With neither plugin (JWT) nor Kubernetes authentication enabled the
+/// server trusts the `X-User-Id` / `X-User-Role` / `X-Tenant-ID` headers of
+/// every request (dev-header mode), which makes any caller a PlatformAdmin.
+/// That mode is accepted only with `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`, and
+/// logged as an error.
+///
+/// # Errors
+/// No provider is enabled and `permissive` is not `Some("dev")`.
+pub(crate) fn require_authentication_provider(
+    plugin_auth_enabled: bool,
+    k8s_auth_enabled: bool,
+    permissive: Option<&str>,
+) -> anyhow::Result<()> {
+    if plugin_auth_enabled || k8s_auth_enabled {
+        return Ok(());
+    }
+    if permissive != Some("dev") {
+        anyhow::bail!(
+            "refusing to start: no authentication provider is enabled \
+             (AETERNA_PLUGIN_AUTH_ENABLED / Kubernetes auth), so every request's \
+             X-User-Id / X-User-Role / X-Tenant-ID headers would be trusted; enable a \
+             provider, or set {ENV_ALLOW_PERMISSIVE_AUTH}=dev to run dev-header mode in \
+             development"
+        );
+    }
+    tracing::error!(
+        "no authentication provider with {ENV_ALLOW_PERMISSIVE_AUTH}=dev: request headers \
+         are trusted as identity (dev-header mode). Development only; never run this in \
+         production."
+    );
+    Ok(())
+}
+/// Seconds cached OPAL entities are used while the fetcher is unreachable
+/// before Cedar checks fail closed (default 60).
+const ENV_CEDAR_MAX_STALENESS_SECS: &str = "AETERNA_CEDAR_MAX_STALENESS_SECS";
+const AUTH_BACKEND_CEDAR: &str = "cedar";
+
+/// The policy engine the server consults in addition to its code checks.
+///
+/// `AETERNA_AUTH_BACKEND`:
+/// - unset or `cedar`: Cedar with `AETERNA_CEDAR_POLICY_TEXT` /
+///   `AETERNA_CEDAR_SCHEMA_TEXT`, or the policies shipped in the binary when
+///   those are unset; `AETERNA_OPAL_FETCHER_URL` optionally adds entities.
+/// - `permit`: Permit.io (`AETERNA_PERMIT_API_KEY`, `AETERNA_PERMIT_PDP_URL`).
+/// - `allow-all`: every check passes. Refused unless
+///   `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`, and logged as an error at startup.
+///
+/// # Errors
+/// An unknown backend, allow-all without the dev flag, or missing inputs.
 fn build_anyhow_auth_service()
 -> anyhow::Result<Arc<dyn AuthorizationService<Error = anyhow::Error> + Send + Sync>> {
-    let backend =
-        std::env::var(ENV_AUTH_BACKEND).unwrap_or_else(|_| AUTH_BACKEND_ALLOW_ALL.to_string());
+    let backend = std::env::var(ENV_AUTH_BACKEND)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| AUTH_BACKEND_CEDAR.to_string());
 
     match backend.as_str() {
-        "cedar" => {
+        AUTH_BACKEND_CEDAR => {
             let policy = std::env::var("AETERNA_CEDAR_POLICY_TEXT")
-                .context("AETERNA_CEDAR_POLICY_TEXT is required for cedar auth")?;
+                .ok()
+                .filter(|v| !v.trim().is_empty());
             let schema = std::env::var("AETERNA_CEDAR_SCHEMA_TEXT")
-                .context("AETERNA_CEDAR_SCHEMA_TEXT is required for cedar auth")?;
-            let mut service = CedarAuthorizer::new(&policy, &schema)?;
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+            let mut service = match (policy, schema) {
+                (Some(policy), Some(schema)) => CedarAuthorizer::new(&policy, &schema)?,
+                (None, None) => {
+                    tracing::info!("Cedar auth: using the policies shipped with the server");
+                    CedarAuthorizer::shipped()?
+                }
+                (Some(_), None) => {
+                    anyhow::bail!(
+                        "AETERNA_CEDAR_SCHEMA_TEXT is required with AETERNA_CEDAR_POLICY_TEXT"
+                    )
+                }
+                (None, Some(_)) => {
+                    anyhow::bail!(
+                        "AETERNA_CEDAR_POLICY_TEXT is required with AETERNA_CEDAR_SCHEMA_TEXT"
+                    )
+                }
+            };
             if let Ok(url) = std::env::var("AETERNA_OPAL_FETCHER_URL") {
                 tracing::info!(url = %url, "Cedar auth: OPAL fetcher configured");
                 service = service.with_opal_fetcher(url);
+            }
+            if let Some(secs) = std::env::var(ENV_CEDAR_MAX_STALENESS_SECS)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                service = service.with_max_staleness(std::time::Duration::from_secs(secs));
             }
             Ok(Arc::new(AnyhowAuthWrapper { inner: service }))
         }
@@ -893,36 +1119,32 @@ fn build_anyhow_auth_service()
                 inner: PermitAuthorizationService::new(&api_key, &pdp_url),
             }))
         }
-        _ => {
-            // Allow-all is only safe in local development or test environments.
-            // Emit a warning so operators know this is active.  To suppress this
-            // warning in a legitimate dev environment, set
-            // AETERNA_ALLOW_PERMISSIVE_AUTH=dev.
-            let permissive_mode =
-                std::env::var("AETERNA_ALLOW_PERMISSIVE_AUTH").unwrap_or_default();
-            if permissive_mode == "dev" {
-                tracing::debug!(
-                    "{} auth active (AETERNA_ALLOW_PERMISSIVE_AUTH=dev)",
-                    AUTH_BACKEND_ALLOW_ALL
-                );
-            } else {
-                tracing::warn!(
-                    backend = %backend,
-                    "Using {} authorization service. This grants every caller full access and MUST NOT be used in production. Set {}=cedar or {}=permit, or set AETERNA_ALLOW_PERMISSIVE_AUTH=dev to silence this warning.",
-                    AUTH_BACKEND_ALLOW_ALL,
-                    ENV_AUTH_BACKEND,
-                    ENV_AUTH_BACKEND,
+        AUTH_BACKEND_ALLOW_ALL => {
+            if std::env::var(ENV_ALLOW_PERMISSIVE_AUTH).as_deref() != Ok("dev") {
+                anyhow::bail!(
+                    "refusing to start: {ENV_AUTH_BACKEND}={AUTH_BACKEND_ALLOW_ALL} lets every \
+                     policy check pass; set {ENV_ALLOW_PERMISSIVE_AUTH}=dev to run it in \
+                     development, or use {ENV_AUTH_BACKEND}={AUTH_BACKEND_CEDAR}"
                 );
             }
+            tracing::error!(
+                "{ENV_AUTH_BACKEND}={AUTH_BACKEND_ALLOW_ALL} with {ENV_ALLOW_PERMISSIVE_AUTH}=dev: \
+                 every policy-engine check passes. Development only; never run this in production."
+            );
             Ok(Arc::new(AllowAllAuthService))
         }
+        other => anyhow::bail!(
+            "unknown {ENV_AUTH_BACKEND} '{other}': use {AUTH_BACKEND_CEDAR}, permit or \
+             {AUTH_BACKEND_ALLOW_ALL} (development only)"
+        ),
     }
 }
 
-fn build_boxed_auth_service() -> anyhow::Result<
-    Arc<dyn AuthorizationService<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync>,
-> {
-    Ok(Arc::new(AllowAllBoxedAuthService))
+/// The memory manager's policy checks, on the configured backend.
+fn build_boxed_auth_service(
+    inner: Arc<dyn AuthorizationService<Error = anyhow::Error> + Send + Sync>,
+) -> Arc<dyn AuthorizationService<Error = Box<dyn std::error::Error + Send + Sync>> + Send + Sync> {
+    Arc::new(RequestPolicyAuthService { inner })
 }
 
 fn build_optional_idp_services(
@@ -1110,44 +1332,65 @@ impl AuthorizationService for AllowAllAuthService {
     }
 }
 
-struct AllowAllBoxedAuthService;
+/// The memory manager's view of the policy engine.
+///
+/// A request's context carries the write grant the server resolved for it
+/// (`scope.write_grant`); its memory operations are checked by the
+/// configured backend. A context without one is a system job acting for a
+/// memory's owner (linking, consolidation, replay), which the visibility
+/// rules alone govern: it is not a caller the policy describes.
+struct RequestPolicyAuthService {
+    inner: Arc<dyn AuthorizationService<Error = anyhow::Error> + Send + Sync>,
+}
 
 #[async_trait]
-impl AuthorizationService for AllowAllBoxedAuthService {
+impl AuthorizationService for RequestPolicyAuthService {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     async fn check_permission(
         &self,
-        _ctx: &TenantContext,
-        _action: &str,
-        _resource: &str,
+        ctx: &TenantContext,
+        action: &str,
+        resource: &str,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        if ctx.scope.write_grant.is_none() {
+            return Ok(true);
+        }
+        self.inner
+            .check_permission(ctx, action, resource)
+            .await
+            .map_err(Into::into)
     }
 
     async fn get_user_roles(
         &self,
-        _ctx: &TenantContext,
+        ctx: &TenantContext,
     ) -> Result<Vec<RoleIdentifier>, Self::Error> {
-        Ok(vec![Role::Developer.into()])
+        self.inner.get_user_roles(ctx).await.map_err(Into::into)
     }
 
     async fn assign_role(
         &self,
-        _ctx: &TenantContext,
-        _user_id: &UserId,
-        _role: RoleIdentifier,
+        ctx: &TenantContext,
+        user_id: &UserId,
+        role: RoleIdentifier,
     ) -> Result<(), Self::Error> {
-        Ok(())
+        self.inner
+            .assign_role(ctx, user_id, role)
+            .await
+            .map_err(Into::into)
     }
 
     async fn remove_role(
         &self,
-        _ctx: &TenantContext,
-        _user_id: &UserId,
-        _role: RoleIdentifier,
+        ctx: &TenantContext,
+        user_id: &UserId,
+        role: RoleIdentifier,
     ) -> Result<(), Self::Error> {
-        Ok(())
+        self.inner
+            .remove_role(ctx, user_id, role)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -1174,18 +1417,79 @@ impl ReflectiveReasoner for NoopReflectiveReasoner {
     }
 }
 
-struct AllowAllTokenValidator {
-    access_token_ttl_seconds: u64,
+/// Authenticates `/ws` connections with a plugin user access token: the
+/// connection acts as the token's user in the token's tenant and may join
+/// only that tenant's rooms. Service tokens are refused (their revocation
+/// is checked per request, which a long-lived socket would bypass), and
+/// without a configured JWT secret every connection is refused.
+struct PluginWsTokenValidator {
+    jwt_secret: Option<String>,
+    postgres: Arc<PostgresBackend>,
+    tenant_store: Arc<TenantStore>,
+}
+
+impl PluginWsTokenValidator {
+    /// The tenant a socket of `user_id` acts in: the token's tenant when
+    /// the user is a member of it, else the user's only tenant. A token's
+    /// tenant claim alone is not a membership.
+    async fn member_tenant(&self, user_id: &str, claimed: &str) -> Option<String> {
+        let memberships = self
+            .postgres
+            .get_user_tenant_ids_bootstrap(user_id)
+            .await
+            .ok()?;
+        let claimed_id = match self.tenant_store.get_tenant(claimed).await {
+            Ok(Some(record)) => Some(record.id.as_str().to_string()),
+            _ => None,
+        };
+        if let Some(id) = claimed_id
+            && memberships.contains(&id)
+        {
+            return Some(id);
+        }
+        match memberships.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[async_trait]
-impl TokenValidator for AllowAllTokenValidator {
+impl TokenValidator for PluginWsTokenValidator {
     async fn validate(&self, token: &str) -> WsResult<AuthToken> {
+        let refused = || sync::websocket::WsError::AuthFailed("invalid token".into());
+        let secret = self.jwt_secret.as_deref().ok_or_else(refused)?;
+        let identity =
+            super::plugin_auth::validate_plugin_token(token, secret).ok_or_else(refused)?;
+        if identity.token_type != super::plugin_auth::PluginTokenClaims::TOKEN_TYPE_USER {
+            return Err(refused());
+        }
+        // The same checks as every request: an active, provisioned user, a
+        // token not revoked, and the tenant from stored membership.
+        if self
+            .postgres
+            .is_any_access_token_revoked(&identity.revocation_keys())
+            .await
+            .unwrap_or(true)
+        {
+            return Err(refused());
+        }
+        let user_id = self
+            .postgres
+            .resolve_user_id_by_idp_bootstrap(&identity.idp_provider, &identity.github_login)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(refused)?;
+        let tenant_id = self
+            .member_tenant(&user_id, &identity.tenant_id)
+            .await
+            .ok_or_else(refused)?;
         Ok(AuthToken {
-            user_id: token.to_string(),
-            tenant_id: mk_core::types::DEFAULT_TENANT_SLUG.to_string(),
-            permissions: vec!["read".to_string(), "write".to_string()],
-            expires_at: Utc::now().timestamp() + self.access_token_ttl_seconds as i64,
+            user_id,
+            tenant_id,
+            permissions: vec!["read".to_string()],
+            expires_at: identity.expires_at,
         })
     }
 }
@@ -1447,12 +1751,213 @@ mod tests {
     use mk_core::traits::GitProviderConnectionRegistry;
     use serial_test::serial;
 
+    fn ws_token(secret: &str, sub: &str, token_type: &str, exp_offset: i64) -> String {
+        let now = Utc::now().timestamp();
+        let claims = crate::server::plugin_auth::PluginTokenClaims {
+            sub: sub.into(),
+            idp_provider: "github".into(),
+            tenant_id: "ws-tenant-a".into(),
+            iss: "aeterna".into(),
+            aud: vec![crate::server::plugin_auth::PluginTokenClaims::AUDIENCE.into()],
+            iat: now,
+            exp: now + exp_offset,
+            jti: uuid::Uuid::new_v4().to_string(),
+            github_id: 1,
+            email: None,
+            kind: crate::server::plugin_auth::PluginTokenClaims::KIND.into(),
+            token_type: token_type.into(),
+            scopes: Vec::new(),
+            sid: None,
+        };
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    /// `/ws` needs a valid plugin user token of an active, provisioned
+    /// user, and acts in a tenant the user is a member of: the token's
+    /// tenant claim alone is not a membership.
+    #[tokio::test]
+    async fn ws_connections_need_a_member_with_a_valid_user_token() {
+        let Some(fx) = testing::postgres().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let tenants = Arc::new(TenantStore::new(pool.clone()));
+        let tenant = tenants
+            .create_tenant("ws-tenant-a", "a")
+            .await
+            .expect("tenant");
+        let alice: String = sqlx::query_scalar(
+            "INSERT INTO users (email, idp_provider, idp_subject) \
+             VALUES ('ws-alice@example.com', 'github', 'alice') RETURNING id::text",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("alice");
+        sqlx::query(
+            "INSERT INTO users (email, idp_provider, idp_subject) \
+             VALUES ('ws-mallory@example.com', 'github', 'mallory')",
+        )
+        .execute(&pool)
+        .await
+        .expect("mallory");
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at) \
+             VALUES ($1, $2, $2, 'developer', now())",
+        )
+        .bind(&alice)
+        .bind(tenant.id.as_str())
+        .execute(&pool)
+        .await
+        .expect("membership");
+
+        let secret = "ws-test-secret";
+        let v = PluginWsTokenValidator {
+            jwt_secret: Some(secret.into()),
+            postgres: Arc::new(PostgresBackend::from_pool(pool.clone())),
+            tenant_store: tenants.clone(),
+        };
+        let token = |sub: &str, kind: &str, exp: i64| ws_token(secret, sub, kind, exp);
+        assert!(v.validate("alice").await.is_err(), "any string");
+        assert!(
+            v.validate(&ws_token("other-secret", "alice", "user", 600))
+                .await
+                .is_err(),
+            "foreign signature"
+        );
+        assert!(
+            v.validate(&token("alice", "user", -600)).await.is_err(),
+            "expired"
+        );
+        assert!(
+            v.validate(&token("alice", "service", 600)).await.is_err(),
+            "service token"
+        );
+        assert!(
+            v.validate(&token("mallory", "user", 600)).await.is_err(),
+            "a non-member joined by the token's tenant claim"
+        );
+        let ok = v.validate(&token("alice", "user", 600)).await.unwrap();
+        assert_eq!(
+            (ok.user_id.as_str(), ok.tenant_id.as_str()),
+            (alice.as_str(), tenant.id.as_str())
+        );
+        sqlx::query("UPDATE users SET status = 'suspended' WHERE id::text = $1")
+            .bind(&alice)
+            .execute(&pool)
+            .await
+            .expect("suspend");
+        assert!(
+            v.validate(&token("alice", "user", 600)).await.is_err(),
+            "suspended"
+        );
+        let none = PluginWsTokenValidator {
+            jwt_secret: None,
+            postgres: Arc::new(PostgresBackend::from_pool(pool.clone())),
+            tenant_store: tenants,
+        };
+        assert!(none.validate(&token("alice", "user", 600)).await.is_err());
+    }
+
     fn set_env<K: AsRef<str>, V: AsRef<str>>(key: K, value: V) {
         unsafe { std::env::set_var(key.as_ref(), value.as_ref()) }
     }
 
     fn remove_env<K: AsRef<str>>(key: K) {
         unsafe { std::env::remove_var(key.as_ref()) }
+    }
+
+    #[test]
+    fn layer_plan_registers_qdrant_layers_with_distinct_collections() {
+        let plan = plan_layer_providers("mem");
+        let layers: Vec<_> = plan.qdrant.iter().map(|(l, _)| *l).collect();
+        for l in [
+            MemoryLayer::Agent,
+            MemoryLayer::User,
+            MemoryLayer::Project,
+            MemoryLayer::Team,
+            MemoryLayer::Org,
+            MemoryLayer::Tenant,
+        ] {
+            assert!(layers.contains(&l), "{l:?} should be Qdrant-backed");
+        }
+        // Search does not filter on layer, so layers must not share a
+        // collection or one hit would be returned once per layer.
+        let mut names: Vec<_> = plan.qdrant.iter().map(|(_, c)| c.clone()).collect();
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n);
+        assert!(names.iter().all(|c| c.starts_with("mem_")));
+    }
+
+    #[test]
+    fn layer_plan_leaves_redis_intended_session_unregistered() {
+        let plan = plan_layer_providers("mem");
+        assert!(plan.qdrant.iter().all(|(l, _)| *l != MemoryLayer::Session));
+        assert_eq!(
+            plan.unregistered
+                .iter()
+                .map(|(l, _)| *l)
+                .collect::<Vec<_>>(),
+            vec![MemoryLayer::Session]
+        );
+        assert_eq!(
+            plan.qdrant.len() + plan.unregistered.len(),
+            MEMORY_LAYERS.len()
+        );
+    }
+
+    #[test]
+    fn qdrant_endpoint_uses_grpc_port_default_and_override() {
+        assert_eq!(qdrant_grpc_endpoint("qd", None), "http://qd:6334");
+        assert_eq!(qdrant_grpc_endpoint("qd", Some("7334")), "http://qd:7334");
+        assert_eq!(qdrant_grpc_endpoint("qd", Some("junk")), "http://qd:6334");
+    }
+
+    #[tokio::test]
+    async fn register_layer_providers_registers_only_planned_layers() {
+        let manager = MemoryManager::new();
+        let plan = register_qdrant_providers(&manager, "mem", "http://127.0.0.1:6334", None, 8)
+            .await
+            .expect("client builds lazily");
+        for (layer, _) in &plan.qdrant {
+            assert!(manager.has_provider(*layer).await);
+        }
+        assert!(!manager.has_provider(MemoryLayer::Session).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (Qdrant)"]
+    async fn registered_providers_round_trip_against_live_qdrant() {
+        // Run with QD_TEST_URL=http://<host>:6334 pointing at a Qdrant instance.
+        let url = std::env::var("QD_TEST_URL").expect("QD_TEST_URL must be set");
+        let manager = MemoryManager::new().with_embedding_service(Arc::new(
+            memory::embedding::mock::MockEmbeddingService::new(8),
+        ));
+        register_qdrant_providers(&manager, "bootstrap_it", &url, None, 8)
+            .await
+            .expect("register");
+        let mut ctx = TenantContext::new(
+            TenantId::new("bootstrap-it".to_string()).expect("tenant id"),
+            UserId::new("bootstrap-it".to_string()).expect("user id"),
+        );
+        // A Project-layer memory belongs to a project (memory scope rules).
+        ctx.scope.project_id = Some("bootstrap-it-project".to_string());
+        let id = manager
+            .add(ctx.clone(), "hello", MemoryLayer::Project)
+            .await
+            .expect("add");
+        let hits = manager
+            .search(ctx, "hello", 5, 0.0, std::collections::HashMap::new())
+            .await
+            .expect("search");
+        assert!(hits.iter().any(|h| h.id == id));
     }
 
     #[test]
@@ -1592,52 +2097,148 @@ mod tests {
         assert_eq!(graph_store.snapshot_policy().delta_interval_secs, 56);
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn build_anyhow_auth_service_defaults_to_allow_all() {
-        remove_env("AETERNA_AUTH_BACKEND");
-
-        let auth = build_anyhow_auth_service().unwrap();
-        let allowed = auth
-            .check_permission(&TenantContext::default(), "read", "resource")
-            .await
-            .unwrap();
-        assert!(allowed);
+    fn ctx_with(role: Role) -> TenantContext {
+        TenantContext {
+            roles: vec![role.into()],
+            ..TenantContext::default()
+        }
     }
 
+    fn clear_auth_env() {
+        for var in [
+            "AETERNA_AUTH_BACKEND",
+            "AETERNA_ALLOW_PERMISSIVE_AUTH",
+            "AETERNA_CEDAR_POLICY_TEXT",
+            "AETERNA_CEDAR_SCHEMA_TEXT",
+        ] {
+            remove_env(var);
+        }
+    }
+
+    /// With no backend configured the server evaluates the shipped Cedar
+    /// policies: a developer is denied role assignment, a tenant admin is not.
     #[tokio::test]
     #[serial]
-    async fn build_anyhow_auth_service_ignores_plugin_auth_env() {
-        remove_env("AETERNA_AUTH_BACKEND");
-        set_env("AETERNA_PLUGIN_AUTH_ENABLED", "true");
-        set_env("AETERNA_PLUGIN_AUTH_JWT_SECRET", "plugin-secret");
-
+    async fn build_anyhow_auth_service_defaults_to_the_shipped_cedar_policies() {
+        clear_auth_env();
         let auth = build_anyhow_auth_service().unwrap();
-        let allowed = auth
-            .check_permission(&TenantContext::default(), "read", "resource")
-            .await
-            .unwrap();
-        assert!(allowed);
+        let tenant = "Aeterna::Tenant::\"t1\"";
+        assert!(
+            !auth
+                .check_permission(&ctx_with(Role::Developer), "AssignRoles", tenant)
+                .await
+                .unwrap()
+        );
+        assert!(
+            auth.check_permission(&ctx_with(Role::TenantAdmin), "AssignRoles", tenant)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !auth
+                .check_permission(&TenantContext::default(), "read", "resource")
+                .await
+                .unwrap()
+        );
+    }
 
-        remove_env("AETERNA_PLUGIN_AUTH_ENABLED");
-        remove_env("AETERNA_PLUGIN_AUTH_JWT_SECRET");
+    #[test]
+    fn dev_header_mode_is_refused_without_the_dev_flag() {
+        let error = require_authentication_provider(false, false, None)
+            .err()
+            .expect("refused");
+        assert!(error.to_string().contains("refusing to start"), "{error}");
+        assert!(require_authentication_provider(false, false, Some("yes")).is_err());
+        assert!(require_authentication_provider(false, false, Some("dev")).is_ok());
+        assert!(require_authentication_provider(true, false, None).is_ok());
+        assert!(require_authentication_provider(false, true, None).is_ok());
     }
 
     #[test]
     #[serial]
-    fn build_anyhow_auth_service_errors_for_missing_cedar_inputs() {
-        set_env("AETERNA_AUTH_BACKEND", "cedar");
-        remove_env("AETERNA_CEDAR_POLICY_TEXT");
-        remove_env("AETERNA_CEDAR_SCHEMA_TEXT");
+    fn allow_all_is_refused_without_the_dev_flag() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "allow-all");
+        let error = build_anyhow_auth_service().err().expect("refused");
+        assert!(error.to_string().contains("refusing to start"), "{error}");
+        set_env("AETERNA_ALLOW_PERMISSIVE_AUTH", "yes");
+        assert!(build_anyhow_auth_service().is_err());
+        clear_auth_env();
+    }
 
-        let error = build_anyhow_auth_service().err().unwrap();
+    #[tokio::test]
+    #[serial]
+    async fn allow_all_runs_with_the_dev_flag() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "allow-all");
+        set_env("AETERNA_ALLOW_PERMISSIVE_AUTH", "dev");
+        let auth = build_anyhow_auth_service().unwrap();
+        assert!(
+            auth.check_permission(&TenantContext::default(), "read", "resource")
+                .await
+                .unwrap()
+        );
+        clear_auth_env();
+    }
+
+    #[test]
+    #[serial]
+    fn an_unknown_backend_is_refused() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "allow-everything");
+        assert!(build_anyhow_auth_service().is_err());
+        clear_auth_env();
+    }
+
+    #[test]
+    #[serial]
+    fn cedar_policy_text_needs_its_schema() {
+        clear_auth_env();
+        set_env("AETERNA_AUTH_BACKEND", "cedar");
+        set_env(
+            "AETERNA_CEDAR_POLICY_TEXT",
+            "permit(principal, action, resource);",
+        );
+        let error = build_anyhow_auth_service().err().expect("refused");
         assert!(
             error
                 .to_string()
-                .contains("AETERNA_CEDAR_POLICY_TEXT is required for cedar auth")
+                .contains("AETERNA_CEDAR_SCHEMA_TEXT is required"),
+            "{error}"
         );
+        clear_auth_env();
+    }
 
-        remove_env("AETERNA_AUTH_BACKEND");
+    /// The memory manager checks requests on the configured backend and
+    /// leaves system jobs (no write grant) to the visibility rules.
+    #[tokio::test]
+    #[serial]
+    async fn memory_policy_checks_use_the_configured_backend() {
+        clear_auth_env();
+        let memory_auth = build_boxed_auth_service(build_anyhow_auth_service().unwrap());
+        let mut viewer = ctx_with(Role::Viewer);
+        viewer.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+        assert!(
+            !memory_auth
+                .check_permission(&viewer, "memory:add", "project")
+                .await
+                .unwrap()
+        );
+        let mut developer = ctx_with(Role::Developer);
+        developer.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+        assert!(
+            memory_auth
+                .check_permission(&developer, "memory:add", "project")
+                .await
+                .unwrap()
+        );
+        let system_job = TenantContext::default();
+        assert!(
+            memory_auth
+                .check_permission(&system_job, "memory:add", "project")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
