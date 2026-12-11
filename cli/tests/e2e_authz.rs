@@ -4780,9 +4780,9 @@ async fn r4_r6_a_refresh_token_logout_ends_the_session_everywhere() {
     w.teardown().await;
 }
 
-/// R7: a captured, correctly signed GitHub delivery is accepted once,
-/// whatever delivery id or event type it is replayed with, and org syncs are
-/// coalesced per organisation across replicas.
+/// R7: a captured, correctly signed GitHub delivery id is accepted once, a
+/// captured body is not replayed as an event that is acted on as sent, and
+/// org syncs are coalesced per organisation across replicas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r4_r7_a_signed_webhook_body_is_accepted_once() {
@@ -4831,20 +4831,20 @@ async fn r4_r7_a_signed_webhook_body_is_accepted_once() {
     assert_eq!(body["sync"], "triggered", "{body}");
     let (s, _) = send(a.clone(), "membership", "d-1", membership("m1")).await;
     assert_eq!(s, StatusCode::CONFLICT, "replayed delivery id");
-    // The same signed body under a fresh delivery id, on another replica,
-    // or as another event type: a replay.
-    let (s, body) = send(b.clone(), "membership", "d-2", membership("m1")).await;
-    assert_eq!(
-        s,
-        StatusCode::CONFLICT,
-        "replayed body, new delivery id: {body}"
-    );
-    let (s, body) = send(a.clone(), "team", "d-3", membership("m1")).await;
+    // The same signed body under a fresh delivery id as an event that is
+    // acted on as sent: a replay, on any replica.
+    let (s, body) = send(b.clone(), "push", "d-2", membership("m1")).await;
     assert_eq!(
         s,
         StatusCode::CONFLICT,
         "replayed body as another event: {body}"
     );
+    // GitHub repeats organisation event bodies (remove, add, remove again
+    // sends the first body twice), and they only schedule a full sync: the
+    // repeat is accepted and covered by the pending sync.
+    let (s, body) = send(b.clone(), "membership", "d-3", membership("m1")).await;
+    assert_eq!(s, StatusCode::OK, "repeated organisation event: {body}");
+    assert_eq!(body["sync"], "coalesced", "{body}");
 
     // A new event for the same organisation while a sync is pending is
     // covered by it, on any replica.
