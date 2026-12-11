@@ -1,12 +1,31 @@
 use crate::tools::Tool;
 use async_trait::async_trait;
-use duckdb::Connection;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use storage::tool_graph::{EdgeDirection, ToolGraphEdge, ToolGraphStore, edge_id};
 
-pub type DbHandle = Arc<Mutex<Connection>>;
+/// The store the graph tools read and write: shared by every replica in a
+/// server ([`storage::tool_graph::PgToolGraphStore`]).
+pub type GraphStoreHandle = Arc<dyn ToolGraphStore>;
+
+/// Deepest traversal a tool performs, whatever `max_depth` asks for (the
+/// schemas' maximum). Each level is one store query.
+const MAX_TRAVERSAL_DEPTH: usize = 10;
+
+/// Most nodes a traversal or path search visits before it stops.
+const MAX_VISITED_NODES: usize = 10_000;
+
+fn edge_json(edge: &ToolGraphEdge) -> Value {
+    json!({
+        "edge_id": edge.id,
+        "source_id": edge.source_id,
+        "target_id": edge.target_id,
+        "edge_type": edge.edge_type,
+        "properties": edge.properties,
+        "confidence": edge.confidence
+    })
+}
 
 /// The tenant a graph tool acts in: the caller's, as the server resolved it
 /// ([`crate::tools::caller_context`], or the `tenantContext` the dispatcher
@@ -29,12 +48,12 @@ fn storage_failure<E: std::fmt::Display>(err: E) -> Box<dyn std::error::Error + 
 
 #[derive(Clone)]
 pub struct GraphLinkTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphLinkTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -100,38 +119,37 @@ impl Tool for GraphLinkTool {
         let properties = params.get("properties").cloned().unwrap_or(json!({}));
         let tenant_id = graph_tenant(&params)?;
 
-        let edge_id = format!("{tenant_id}:{edge_type}:{source_id}:{target_id}");
-        let props_str = serde_json::to_string(&properties)?;
-
-        let db = self.db.clone();
-        let eid = edge_id.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            conn.execute(
-                "INSERT OR REPLACE INTO graph_edges (id, source_id, target_id, edge_type, properties, confidence, tenant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, now())",
-                duckdb::params![eid, source_id, target_id, edge_type, props_str, confidence, tenant_id],
-            )?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .await?
-        .map_err(storage_failure)?;
+        let id = edge_id(&tenant_id, &edge_type, &source_id, &target_id);
+        self.store
+            .upsert_edge(
+                &tenant_id,
+                ToolGraphEdge {
+                    id: id.clone(),
+                    source_id,
+                    target_id,
+                    edge_type,
+                    properties,
+                    confidence,
+                },
+            )
+            .await
+            .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
-            "edge_id": edge_id
+            "edge_id": id
         }))
     }
 }
 
 #[derive(Clone)]
 pub struct GraphUnlinkTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphUnlinkTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -170,32 +188,20 @@ impl Tool for GraphUnlinkTool {
     }
 
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        let edge_id = params["edge_id"].as_str().map(String::from);
-        let source_id = params["source_id"].as_str().map(String::from);
-        let target_id = params["target_id"].as_str().map(String::from);
+        let edge_id = params["edge_id"].as_str();
+        let source_id = params["source_id"].as_str();
+        let target_id = params["target_id"].as_str();
         let tenant_id = graph_tenant(&params)?;
 
-        let db = self.db.clone();
-
-        let removed = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            if let Some(eid) = edge_id {
-                conn.execute(
-                    "DELETE FROM graph_edges WHERE id = ? AND tenant_id = ?",
-                    duckdb::params![eid, tenant_id],
-                )
-            } else if let (Some(src), Some(tgt)) = (source_id, target_id) {
-                conn.execute(
-                    "DELETE FROM graph_edges WHERE source_id = ? AND target_id = ? AND tenant_id = ?",
-                    duckdb::params![src, tgt, tenant_id],
-                )
-            } else {
-                Err(duckdb::Error::InvalidParameterName(
-                    "edge_id or source_id+target_id required".into(),
-                ))
-            }
-        })
-        .await?
+        let removed = if let Some(edge_id) = edge_id {
+            self.store.delete_edge(&tenant_id, edge_id).await
+        } else if let (Some(source_id), Some(target_id)) = (source_id, target_id) {
+            self.store
+                .delete_edges_between(&tenant_id, source_id, target_id)
+                .await
+        } else {
+            return Err("edge_id or source_id+target_id required".into());
+        }
         .map_err(storage_failure)?;
 
         Ok(json!({
@@ -207,12 +213,12 @@ impl Tool for GraphUnlinkTool {
 
 #[derive(Clone)]
 pub struct GraphTraverseTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphTraverseTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -268,159 +274,56 @@ impl Tool for GraphTraverseTool {
         let edge_types: Option<Vec<String>> = params
             .get("edge_types")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let direction = params["direction"].as_str().unwrap_or("both").to_string();
-        let max_depth = params["max_depth"].as_u64().unwrap_or(3) as usize;
+        let direction = match params["direction"].as_str().unwrap_or("both") {
+            "outgoing" => Some(EdgeDirection::Outgoing),
+            "incoming" => Some(EdgeDirection::Incoming),
+            "both" => Some(EdgeDirection::Both),
+            _ => None,
+        };
+        let max_depth =
+            (params["max_depth"].as_u64().unwrap_or(3) as usize).min(MAX_TRAVERSAL_DEPTH);
         let tenant_id = graph_tenant(&params)?;
 
-        let db = self.db.clone();
+        let mut visited: HashSet<String> = HashSet::from([node_id.clone()]);
+        let mut frontier: Vec<String> = vec![node_id];
+        let mut nodes: Vec<Value> = Vec::new();
+        let mut edges: Vec<Value> = Vec::new();
 
-        let (nodes, edges) = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            let mut visited: HashSet<String> = HashSet::new();
-            let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-            let mut result_nodes: Vec<Value> = Vec::new();
-            let mut result_edges: Vec<Value> = Vec::new();
-
-            visited.insert(node_id.clone());
-            queue.push_back((node_id, 0));
-
-            while let Some((current, depth)) = queue.pop_front() {
-                if depth >= max_depth {
-                    continue;
-                }
-
-                let mut rows: Vec<(String, String, String, String, String, f64)> = Vec::new();
-
-                if direction == "outgoing" || direction == "both" {
-                    let mut stmt = if let Some(ref et) = edge_types {
-                        let placeholders: Vec<&str> = et.iter().map(|_| "?").collect();
-                        let sql = format!(
-                            "SELECT id, source_id, target_id, edge_type, COALESCE(properties, '{{}}'), confidence \
-                             FROM graph_edges WHERE source_id = ? AND tenant_id = ? AND edge_type IN ({})",
-                            placeholders.join(", ")
-                        );
-                        conn.prepare(&sql)?
+        // Breadth first, one store query per level.
+        for depth in 0..max_depth {
+            let Some(direction) = direction else { break };
+            if frontier.is_empty() || visited.len() >= MAX_VISITED_NODES {
+                break;
+            }
+            let level = self
+                .store
+                .edges_of(&tenant_id, &frontier, direction, edge_types.as_deref())
+                .await
+                .map_err(storage_failure)?;
+            let mut next: Vec<String> = Vec::new();
+            for current in &frontier {
+                for edge in &level {
+                    let outgoing =
+                        direction != EdgeDirection::Incoming && edge.source_id == *current;
+                    let incoming =
+                        direction != EdgeDirection::Outgoing && edge.target_id == *current;
+                    if !outgoing && !incoming {
+                        continue;
+                    }
+                    edges.push(edge_json(edge));
+                    let neighbor = if edge.source_id == *current {
+                        &edge.target_id
                     } else {
-                        conn.prepare(
-                            "SELECT id, source_id, target_id, edge_type, COALESCE(properties, '{}'), confidence \
-                             FROM graph_edges WHERE source_id = ? AND tenant_id = ?",
-                        )?
+                        &edge.source_id
                     };
-
-                    let row_iter = if let Some(ref et) = edge_types {
-                        let mut p: Vec<Box<dyn duckdb::ToSql>> = Vec::new();
-                        p.push(Box::new(current.clone()));
-                        p.push(Box::new(tenant_id.clone()));
-                        for t in et {
-                            p.push(Box::new(t.clone()));
-                        }
-                        let refs: Vec<&dyn duckdb::ToSql> = p.iter().map(|b| b.as_ref()).collect();
-                        let mapped = stmt.query_map(&*refs, |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, f64>(5)?,
-                            ))
-                        })?;
-                        mapped.collect::<Result<Vec<_>, _>>()?
-                    } else {
-                        let mapped = stmt.query_map(
-                            duckdb::params![current.clone(), tenant_id.clone()],
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, String>(1)?,
-                                    row.get::<_, String>(2)?,
-                                    row.get::<_, String>(3)?,
-                                    row.get::<_, String>(4)?,
-                                    row.get::<_, f64>(5)?,
-                                ))
-                            },
-                        )?;
-                        mapped.collect::<Result<Vec<_>, _>>()?
-                    };
-                    rows.extend(row_iter);
-                }
-
-                if direction == "incoming" || direction == "both" {
-                    let mut stmt = if let Some(ref et) = edge_types {
-                        let placeholders: Vec<&str> = et.iter().map(|_| "?").collect();
-                        let sql = format!(
-                            "SELECT id, source_id, target_id, edge_type, COALESCE(properties, '{{}}'), confidence \
-                             FROM graph_edges WHERE target_id = ? AND tenant_id = ? AND edge_type IN ({})",
-                            placeholders.join(", ")
-                        );
-                        conn.prepare(&sql)?
-                    } else {
-                        conn.prepare(
-                            "SELECT id, source_id, target_id, edge_type, COALESCE(properties, '{}'), confidence \
-                             FROM graph_edges WHERE target_id = ? AND tenant_id = ?",
-                        )?
-                    };
-
-                    let row_iter = if let Some(ref et) = edge_types {
-                        let mut p: Vec<Box<dyn duckdb::ToSql>> = Vec::new();
-                        p.push(Box::new(current.clone()));
-                        p.push(Box::new(tenant_id.clone()));
-                        for t in et {
-                            p.push(Box::new(t.clone()));
-                        }
-                        let refs: Vec<&dyn duckdb::ToSql> = p.iter().map(|b| b.as_ref()).collect();
-                        let mapped = stmt.query_map(&*refs, |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, f64>(5)?,
-                            ))
-                        })?;
-                        mapped.collect::<Result<Vec<_>, _>>()?
-                    } else {
-                        let mapped = stmt.query_map(
-                            duckdb::params![current.clone(), tenant_id.clone()],
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, String>(1)?,
-                                    row.get::<_, String>(2)?,
-                                    row.get::<_, String>(3)?,
-                                    row.get::<_, String>(4)?,
-                                    row.get::<_, f64>(5)?,
-                                ))
-                            },
-                        )?;
-                        mapped.collect::<Result<Vec<_>, _>>()?
-                    };
-                    rows.extend(row_iter);
-                }
-
-                for (eid, src, tgt, etype, props, conf) in rows {
-                    result_edges.push(json!({
-                        "edge_id": eid,
-                        "source_id": src,
-                        "target_id": tgt,
-                        "edge_type": etype,
-                        "properties": serde_json::from_str::<Value>(&props).unwrap_or(json!({})),
-                        "confidence": conf
-                    }));
-
-                    let neighbor = if src == current { &tgt } else { &src };
                     if visited.insert(neighbor.clone()) {
-                        result_nodes.push(json!({ "node_id": neighbor, "depth": depth + 1 }));
-                        queue.push_back((neighbor.clone(), depth + 1));
+                        nodes.push(json!({ "node_id": neighbor, "depth": depth + 1 }));
+                        next.push(neighbor.clone());
                     }
                 }
             }
-
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((result_nodes, result_edges))
-        })
-        .await?
-        .map_err(storage_failure)?;
+            frontier = next;
+        }
 
         Ok(json!({
             "success": true,
@@ -432,12 +335,12 @@ impl Tool for GraphTraverseTool {
 
 #[derive(Clone)]
 pub struct GraphFindPathTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphFindPathTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -487,98 +390,79 @@ impl Tool for GraphFindPathTool {
             .as_str()
             .ok_or("end_id is required")?
             .to_string();
-        let max_depth = params["max_depth"].as_u64().unwrap_or(5) as usize;
+        let max_depth =
+            (params["max_depth"].as_u64().unwrap_or(5) as usize).min(MAX_TRAVERSAL_DEPTH);
         let tenant_id = graph_tenant(&params)?;
 
-        let db = self.db.clone();
+        let mut visited: HashSet<String> = HashSet::from([start_id.clone()]);
+        let mut parent: HashMap<String, String> = HashMap::new();
+        let mut frontier: Vec<String> = vec![start_id.clone()];
+        let mut found = start_id == end_id;
 
-        let path = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            let mut visited: HashSet<String> = HashSet::new();
-            let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-            let mut parent: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-
-            visited.insert(start_id.clone());
-            queue.push_back((start_id.clone(), 0));
-
-            let mut found = false;
-
-            while let Some((current, depth)) = queue.pop_front() {
-                if current == end_id {
-                    found = true;
-                    break;
-                }
-                if depth >= max_depth {
-                    continue;
-                }
-
-                let mut stmt = conn.prepare(
-                    "SELECT source_id, target_id FROM graph_edges \
-                     WHERE (source_id = ? OR target_id = ?) AND tenant_id = ?",
-                )?;
-                let neighbors: Vec<(String, String)> = stmt
-                    .query_map(
-                        duckdb::params![current.clone(), current.clone(), tenant_id.clone()],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                for (src, tgt) in neighbors {
-                    let neighbor = if src == current { tgt } else { src };
+        // Breadth first over undirected edges, one store query per level.
+        for _ in 0..max_depth {
+            if found || frontier.is_empty() || visited.len() >= MAX_VISITED_NODES {
+                break;
+            }
+            let level = self
+                .store
+                .edges_of(&tenant_id, &frontier, EdgeDirection::Both, None)
+                .await
+                .map_err(storage_failure)?;
+            let mut next: Vec<String> = Vec::new();
+            for current in &frontier {
+                for edge in &level {
+                    let neighbor = if edge.source_id == *current {
+                        &edge.target_id
+                    } else if edge.target_id == *current {
+                        &edge.source_id
+                    } else {
+                        continue;
+                    };
                     if visited.insert(neighbor.clone()) {
                         parent.insert(neighbor.clone(), current.clone());
-                        queue.push_back((neighbor, depth + 1));
+                        next.push(neighbor.clone());
                     }
                 }
             }
+            found = visited.contains(&end_id);
+            frontier = next;
+        }
 
-            if found {
-                let mut path = vec![end_id.clone()];
-                let mut current = end_id;
-                while current != start_id {
-                    if let Some(p) = parent.get(&current) {
-                        path.push(p.clone());
-                        current = p.clone();
-                    } else {
-                        break;
-                    }
-                }
-                path.reverse();
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(path))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?
-        .map_err(storage_failure)?;
-
-        match path {
-            Some(p) => {
-                let len = p.len();
-                Ok(json!({
-                    "success": true,
-                    "path": p,
-                    "length": len
-                }))
-            }
-            None => Ok(json!({
+        if !found {
+            return Ok(json!({
                 "success": true,
                 "path": [],
                 "length": 0
-            })),
+            }));
         }
+        let mut path = vec![end_id.clone()];
+        let mut current = end_id;
+        while current != start_id {
+            let Some(previous) = parent.get(&current) else {
+                break;
+            };
+            path.push(previous.clone());
+            current = previous.clone();
+        }
+        path.reverse();
+        let length = path.len();
+        Ok(json!({
+            "success": true,
+            "path": path,
+            "length": length
+        }))
     }
 }
 
 #[derive(Clone)]
 pub struct GraphViolationsTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphViolationsTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -610,33 +494,23 @@ impl Tool for GraphViolationsTool {
 
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let tenant_id = graph_tenant(&params)?;
-        let _node_type = params["node_type"].as_str().map(String::from);
 
-        let db = self.db.clone();
-
-        let violations = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            let mut stmt = conn.prepare(
-                "SELECT id, source_id, target_id, COALESCE(properties, '{}'), confidence \
-                 FROM graph_edges WHERE edge_type = 'violates' AND tenant_id = ?",
-            )?;
-            let rows: Vec<Value> = stmt
-                .query_map(duckdb::params![tenant_id], |row| {
-                    Ok(json!({
-                        "edge_id": row.get::<_, String>(0)?,
-                        "source_id": row.get::<_, String>(1)?,
-                        "target_id": row.get::<_, String>(2)?,
-                        "properties": serde_json::from_str::<Value>(
-                            &row.get::<_, String>(3)?
-                        ).unwrap_or(json!({})),
-                        "confidence": row.get::<_, f64>(4)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
-        })
-        .await?
-        .map_err(storage_failure)?;
+        let violations: Vec<Value> = self
+            .store
+            .edges_of_type(&tenant_id, "violates")
+            .await
+            .map_err(storage_failure)?
+            .iter()
+            .map(|edge| {
+                json!({
+                    "edge_id": edge.id,
+                    "source_id": edge.source_id,
+                    "target_id": edge.target_id,
+                    "properties": edge.properties,
+                    "confidence": edge.confidence
+                })
+            })
+            .collect();
 
         Ok(json!({
             "success": true,
@@ -647,12 +521,12 @@ impl Tool for GraphViolationsTool {
 
 #[derive(Clone)]
 pub struct GraphImplementationsTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphImplementationsTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -690,26 +564,19 @@ impl Tool for GraphImplementationsTool {
             .to_string();
         let tenant_id = graph_tenant(&params)?;
 
-        let db = self.db.clone();
-
-        let implementations = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            let mut stmt = conn.prepare(
-                "SELECT id, source_id FROM graph_edges \
-                 WHERE target_id = ? AND edge_type = 'implements' AND tenant_id = ?",
-            )?;
-            let rows: Vec<Value> = stmt
-                .query_map(duckdb::params![knowledge_id, tenant_id], |row| {
-                    Ok(json!({
-                        "edge_id": row.get::<_, String>(0)?,
-                        "node_id": row.get::<_, String>(1)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
-        })
-        .await?
-        .map_err(storage_failure)?;
+        let implementations: Vec<Value> = self
+            .store
+            .edges_of(
+                &tenant_id,
+                &[knowledge_id],
+                EdgeDirection::Incoming,
+                Some(&["implements".to_string()]),
+            )
+            .await
+            .map_err(storage_failure)?
+            .iter()
+            .map(|edge| json!({ "edge_id": edge.id, "node_id": edge.source_id }))
+            .collect();
 
         Ok(json!({
             "success": true,
@@ -720,12 +587,12 @@ impl Tool for GraphImplementationsTool {
 
 #[derive(Clone)]
 pub struct GraphContextTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphContextTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -764,61 +631,35 @@ impl Tool for GraphContextTool {
             .to_string();
         let tenant_id = graph_tenant(&params)?;
 
-        let db = self.db.clone();
-
-        let (file_node, related) = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-
-            let mut stmt = conn.prepare(
-                "SELECT id, node_type, label, COALESCE(properties, '{}') \
-                 FROM graph_nodes WHERE node_type = 'code_file' AND label = ? AND tenant_id = ?",
-            )?;
-            let file_node: Option<Value> = stmt
-                .query_map(duckdb::params![file_path, tenant_id.clone()], |row| {
-                    Ok(json!({
-                        "id": row.get::<_, String>(0)?,
-                        "node_type": row.get::<_, String>(1)?,
-                        "label": row.get::<_, String>(2)?,
-                        "properties": serde_json::from_str::<Value>(
-                            &row.get::<_, String>(3)?
-                        ).unwrap_or(json!({}))
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .next();
-
-            let related = if let Some(ref node) = file_node {
-                let node_id = node["id"].as_str().unwrap_or("");
-                let mut edge_stmt = conn.prepare(
-                    "SELECT id, source_id, target_id, edge_type, COALESCE(properties, '{}'), confidence \
-                     FROM graph_edges WHERE (source_id = ? OR target_id = ?) AND tenant_id = ?",
-                )?;
-                edge_stmt
-                    .query_map(
-                        duckdb::params![node_id, node_id, tenant_id],
-                        |row| {
-                            Ok(json!({
-                                "edge_id": row.get::<_, String>(0)?,
-                                "source_id": row.get::<_, String>(1)?,
-                                "target_id": row.get::<_, String>(2)?,
-                                "edge_type": row.get::<_, String>(3)?,
-                                "properties": serde_json::from_str::<Value>(
-                                    &row.get::<_, String>(4)?
-                                ).unwrap_or(json!({})),
-                                "confidence": row.get::<_, f64>(5)?
-                            }))
-                        },
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                vec![]
-            };
-
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((file_node, related))
-        })
-        .await?
-        .map_err(storage_failure)?;
+        let node = self
+            .store
+            .find_node(&tenant_id, "code_file", &file_path)
+            .await
+            .map_err(storage_failure)?;
+        let related: Vec<Value> = match &node {
+            Some(node) => self
+                .store
+                .edges_of(
+                    &tenant_id,
+                    std::slice::from_ref(&node.id),
+                    EdgeDirection::Both,
+                    None,
+                )
+                .await
+                .map_err(storage_failure)?
+                .iter()
+                .map(edge_json)
+                .collect(),
+            None => Vec::new(),
+        };
+        let file_node = node.map(|node| {
+            json!({
+                "id": node.id,
+                "node_type": node.node_type,
+                "label": node.label,
+                "properties": node.properties
+            })
+        });
 
         Ok(json!({
             "success": true,
@@ -830,12 +671,12 @@ impl Tool for GraphContextTool {
 
 #[derive(Clone)]
 pub struct GraphRelatedTool {
-    db: DbHandle,
+    store: GraphStoreHandle,
 }
 
 impl GraphRelatedTool {
-    pub fn new(db: DbHandle) -> Self {
-        Self { db }
+    pub fn new(store: GraphStoreHandle) -> Self {
+        Self { store }
     }
 }
 
@@ -888,32 +729,23 @@ impl Tool for GraphRelatedTool {
         let max_results = params["max_results"].as_u64().unwrap_or(10) as usize;
         let tenant_id = graph_tenant(&params)?;
 
-        let db = self.db.clone();
-
-        let related = tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            let mut stmt = conn.prepare(
-                "SELECT target_id, confidence FROM graph_edges \
-                 WHERE source_id = ? AND edge_type = 'related_to' \
-                 AND confidence >= ? AND tenant_id = ? \
-                 ORDER BY confidence DESC LIMIT ?",
-            )?;
-            let limit_i64 = max_results as i64;
-            let rows: Vec<Value> = stmt
-                .query_map(
-                    duckdb::params![node_id, threshold, tenant_id, limit_i64],
-                    |row| {
-                        Ok(json!({
-                            "node_id": row.get::<_, String>(0)?,
-                            "score": row.get::<_, f64>(1)?
-                        }))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
-        })
-        .await?
-        .map_err(storage_failure)?;
+        let mut edges = self
+            .store
+            .edges_of(
+                &tenant_id,
+                &[node_id],
+                EdgeDirection::Outgoing,
+                Some(&["related_to".to_string()]),
+            )
+            .await
+            .map_err(storage_failure)?;
+        edges.retain(|edge| edge.confidence >= threshold);
+        edges.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        let related: Vec<Value> = edges
+            .iter()
+            .take(max_results)
+            .map(|edge| json!({ "node_id": edge.target_id, "score": edge.confidence }))
+            .collect();
 
         Ok(json!({
             "success": true,
@@ -957,10 +789,77 @@ mod tests {
         );
     }
 
+    /// A store whose every operation fails.
+    struct FailingStore;
+
+    fn failure<T>() -> Result<T, storage::tool_graph::ToolGraphError> {
+        Err(storage::tool_graph::ToolGraphError::MissingTenant)
+    }
+
+    #[async_trait]
+    impl ToolGraphStore for FailingStore {
+        async fn upsert_edge(
+            &self,
+            _: &str,
+            _: ToolGraphEdge,
+        ) -> Result<(), storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+        async fn delete_edge(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<u64, storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+        async fn delete_edges_between(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<u64, storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+        async fn edges_of(
+            &self,
+            _: &str,
+            _: &[String],
+            _: EdgeDirection,
+            _: Option<&[String]>,
+        ) -> Result<Vec<ToolGraphEdge>, storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+        async fn edges_of_type(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<ToolGraphEdge>, storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+        async fn upsert_node(
+            &self,
+            _: &str,
+            _: storage::tool_graph::ToolGraphNode,
+        ) -> Result<(), storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+        async fn find_node(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<storage::tool_graph::ToolGraphNode>, storage::tool_graph::ToolGraphError>
+        {
+            failure()
+        }
+        async fn purge_tenant(&self, _: &str) -> Result<u64, storage::tool_graph::ToolGraphError> {
+            failure()
+        }
+    }
+
     #[tokio::test]
     async fn storage_errors_are_not_passed_through() {
-        let db = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
-        let err = GraphViolationsTool::new(db)
+        let err = GraphViolationsTool::new(Arc::new(FailingStore))
             .call(json!({ "tenantContext": tctx("t") }))
             .await
             .unwrap_err();
@@ -969,31 +868,8 @@ mod tests {
 
     use super::*;
 
-    fn test_db() -> DbHandle {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE graph_nodes (
-                id VARCHAR PRIMARY KEY,
-                node_type VARCHAR,
-                label VARCHAR,
-                properties JSON,
-                tenant_id VARCHAR,
-                created_at TIMESTAMP,
-                updated_at TIMESTAMP
-            );
-            CREATE TABLE graph_edges (
-                id VARCHAR PRIMARY KEY,
-                source_id VARCHAR,
-                target_id VARCHAR,
-                edge_type VARCHAR,
-                properties JSON,
-                confidence FLOAT,
-                tenant_id VARCHAR,
-                created_at TIMESTAMP
-            );",
-        )
-        .unwrap();
-        Arc::new(Mutex::new(conn))
+    fn test_db() -> GraphStoreHandle {
+        Arc::new(storage::tool_graph::InMemoryToolGraphStore::new())
     }
 
     #[test]
@@ -1062,18 +938,17 @@ mod tests {
         assert!(!tool.description().is_empty());
     }
 
-    /// The tools work on the store the server builds (they used tables
-    /// nobody created, so every call failed with "graph query failed"), and
-    /// a tenant reads only its own edges there.
+    /// The multi-replica rule: each replica has its own tool instances; an
+    /// edge linked through one replica's `graph_link` is traversed through
+    /// another replica's `graph_traverse`, and a tenant reads only its own
+    /// edges. (The tools hold the shared store, never a database of their
+    /// own.)
     #[tokio::test]
-    async fn the_tools_work_on_the_server_graph_store() {
-        let store = storage::graph_duckdb::DuckDbGraphStore::new(
-            storage::graph_duckdb::DuckDbGraphConfig::default(),
-        )
-        .expect("store");
-        let db = store.db_handle();
-        let link = GraphLinkTool::new(db.clone());
-        let result = link
+    async fn an_edge_linked_on_one_replica_is_traversed_on_another() {
+        let shared = test_db();
+        let replica_a_link = GraphLinkTool::new(shared.clone());
+        let replica_b_traverse = GraphTraverseTool::new(shared.clone());
+        let result = replica_a_link
             .call(json!({
                 "source_id": "a", "target_id": "b", "edge_type": "violates",
                 "tenantContext": tctx("t1")
@@ -1081,22 +956,207 @@ mod tests {
             .await
             .expect("link");
         assert_eq!(result["success"], true);
-        let traverse = GraphTraverseTool::new(db.clone());
-        let mine = traverse
+        assert_eq!(result["edge_id"], "t1:violates:a:b");
+        let mine = replica_b_traverse
             .call(json!({"node_id": "a", "tenantContext": tctx("t1")}))
             .await
             .expect("traverse");
         assert!(mine.to_string().contains("\"b\""), "{mine}");
-        let theirs = traverse
+        let theirs = replica_b_traverse
             .call(json!({"node_id": "a", "tenantContext": tctx("t2")}))
             .await
             .expect("traverse");
         assert!(!theirs.to_string().contains("\"b\""), "{theirs}");
-        let violations = GraphViolationsTool::new(db)
+        let violations = GraphViolationsTool::new(shared.clone())
             .call(json!({"tenantContext": tctx("t1")}))
             .await
             .expect("violations");
         assert!(violations.to_string().contains("\"a\""), "{violations}");
+        let removed = GraphUnlinkTool::new(shared)
+            .call(json!({"edge_id": "t1:violates:a:b", "tenantContext": tctx("t1")}))
+            .await
+            .expect("unlink");
+        assert_eq!(removed["removed"], 1);
+        let after = replica_b_traverse
+            .call(json!({"node_id": "a", "tenantContext": tctx("t1")}))
+            .await
+            .expect("traverse");
+        assert_eq!(after["edges"].as_array().unwrap().len(), 0, "{after}");
+    }
+
+    async fn link(store: &GraphStoreHandle, source: &str, target: &str, edge_type: &str, c: f64) {
+        GraphLinkTool::new(store.clone())
+            .call(json!({
+                "source_id": source, "target_id": target, "edge_type": edge_type,
+                "confidence": c, "tenantContext": tctx("test")
+            }))
+            .await
+            .expect("link");
+    }
+
+    #[tokio::test]
+    async fn traverse_follows_direction_depth_and_edge_types() {
+        let store = test_db();
+        link(&store, "a", "b", "calls", 1.0).await;
+        link(&store, "b", "c", "calls", 1.0).await;
+        link(&store, "c", "d", "calls", 1.0).await;
+        link(&store, "x", "a", "implements", 1.0).await;
+        let traverse = GraphTraverseTool::new(store);
+        let ids = |v: &Value| -> Vec<(String, u64)> {
+            v["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| {
+                    (
+                        n["node_id"].as_str().unwrap().to_string(),
+                        n["depth"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let node = |id: &str, depth: u64| (id.to_string(), depth);
+
+        let out = traverse
+            .call(
+                json!({"node_id": "a", "direction": "outgoing", "max_depth": 2,
+                         "tenantContext": tctx("test")}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&out), vec![node("b", 1), node("c", 2)]);
+        assert_eq!(out["edges"].as_array().unwrap().len(), 2);
+
+        let incoming = traverse
+            .call(json!({"node_id": "a", "direction": "incoming",
+                         "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(ids(&incoming), vec![node("x", 1)]);
+
+        let typed = traverse
+            .call(json!({"node_id": "a", "edge_types": ["implements"],
+                         "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(ids(&typed), vec![node("x", 1)]);
+
+        // An unknown direction matches nothing; depth is capped.
+        let unknown = traverse
+            .call(json!({"node_id": "a", "direction": "sideways",
+                         "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert!(ids(&unknown).is_empty());
+        let deep = traverse
+            .call(
+                json!({"node_id": "a", "direction": "outgoing", "max_depth": 1_000_000,
+                         "tenantContext": tctx("test")}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&deep), vec![node("b", 1), node("c", 2), node("d", 3)]);
+    }
+
+    #[tokio::test]
+    async fn find_path_returns_the_shortest_path_within_max_depth() {
+        let store = test_db();
+        link(&store, "a", "b", "calls", 1.0).await;
+        link(&store, "b", "c", "calls", 1.0).await;
+        link(&store, "c", "d", "calls", 1.0).await;
+        link(&store, "a", "c", "calls", 1.0).await;
+        let find = GraphFindPathTool::new(store);
+        let found = find
+            .call(json!({"start_id": "a", "end_id": "d", "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(found["path"], json!(["a", "c", "d"]));
+        assert_eq!(found["length"], 3);
+        // Edges are followed in both directions.
+        let back = find
+            .call(json!({"start_id": "d", "end_id": "a", "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(back["path"], json!(["d", "c", "a"]));
+        let too_far = find
+            .call(json!({"start_id": "a", "end_id": "d", "max_depth": 1,
+                         "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(too_far["length"], 0);
+        let same = find
+            .call(json!({"start_id": "a", "end_id": "a", "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(same["path"], json!(["a"]));
+    }
+
+    #[tokio::test]
+    async fn implementations_related_and_context_read_the_store() {
+        let store = test_db();
+        link(&store, "code-1", "adr-1", "implements", 1.0).await;
+        link(&store, "code-2", "adr-1", "implements", 1.0).await;
+        link(&store, "n", "low", "related_to", 0.5).await;
+        link(&store, "n", "mid", "related_to", 0.9).await;
+        link(&store, "n", "top", "related_to", 0.99).await;
+
+        let implementations = GraphImplementationsTool::new(store.clone())
+            .call(json!({"knowledge_id": "adr-1", "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        let nodes: Vec<&str> = implementations["implementations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["node_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(nodes, vec!["code-1", "code-2"]);
+
+        let related = GraphRelatedTool::new(store.clone())
+            .call(json!({"node_id": "n", "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        let nodes: Vec<&str> = related["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["node_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(nodes, vec!["top", "mid"], "above the threshold, best first");
+        let one = GraphRelatedTool::new(store.clone())
+            .call(json!({"node_id": "n", "threshold": 0.0, "max_results": 1,
+                         "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(one["related"].as_array().unwrap().len(), 1);
+
+        store
+            .upsert_node(
+                "test",
+                storage::tool_graph::ToolGraphNode {
+                    id: "code-1".to_string(),
+                    node_type: "code_file".to_string(),
+                    label: "src/main.rs".to_string(),
+                    properties: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let context = GraphContextTool::new(store)
+            .call(json!({"file_path": "src/main.rs", "tenantContext": tctx("test")}))
+            .await
+            .unwrap();
+        assert_eq!(context["file_node"]["id"], "code-1");
+        assert_eq!(context["related"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unlink_needs_an_edge_id_or_both_endpoints() {
+        let err = GraphUnlinkTool::new(test_db())
+            .call(json!({"source_id": "a", "tenantContext": tctx("test")}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "edge_id or source_id+target_id required");
     }
 
     #[tokio::test]

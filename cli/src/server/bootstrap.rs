@@ -579,7 +579,7 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         config.deployment.clone(),
     ));
 
-    let mcp_server = Arc::new(McpServer::new(
+    let mcp_server = McpServer::new(
         memory_manager.clone(),
         sync_manager.clone(),
         knowledge_manager.clone(),
@@ -591,7 +591,16 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         None,
         graph_store.clone().map(|g| g as Arc<DuckDbGraphStore>),
         governance_storage.clone(),
-    ));
+    );
+    // The tool graph (`graph_link`, `graph_traverse`, ...) lives in Postgres,
+    // shared by every replica; the tools are offered with the graph feature.
+    let mcp_server = Arc::new(if config.providers.graph.enabled {
+        mcp_server.with_tool_graph_store(Arc::new(storage::tool_graph::PgToolGraphStore::new(
+            postgres.pool().clone(),
+        )))
+    } else {
+        mcp_server
+    });
 
     let a2a_config = Arc::new(if features.radkit {
         A2aConfig::from_env().unwrap_or_default()
