@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use memory::decay::DecayConfig;
+use storage::graph_link_queue::{GraphLinkQueue, LlmJobBudget, PgGraphLinkQueue};
 use tokio::sync::watch;
 
 use super::AppState;
@@ -21,6 +22,14 @@ const WEBHOOK_SYNC_RECOVERY_INTERVAL_SECS: u64 = 60;
 const DLQ_CLEANUP_INTERVAL_SECS: u64 = 86400;
 const IMPORTANCE_DECAY_INTERVAL_SECS: u64 = 3600;
 const GRAPH_CONSISTENCY_INTERVAL_SECS: u64 = 3600;
+const GRAPH_LINK_JOBS_GC_INTERVAL_SECS: u64 = 86400;
+const GRAPH_LINKER_QUEUE_DEPTH_INTERVAL_SECS: u64 = 30;
+/// Finished (done/skipped/dead) link jobs are kept this long for inspection.
+const GRAPH_LINK_JOBS_RETENTION: Duration = Duration::from_hours(7 * 24);
+/// Budget windows are hourly; two days of history is plenty.
+const GRAPH_LINK_BUDGET_RETENTION: Duration = Duration::from_hours(48);
+/// Gauge sampled by `sample_graph_linker_queue_depth`.
+pub const GRAPH_LINKER_QUEUE_DEPTH_GAUGE: &str = "graph_linker_queue_depth";
 const RETENTION_AGE_7_DAYS_SECS: u64 = 7 * 86400;
 const RETENTION_AGE_30_DAYS_SECS: u64 = 30 * 86400;
 
@@ -227,6 +236,44 @@ impl LifecycleManager {
             task_count += usize::from(scheduled);
         }
 
+        // Graph linker queue maintenance. Both tasks REQUIRE the distributed
+        // lock: without Redis they are not scheduled at all rather than
+        // running on every replica (the gauge would be sampled N times and
+        // the daily GC would race itself).
+        if state.config.providers.graph.linker.enabled {
+            let queue = Arc::new(PgGraphLinkQueue::new(state.postgres.pool().clone()));
+            let scheduled_gc = Self::spawn_task_with_required_lock(
+                "graph_link_jobs_gc",
+                Duration::from_secs(GRAPH_LINK_JOBS_GC_INTERVAL_SECS),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                {
+                    let queue = queue.clone();
+                    move || {
+                        let queue = queue.clone();
+                        async move {
+                            run_graph_link_jobs_gc(queue.as_ref()).await;
+                        }
+                    }
+                },
+            );
+            let scheduled_depth = Self::spawn_task_with_required_lock(
+                "graph_linker_queue_depth",
+                Duration::from_secs(GRAPH_LINKER_QUEUE_DEPTH_INTERVAL_SECS),
+                self.shutdown_rx.clone(),
+                state.redis_conn.clone(),
+                move || {
+                    let queue = queue.clone();
+                    async move {
+                        if let Err(e) = sample_graph_linker_queue_depth(queue.as_ref()).await {
+                            tracing::warn!(error = %e, "graph linker queue depth sampling failed");
+                        }
+                    }
+                },
+            );
+            task_count += usize::from(scheduled_gc) + usize::from(scheduled_depth);
+        }
+
         tracing::info!("Lifecycle manager started ({task_count} tasks)");
     }
 
@@ -352,13 +399,49 @@ impl Default for LifecycleManager {
 /// Identifier of this process, used as the lock value and ledger owner.
 pub(crate) fn pod_id() -> &'static str {
     static POD_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    POD_ID.get_or_init(|| {
-        let host = std::env::var("HOSTNAME")
-            .ok()
-            .filter(|h| !h.trim().is_empty())
-            .unwrap_or_else(|| "unknown-host".to_string());
-        format!("{host}:{}:{}", std::process::id(), uuid::Uuid::new_v4())
-    })
+    POD_ID.get_or_init(super::graph_linker_worker::owner_id)
+}
+
+/// Delete finished link jobs and stale budget windows. Returns
+/// `(jobs_deleted, windows_deleted)`; failures are logged and counted as 0.
+async fn run_graph_link_jobs_gc<Q>(queue: &Q) -> (u64, u64)
+where
+    Q: GraphLinkQueue + LlmJobBudget + ?Sized,
+{
+    let jobs = match queue.gc(GRAPH_LINK_JOBS_RETENTION).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "graph link job GC failed");
+            0
+        }
+    };
+    let windows = match queue.gc_windows(GRAPH_LINK_BUDGET_RETENTION).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "graph link budget window GC failed");
+            0
+        }
+    };
+    if jobs > 0 || windows > 0 {
+        tracing::info!(jobs, windows, "Garbage-collected graph link jobs");
+    }
+    (jobs, windows)
+}
+
+/// Read the pending-job count and publish it as `graph_linker_queue_depth`.
+///
+/// # Errors
+/// The queue failure; the gauge keeps its previous value.
+async fn sample_graph_linker_queue_depth<Q>(
+    queue: &Q,
+) -> Result<u64, storage::graph_link_queue::QueueError>
+where
+    Q: GraphLinkQueue + ?Sized,
+{
+    let depth = queue.pending_count().await?;
+    #[allow(clippy::cast_precision_loss)]
+    metrics::gauge!(GRAPH_LINKER_QUEUE_DEPTH_GAUGE).set(depth as f64);
+    Ok(depth)
 }
 
 /// Run the daily retention purge cycle.
@@ -387,7 +470,7 @@ async fn run_retention_purge(state: &AppState) {
     if let Some(ref graph) = state.graph_store {
         let cutoff =
             chrono::Utc::now() - chrono::Duration::days(i64::from(config.soft_delete_days));
-        match graph.cleanup_deleted(cutoff) {
+        match graph.cleanup_deleted(cutoff).await {
             Ok(count) => {
                 if count > 0 {
                     tracing::info!(
@@ -954,6 +1037,81 @@ mod tests {
             0,
             "a lock-required task must never run without a lock"
         );
+    }
+
+    #[tokio::test]
+    async fn graph_link_gc_removes_old_finished_jobs_and_budget_windows() {
+        use storage::graph_link_queue::{InMemoryGraphLinkQueue, JobStatus};
+
+        let now = Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+        let clock_now = now.clone();
+        let queue =
+            InMemoryGraphLinkQueue::with_clock(Arc::new(move || *clock_now.lock().expect("clock")));
+        queue
+            .enqueue(
+                "t1",
+                "m1",
+                mk_core::types::MemoryLayer::User,
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .expect("enqueue");
+        let job = queue
+            .claim("w", Duration::from_mins(1), 1, 10, 5)
+            .await
+            .expect("claim")
+            .remove(0);
+        queue
+            .complete(job.id, "w", JobStatus::Done)
+            .await
+            .expect("complete");
+        queue.try_consume("t1", "link", 10).await.expect("budget");
+
+        // Fresh data survives.
+        assert_eq!(run_graph_link_jobs_gc(&queue).await, (0, 0));
+
+        *now.lock().expect("clock") += chrono::Duration::days(10);
+        assert_eq!(run_graph_link_jobs_gc(&queue).await, (1, 1));
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_depth_sampler_reports_pending_jobs() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use storage::graph_link_queue::InMemoryGraphLinkQueue;
+
+        let queue = InMemoryGraphLinkQueue::new();
+        for id in ["m1", "m2", "m3"] {
+            queue
+                .enqueue(
+                    "t1",
+                    id,
+                    mk_core::types::MemoryLayer::User,
+                    &std::collections::BTreeMap::new(),
+                )
+                .await
+                .expect("enqueue");
+        }
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let depth = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            sample_graph_linker_queue_depth(&queue)
+                .await
+                .expect("sample")
+        };
+        assert_eq!(depth, 3);
+        let gauge = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, _, _, _)| key.key().name() == GRAPH_LINKER_QUEUE_DEPTH_GAUGE)
+            .map(|(_, _, _, value)| value)
+            .expect("gauge recorded");
+        match gauge {
+            DebugValue::Gauge(v) => assert_eq!(v.into_inner(), 3.0),
+            other => panic!("expected a gauge, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -96,6 +96,10 @@ only within its tenant:
   Agent-layer memories and the Tenant layer, gated by `memory:read`,
   `memory:write` and `memory:delete`. They cannot name a project or session.
   Every other route refuses them (`service_token_not_accepted`).
+- **The memory graph** applies the same rule: a memory's graph node carries
+  its layer and owner ids, a node is returned only when its memory is
+  visible, an edge only when both ends are, and paths never pass through a
+  hidden node (see [Graph storage](graph-storage.md#owner-scope-design-d5)).
 - **System jobs** (linker, compaction, hindsight replay) read with an
   all-owners context that cannot write, partition their work by owner, and
   write through the owner's context. The linker links two memories only when

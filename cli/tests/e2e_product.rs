@@ -29,8 +29,8 @@
 
 mod e2e_support;
 
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use e2e_support::*;
 use reqwest::StatusCode;
@@ -51,6 +51,29 @@ const DISTRACTORS: [&str; 4] = [
     "rollout cafeteria menu winter season",
     "rollout parking garage access badges",
 ];
+
+fn graph_rules() -> Vec<LinkRule> {
+    vec![
+        LinkRule {
+            subject: "postgres",
+            target: "kubernetes",
+            relation: "relates_to",
+        },
+        LinkRule {
+            subject: "replaces",
+            target: "postgres",
+            relation: "supersedes",
+        },
+    ]
+}
+
+fn graph_search(mode: &str, as_of: Option<&str>) -> Value {
+    let mut body = json!({"query": QUERY, "limit": 4, "graphMode": mode});
+    if let Some(t) = as_of {
+        body["asOf"] = json!(t);
+    }
+    body
+}
 
 /// Adds the anchor, the distractors and the linked memory; returns
 /// `(anchor_id, linked_id, memory_count)`.
@@ -137,14 +160,17 @@ async fn s1_memory_round_trip_survives_restart() {
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn s2_tenant_isolation() {
     let env = Env::new("s2_isolation").await;
+    env.stub.set_link_rules(graph_rules());
     let server = env.server("server", &ServerOpts::default()).await;
     let admin = Api::new(&server, ADMIN_LOGIN);
-    admin.create_tenant("tenant-a").await;
-    admin.create_tenant("tenant-b").await;
+    let ta = admin.create_tenant("tenant-a").await;
+    let tb = admin.create_tenant("tenant-b").await;
 
     // Same content in both tenants: identical vectors, identical prompts.
-    let (a_anchor, a_linked, _) = seed_graph_memories(&admin, "tenant-a").await;
+    let (a_anchor, a_linked, n) = seed_graph_memories(&admin, "tenant-a").await;
     let (b_anchor, b_linked, _) = seed_graph_memories(&admin, "tenant-b").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    wait_jobs_settled(&env.pool, &tb, n).await;
 
     let a_ids: BTreeSet<String> = ids(&admin
         .search("tenant-a", json!({"query": QUERY, "limit": 20}))
@@ -165,6 +191,32 @@ async fn s2_tenant_isolation() {
         "{b_ids:?}"
     );
     assert!(a_ids.is_disjoint(&b_ids), "tenant results overlap");
+
+    // Graph-aware search stays inside the tenant.
+    for mode in ["ppr", "fixed_depth", "anchor_intersection"] {
+        let items = admin.search("tenant-b", graph_search(mode, None)).await;
+        let got: BTreeSet<String> = ids(&items).into_iter().collect();
+        assert!(
+            got.is_disjoint(&a_ids),
+            "{mode}: tenant-b saw tenant-a: {got:?}"
+        );
+    }
+    // Graph events carry only the tenant's own memory ids.
+    for (_, payload) in graph_events(&env.pool, &tb).await {
+        let text = payload.to_string();
+        assert!(
+            !text.contains(&a_anchor) && !text.contains(&a_linked),
+            "{text}"
+        );
+    }
+    assert!(
+        !graph_events(&env.pool, &ta).await.is_empty(),
+        "tenant-a has no edges"
+    );
+    assert!(
+        !graph_events(&env.pool, &tb).await.is_empty(),
+        "tenant-b has no edges"
+    );
 
     // tenant-b addresses tenant-a's ids: nothing of tenant-a changes.
     let (status, body) = admin
@@ -231,12 +283,315 @@ async fn s2_tenant_isolation() {
 }
 
 // ---------------------------------------------------------------------------
+// Scenario 3: automatic linking and graph-aware recall
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s3_linker_links_and_graph_search_recalls() {
+    let env = Env::new("s3_linking").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    let counts = wait_jobs_settled(&env.pool, &ta, n).await;
+    eprintln!("job statuses: {counts:?}");
+    assert_eq!(counts.get("dead"), None, "dead link jobs: {counts:?}");
+    assert!(
+        env.stub.count(PromptKind::Link) >= 1,
+        "linker never called the LLM"
+    );
+    let edges: Vec<Value> = graph_events(&env.pool, &ta)
+        .await
+        .into_iter()
+        .filter(|(k, _)| k.contains("edge"))
+        .map(|(_, p)| p)
+        .collect();
+    assert!(
+        edges.iter().any(|e| {
+            let t = e.to_string();
+            t.contains(&anchor) && t.contains(&linked)
+        }),
+        "no anchor-linked edge in the event log: {edges:#?}"
+    );
+
+    let plain = admin.search("tenant-a", graph_search("off", None)).await;
+    assert!(
+        find(&plain, &anchor).is_some(),
+        "anchor not in plain results"
+    );
+    assert!(
+        find(&plain, &linked).is_none(),
+        "linked memory already in plain top results: {:?}",
+        ids(&plain)
+    );
+
+    let graph = eventually(
+        "graph search to surface the linked memory",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin.search("tenant-a", graph_search("ppr", None)).await;
+                find(&items, &linked).is_some().then_some(items)
+            }
+        },
+    )
+    .await;
+    let hit = find(&graph, &linked).expect("linked hit");
+    assert_eq!(hit["metadata"]["graph"]["viaGraph"], json!(true), "{hit}");
+    assert!(
+        graph.iter().all(|i| i["metadata"]["graph"].is_object()),
+        "metadata.graph missing: {graph:#?}"
+    );
+    assert_eq!(hit["metadata"]["graph"]["fallback"], Value::Null, "{hit}");
+
+    drop(server);
+    env.teardown().await;
+}
+
+/// Scenario 3 with the configured default graph mode (`graphMode` omitted,
+/// i.e. `anchor_intersection`) instead of `ppr`: does the default mode bring
+/// back the linked memory that vector-only search misses?
+///
+/// Observed answer: no. The linked memory is reached from one anchor only;
+/// with more than one vector anchor (here four: the anchor and three
+/// distractors) design D19 makes a node reached by a single anchor
+/// ineligible, so its graph score is 0 and the default result equals the
+/// vector top-k. Which mode is the default is a product decision; this test
+/// documents the behaviour and is not forced green.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant); product decision pending: the default mode anchor_intersection only surfaces nodes reached by two or more vector anchors, so a memory linked to a single anchor is not recalled (ppr recalls it)"]
+async fn gap_default_graph_mode_recalls_the_linked_memory() {
+    let env = Env::new("s3_default_mode").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    let plain = admin.search("tenant-a", graph_search("off", None)).await;
+    assert!(find(&plain, &linked).is_none(), "{:?}", ids(&plain));
+    // ppr finds it (scenario 3); wait for that so the projector has caught up
+    // before the default mode is judged.
+    eventually(
+        "ppr to surface the linked memory",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin.search("tenant-a", graph_search("ppr", None)).await;
+                find(&items, &linked).is_some().then_some(())
+            }
+        },
+    )
+    .await;
+
+    let summary = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} {} graph={}",
+                    if i["id"] == json!(anchor) {
+                        "ANCHOR"
+                    } else if i["id"] == json!(linked) {
+                        "LINKED"
+                    } else {
+                        "other"
+                    },
+                    i["content"].as_str().unwrap_or(""),
+                    i["metadata"]["graph"]
+                )
+            })
+            .collect()
+    };
+    let omitted = admin
+        .search("tenant-a", json!({"query": QUERY, "limit": 4}))
+        .await;
+    let explicit = admin
+        .search("tenant-a", graph_search("anchor_intersection", None))
+        .await;
+    eprintln!("default (omitted): {:#?}", summary(&omitted));
+    eprintln!("anchor_intersection: {:#?}", summary(&explicit));
+    drop(server);
+    env.teardown().await;
+    for (name, items) in [("omitted", &omitted), ("anchor_intersection", &explicit)] {
+        assert!(
+            find(items, &linked).is_some(),
+            "{name}: the default graph mode does not recall the linked memory: {:#?}",
+            summary(items)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Scenario 4: time travel
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s4_superseded_edge_time_travel() {
+    let env = Env::new("s4_time_travel").await;
+    env.stub.set_link_rules(graph_rules());
+    let server = env.server("server", &ServerOpts::default()).await;
+    let admin = Api::new(&server, ADMIN_LOGIN);
+    let ta = admin.create_tenant("tenant-a").await;
+
+    let (_anchor, linked, n) = seed_graph_memories(&admin, "tenant-a").await;
+    wait_jobs_settled(&env.pool, &ta, n).await;
+    // Valid time has second resolution: leave a clear gap on both sides.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = chrono::Utc::now();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let superseder = admin.add("tenant-a", "project", SUPERSEDER).await;
+    wait_jobs_settled(&env.pool, &ta, n + 1).await;
+    let after = chrono::Utc::now() + chrono::Duration::seconds(1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let events = graph_events(&env.pool, &ta).await;
+    let text: Vec<String> = events.iter().map(|(k, p)| format!("{k} {p}")).collect();
+    assert!(
+        text.iter()
+            .any(|t| t.contains(&superseder) && t.contains("supersedes")),
+        "no supersedes edge: {text:#?}"
+    );
+    assert!(
+        events.iter().any(|(k, _)| k.contains("invalidat")),
+        "no invalidation event: {text:#?}"
+    );
+
+    let before_s = before.to_rfc3339();
+    let after_s = after.to_rfc3339();
+    let past = eventually(
+        "linked memory visible as of before",
+        Duration::from_secs(20),
+        || {
+            let admin = admin.clone();
+            let before_s = before_s.clone();
+            let linked = linked.clone();
+            async move {
+                let items = admin
+                    .search("tenant-a", graph_search("ppr", Some(&before_s)))
+                    .await;
+                find(&items, &linked).is_some().then_some(items)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        find(&past, &linked).expect("hit")["metadata"]["graph"]["viaGraph"],
+        json!(true)
+    );
+
+    let now = admin
+        .search("tenant-a", graph_search("ppr", Some(&after_s)))
+        .await;
+    assert!(
+        find(&now, &linked).is_none(),
+        "invalidated edge still used after T: {now:#?}"
+    );
+    let current = admin.search("tenant-a", graph_search("ppr", None)).await;
+    assert!(find(&current, &linked).is_none(), "{current:#?}");
+
+    drop(server);
+    env.teardown().await;
+}
 
 // ---------------------------------------------------------------------------
 // Scenario 5: three replicas
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s5_three_replicas_share_the_graph_and_link_once() {
+    let env = Env::new("s5_replicas").await;
+    env.stub.set_link_rules(graph_rules());
+    let opts = ServerOpts::default();
+    let r1 = env.server("replica-1", &opts).await;
+    let r2 = env.server("replica-2", &opts).await;
+    let r3 = env.server("replica-3", &opts).await;
+    let a1 = Api::new(&r1, ADMIN_LOGIN);
+    let ta = a1.create_tenant("tenant-a").await;
+
+    let (_anchor, linked, n) = seed_graph_memories(&a1, "tenant-a").await;
+    let counts = wait_jobs_settled(&env.pool, &ta, n).await;
+
+    // Every replica projects the shared event log into its own DuckDB. The
+    // projector polls every 200 ms here, so a few seconds is generous.
+    let settled = Instant::now();
+    for (name, server) in [("replica-1", &r1), ("replica-2", &r2), ("replica-3", &r3)] {
+        let api = Api::new(server, ADMIN_LOGIN);
+        let items = eventually(
+            &format!("{name} to see the linked memory through the graph"),
+            Duration::from_secs(5),
+            || {
+                let api = api.clone();
+                let linked = linked.clone();
+                async move {
+                    let items = api.search("tenant-a", graph_search("ppr", None)).await;
+                    find(&items, &linked).is_some().then_some(items)
+                }
+            },
+        )
+        .await;
+        eprintln!(
+            "{name} saw the edge {:?} after the jobs settled",
+            settled.elapsed()
+        );
+        assert_eq!(
+            find(&items, &linked).expect("hit")["metadata"]["graph"]["viaGraph"],
+            json!(true),
+            "{name}"
+        );
+    }
+
+    // Exactly once: one LLM call per job that reached the proposer, and no
+    // subject was proposed twice.
+    let calls = env.stub.calls(PromptKind::Link);
+    let mut subjects: HashMap<String, usize> = HashMap::new();
+    for c in &calls {
+        for (id, role, _) in memory_blocks(&c.prompt) {
+            if role == "subject" {
+                *subjects.entry(id).or_default() += 1;
+            }
+        }
+    }
+    let dupes: Vec<_> = subjects.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(
+        dupes.is_empty(),
+        "subjects linked more than once: {dupes:?}"
+    );
+    let done = counts.get("done").copied().unwrap_or(0) as usize;
+    assert_eq!(calls.len(), done, "LLM calls vs done jobs: {counts:?}");
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(attempts), 0)::BIGINT FROM graph_link_jobs WHERE tenant_id = $1",
+    )
+    .bind(&ta)
+    .fetch_one(&env.pool)
+    .await
+    .expect("attempts");
+    assert!(attempts <= 1, "a job needed {attempts} attempts");
+    let owners: BTreeSet<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT lease_owner FROM graph_link_jobs WHERE tenant_id = $1",
+    )
+    .bind(&ta)
+    .fetch_all(&env.pool)
+    .await
+    .expect("owners")
+    .into_iter()
+    .flatten()
+    .collect();
+    eprintln!("lease owners: {owners:?}");
+
+    drop((r1, r2, r3));
+    env.teardown().await;
+}
 
 /// `POST /memory/add` stores the caller's `metadata` and returns it on
 /// search; reserved keys used internally are rejected with 400.
@@ -934,12 +1289,14 @@ async fn two_project_members(
 }
 
 /// Review F1: an MCP `memory_delete` of a memory the caller cannot see is
-/// "not found" and has no side effect. Also for a service token holding
+/// "not found" and has no side effect: no graph node is soft-deleted and
+/// no compaction membership is touched. Also for a service token holding
 /// `memory:delete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn s9_mcp_delete_of_an_unseen_memory_is_not_found_and_changes_nothing() {
     let env = Env::new("s9_f1_delete").await;
+    env.stub.set_link_rules(graph_rules());
     let server = env.server("server", &ServerOpts::default()).await;
     let (tenant_id, px, py, admin, a, b) = two_project_members(&env, &server).await;
     let mut ids = Vec::new();
@@ -954,7 +1311,10 @@ async fn s9_mcp_delete_of_an_unseen_memory_is_not_found_and_changes_nothing() {
         assert_eq!(status, StatusCode::OK, "{body}");
         ids.push(body["memoryId"].as_str().expect("id").to_string());
     }
+    wait_jobs_settled(&env.pool, &tenant_id, 2).await;
     let linked = ids[1].clone();
+    let events_before = graph_events(&env.pool, &tenant_id).await.len();
+    assert!(events_before > 0, "no graph events to protect");
 
     let tenant = json!({"tenant_id": "tenant-a"});
     let as_user = b
@@ -984,6 +1344,8 @@ async fn s9_mcp_delete_of_an_unseen_memory_is_not_found_and_changes_nothing() {
             json!({"memoryId": linked, "layer": "agent"}),
         )
         .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let events_after = graph_events(&env.pool, &tenant_id).await;
     let (status, listed) = a
         .post(
             "/memory/list",
@@ -1005,6 +1367,15 @@ async fn s9_mcp_delete_of_an_unseen_memory_is_not_found_and_changes_nothing() {
         );
         assert_eq!(resp["error"]["code"], -32004, "{who}: {resp}");
     }
+    let deletes: Vec<_> = events_after
+        .iter()
+        .filter(|(k, _)| k == "soft_delete_node")
+        .collect();
+    assert!(
+        deletes.is_empty(),
+        "an unseen delete soft-deleted graph nodes: {deletes:?}"
+    );
+    assert_eq!(events_after.len(), events_before, "graph log changed");
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert!(
         listed["items"]
@@ -1635,14 +2006,15 @@ async fn s9_backup_round_trip_through_the_cli() {
 
 /// Data-subject requests: the export carries the user's vector-store
 /// memories and sync entries, the erasure removes them (vector store,
-/// sync store) and leaves other users' data alone; only a
+/// graph node, sync store) and leaves other users' data alone; only a
 /// TenantAdmin may ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn s9_gdpr_export_and_erase_cover_every_store() {
     let env = Env::new("s9_gdpr").await;
+    env.stub.set_link_rules(graph_rules());
     let server = env.server("server", &ServerOpts::default()).await;
-    let (_tenant_id, px, py, admin, a, b) = two_project_members(&env, &server).await;
+    let (tenant_id, px, py, admin, a, b) = two_project_members(&env, &server).await;
     let add = |api: &Api, content: &str, project: &str| {
         let api = api.clone();
         let body = json!({"content": content, "layer": "project", "projectId": project});
@@ -1652,10 +2024,11 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
             body["memoryId"].as_str().expect("id").to_string()
         }
     };
-    // Two related memories of user-a.
+    // Two related memories of user-a, so that the graph links them.
     let a_mem = add(&a, &format!("{ANCHOR} okapi"), &px).await;
     let a_linked = add(&a, &format!("{LINKED} okapi"), &px).await;
     let b_mem = add(&b, "gdpr bystander memory okapi", &py).await;
+    wait_jobs_settled(&env.pool, &tenant_id, 3).await;
     let items = a
         .search(
             "tenant-a",
@@ -1768,6 +2141,22 @@ async fn s9_gdpr_export_and_erase_cover_every_store() {
         .await
         .expect("count");
     assert_eq!(notes, 0);
+    // The graph cascade of the delete path ran: every node event of the
+    // erased memory ends with its soft delete.
+    let events = graph_events(&env.pool, &tenant_id).await;
+    let of_memory: Vec<&String> = events
+        .iter()
+        .filter(|(_, p)| p.to_string().contains(&a_mem))
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        !of_memory.is_empty(),
+        "no graph events of the memory: {events:?}"
+    );
+    assert!(
+        of_memory.iter().any(|k| k.as_str() == "soft_delete_node"),
+        "the erased memory's graph node was not deleted: {of_memory:?}"
+    );
 
     drop(server);
     env.teardown().await;
@@ -2103,6 +2492,89 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// Review F5: one linker prompt holds only memories that are pairwise
+/// visible to each other's owners, and no read API returns the model's
+/// free-text rationale. `user-a`'s Tenant-layer subject is linkable both to
+/// `user-a`'s project-`px` memory and to `user-b`'s Tenant-layer memory,
+/// but `user-b` cannot see the project memory: the two candidates go to
+/// separate prompts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_linker_prompts_hold_only_mutually_visible_memories() {
+    let env = Env::new("s9_f5_linker").await;
+    env.stub.set_link_rules(vec![LinkRule {
+        subject: "summary",
+        target: "vault",
+        relation: "relates_to",
+    }]);
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, _py, _admin, a, b) = two_project_members(&env, &server).await;
+    let add = |api: &Api, body: Value| {
+        let api = api.clone();
+        async move {
+            let (status, body) = api.post("/memory/add", Some("tenant-a"), body).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["memoryId"].as_str().expect("id").to_string()
+        }
+    };
+    let _n1 = add(
+        &a,
+        json!({"content": "vault rotation path secretalpha procedure notes", "layer": "project", "projectId": px}),
+    )
+    .await;
+    let n2 = add(
+        &b,
+        json!({"content": "vault rotation path attacker procedure notes", "layer": "tenant"}),
+    )
+    .await;
+    wait_jobs_settled(&env.pool, &tenant_id, 2).await;
+    let _s = add(
+        &a,
+        json!({"content": "vault rotation path summary procedure notes", "layer": "tenant", "projectId": px}),
+    )
+    .await;
+    wait_jobs_settled(&env.pool, &tenant_id, 3).await;
+    let neighbours = b
+        .mcp_call(
+            "graph_neighbors",
+            json!({"tenant_id": "tenant-a"}),
+            json!({"nodeId": n2}),
+        )
+        .await;
+    let prompts = env.stub.calls(PromptKind::Link);
+    drop(server);
+    env.teardown().await;
+
+    let mut subject_prompts = 0;
+    for call in &prompts {
+        let blocks = memory_blocks(&call.prompt);
+        if !blocks
+            .iter()
+            .any(|(_, role, c)| role == "subject" && c.contains("summary"))
+        {
+            continue;
+        }
+        subject_prompts += 1;
+        let text: Vec<&str> = blocks.iter().map(|(_, _, c)| c.as_str()).collect();
+        assert!(
+            !(text.iter().any(|c| c.contains("secretalpha"))
+                && text.iter().any(|c| c.contains("attacker"))),
+            "one prompt holds memories of owners who cannot see each other's: {text:?}"
+        );
+    }
+    assert!(
+        subject_prompts >= 2,
+        "candidates were dropped, not split: {subject_prompts}"
+    );
+    let edges = neighbours["result"].to_string();
+    assert!(
+        edges.contains("related_to"),
+        "no edge to b's memory: {neighbours}"
+    );
+    assert!(!edges.contains("rationale"), "{neighbours}");
+    assert!(!edges.contains("stub rule"), "{neighbours}");
+}
+
 /// Review F6: writes, feedback and deletes in the Team and Org layers need a
 /// role on that team or org itself (a project role beneath is not enough);
 /// a Tenant-layer memory may be added by any member but changed or deleted
@@ -2238,4 +2710,79 @@ async fn s9_shared_layer_writes_need_a_role_on_the_unit_or_authorship() {
     assert_eq!(a_own_delete, StatusCode::OK);
     assert_eq!(admin_delete, StatusCode::OK);
     assert_eq!(c_team_delete, StatusCode::OK);
+}
+
+/// Review F7: `/memory/link-status` counts only the link jobs of memories
+/// the caller can see, and a project the caller holds no role on is
+/// answered exactly like a project that does not exist, by id and by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
+async fn s9_link_status_and_project_lookup_reveal_nothing_of_others() {
+    let env = Env::new("s9_f7_oracles").await;
+    let server = env.server("server", &ServerOpts::default()).await;
+    let (tenant_id, px, py, _admin, a, b) = two_project_members(&env, &server).await;
+    for text in [ANCHOR, LINKED] {
+        let (status, body) = a
+            .post(
+                "/memory/add",
+                Some("tenant-a"),
+                json!({"content": text, "layer": "project", "projectId": px}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    wait_jobs_settled(&env.pool, &tenant_id, 2).await;
+    let status_of = |api: &Api, query: String| {
+        let api = api.clone();
+        async move {
+            api.send(
+                reqwest::Method::GET,
+                &format!("/memory/link-status{query}"),
+                Some("tenant-a"),
+                None,
+            )
+            .await
+        }
+    };
+    let (_, a_status) = status_of(&a, format!("?projectId={px}")).await;
+    let (_, a_bare) = status_of(&a, String::new()).await;
+    let (_, b_status) = status_of(&b, format!("?projectId={py}")).await;
+    let (_, b_bare) = status_of(&b, String::new()).await;
+    let search = |project: Value| {
+        let b = b.clone();
+        async move {
+            let mut body = json!({"query": QUERY, "layers": ["project"], "limit": 3});
+            if let Some(obj) = project.as_object() {
+                for (k, v) in obj {
+                    body[k] = v.clone();
+                }
+            }
+            b.post("/memory/search", Some("tenant-a"), body).await
+        }
+    };
+    let by_id_foreign = search(json!({"projectId": px})).await;
+    let by_id_missing = search(json!({"projectId": uuid::Uuid::new_v4().to_string()})).await;
+    let by_name_foreign = search(json!({"projectName": "tenant-a-project-0"})).await;
+    let by_name_missing = search(json!({"projectName": "no-such-project"})).await;
+    drop(server);
+    env.teardown().await;
+
+    assert_eq!(a_status["total"], 2, "{a_status}");
+    assert_eq!(
+        a_bare["total"], 0,
+        "project jobs outside the scope named: {a_bare}"
+    );
+    assert_eq!(b_status["total"], 0, "b sees a's link jobs: {b_status}");
+    assert_eq!(b_bare["total"], 0, "b sees a's link jobs: {b_bare}");
+    for (what, (status, body), (missing_status, missing_body)) in [
+        ("by id", &by_id_foreign, &by_id_missing),
+        ("by name", &by_name_foreign, &by_name_missing),
+    ] {
+        assert_eq!(status, missing_status, "{what}: {body} vs {missing_body}");
+        assert_eq!(
+            body["error"], missing_body["error"],
+            "{what}: {body} vs {missing_body}"
+        );
+        assert_eq!(*status, StatusCode::NOT_FOUND, "{what}: {body}");
+    }
 }

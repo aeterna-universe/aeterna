@@ -14,9 +14,10 @@
 //! - `OB_*`: Observability settings
 
 use crate::config::{
-    Config, ContentionAlertConfig, GraphConfig, KnowledgeRepoConfig, KubernetesAuthConfig,
-    MemoryConfig, ObservabilityConfig, PluginAuthConfig, PostgresConfig, ProviderConfig,
-    QdrantConfig, ReasoningConfig, RedisConfig, RlmConfig, SyncConfig, ToolConfig,
+    Config, ContentionAlertConfig, GraphConfig, GraphRetrievalConfig, KnowledgeRepoConfig,
+    KubernetesAuthConfig, LinkerConfig, MemoryConfig, ObservabilityConfig, PluginAuthConfig,
+    PostgresConfig, PprConfig, ProviderConfig, QdrantConfig, ReasoningConfig, RedisConfig,
+    RlmConfig, SyncConfig, ToolConfig,
 };
 use mk_core::types::PROVIDER_GITHUB;
 use std::env;
@@ -260,8 +261,61 @@ fn load_graph_from_env() -> anyhow::Result<GraphConfig> {
         snapshot_full_interval_secs: parse_env("GR_SNAPSHOT_FULL_INTERVAL_SECS").unwrap_or(604800),
         snapshot_delta_interval_secs: parse_env("GR_SNAPSHOT_DELTA_INTERVAL_SECS").unwrap_or(300),
         event_sourcing_enabled: parse_env("GR_EVENT_SOURCING_ENABLED").unwrap_or(false),
+        projector_poll_interval_ms: parse_env("GR_PROJECTOR_POLL_INTERVAL_MS")
+            .unwrap_or_else(|_| crate::config::default_graph_projector_poll_interval_ms()),
         contention_alerts: ContentionAlertConfig::default(),
+        retrieval: load_graph_retrieval_from_env(),
+        ppr: load_graph_ppr_from_env(),
+        linker: load_graph_linker_from_env(),
     })
+}
+
+fn load_graph_retrieval_from_env() -> GraphRetrievalConfig {
+    GraphRetrievalConfig {
+        default_mode: parse_env("GR_RETRIEVAL_DEFAULT_MODE").unwrap_or_default(),
+    }
+}
+
+fn load_graph_ppr_from_env() -> PprConfig {
+    let d = PprConfig::default();
+    PprConfig {
+        anchors: parse_env("GR_PPR_ANCHORS").unwrap_or(d.anchors),
+        max_hops: parse_env("GR_PPR_MAX_HOPS").unwrap_or(d.max_hops),
+        max_nodes: parse_env("GR_PPR_MAX_NODES").unwrap_or(d.max_nodes),
+        max_edges: parse_env("GR_PPR_MAX_EDGES").unwrap_or(d.max_edges),
+        damping: parse_env("GR_PPR_DAMPING").unwrap_or(d.damping),
+        max_iterations: parse_env("GR_PPR_MAX_ITERATIONS").unwrap_or(d.max_iterations),
+        tolerance: parse_env("GR_PPR_TOLERANCE").unwrap_or(d.tolerance),
+        timeout_ms: parse_env("GR_PPR_TIMEOUT_MS").unwrap_or(d.timeout_ms),
+        fusion_lambda: parse_env("GR_PPR_FUSION_LAMBDA").unwrap_or(d.fusion_lambda),
+        superseded_penalty: parse_env("GR_PPR_SUPERSEDED_PENALTY").unwrap_or(d.superseded_penalty),
+        // File-only setting (D14): never read from the environment.
+        relation_weights: d.relation_weights,
+    }
+}
+
+fn load_graph_linker_from_env() -> LinkerConfig {
+    let d = LinkerConfig::default();
+    LinkerConfig {
+        enabled: parse_env("GR_LINKER_ENABLED").unwrap_or(d.enabled),
+        require_event_sourcing: parse_env("GR_LINKER_REQUIRE_EVENT_SOURCING")
+            .unwrap_or(d.require_event_sourcing),
+        top_k: parse_env("GR_LINKER_TOP_K").unwrap_or(d.top_k),
+        min_similarity: parse_env("GR_LINKER_MIN_SIMILARITY").unwrap_or(d.min_similarity),
+        min_confidence: parse_env("GR_LINKER_MIN_CONFIDENCE").unwrap_or(d.min_confidence),
+        max_edges_per_memory: parse_env("GR_LINKER_MAX_EDGES_PER_MEMORY")
+            .unwrap_or(d.max_edges_per_memory),
+        llm_calls_per_tenant_per_hour: parse_env("GR_LINKER_LLM_CALLS_PER_HOUR")
+            .unwrap_or(d.llm_calls_per_tenant_per_hour),
+        max_attempts: parse_env("GR_LINKER_MAX_ATTEMPTS").unwrap_or(d.max_attempts),
+        lease_secs: parse_env("GR_LINKER_LEASE_SECS").unwrap_or(d.lease_secs),
+        poll_interval_ms: parse_env("GR_LINKER_POLL_INTERVAL_MS").unwrap_or(d.poll_interval_ms),
+        concurrency_per_pod: parse_env("GR_LINKER_CONCURRENCY").unwrap_or(d.concurrency_per_pod),
+        max_inflight_per_tenant: parse_env("GR_LINKER_MAX_INFLIGHT_PER_TENANT")
+            .unwrap_or(d.max_inflight_per_tenant),
+        barrier_timeout_ms: parse_env("GR_LINKER_BARRIER_TIMEOUT_MS")
+            .unwrap_or(d.barrier_timeout_ms),
+    }
 }
 
 fn load_sync_from_env() -> anyhow::Result<SyncConfig> {
@@ -349,6 +403,51 @@ mod tests {
         assert!(config.sync.enabled);
         assert_eq!(config.tools.port, 8080);
         assert_eq!(config.observability.logging_level, "info");
+    }
+
+    #[test]
+    #[serial]
+    fn graph_retrieval_env_overrides_and_defaults() {
+        const KEYS: [&str; 6] = [
+            "GR_RETRIEVAL_DEFAULT_MODE",
+            "GR_PPR_DAMPING",
+            "GR_PPR_ANCHORS",
+            "GR_LINKER_ENABLED",
+            "GR_LINKER_CONCURRENCY",
+            "GR_LINKER_LLM_CALLS_PER_HOUR",
+        ];
+        unsafe {
+            for k in KEYS {
+                env::remove_var(k);
+            }
+        }
+        let d = load_from_env().unwrap().providers.graph;
+        assert_eq!(d, GraphConfig::default());
+
+        unsafe {
+            env::set_var("GR_RETRIEVAL_DEFAULT_MODE", "ppr");
+            env::set_var("GR_PPR_DAMPING", "0.7");
+            env::set_var("GR_PPR_ANCHORS", "20");
+            env::set_var("GR_LINKER_ENABLED", "true");
+            env::set_var("GR_LINKER_CONCURRENCY", "4");
+            env::set_var("GR_LINKER_LLM_CALLS_PER_HOUR", "60");
+        }
+        let g = load_from_env().unwrap().providers.graph;
+        unsafe {
+            for k in KEYS {
+                env::remove_var(k);
+            }
+        }
+        assert_eq!(
+            g.retrieval.default_mode,
+            crate::config::GraphRetrievalDefaultMode::Ppr
+        );
+        assert_eq!(g.ppr.damping, 0.7);
+        assert_eq!(g.ppr.anchors, 20);
+        assert!(g.linker.enabled);
+        assert_eq!(g.linker.concurrency_per_pod, 4);
+        assert_eq!(g.linker.llm_calls_per_tenant_per_hour, 60);
+        assert!(validator::Validate::validate(&g).is_ok());
     }
 
     #[test]
