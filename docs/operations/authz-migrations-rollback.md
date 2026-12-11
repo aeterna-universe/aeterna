@@ -50,6 +50,33 @@ The sub-unit TenantAdmin rows migration 065 deletes are not restorable
 from the database; restore them from the backup if an older binary needs
 them (they granted nothing in any version since 059).
 
+## After upgrading: review the backfilled memberships
+
+Migration 064 gives every user who held a role in a tenant a membership of
+that tenant (`source = 'backfill'`). Before 064, a TenantAdmin could grant
+a role to any user id, including a user of another tenant. Such a grant
+became a membership in the backfill, and nothing removes it later.
+
+List the backfilled memberships of users who belong to more than one
+tenant, with the roles behind each, and check the ones you do not expect:
+
+```sql
+SELECT m.user_id, u.email, m.tenant_id,
+       array_agg(DISTINCT r.role) AS roles,
+       min(r.created_at) AS first_granted
+  FROM tenant_members m
+  JOIN users u ON u.id::text = m.user_id
+  LEFT JOIN user_roles r
+         ON r.tenant_id = m.tenant_id AND r.user_id = m.user_id
+ WHERE m.source = 'backfill'
+   AND (SELECT count(*) FROM tenant_members o WHERE o.user_id = m.user_id) > 1
+ GROUP BY m.user_id, u.email, m.tenant_id
+ ORDER BY m.user_id, first_granted;
+```
+
+Remove a membership that should not exist through the tenant's member
+removal, so that the user's roles in that tenant go with it.
+
 ## Lock ordering
 
 The row trigger of 059 takes `pg_advisory_xact_lock` on
