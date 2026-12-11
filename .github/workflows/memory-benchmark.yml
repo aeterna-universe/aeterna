@@ -313,15 +313,22 @@ jobs:
           log="${RUNNER_TEMP}/server/server.log"
           if [ -f "${log}" ]; then
             echo "## Server log lines by level"
-            sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -oE ' (TRACE|DEBUG|INFO|WARN|ERROR) ' | sort | uniq -c
+            sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -oE '(TRACE|DEBUG|INFO|WARN|ERROR)' | sort | uniq -c
             echo "## Most frequent WARN and ERROR messages"
-            sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -E ' (WARN|ERROR) ' \
+            sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -E '(WARN|ERROR)' \
               | sed -E 's/^[^ ]+ +//; s/[0-9a-f]{8}-[0-9a-f-]{27}/<uuid>/g; s/[0-9]+/N/g' \
               | cut -c1-200 | sort | uniq -c | sort -rn | head -25
           fi
           if [ -f bench-results/results.json ]; then
             echo "## Judge replies the benchmark could not read"
             jq -r '[.. | objects | select(.judge_unparseable? == true) | (.judge_reply // "" | .[0:400])] | .[]' bench-results/results.json
+            echo "## Hits per graph arm that the vector arm did not return (per question), and whether the order differs"
+            jq -r '.questions[] | (.arms // []) as $a
+              | ([$a[] | select(.arm == "vector") | .hits[].id]) as $v
+              | $a[] | select(.arm != "vector")
+              | ([.hits[].id]) as $h
+              | "\(.arm) new=\([$h[] | select(. as $i | $v | index($i) | not)] | length) of \($h | length) reordered=\($h != $v)"' \
+              bench-results/results.json | sort | uniq -c | sort -k2,2 -k1,1rn | head -60
           fi
           exit 0
 
