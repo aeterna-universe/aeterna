@@ -227,3 +227,25 @@ Graph timestamps SHALL lie in years 1 to 9999. Writes and event payloads with `v
 #### Scenario: Far-future as-of read
 - **WHEN** `load_subgraph` is called with an as-of instant in year 10000
 - **THEN** it SHALL succeed and return the currently valid edges
+
+### Requirement: Shared Store For Tool-Written Graph Links
+The links written by the MCP tools `graph_link` and `graph_unlink` SHALL be stored in PostgreSQL (`tool_graph_edges`, `tool_graph_nodes`), keyed by `(tenant_id, id)` and protected by row-level security on the tenant. The tools `graph_traverse`, `graph_find_path`, `graph_violations`, `graph_implementations`, `graph_context` and `graph_related` SHALL read that store. None of these tools SHALL read or write a per-replica database. Erasing a tenant SHALL delete its rows.
+
+#### Scenario: A link written on one replica is read on another
+- **WHEN** `graph_link` is served by one replica
+- **AND** `graph_traverse` from the link's source is then served by another replica
+- **THEN** the traversal SHALL return the link's target
+
+#### Scenario: Links stay in their tenant
+- **WHEN** two tenants link the same pair of node ids
+- **THEN** each tenant SHALL read only its own link
+- **AND** unlinking in one tenant SHALL leave the other tenant's link in place
+
+#### Scenario: Linking again replaces the link
+- **WHEN** the same `(source, target, edge type)` is linked twice in a tenant
+- **THEN** one link SHALL exist, carrying the later properties and confidence
+
+#### Scenario: Traversal is bounded
+- **WHEN** a traversal or path search is requested with a depth above 10
+- **THEN** the depth SHALL be treated as 10
+- **AND** a traversal SHALL stop after visiting 10,000 nodes
