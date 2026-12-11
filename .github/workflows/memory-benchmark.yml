@@ -1,10 +1,19 @@
 name: Memory value benchmark (manual)
 
 # Does graph-aware retrieval (and consolidation) answer LongMemEval questions
-# better than plain vector search? Manual only: every run spends real money on
-# the Anthropic API. Method and cost: docs/benchmarks/memory-value.md.
+# better than plain vector search? Deliberate runs only: every run spends real
+# money on the Anthropic API. Method and cost: docs/benchmarks/memory-value.md.
+#
+# Two ways to start a run:
+#   * "Run workflow" (workflow_dispatch), once this file is on the default
+#     branch;
+#   * pushing a branch named `benchmark/run-...`, which runs the pushed commit
+#     with the default inputs. `benchmark/run-q<N>-...` samples N questions
+#     instead of 60. Delete the branch afterwards.
 
 on:
+  push:
+    branches: ['benchmark/run-**']
   workflow_dispatch:
     inputs:
       questions:
@@ -101,14 +110,32 @@ jobs:
             exit 1
           fi
 
-      - name: Validate inputs
+      - name: Resolve the run size
+        id: size
         env:
           IN_QUESTIONS: ${{ inputs.questions }}
-          IN_TOP_K: ${{ inputs.top_k }}
-          IN_ARMS: ${{ inputs.arms }}
-          IN_ANSWER_MODEL: ${{ inputs.answer_model }}
-          IN_JUDGE_MODEL: ${{ inputs.judge_model }}
-          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          q="${IN_QUESTIONS}"
+          if [ -z "${q}" ]; then
+            if [[ "${REF_NAME}" =~ ^benchmark/run-q([0-9]+)(-|$) ]]; then
+              q="${BASH_REMATCH[1]}"
+            else
+              q=60
+            fi
+          fi
+          echo "questions=${q}" >> "${GITHUB_OUTPUT}"
+          echo "Questions: ${q}"
+
+      - name: Validate inputs
+        env:
+          IN_QUESTIONS: ${{ steps.size.outputs.questions }}
+          IN_TOP_K: ${{ inputs.top_k || '10' }}
+          IN_ARMS: ${{ inputs.arms || 'vector,graph_intersection,graph_ppr,graph_ppr_consolidated' }}
+          IN_ANSWER_MODEL: ${{ inputs.answer_model || 'claude-haiku-5-5' }}
+          IN_JUDGE_MODEL: ${{ inputs.judge_model || 'claude-sonnet-5-5' }}
+          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '100000000' }}
         run: |
           set -euo pipefail
           [[ "${IN_QUESTIONS}" =~ ^([0-9]+|all)$ ]] || { echo "::error::questions must be a number or all"; exit 1; }
@@ -173,7 +200,7 @@ jobs:
       - name: Start the server
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          AETERNA_ANTHROPIC_MODEL: ${{ inputs.answer_model }}
+          AETERNA_ANTHROPIC_MODEL: ${{ inputs.answer_model || 'claude-haiku-5-5' }}
           PG_HOST: 127.0.0.1
           PG_PORT: '5432'
           PG_DATABASE: aeterna_bench
@@ -233,12 +260,12 @@ jobs:
       - name: Run the benchmark
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          IN_QUESTIONS: ${{ inputs.questions }}
-          IN_TOP_K: ${{ inputs.top_k }}
-          IN_ARMS: ${{ inputs.arms }}
-          IN_ANSWER_MODEL: ${{ inputs.answer_model }}
-          IN_JUDGE_MODEL: ${{ inputs.judge_model }}
-          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+          IN_QUESTIONS: ${{ steps.size.outputs.questions }}
+          IN_TOP_K: ${{ inputs.top_k || '10' }}
+          IN_ARMS: ${{ inputs.arms || 'vector,graph_intersection,graph_ppr,graph_ppr_consolidated' }}
+          IN_ANSWER_MODEL: ${{ inputs.answer_model || 'claude-haiku-5-5' }}
+          IN_JUDGE_MODEL: ${{ inputs.judge_model || 'claude-sonnet-5-5' }}
+          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '100000000' }}
         run: |
           ./target/release/aeterna-bench \
             --server-url http://127.0.0.1:8080 \
