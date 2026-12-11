@@ -536,55 +536,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/memory/link-status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Graph-linker job counts for the caller's tenant
-         * @description Linking of the memories a client wrote has finished when `open` is 0 and `total` is at least the number of memories added (jobs are enqueued asynchronously after each add).
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Job counts by status */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            tenantId?: string;
-                            linkerEnabled?: boolean;
-                            pending?: number;
-                            leased?: number;
-                            done?: number;
-                            skipped?: number;
-                            dead?: number;
-                            open?: number;
-                            total?: number;
-                        };
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/memory/{id}/feedback": {
         parameters: {
             query?: never;
