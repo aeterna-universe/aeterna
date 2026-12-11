@@ -92,6 +92,9 @@ pub struct TenantPurgeReport {
 /// `graph_events` holds node properties and linker rationales, i.e. content,
 /// and so do the tool graph tables (`tool_graph_edges`, `tool_graph_nodes`).
 pub const CONSOLIDATION_TENANT_TABLES: &[&str] = &[
+    "memory_trajectory_events",
+    "memory_compaction_members",
+    "consolidation_ledger",
     "graph_link_jobs",
     "llm_job_budget",
     "graph_events",
@@ -103,6 +106,13 @@ pub const CONSOLIDATION_TENANT_TABLES: &[&str] = &[
 /// strings only: the query text is never built from data.
 fn consolidation_delete_sql(table: &str) -> Option<&'static str> {
     match table {
+        "memory_trajectory_events" => {
+            Some("DELETE FROM memory_trajectory_events WHERE tenant_id = $1")
+        }
+        "memory_compaction_members" => {
+            Some("DELETE FROM memory_compaction_members WHERE tenant_id = $1")
+        }
+        "consolidation_ledger" => Some("DELETE FROM consolidation_ledger WHERE tenant_id = $1"),
         "graph_link_jobs" => Some("DELETE FROM graph_link_jobs WHERE tenant_id = $1"),
         "llm_job_budget" => Some("DELETE FROM llm_job_budget WHERE tenant_id = $1"),
         "graph_events" => Some("DELETE FROM graph_events WHERE tenant_id = $1"),
@@ -964,7 +974,14 @@ mod tests {
     fn test_tenant_purge_covers_every_consolidation_table() {
         // Tenant deletion must remove the data of the sleep-consolidation
         // feature: trajectories, compaction membership and the ledger.
-        for table in ["graph_link_jobs", "llm_job_budget", "graph_events"] {
+        for table in [
+            "memory_trajectory_events",
+            "memory_compaction_members",
+            "consolidation_ledger",
+            "graph_link_jobs",
+            "llm_job_budget",
+            "graph_events",
+        ] {
             assert!(
                 CONSOLIDATION_TENANT_TABLES.contains(&table),
                 "{table} missing from the tenant purge list"
@@ -975,6 +992,9 @@ mod tests {
             );
         }
         assert_eq!(consolidation_delete_sql("memory_entries"), None);
+        // The cursor is control plane and holds tenant ids of the platform
+        // only, so it is intentionally not purged per tenant.
+        assert!(!CONSOLIDATION_TENANT_TABLES.contains(&"consolidation_cursor"));
     }
 
     #[test]
