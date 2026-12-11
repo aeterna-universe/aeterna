@@ -15,6 +15,8 @@ pub mod episodic;
 pub mod error;
 pub mod few_shot;
 pub mod governance;
+pub mod graph_linker;
+pub mod graph_retrieval;
 pub mod image_memory;
 pub mod llm;
 pub mod manager;

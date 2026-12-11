@@ -770,7 +770,7 @@ impl PostgresGdprStorage {
         .rows_affected();
 
         // Rows that exist only because of the subject, each by its owner
-        // column, in this tenant: the
+        // column, in this tenant: link jobs of the user's memories, the
         // hindsight notes and error signatures derived from the user's
         // episodes, consents and role assignments.
         let removed_roles: Vec<(String, String)> = sqlx::query_as(
@@ -783,6 +783,7 @@ impl PostgresGdprStorage {
         .await?;
         for sql in [
             "DELETE FROM tenant_members WHERE tenant_id = $1 AND user_id = $2",
+            "DELETE FROM graph_link_jobs WHERE tenant_id = $1 AND user_id = $2",
             "DELETE FROM hindsight_notes WHERE tenant_id = $1 AND user_id = $2",
             "DELETE FROM error_signatures WHERE tenant_id = $1 AND user_id = $2",
             "DELETE FROM gdpr_consents WHERE tenant_id = $1 AND user_id = $2",

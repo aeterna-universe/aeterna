@@ -2549,7 +2549,7 @@ impl crate::graph::GraphStore for PostgresBackend {
         .bind(ctx.tenant_id.as_str())
         .bind(&edge.source_id)
         .bind(&edge.target_id)
-        .bind(&edge.relation)
+        .bind(edge.relation.as_str())
         .bind(&edge.properties)
         .bind(chrono::Utc::now().timestamp())
         .execute(&self.pool)
@@ -2559,10 +2559,32 @@ impl crate::graph::GraphStore for PostgresBackend {
         Ok(())
     }
 
+    /// Not supported by the deprecated Postgres graph backend.
+    async fn invalidate_edges(
+        &self,
+        _ctx: TenantContext,
+        _inv: crate::graph::EdgeInvalidation,
+    ) -> Result<usize, Self::Error> {
+        Err(crate::graph::UnsupportedOperation("invalidate_edges").into())
+    }
+
+    /// Not supported by the deprecated Postgres graph backend.
+    async fn load_subgraph(
+        &self,
+        _ctx: TenantContext,
+        _seeds: &[String],
+        _bounds: crate::graph::SubgraphBounds,
+        _at: crate::graph::TemporalFilter,
+    ) -> Result<crate::graph::Subgraph, Self::Error> {
+        Err(crate::graph::UnsupportedOperation("load_subgraph").into())
+    }
+
+    /// The deprecated Postgres backend has no valid-time columns; `_at` is ignored.
     async fn get_neighbors(
         &self,
         ctx: TenantContext,
         node_id: &str,
+        _at: crate::graph::TemporalFilter,
     ) -> Result<Vec<(crate::graph::GraphEdge, crate::graph::GraphNode)>, Self::Error> {
         let rows = sqlx::query(
             "SELECT e.id as edge_id, e.source_id, e.target_id, e.relation, e.properties as \
@@ -2580,19 +2602,25 @@ impl crate::graph::GraphStore for PostgresBackend {
 
         let mut results = Vec::new();
         for row in rows {
+            let relation: String = row.get("relation");
             let edge = crate::graph::GraphEdge {
-                id: row.get("edge_id"),
-                source_id: row.get("source_id"),
-                target_id: row.get("target_id"),
-                relation: row.get("relation"),
                 properties: row.get("edge_props"),
-                tenant_id: ctx.tenant_id.as_str().to_string(),
+                ..crate::graph::GraphEdge::new(
+                    row.get::<String, _>("edge_id"),
+                    row.get::<String, _>("source_id"),
+                    row.get::<String, _>("target_id"),
+                    crate::graph::EdgeRelation::parse_or_lenient(&relation)
+                        .0
+                        .relation,
+                    ctx.tenant_id.as_str(),
+                )
             };
             let node = crate::graph::GraphNode {
                 id: row.get("node_id"),
                 label: row.get("label"),
                 properties: row.get("node_props"),
                 tenant_id: ctx.tenant_id.as_str().to_string(),
+                memory_id: None,
             };
             results.push((edge, node));
         }
@@ -2605,6 +2633,7 @@ impl crate::graph::GraphStore for PostgresBackend {
         start_id: &str,
         end_id: &str,
         max_depth: usize,
+        _at: crate::graph::TemporalFilter,
     ) -> Result<Vec<crate::graph::GraphEdge>, Self::Error> {
         let rows = sqlx::query(
             "WITH RECURSIVE search_path(id, source_id, target_id, relation, properties, depth, \
@@ -2634,13 +2663,18 @@ impl crate::graph::GraphStore for PostgresBackend {
 
         let mut path = Vec::new();
         for row in rows {
+            let relation: String = row.get("relation");
             path.push(crate::graph::GraphEdge {
-                id: row.get("id"),
-                source_id: row.get("source_id"),
-                target_id: row.get("target_id"),
-                relation: row.get("relation"),
                 properties: row.get("properties"),
-                tenant_id: ctx.tenant_id.as_str().to_string(),
+                ..crate::graph::GraphEdge::new(
+                    row.get::<String, _>("id"),
+                    row.get::<String, _>("source_id"),
+                    row.get::<String, _>("target_id"),
+                    crate::graph::EdgeRelation::parse_or_lenient(&relation)
+                        .0
+                        .relation,
+                    ctx.tenant_id.as_str(),
+                )
             });
         }
         Ok(path)
@@ -2671,6 +2705,7 @@ impl crate::graph::GraphStore for PostgresBackend {
                 label: row.get("label"),
                 properties: row.get("properties"),
                 tenant_id: ctx.tenant_id.as_str().to_string(),
+                memory_id: None,
             });
         }
         Ok(nodes)

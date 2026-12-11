@@ -238,6 +238,16 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         sql: include_str!("../migrations/040_finalize_tenant_schema.sql"),
     },
     EmbeddedMigration {
+        version: 41,
+        name: "041_graph_link_jobs",
+        sql: include_str!("../migrations/041_graph_link_jobs.sql"),
+    },
+    EmbeddedMigration {
+        version: 45,
+        name: "045_graph_app_grants",
+        sql: include_str!("../migrations/045_graph_app_grants.sql"),
+    },
+    EmbeddedMigration {
         version: 46,
         name: "046_fix_governance_notify_trigger",
         sql: include_str!("../migrations/046_fix_governance_notify_trigger.sql"),
@@ -256,6 +266,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         version: 49,
         name: "049_backup_jobs",
         sql: include_str!("../migrations/049_backup_jobs.sql"),
+    },
+    EmbeddedMigration {
+        version: 50,
+        name: "050_graph_link_jobs_owner",
+        sql: include_str!("../migrations/050_graph_link_jobs_owner.sql"),
     },
     EmbeddedMigration {
         version: 51,

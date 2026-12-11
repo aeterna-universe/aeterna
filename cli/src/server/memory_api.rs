@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -46,6 +46,15 @@ pub struct MemorySearchRequest {
     pub filters: serde_json::Map<String, serde_json::Value>,
     #[serde(rename = "contextSummary")]
     pub context_summary: Option<String>,
+    /// Graph retrieval mode: `off`, `fixed_depth`, `anchor_intersection` or
+    /// `ppr`. Omitted: the configured default
+    /// (`providers.graph.retrieval.default_mode`).
+    #[serde(rename = "graphMode", default)]
+    pub graph_mode: Option<String>,
+    /// Valid-time instant (RFC 3339) at which graph edges are evaluated.
+    /// Omitted: now.
+    #[serde(rename = "asOf", default)]
+    pub as_of: Option<String>,
     #[serde(flatten)]
     pub scope: ScopeParams,
 }
@@ -144,6 +153,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/memory/add", post(add_handler))
         .route("/memory/list", post(list_handler))
         .route("/memory/feedback", post(feedback_handler))
+        .route("/memory/link-status", get(link_status_handler))
         .route("/memory/{id}", delete(delete_handler))
         .with_state(state)
 }
@@ -179,6 +189,11 @@ async fn discovery_handler() -> impl IntoResponse {
                 description: "Record memory feedback",
             },
             EndpointInfo {
+                path: "/api/v1/memory/link-status",
+                method: "GET",
+                description: "Graph-linker job counts for the caller's tenant",
+            },
+            EndpointInfo {
                 path: "/api/v1/memory/{id}",
                 method: "DELETE",
                 description: "Delete a memory from a layer",
@@ -197,16 +212,24 @@ async fn search_handler(
         Err(response) => return response,
     };
 
+    let (graph_mode, as_of) =
+        match parse_graph_params(req.graph_mode.as_deref(), req.as_of.as_deref()) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+
     let ctx_for_touch = ctx.clone();
     match state
         .memory_manager
-        .search_text_with_reasoning(
+        .search_text_with_graph(
             ctx,
             &req.query,
             req.limit,
             req.threshold,
             req.filters.into_iter().collect::<HashMap<_, _>>(),
             req.context_summary.as_deref(),
+            graph_mode,
+            as_of,
         )
         .await
     {
@@ -327,6 +350,61 @@ async fn add_handler(
             memory_error_response(&err.to_string(), "memory_add_failed")
         }
     }
+}
+
+/// `GET /api/v1/memory/link-status`: the graph-linker jobs, by status, of
+/// the memories the caller can see in the scope the query names
+/// (`projectId` / `projectName`, `sessionId`, as for search; without a
+/// project, the caller's own private-layer memories and the Tenant layer).
+/// Clients use `open == 0 && total >= memories added` to know that linking
+/// of what they wrote has finished (enqueue is asynchronous, so `total` can
+/// lag the adds briefly).
+async fn link_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(scope): Query<ScopeParams>,
+) -> impl IntoResponse {
+    use storage::graph_link_queue::{GraphLinkQueue, PgGraphLinkQueue};
+
+    let ctx = match scoped_context(&state, &headers, &scope, MEMORY_READ).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let enabled = state.config.providers.graph.linker.enabled;
+    let queue = PgGraphLinkQueue::new(state.postgres.pool().clone());
+    match queue.visible_status_counts(&ctx).await {
+        Ok(counts) => (
+            StatusCode::OK,
+            Json(link_status_body(enabled, ctx.tenant_id.as_str(), counts)),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "link status query failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "link_status_failed",
+                &err.to_string(),
+            )
+        }
+    }
+}
+
+fn link_status_body(
+    linker_enabled: bool,
+    tenant_id: &str,
+    counts: storage::graph_link_queue::LinkStatusCounts,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tenantId": tenant_id,
+        "linkerEnabled": linker_enabled,
+        "pending": counts.pending,
+        "leased": counts.leased,
+        "done": counts.done,
+        "skipped": counts.skipped,
+        "dead": counts.dead,
+        "open": counts.open(),
+        "total": counts.total(),
+    })
 }
 
 async fn list_handler(
@@ -484,6 +562,42 @@ fn check_add_metadata(
             reserved.join(", ")
         ),
     ))
+}
+
+type GraphParams = (
+    Option<memory::graph_retrieval::GraphRetrievalMode>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// Parse the optional `graphMode` / `asOf` search parameters. Both omitted
+/// yields `(None, None)`, which leaves search behaviour exactly as before.
+/// An unknown mode or an `asOf` that is not RFC 3339 is a 400.
+fn parse_graph_params(
+    graph_mode: Option<&str>,
+    as_of: Option<&str>,
+) -> Result<GraphParams, axum::response::Response> {
+    let mode = graph_mode
+        .map(str::parse::<memory::graph_retrieval::GraphRetrievalMode>)
+        .transpose()
+        .map_err(|e| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_graph_mode",
+                &e.to_string(),
+            )
+        })?;
+    let as_of = as_of
+        .map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .map_err(|e| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_as_of",
+                &format!("asOf must be an RFC 3339 timestamp: {e}"),
+            )
+        })?
+        .map(|t| t.with_timezone(&chrono::Utc));
+    Ok((mode, as_of))
 }
 
 pub(crate) fn parse_memory_layer(layer: &str) -> Result<mk_core::types::MemoryLayer, &'static str> {
@@ -818,6 +932,7 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memory::graph_retrieval::GraphRetrievalMode;
 
     #[test]
     fn scope_params_are_read_from_the_body() {
@@ -864,6 +979,122 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(status("qdrant down"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn link_status_body_reports_counts_open_and_total() {
+        let body = link_status_body(
+            true,
+            "t-1",
+            storage::graph_link_queue::LinkStatusCounts {
+                pending: 2,
+                leased: 1,
+                done: 5,
+                skipped: 1,
+                dead: 0,
+            },
+        );
+        assert_eq!(body["tenantId"], "t-1");
+        assert_eq!(body["linkerEnabled"], true);
+        assert_eq!(body["open"], 3);
+        assert_eq!(body["total"], 9);
+        assert_eq!(body["done"], 5);
+    }
+
+    #[test]
+    fn legacy_search_request_without_graph_fields_deserializes_unchanged() {
+        let req: MemorySearchRequest =
+            serde_json::from_str(r#"{"query": "q", "limit": 3}"#).expect("legacy body");
+        assert_eq!(req.limit, 3);
+        assert!(req.graph_mode.is_none());
+        assert!(req.as_of.is_none());
+    }
+
+    #[test]
+    fn search_request_reads_camel_case_graph_fields() {
+        let req: MemorySearchRequest = serde_json::from_str(
+            r#"{"query": "q", "graphMode": "ppr", "asOf": "2025-01-02T03:04:05Z"}"#,
+        )
+        .expect("body");
+        assert_eq!(req.graph_mode.as_deref(), Some("ppr"));
+        assert_eq!(req.as_of.as_deref(), Some("2025-01-02T03:04:05Z"));
+    }
+
+    #[test]
+    fn omitted_graph_params_leave_the_default_behaviour() {
+        let (mode, as_of) = parse_graph_params(None, None).expect("ok");
+        assert!(mode.is_none(), "None means: use the configured default");
+        assert!(as_of.is_none());
+    }
+
+    #[test]
+    fn every_documented_mode_parses() {
+        for (raw, expected) in [
+            ("off", GraphRetrievalMode::Off),
+            ("fixed_depth", GraphRetrievalMode::FixedDepth),
+            (
+                "anchor_intersection",
+                GraphRetrievalMode::AnchorIntersection,
+            ),
+            ("ppr", GraphRetrievalMode::Ppr),
+        ] {
+            let (mode, _) = parse_graph_params(Some(raw), None).expect(raw);
+            assert_eq!(mode, Some(expected));
+        }
+    }
+
+    #[test]
+    fn as_of_is_normalised_to_utc() {
+        let (_, as_of) = parse_graph_params(None, Some("2025-01-02T04:04:05+01:00")).expect("ok");
+        assert_eq!(
+            as_of.expect("as_of").to_rfc3339(),
+            "2025-01-02T03:04:05+00:00"
+        );
+    }
+
+    #[test]
+    fn invalid_mode_is_a_400() {
+        let response = parse_graph_params(Some("bogus"), None).expect_err("must reject");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn invalid_as_of_is_a_400() {
+        let response = parse_graph_params(None, Some("yesterday")).expect_err("must reject");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn graph_annotations_are_serialised_under_metadata_graph() {
+        let mut entry = mk_core::types::MemoryEntry::default();
+        entry.metadata.insert(
+            "graph".to_string(),
+            serde_json::json!({
+                "mode": "anchor_intersection",
+                "score": 0.5,
+                "viaGraph": false,
+                "supersededBy": [],
+                "conflictsWith": [],
+                "fallback": null,
+            }),
+        );
+        let json = serde_json::to_value(MemorySearchResponse {
+            total: 1,
+            items: vec![entry],
+            reasoning: None,
+        })
+        .expect("serialise");
+        let graph = &json["items"][0]["metadata"]["graph"];
+        for key in [
+            "mode",
+            "score",
+            "viaGraph",
+            "supersededBy",
+            "conflictsWith",
+            "fallback",
+        ] {
+            assert!(graph.get(key).is_some(), "missing metadata.graph.{key}");
+        }
     }
 
     #[test]

@@ -33,106 +33,10 @@
 
 use mk_core::types::{MemoryEntry, MemoryLayer, MemoryScope, TenantContext, UserId};
 
-/// Payload / metadata key of the tenant.
-pub const TENANT_KEY: &str = "tenant_id";
-/// Payload / metadata key of the owning user.
-pub const USER_KEY: &str = "user_id";
-/// Payload / metadata key of the owning agent.
-pub const AGENT_KEY: &str = "agent_id";
-/// Payload / metadata key of the owning session.
-pub const SESSION_KEY: &str = "session_id";
-/// Payload / metadata key of the owning project.
-pub const PROJECT_KEY: &str = "project_id";
-/// Payload / metadata key of the owning team.
-pub const TEAM_KEY: &str = "team_id";
-/// Payload / metadata key of the owning org.
-pub const ORG_KEY: &str = "org_id";
-
-/// The owner identifiers below the tenant, stamped on every memory and kept
-/// as top-level, indexed payload fields by the Qdrant provider.
-pub const OWNER_KEYS: [&str; 6] = [
-    USER_KEY,
-    AGENT_KEY,
-    SESSION_KEY,
-    PROJECT_KEY,
-    TEAM_KEY,
-    ORG_KEY,
-];
-
-/// Every memory layer, most specific first.
-pub const ALL_LAYERS: [MemoryLayer; 7] = [
-    MemoryLayer::Agent,
-    MemoryLayer::User,
-    MemoryLayer::Session,
-    MemoryLayer::Project,
-    MemoryLayer::Team,
-    MemoryLayer::Org,
-    MemoryLayer::Tenant,
-];
-
-/// One owner condition of a layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OwnerCondition {
-    /// The memory's `key` equals the value.
-    Equals(&'static str, String),
-    /// The memory has no `key` (missing, null or empty).
-    Absent(&'static str),
-}
-
-/// The conditions a memory of `layer` must meet to be visible to `ctx`
-/// (besides the tenant). `None`: no memory of `layer` is visible to `ctx`.
-/// An empty list: every memory of `layer` in the tenant is visible.
-#[must_use]
-pub fn layer_conditions(layer: MemoryLayer, ctx: &TenantContext) -> Option<Vec<OwnerCondition>> {
-    use OwnerCondition::{Absent, Equals};
-    if ctx.scope.all_owners {
-        return Some(Vec::new());
-    }
-    let user = || Equals(USER_KEY, ctx.user_id.as_str().to_string());
-    let id = |key: &'static str, value: &Option<String>| {
-        value
-            .as_ref()
-            .filter(|v| !v.is_empty())
-            .map(|v| vec![Equals(key, v.clone())])
-    };
-    match layer {
-        MemoryLayer::Agent => Some(vec![
-            user(),
-            match ctx.agent_id.as_ref().filter(|a| !a.is_empty()) {
-                Some(agent) => Equals(AGENT_KEY, agent.clone()),
-                None => Absent(AGENT_KEY),
-            },
-        ]),
-        MemoryLayer::User => Some(vec![user()]),
-        MemoryLayer::Session => id(SESSION_KEY, &ctx.scope.session_id).map(|mut c| {
-            c.insert(0, user());
-            c
-        }),
-        MemoryLayer::Project => id(PROJECT_KEY, &ctx.scope.project_id),
-        MemoryLayer::Team => id(TEAM_KEY, &ctx.scope.team_id),
-        MemoryLayer::Org => id(ORG_KEY, &ctx.scope.org_id),
-        MemoryLayer::Tenant => Some(Vec::new()),
-    }
-}
-
-/// The scope identifier a write to `layer` needs and `ctx` lacks, if any.
-///
-/// A context with [`MemoryScope::all_owners`] cannot write at all (it has no
-/// single owner): reported as `"owner"`.
-#[must_use]
-pub fn missing_identifier(layer: MemoryLayer, ctx: &TenantContext) -> Option<&'static str> {
-    if ctx.scope.all_owners {
-        return Some("owner");
-    }
-    let lacks = |v: &Option<String>| v.as_ref().is_none_or(String::is_empty);
-    match layer {
-        MemoryLayer::Session if lacks(&ctx.scope.session_id) => Some(SESSION_KEY),
-        MemoryLayer::Project if lacks(&ctx.scope.project_id) => Some(PROJECT_KEY),
-        MemoryLayer::Team if lacks(&ctx.scope.team_id) => Some(TEAM_KEY),
-        MemoryLayer::Org if lacks(&ctx.scope.org_id) => Some(ORG_KEY),
-        _ => None,
-    }
-}
+pub use mk_core::visibility::{
+    AGENT_KEY, ALL_LAYERS, ORG_KEY, OWNER_KEYS, OwnerCondition, PROJECT_KEY, SESSION_KEY, TEAM_KEY,
+    TENANT_KEY, USER_KEY, layer_conditions, missing_identifier,
+};
 
 fn metadata_str<'a>(entry: &'a MemoryEntry, key: &str) -> Option<&'a str> {
     entry
@@ -146,16 +50,8 @@ fn metadata_str<'a>(entry: &'a MemoryEntry, key: &str) -> Option<&'a str> {
 /// conditions of its layer for `ctx`.
 #[must_use]
 pub fn is_visible(entry: &MemoryEntry, ctx: &TenantContext) -> bool {
-    if metadata_str(entry, TENANT_KEY) != Some(ctx.tenant_id.as_str()) {
-        return false;
-    }
-    let Some(conditions) = layer_conditions(entry.layer, ctx) else {
-        return false;
-    };
-    conditions.iter().all(|c| match c {
-        OwnerCondition::Equals(key, value) => metadata_str(entry, key) == Some(value.as_str()),
-        OwnerCondition::Absent(key) => metadata_str(entry, key).is_none(),
-    })
+    metadata_str(entry, TENANT_KEY) == Some(ctx.tenant_id.as_str())
+        && mk_core::visibility::owner_visible(entry.layer, ctx, |key| metadata_str(entry, key))
 }
 
 /// Stamp `ctx`'s tenant and owner identifiers on `entry` (the provider's
@@ -277,6 +173,17 @@ pub fn owner_key(entry: &MemoryEntry) -> String {
         MemoryLayer::Tenant => vec![],
     };
     format!("{}|{}", entry.layer, parts.join("|"))
+}
+
+/// The owner identifiers stamped on `entry` (those it has), keyed as in
+/// [`OWNER_KEYS`]. The graph linker copies them onto the memory's graph
+/// node, so graph reads apply the same visibility rule as the providers.
+#[must_use]
+pub fn owner_ids(entry: &MemoryEntry) -> std::collections::BTreeMap<String, String> {
+    OWNER_KEYS
+        .iter()
+        .filter_map(|key| metadata_str(entry, key).map(|v| ((*key).to_string(), v.to_string())))
+        .collect()
 }
 
 #[cfg(test)]

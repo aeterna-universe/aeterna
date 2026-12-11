@@ -13,6 +13,8 @@ pub mod governance;
 pub mod graph;
 pub mod graph_duckdb;
 pub mod graph_event_log;
+pub mod graph_link_queue;
+pub mod graph_ppr;
 pub mod graph_projector;
 pub mod graph_verify;
 pub mod graphrag;
@@ -45,8 +47,15 @@ pub mod tenant_config_provider;
 pub mod tenant_router;
 pub mod tenant_store;
 
+// Re-export graph link queue types
+pub use graph_link_queue::{
+    GraphLinkQueue, InMemoryGraphLinkQueue, JobStatus, LinkJob, LlmJobBudget, PgGraphLinkQueue,
+    QueueError,
+};
+
 // Re-export Redis lock types for job coordination
 pub use account_store::AccountStore;
+pub use graph_ppr::{PprError, PprParams, PprResult, RelationWeights, personalized_pagerank};
 pub use redis::{JobSkipReason, LockResult};
 
 // Re-export generic Redis-backed store
