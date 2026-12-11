@@ -119,6 +119,54 @@ impl std::fmt::Display for Arm {
     }
 }
 
+/// Failed polls in a row that the link wait tolerates before the question
+/// fails: a server that stops answering for a minute or two under linker
+/// load should not cost the question.
+pub const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 5;
+
+/// Counts consecutive failures of a polling loop. Only server errors are
+/// retried; anything else, a cost guard above all, passes through at once.
+///
+/// ```
+/// use aeterna_bench::BenchError;
+/// use aeterna_bench::run::PollErrors;
+/// let mut polls = PollErrors::default();
+/// let down = Err::<u32, _>(BenchError::Server("unreachable".into()));
+/// assert!(matches!(polls.check(down), Ok(None))); // retry
+/// assert!(matches!(polls.check(Ok(3)), Ok(Some(3))));
+/// ```
+#[derive(Debug, Default)]
+pub struct PollErrors {
+    consecutive: u32,
+}
+
+impl PollErrors {
+    /// Record one poll: `Ok(Some(value))` on success, `Ok(None)` when a
+    /// server error should be retried, `Err` when it is not retryable or
+    /// [`MAX_CONSECUTIVE_POLL_ERRORS`] were reached in a row.
+    ///
+    /// # Errors
+    ///
+    /// The poll's own error, as described above.
+    pub fn check<T>(&mut self, result: Result<T, BenchError>) -> Result<Option<T>, BenchError> {
+        match result {
+            Ok(value) => {
+                self.consecutive = 0;
+                Ok(Some(value))
+            }
+            Err(BenchError::Server(msg)) => {
+                self.consecutive += 1;
+                if self.consecutive >= MAX_CONSECUTIVE_POLL_ERRORS {
+                    return Err(BenchError::Server(msg));
+                }
+                tracing::warn!(attempt = self.consecutive, error = %msg, "poll failed; retrying");
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
 /// Run configuration (from the command line).
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -676,8 +724,16 @@ async fn ingest_and_search(
     let last_add = Instant::now();
 
     let link_started = Instant::now();
+    let mut polls = PollErrors::default();
     loop {
-        let status = ctx.server.link_status(slug).await?;
+        let Some(status) = polls.check(ctx.server.link_status(slug).await)? else {
+            if link_started.elapsed() >= ctx.config.link_timeout {
+                out.link_timed_out = true;
+                break;
+            }
+            tokio::time::sleep(ctx.config.poll_interval).await;
+            continue;
+        };
         if !status.linker_enabled {
             break;
         }
@@ -690,7 +746,7 @@ async fn ingest_and_search(
             out.link_dead_jobs = status.dead;
             break;
         }
-        ctx.refresh_server_usage().await?;
+        polls.check(ctx.refresh_server_usage().await)?;
         tokio::time::sleep(ctx.config.poll_interval).await;
     }
     out.link_wait_secs = link_started.elapsed().as_secs_f64();
@@ -989,6 +1045,28 @@ mod tests {
             vec!["s1", "s2"]
         );
         assert!(hit_sessions(&hit("cmp_2", json!({})), &members).is_empty());
+    }
+
+    #[test]
+    fn a_briefly_unreachable_server_is_retried_but_not_forever() {
+        let down = || Err::<u32, _>(BenchError::Server("error sending request".into()));
+        let mut polls = PollErrors::default();
+        for _ in 1..MAX_CONSECUTIVE_POLL_ERRORS {
+            assert!(matches!(polls.check(down()), Ok(None)));
+        }
+        // A success resets the count.
+        assert!(matches!(polls.check(Ok(7)), Ok(Some(7))));
+        for _ in 1..MAX_CONSECUTIVE_POLL_ERRORS {
+            assert!(matches!(polls.check(down()), Ok(None)));
+        }
+        assert!(matches!(polls.check(down()), Err(BenchError::Server(_))));
+    }
+
+    #[test]
+    fn a_cost_guard_is_never_retried() {
+        let mut polls = PollErrors::default();
+        let r = polls.check(Err::<(), _>(BenchError::Budget("max input tokens".into())));
+        assert!(matches!(r, Err(BenchError::Budget(_))));
     }
 
     #[test]
