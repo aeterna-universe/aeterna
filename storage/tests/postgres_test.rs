@@ -947,6 +947,62 @@ async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
     assert!(roles.is_empty(), "{roles:?}");
 }
 
+/// An administrator the identity provider deactivated (`is_active` cleared,
+/// `status` untouched: what IdP sync writes) cannot log in, so they do not
+/// count as the tenant's remaining TenantAdmin (migration 067).
+#[tokio::test]
+async fn an_idp_deactivated_admin_is_not_the_tenants_remaining_admin() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let working = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let deactivated = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), working.clone());
+    for user in [&working, &deactivated] {
+        sqlx::query(
+            "INSERT INTO users (id, email, name, status) VALUES ($1::uuid, $2, $3, 'active')",
+        )
+        .bind(user.as_str())
+        .bind(format!("{}@example.test", user.as_str()))
+        .bind(user.as_str())
+        .execute(backend.admin_pool())
+        .await
+        .expect("provision user");
+        backend
+            .admit_member_admin(tenant_id.as_str(), user.as_str(), "idp_sync")
+            .await
+            .expect("membership");
+        backend
+            .assign_role_scoped(&ctx, user, tenant_id.as_str(), Role::TenantAdmin.into())
+            .await
+            .expect("tenant admin");
+    }
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1::uuid")
+        .bind(deactivated.as_str())
+        .execute(backend.admin_pool())
+        .await
+        .expect("deactivate");
+
+    let mut conn = backend.admin_pool().acquire().await.expect("conn");
+    assert_eq!(
+        storage::authz_store::tenant_admin_count(&mut conn, tenant_id.as_str())
+            .await
+            .expect("count"),
+        1,
+        "a user who cannot log in was counted as an effective TenantAdmin"
+    );
+    drop(conn);
+    assert!(
+        backend
+            .remove_role_scoped(&ctx, &working, tenant_id.as_str(), Role::TenantAdmin.into())
+            .await
+            .is_err(),
+        "the tenant's last working TenantAdmin was removed"
+    );
+}
+
 /// Re-creating a unit that already exists (same tenant, parent and name)
 /// keeps the stored unit and returns its id, so a manifest re-apply can
 /// attach children to it.
