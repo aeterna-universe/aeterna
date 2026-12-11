@@ -20,6 +20,7 @@ members = [
     "observability",
     "cross-tests",
     "backup",
+    "bench",
 ]
 
 # Single source of truth for the product version.
