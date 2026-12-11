@@ -107,6 +107,13 @@ pub enum JudgeVerdict {
 /// surrounding punctuation and markup. A judge that reasons before it
 /// answers is read from its last non-empty line, when that line is the
 /// verdict alone.
+///
+/// ```
+/// use aeterna_bench::prompts::{parse_judge, JudgeVerdict};
+/// assert_eq!(parse_judge("Yes."), JudgeVerdict::Yes);
+/// assert_eq!(parse_judge("It matches.\n\n**no**"), JudgeVerdict::No);
+/// assert_eq!(parse_judge("so it is yes"), JudgeVerdict::Unparseable);
+/// ```
 #[must_use]
 pub fn parse_judge(reply: &str) -> JudgeVerdict {
     fn words(text: &str) -> impl Iterator<Item = String> + '_ {
