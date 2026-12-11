@@ -104,16 +104,30 @@ pub enum JudgeVerdict {
 }
 
 /// Read a judge reply: the first word, case-insensitive, ignoring
-/// surrounding punctuation and markup.
+/// surrounding punctuation and markup. A judge that reasons before it
+/// answers is read from its last non-empty line, when that line is the
+/// verdict alone.
 #[must_use]
 pub fn parse_judge(reply: &str) -> JudgeVerdict {
-    let first = reply
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .find(|w| !w.is_empty())
-        .map(str::to_ascii_lowercase);
-    match first.as_deref() {
-        Some("yes") => JudgeVerdict::Yes,
-        Some("no") => JudgeVerdict::No,
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+    }
+    fn verdict(word: &str) -> Option<JudgeVerdict> {
+        match word {
+            "yes" => Some(JudgeVerdict::Yes),
+            "no" => Some(JudgeVerdict::No),
+            _ => None,
+        }
+    }
+    if let Some(v) = words(reply).next().as_deref().and_then(verdict) {
+        return v;
+    }
+    let last_line = reply.lines().rev().find(|l| !l.trim().is_empty());
+    let mut last = last_line.map(words).into_iter().flatten();
+    match (last.next(), last.next()) {
+        (Some(only), None) => verdict(&only).unwrap_or(JudgeVerdict::Unparseable),
         _ => JudgeVerdict::Unparseable,
     }
 }
@@ -134,6 +148,22 @@ mod tests {
             haystack_sessions: vec![],
             answer_session_ids: vec![],
         }
+    }
+
+    #[test]
+    fn judge_verdict_after_reasoning_is_read_from_a_last_line_of_its_own() {
+        let reply = "The response says two months, which matches.\n\nyes";
+        assert_eq!(parse_judge(reply), JudgeVerdict::Yes);
+        assert_eq!(
+            parse_judge("It names another city.\n**No.**\n"),
+            JudgeVerdict::No
+        );
+        // A sentence that merely ends in the word is not a verdict.
+        assert_eq!(
+            parse_judge("The answer is wrong, so I say no"),
+            JudgeVerdict::Unparseable
+        );
+        assert_eq!(parse_judge("Maybe.\nUnclear"), JudgeVerdict::Unparseable);
     }
 
     #[test]
