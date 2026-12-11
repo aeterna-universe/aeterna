@@ -144,6 +144,14 @@ async fn approve_remediation(
             "not_found",
             "Remediation request not found",
         ),
+        Err(RemediationStoreError::Backend(e)) => {
+            tracing::error!(error = %e, "remediation store unavailable");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "The remediation store is unavailable; retry",
+            )
+        }
         Err(e) => error_response(StatusCode::CONFLICT, "approve_failed", &e.to_string()),
     }
 }
@@ -176,6 +184,14 @@ async fn reject_remediation(
             "not_found",
             "Remediation request not found",
         ),
+        Err(RemediationStoreError::Backend(e)) => {
+            tracing::error!(error = %e, "remediation store unavailable");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "The remediation store is unavailable; retry",
+            )
+        }
         Err(e) => error_response(StatusCode::CONFLICT, "reject_failed", &e.to_string()),
     }
 }

@@ -1,4 +1,4 @@
-# Authorization migrations 059-066: rollback and locking
+# Authorization migrations 059-067: rollback and locking
 
 Migrations are forward-only (`aeterna admin migrate down` answers
 `down_migrations_not_supported`). This page says what each authorization
@@ -19,6 +19,7 @@ Take a database backup before applying them, and before any manual undo.
 | 064 `tenant_members` | Tenant membership separate from roles; `users.home_tenant_id`. Backfilled from `user_roles`. | Ignores both; membership is again implied by a role. |
 | 065 `effective_tenant_admins` | Redefines `aeterna_check_tenant_admins()` to count only tenant-scope TenantAdmin rows of active users; deletes sub-unit TenantAdmin rows. | The deleted rows are gone (they granted nothing). The redefined check stays. |
 | 066 `tenant_config_version` | `tenant_config_documents.version` for compare-and-swap writes. | Ignores the column. |
+| 067 `login_capable_tenant_admins` | Redefines `aeterna_check_tenant_admins()` again: a user the identity provider deactivated (`is_active = false`) is not counted as a remaining TenantAdmin. | The redefined check stays. |
 
 ## Undo by hand before deploying an older binary
 
@@ -48,6 +49,33 @@ again from `user_roles`).
 The sub-unit TenantAdmin rows migration 065 deletes are not restorable
 from the database; restore them from the backup if an older binary needs
 them (they granted nothing in any version since 059).
+
+## After upgrading: review the backfilled memberships
+
+Migration 064 gives every user who held a role in a tenant a membership of
+that tenant (`source = 'backfill'`). Before 064, a TenantAdmin could grant
+a role to any user id, including a user of another tenant. Such a grant
+became a membership in the backfill, and nothing removes it later.
+
+List the backfilled memberships of users who belong to more than one
+tenant, with the roles behind each, and check the ones you do not expect:
+
+```sql
+SELECT m.user_id, u.email, m.tenant_id,
+       array_agg(DISTINCT r.role) AS roles,
+       min(r.created_at) AS first_granted
+  FROM tenant_members m
+  JOIN users u ON u.id::text = m.user_id
+  LEFT JOIN user_roles r
+         ON r.tenant_id = m.tenant_id AND r.user_id = m.user_id
+ WHERE m.source = 'backfill'
+   AND (SELECT count(*) FROM tenant_members o WHERE o.user_id = m.user_id) > 1
+ GROUP BY m.user_id, u.email, m.tenant_id
+ ORDER BY m.user_id, first_granted;
+```
+
+Remove a membership that should not exist through the tenant's member
+removal, so that the user's roles in that tenant go with it.
 
 ## Lock ordering
 

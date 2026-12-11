@@ -51,6 +51,15 @@ that append to `X-Forwarded-For` (entries further left are client-supplied
 and ignored). Without Redis the limit is not enforced, and a Redis error
 lets the request through (logged).
 
+When the address the limit would be counted for is private, loopback or
+link-local, it is a proxy (the ingress in front of the replicas), not a
+client, and every client shares it. Counting the per-client limit there
+would let one anonymous client block login and token refresh for everyone,
+so those requests are counted in a shared window with its own limit,
+`AETERNA_AUTH_RATE_LIMIT_SHARED_PER_MINUTE` (default 600), and the server
+logs a warning once. That shared window is a ceiling, not a per-client
+limit: set `AETERNA_TRUSTED_PROXY_HOPS` in every deployment behind a proxy.
+
 Cross-origin requests are allowed only from the origins listed in
 `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none
 (any origin only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`).

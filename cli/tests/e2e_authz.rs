@@ -4835,9 +4835,9 @@ async fn r4_r6_a_refresh_token_logout_ends_the_session_everywhere() {
     w.teardown().await;
 }
 
-/// R7: a captured, correctly signed GitHub delivery is accepted once,
-/// whatever delivery id or event type it is replayed with, and org syncs are
-/// coalesced per organisation across replicas.
+/// R7: a captured, correctly signed GitHub delivery id is accepted once, a
+/// captured body is not replayed as an event that is acted on as sent, and
+/// org syncs are coalesced per organisation across replicas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r4_r7_a_signed_webhook_body_is_accepted_once() {
@@ -4886,20 +4886,20 @@ async fn r4_r7_a_signed_webhook_body_is_accepted_once() {
     assert_eq!(body["sync"], "triggered", "{body}");
     let (s, _) = send(a.clone(), "membership", "d-1", membership("m1")).await;
     assert_eq!(s, StatusCode::CONFLICT, "replayed delivery id");
-    // The same signed body under a fresh delivery id, on another replica,
-    // or as another event type: a replay.
-    let (s, body) = send(b.clone(), "membership", "d-2", membership("m1")).await;
-    assert_eq!(
-        s,
-        StatusCode::CONFLICT,
-        "replayed body, new delivery id: {body}"
-    );
-    let (s, body) = send(a.clone(), "team", "d-3", membership("m1")).await;
+    // The same signed body under a fresh delivery id as an event that is
+    // acted on as sent: a replay, on any replica.
+    let (s, body) = send(b.clone(), "push", "d-2", membership("m1")).await;
     assert_eq!(
         s,
         StatusCode::CONFLICT,
         "replayed body as another event: {body}"
     );
+    // GitHub repeats organisation event bodies (remove, add, remove again
+    // sends the first body twice), and they only schedule a full sync: the
+    // repeat is accepted and covered by the pending sync.
+    let (s, body) = send(b.clone(), "membership", "d-3", membership("m1")).await;
+    assert_eq!(s, StatusCode::OK, "repeated organisation event: {body}");
+    assert_eq!(body["sync"], "coalesced", "{body}");
 
     // A new event for the same organisation while a sync is pending is
     // covered by it, on any replica.
@@ -5155,8 +5155,13 @@ async fn r4_lifecycle_stores_are_shared_between_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
+    // The test client reaches the servers over loopback, as a proxy would:
+    // one trusted hop makes the forwarded address the client.
     let opts = ServerOpts {
-        extra_env: vec![("AETERNA_AUTH_RATE_LIMIT_PER_MINUTE".into(), "5".into())],
+        extra_env: vec![
+            ("AETERNA_AUTH_RATE_LIMIT_PER_MINUTE".into(), "5".into()),
+            ("AETERNA_TRUSTED_PROXY_HOPS".into(), "1".into()),
+        ],
         ..ServerOpts::default()
     };
     let w = World::build_with("r4_auth_rate", &opts).await;
@@ -5171,6 +5176,7 @@ async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
         };
         let resp = http
             .post(format!("{base}/api/v1/auth/plugin/refresh"))
+            .header("X-Forwarded-For", "203.0.113.9")
             .json(&json!({"refresh_token": format!("guess-{i}")}))
             .send()
             .await
@@ -5187,6 +5193,32 @@ async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
             .all(|s| *s == StatusCode::TOO_MANY_REQUESTS),
         "the sixth guess within a minute, on any replica, must be refused: {statuses:?}"
     );
+    // One client spending its limit does not spend anyone else's: another
+    // client behind the same proxy is still answered.
+    let resp = http
+        .post(format!("{}/api/v1/auth/plugin/refresh", w.server.base))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .json(&json!({"refresh_token": "another-client"}))
+        .send()
+        .await
+        .expect("refresh");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // Nor do clients that cannot be told apart (no forwarded address, the
+    // peer is the proxy) share the per-client limit: they are counted in
+    // the proxy's own, higher window.
+    for i in 0..8 {
+        let resp = http
+            .post(format!("{}/api/v1/auth/plugin/refresh", w.server.base))
+            .json(&json!({"refresh_token": format!("unforwarded-{i}")}))
+            .send()
+            .await
+            .expect("refresh");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "request {i} from behind the proxy was refused by the per-client limit"
+        );
+    }
     // Authenticated API traffic is not counted against it.
     let (s, b) = w
         .api("alice")

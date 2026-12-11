@@ -24,9 +24,18 @@ pub(crate) const MAX_WEBHOOK_BODY: usize = 25 * 1024 * 1024;
 /// `X-Hub-Signature-256` HMAC over the raw body, checked before anything
 /// else is read. The signature covers only the body (`X-GitHub-Delivery` and
 /// `X-GitHub-Event` are unsigned), so a delivery is accepted once by its
-/// delivery id and once by the SHA-256 of its body, for a week, on every
-/// replica (Postgres): a captured body cannot be replayed under a new
+/// delivery id, for a week, on every replica (Postgres), and a body that
+/// was already received is refused under a new delivery id for every event
+/// that is acted on as sent: a captured body cannot be replayed under a new
 /// delivery id or another event type.
+///
+/// The organisation events (`organization`, `team`, `membership`, `member`)
+/// are the exception: they only schedule a debounced full sync that reads
+/// the organisation as it is, so a repeat changes nothing a replay could
+/// abuse, and GitHub itself repeats them. Their payloads carry no timestamp,
+/// so removing a member, adding them back and removing them again sends the
+/// first body a second time; refusing it would leave the member in place
+/// until the next full sync.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/webhooks/github", post(handle_github_webhook))
@@ -51,19 +60,31 @@ fn github_signature_is_valid(secret: &str, signature: Option<&str>, body: &[u8])
     mac.verify_slice(&expected).is_ok()
 }
 
+/// The event types that only schedule a full organisation sync
+/// ([`handle_org_sync_webhook`]).
+fn is_org_sync_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "organization" | "team" | "membership" | "member"
+    )
+}
+
 /// Record delivery `id` of `provider` and the SHA-256 of its `body`;
-/// `false` when either was seen before (a replay), and then nothing is
-/// recorded. Deliveries older than a week are forgotten.
+/// `false` for a replay, and then nothing is recorded. A delivery id seen
+/// before is always a replay. A body seen before is a replay unless
+/// `body_may_repeat` (an event whose handling is idempotent and whose
+/// payload legitimately repeats). Deliveries older than a week are
+/// forgotten.
 async fn first_delivery(
-    state: &AppState,
+    pool: &sqlx::PgPool,
     provider: &str,
     id: &str,
     body: &[u8],
+    body_may_repeat: bool,
 ) -> Result<bool, sqlx::Error> {
     use sha2::Digest;
     let body_key = format!("{provider}:body");
     let body_hash = hex::encode(sha2::Sha256::digest(body));
-    let pool = state.postgres.pool();
     sqlx::query(
         "DELETE FROM webhook_deliveries WHERE received_at < NOW() - INTERVAL '7 days' \
          AND provider NOT LIKE '%:sync-pending'",
@@ -72,8 +93,11 @@ async fn first_delivery(
     .await?;
     let mut tx = pool.begin().await?;
     let mut first = true;
-    for (provider, key) in [(provider, id), (body_key.as_str(), body_hash.as_str())] {
-        first &= sqlx::query(
+    for (provider, key, may_repeat) in [
+        (provider, id, false),
+        (body_key.as_str(), body_hash.as_str(), body_may_repeat),
+    ] {
+        let inserted = sqlx::query(
             "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
              ON CONFLICT (provider, delivery_id) DO NOTHING",
         )
@@ -83,6 +107,7 @@ async fn first_delivery(
         .await?
         .rows_affected()
             == 1;
+        first &= inserted || may_repeat;
     }
     if first {
         tx.commit().await?;
@@ -118,7 +143,15 @@ async fn handle_github_webhook(
     else {
         return webhook_error(StatusCode::BAD_REQUEST, "Missing X-GitHub-Delivery header");
     };
-    match first_delivery(&state, "github", delivery, &body).await {
+    match first_delivery(
+        state.postgres.pool(),
+        "github",
+        delivery,
+        &body,
+        is_org_sync_event(event_type),
+    )
+    .await
+    {
         Ok(true) => {}
         Ok(false) => return webhook_error(StatusCode::CONFLICT, "Delivery already received"),
         Err(err) => {
@@ -131,10 +164,7 @@ async fn handle_github_webhook(
     if event_type == "ping" {
         return (StatusCode::OK, Json(json!({"status": "pong"}))).into_response();
     }
-    if matches!(
-        event_type,
-        "organization" | "team" | "membership" | "member"
-    ) {
+    if is_org_sync_event(event_type) {
         return handle_org_sync_webhook(&state, event_type, &body).await;
     }
 
@@ -339,25 +369,44 @@ fn sync_debounce() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// Schedule one org sync for `org_name`, debounced across replicas: the
-/// first delivery records a pending marker (Postgres) and starts a sync
-/// after the debounce window; later deliveries while it is pending are
-/// covered by it (`Ok(false)`). The marker is removed just before the sync
-/// reads the organisation, so a change after that schedules another sync:
-/// nothing is lost. A marker left by a replica that died is dropped after
-/// the window plus a minute.
-async fn schedule_org_sync(state: &Arc<AppState>, org_name: &str) -> Result<bool, sqlx::Error> {
-    let pool = state.postgres.pool();
-    let debounce = sync_debounce();
-    sqlx::query(
-        "DELETE FROM webhook_deliveries WHERE provider = $1 \
-         AND received_at < NOW() - make_interval(secs => $2)",
+/// How long after its debounce window a pending marker is taken to be
+/// orphaned: the replica that held it restarted before running the sync.
+const SYNC_ORPHANED_AFTER_SECS: f64 = 60.0;
+
+/// Take over the pending org syncs whose replica did not run them: markers
+/// older than the debounce window plus [`SYNC_ORPHANED_AFTER_SECS`], or only
+/// the one of `org_name`. The claim removes the marker in one statement, so
+/// of several replicas claiming at once exactly one gets each marker.
+async fn claim_orphaned_org_syncs(
+    pool: &sqlx::PgPool,
+    org_name: Option<&str>,
+    debounce: std::time::Duration,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "DELETE FROM webhook_deliveries \
+          WHERE provider = $1 AND ($2::text IS NULL OR delivery_id = $2) \
+            AND received_at < NOW() - make_interval(secs => $3) \
+         RETURNING delivery_id",
     )
     .bind(SYNC_PENDING)
-    .bind(debounce.as_secs_f64() + 60.0)
-    .execute(pool)
-    .await?;
-    let scheduled = sqlx::query(
+    .bind(org_name)
+    .bind(debounce.as_secs_f64() + SYNC_ORPHANED_AFTER_SECS)
+    .fetch_all(pool)
+    .await
+}
+
+/// Record that an org sync of `org_name` is pending. `Ok(true)` when this
+/// call now owns the sync (it must run it): the organisation had no pending
+/// marker, or its marker was orphaned. `Ok(false)` when a live pending sync
+/// covers this delivery.
+async fn mark_org_sync_pending(
+    pool: &sqlx::PgPool,
+    org_name: &str,
+    debounce: std::time::Duration,
+) -> Result<bool, sqlx::Error> {
+    // An orphaned marker would otherwise swallow this delivery.
+    claim_orphaned_org_syncs(pool, Some(org_name), debounce).await?;
+    Ok(sqlx::query(
         "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
          ON CONFLICT (provider, delivery_id) DO NOTHING",
     )
@@ -366,26 +415,57 @@ async fn schedule_org_sync(state: &Arc<AppState>, org_name: &str) -> Result<bool
     .execute(pool)
     .await?
     .rows_affected()
-        == 1;
+        == 1)
+}
+
+/// Schedule one org sync for `org_name`, debounced across replicas: the
+/// first delivery records a pending marker (Postgres) and starts a sync
+/// after the debounce window; later deliveries while it is pending are
+/// covered by it (`Ok(false)`). The marker is removed just before the sync
+/// reads the organisation, so a change after that schedules another sync:
+/// nothing is lost. A marker left by a replica that restarted before its
+/// sync ran is taken over, by the next delivery for the organisation or by
+/// [`recover_orphaned_org_syncs`] on any replica: the sync is not dropped.
+async fn schedule_org_sync(state: &Arc<AppState>, org_name: &str) -> Result<bool, sqlx::Error> {
+    let debounce = sync_debounce();
+    let scheduled = mark_org_sync_pending(state.postgres.pool(), org_name, debounce).await?;
     if scheduled {
-        let state = state.clone();
-        let org_name = org_name.to_string();
-        tokio::spawn(async move {
-            tokio::time::sleep(debounce).await;
-            if let Err(err) = sqlx::query(
-                "DELETE FROM webhook_deliveries WHERE provider = $1 AND delivery_id = $2",
-            )
-            .bind(SYNC_PENDING)
-            .bind(&org_name)
-            .execute(state.postgres.pool())
-            .await
-            {
-                tracing::warn!(error = %err, "clearing the pending org sync failed");
-            }
-            trigger_incremental_sync(&state, &org_name).await;
-        });
+        spawn_pending_org_sync(state.clone(), org_name.to_string(), debounce);
     }
     Ok(scheduled)
+}
+
+/// After `wait`, clear the pending marker of `org_name` and run its sync.
+fn spawn_pending_org_sync(state: Arc<AppState>, org_name: String, wait: std::time::Duration) {
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        if let Err(err) =
+            sqlx::query("DELETE FROM webhook_deliveries WHERE provider = $1 AND delivery_id = $2")
+                .bind(SYNC_PENDING)
+                .bind(&org_name)
+                .execute(state.postgres.pool())
+                .await
+        {
+            tracing::warn!(error = %err, "clearing the pending org sync failed");
+        }
+        trigger_incremental_sync(&state, &org_name).await;
+    });
+}
+
+/// Run the webhook-triggered org syncs that were pending on a replica which
+/// restarted before running them. Called periodically on every replica; the
+/// claim is atomic, so each orphaned sync runs once.
+pub(crate) async fn recover_orphaned_org_syncs(state: &Arc<AppState>) {
+    match claim_orphaned_org_syncs(state.postgres.pool(), None, sync_debounce()).await {
+        Ok(orgs) => {
+            for org_name in orgs {
+                tracing::info!(org = %org_name, "running an org sync left pending by another replica");
+                let state = state.clone();
+                tokio::spawn(async move { trigger_incremental_sync(&state, &org_name).await });
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "recovering pending org syncs failed"),
+    }
 }
 
 #[tracing::instrument(skip_all, fields(org_name))]
@@ -567,6 +647,52 @@ async fn handle_event(state: &Arc<AppState>, event: WebhookEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A delivery id is accepted once. A body already received is a replay
+    /// under a new delivery id, except for the organisation events, whose
+    /// payloads repeat (remove, add, remove again) and only schedule a sync.
+    #[tokio::test]
+    async fn a_repeated_body_is_a_replay_only_where_it_is_acted_on() {
+        let Some(fx) = testing::postgres().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let run = uuid::Uuid::new_v4();
+        let provider = format!("test-{run}");
+        let removed = br#"{"action":"removed","membership":{"user":{"login":"m"}}}"#;
+        let id = |n: u32| format!("{run}-{n}");
+
+        assert!(
+            first_delivery(&pool, &provider, &id(1), removed, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !first_delivery(&pool, &provider, &id(1), removed, true)
+                .await
+                .unwrap(),
+            "a delivery id was accepted twice"
+        );
+        assert!(
+            first_delivery(&pool, &provider, &id(2), removed, true)
+                .await
+                .unwrap(),
+            "the second removal of the same member was dropped as a replay"
+        );
+        assert!(
+            !first_delivery(&pool, &provider, &id(3), removed, false)
+                .await
+                .unwrap(),
+            "a captured body was replayed as an event that is acted on"
+        );
+        // The refused delivery recorded nothing: its id is still unused.
+        assert!(
+            first_delivery(&pool, &provider, &id(3), b"another body", false)
+                .await
+                .unwrap()
+        );
+    }
     use crate::server::PluginAuthState;
     use crate::server::plugin_auth::{RefreshTokenStore, RefreshTokenStoreBackend};
     use agent_a2a::config::TrustedIdentityConfig;
@@ -1084,5 +1210,65 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A pending org sync whose replica restarted is not dropped: once the
+    /// marker is orphaned, exactly one claimer takes it over, and a new
+    /// delivery for the organisation owns a sync again.
+    #[tokio::test]
+    async fn an_orphaned_pending_org_sync_is_taken_over_once() {
+        let Some(fx) = testing::postgres().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let debounce = std::time::Duration::from_secs(10);
+        let org = format!("org-{}", uuid::Uuid::new_v4());
+        let other = format!("org-{}", uuid::Uuid::new_v4());
+
+        assert!(mark_org_sync_pending(&pool, &org, debounce).await.unwrap());
+        assert!(
+            !mark_org_sync_pending(&pool, &org, debounce).await.unwrap(),
+            "a delivery within the window scheduled a second sync"
+        );
+        assert!(
+            !claim_orphaned_org_syncs(&pool, None, debounce)
+                .await
+                .unwrap()
+                .contains(&org),
+            "a live pending sync was taken over"
+        );
+
+        // The replica holding both syncs restarts: the markers age.
+        assert!(
+            mark_org_sync_pending(&pool, &other, debounce)
+                .await
+                .unwrap()
+        );
+        sqlx::query(
+            "UPDATE webhook_deliveries SET received_at = NOW() - INTERVAL '5 minutes' \
+              WHERE provider = $1 AND delivery_id = ANY($2)",
+        )
+        .bind(SYNC_PENDING)
+        .bind(vec![org.clone(), other.clone()])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            mark_org_sync_pending(&pool, &org, debounce).await.unwrap(),
+            "a delivery was swallowed by an orphaned marker"
+        );
+        let (a, b) = tokio::join!(
+            claim_orphaned_org_syncs(&pool, None, debounce),
+            claim_orphaned_org_syncs(&pool, None, debounce)
+        );
+        let claims = [a.unwrap(), b.unwrap()].concat();
+        assert_eq!(
+            claims.iter().filter(|o| **o == other).count(),
+            1,
+            "an orphaned sync was not run exactly once"
+        );
+        assert!(!claims.contains(&org));
     }
 }

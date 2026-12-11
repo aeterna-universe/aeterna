@@ -706,7 +706,8 @@ impl PostgresGdprStorage {
         let (subject_is_admin, others): (bool, i64) = sqlx::query_as(
             "SELECT bool_or(r.user_id = $2), \
                     COUNT(DISTINCT r.user_id) FILTER (WHERE r.user_id <> $2 \
-                        AND u.status = 'active' AND u.deleted_at IS NULL) \
+                        AND u.status = 'active' AND u.is_active \
+                        AND u.deleted_at IS NULL) \
                FROM user_roles r LEFT JOIN users u ON u.id::text = r.user_id \
               WHERE r.tenant_id = $1 AND r.unit_id = r.tenant_id \
                 AND lower(r.role) = 'tenantadmin'",

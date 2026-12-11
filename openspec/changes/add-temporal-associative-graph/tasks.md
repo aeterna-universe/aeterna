@@ -96,3 +96,10 @@ Every task is test-first: write the failing test named in the task, then impleme
 - [x] 11.7 Link queue: serialised claims with per-tenant ranking, attempts on lease reclaim, zero budget, budget-window GC, entity-edge endpoint check, hashed and quoted Iceberg identifiers.
 - [x] 11.8 Timestamp range validation at the write and tool boundary; clamped read filters.
 - [x] 11.9 Docker-dependent graph tests are `#[ignore]` with a reason instead of returning early.
+
+## 12. Tool-written graph links on a shared store (design D21)
+
+- [x] 12.1 `storage/src/tool_graph.rs`: the `ToolGraphStore` trait, `PgToolGraphStore`, and `InMemoryToolGraphStore` (tests). One contract test run against both; a two-pool test that a link written through one pool is read through the other.
+- [x] 12.2 `storage/migrations/068_tool_graph.sql`: `tool_graph_nodes` and `tool_graph_edges` with row-level security on the tenant; both tables in the tenant purge (`storage/src/cascade.rs`).
+- [x] 12.3 `tools/src/graph/mod.rs`: the eight tools use `ToolGraphStore`; traversal is one query per level, with depth and visited-node caps.
+- [x] 12.4 `tools/src/server.rs` and `cli/src/server/bootstrap.rs`: the tools are registered through `McpServer::with_tool_graph_store` with the Postgres store when the graph is enabled; `DuckDbGraphStore` no longer creates the `graph_nodes` and `graph_edges` tables.

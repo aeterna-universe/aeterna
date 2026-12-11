@@ -477,7 +477,27 @@ async fn create_handler(
         return response;
     }
     // A create never replaces an item: that would hand the existing item
-    // (and its owning unit) to whoever names a unit they curate.
+    // (and its owning unit) to whoever names a unit they curate. The check
+    // and the write below are one step across replicas: creates of the same
+    // path in a tenant are serialised, so the second one sees the first.
+    let _create_lock = match lock_knowledge_path(
+        state.postgres.pool(),
+        ctx.tenant_id.as_str(),
+        &req.path,
+        CREATE_LOCK_WAIT,
+    )
+    .await
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::warn!(error = %e, "knowledge create lock not acquired");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "create_busy",
+                "Another create of this path is in progress; retry",
+            );
+        }
+    };
     match path_taken(&state, &ctx, &req.path).await {
         Ok(false) => {}
         Ok(true) => return path_taken_response(&req.path),
@@ -1684,6 +1704,38 @@ fn knowledge_entry_with_relations_to_item(
 /// are paths across layers ([`find_entry_by_id`]), so a create at another
 /// layer would shadow the existing item. A repository error refuses (500):
 /// a create must never proceed on an unknown answer.
+/// How long a create waits for another create of the same path.
+const CREATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Serialise the creates of `path` in `tenant_id` across every replica: a
+/// transaction holding a Postgres advisory lock on the pair. The lock is
+/// held until the returned transaction is dropped, and is released by
+/// Postgres if this replica dies. Waits at most `wait` for another holder.
+///
+/// # Errors
+/// The database failed, or the lock was not free within `wait`.
+async fn lock_knowledge_path(
+    pool: &sqlx::PgPool,
+    tenant_id: &str,
+    path: &str,
+    wait: std::time::Duration,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", wait.as_millis().max(1)))
+        .execute(&mut *tx)
+        .await?;
+    // The length prefix keeps (tenant, path) pairs from running together.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "knowledge-create:{}:{tenant_id}:{path}",
+            tenant_id.len()
+        ))
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 async fn path_taken(
     state: &AppState,
     ctx: &mk_core::types::TenantContext,
@@ -3656,5 +3708,40 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["error"], "stale_promotion");
+    }
+
+    /// The multi-replica rule: while one replica is creating a path, another
+    /// replica's create of the same path in the same tenant waits for it;
+    /// other paths and other tenants are not held up.
+    #[tokio::test]
+    async fn creates_of_one_path_are_serialised_across_replicas() {
+        let Some(fx) = testing::postgres().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let replica_a = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let replica_b = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let short = std::time::Duration::from_millis(200);
+
+        let held = lock_knowledge_path(&replica_a, &tenant, "specs/a.md", short)
+            .await
+            .expect("first create");
+        assert!(
+            lock_knowledge_path(&replica_b, &tenant, "specs/a.md", short)
+                .await
+                .is_err(),
+            "two creates of one path ran at once"
+        );
+        lock_knowledge_path(&replica_b, &tenant, "specs/b.md", short)
+            .await
+            .expect("another path is free");
+        lock_knowledge_path(&replica_b, "another-tenant", "specs/a.md", short)
+            .await
+            .expect("another tenant is free");
+        drop(held);
+        lock_knowledge_path(&replica_b, &tenant, "specs/a.md", CREATE_LOCK_WAIT)
+            .await
+            .expect("free once the first create is done");
     }
 }

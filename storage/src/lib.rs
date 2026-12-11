@@ -47,6 +47,7 @@ pub mod shard_router;
 pub mod tenant_config_provider;
 pub mod tenant_router;
 pub mod tenant_store;
+pub mod tool_graph;
 pub mod trajectory_store;
 
 // Re-export graph link queue types

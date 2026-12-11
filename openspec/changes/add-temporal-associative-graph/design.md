@@ -519,6 +519,16 @@ Decision: a new mode `anchor_intersection` is the default (`GraphRetrievalMode::
 - Cost: BFS is `O(anchors · (V + E))`, at most 50 · 55 000 operations on the bounds of D12.
 - Known limit: with several anchors where only one is relevant, nodes reachable only from the relevant anchor are not eligible. `ppr` and `fixed_depth` are the opt-ins for that shape of query.
 
+### D21. Tool-written links live in PostgreSQL, not in the per-replica DuckDB
+
+The MCP tools `graph_link`, `graph_unlink`, `graph_traverse`, `graph_find_path`, `graph_violations`, `graph_implementations`, `graph_context` and `graph_related` used their own DuckDB tables (`graph_nodes`, `graph_edges`) on the connection of the replica that served the call. Those tables were outside the event log, so a link written on one replica was not visible on another, and was lost on restart with the default `:memory:` path. That breaks the ReplicaSet rule.
+
+Decision: these links are stored in PostgreSQL (`tool_graph_nodes`, `tool_graph_edges`, migration 068) behind the `ToolGraphStore` trait (`storage/src/tool_graph.rs`), with row-level security on the tenant like the other tenant tables. The tools hold the trait object; traversal and path search run level by level, one query per level, with a depth cap of 10 and a visited-node cap of 10,000.
+
+Alternatives considered: (a) route the tool tables through `graph_events` and the projector. This keeps one graph engine but makes every tool write wait for the projector on the reading replica, and needs new event kinds and digest coverage for tables that are not `memory_edges`. (b) Write tool links into `memory_edges`. This mixes agent-asserted code links with memory links in retrieval. Both remain possible later; the trait hides the choice.
+
+The tables `graph_nodes` and `graph_edges` are no longer created in DuckDB. `storage/src/code_graph.rs` (`UnifiedGraphSyncer`) still targets them and has no production caller; it is left for a separate removal.
+
 ## Failure Modes
 
 | Failure | Behaviour |
