@@ -24,9 +24,18 @@ pub(crate) const MAX_WEBHOOK_BODY: usize = 25 * 1024 * 1024;
 /// `X-Hub-Signature-256` HMAC over the raw body, checked before anything
 /// else is read. The signature covers only the body (`X-GitHub-Delivery` and
 /// `X-GitHub-Event` are unsigned), so a delivery is accepted once by its
-/// delivery id and once by the SHA-256 of its body, for a week, on every
-/// replica (Postgres): a captured body cannot be replayed under a new
+/// delivery id, for a week, on every replica (Postgres), and a body that
+/// was already received is refused under a new delivery id for every event
+/// that is acted on as sent: a captured body cannot be replayed under a new
 /// delivery id or another event type.
+///
+/// The organisation events (`organization`, `team`, `membership`, `member`)
+/// are the exception: they only schedule a debounced full sync that reads
+/// the organisation as it is, so a repeat changes nothing a replay could
+/// abuse, and GitHub itself repeats them. Their payloads carry no timestamp,
+/// so removing a member, adding them back and removing them again sends the
+/// first body a second time; refusing it would leave the member in place
+/// until the next full sync.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/webhooks/github", post(handle_github_webhook))
@@ -51,19 +60,31 @@ fn github_signature_is_valid(secret: &str, signature: Option<&str>, body: &[u8])
     mac.verify_slice(&expected).is_ok()
 }
 
+/// The event types that only schedule a full organisation sync
+/// ([`handle_org_sync_webhook`]).
+fn is_org_sync_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "organization" | "team" | "membership" | "member"
+    )
+}
+
 /// Record delivery `id` of `provider` and the SHA-256 of its `body`;
-/// `false` when either was seen before (a replay), and then nothing is
-/// recorded. Deliveries older than a week are forgotten.
+/// `false` for a replay, and then nothing is recorded. A delivery id seen
+/// before is always a replay. A body seen before is a replay unless
+/// `body_may_repeat` (an event whose handling is idempotent and whose
+/// payload legitimately repeats). Deliveries older than a week are
+/// forgotten.
 async fn first_delivery(
-    state: &AppState,
+    pool: &sqlx::PgPool,
     provider: &str,
     id: &str,
     body: &[u8],
+    body_may_repeat: bool,
 ) -> Result<bool, sqlx::Error> {
     use sha2::Digest;
     let body_key = format!("{provider}:body");
     let body_hash = hex::encode(sha2::Sha256::digest(body));
-    let pool = state.postgres.pool();
     sqlx::query(
         "DELETE FROM webhook_deliveries WHERE received_at < NOW() - INTERVAL '7 days' \
          AND provider NOT LIKE '%:sync-pending'",
@@ -72,8 +93,11 @@ async fn first_delivery(
     .await?;
     let mut tx = pool.begin().await?;
     let mut first = true;
-    for (provider, key) in [(provider, id), (body_key.as_str(), body_hash.as_str())] {
-        first &= sqlx::query(
+    for (provider, key, may_repeat) in [
+        (provider, id, false),
+        (body_key.as_str(), body_hash.as_str(), body_may_repeat),
+    ] {
+        let inserted = sqlx::query(
             "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
              ON CONFLICT (provider, delivery_id) DO NOTHING",
         )
@@ -83,6 +107,7 @@ async fn first_delivery(
         .await?
         .rows_affected()
             == 1;
+        first &= inserted || may_repeat;
     }
     if first {
         tx.commit().await?;
@@ -118,7 +143,15 @@ async fn handle_github_webhook(
     else {
         return webhook_error(StatusCode::BAD_REQUEST, "Missing X-GitHub-Delivery header");
     };
-    match first_delivery(&state, "github", delivery, &body).await {
+    match first_delivery(
+        state.postgres.pool(),
+        "github",
+        delivery,
+        &body,
+        is_org_sync_event(event_type),
+    )
+    .await
+    {
         Ok(true) => {}
         Ok(false) => return webhook_error(StatusCode::CONFLICT, "Delivery already received"),
         Err(err) => {
@@ -131,10 +164,7 @@ async fn handle_github_webhook(
     if event_type == "ping" {
         return (StatusCode::OK, Json(json!({"status": "pong"}))).into_response();
     }
-    if matches!(
-        event_type,
-        "organization" | "team" | "membership" | "member"
-    ) {
+    if is_org_sync_event(event_type) {
         return handle_org_sync_webhook(&state, event_type, &body).await;
     }
 
@@ -567,6 +597,52 @@ async fn handle_event(state: &Arc<AppState>, event: WebhookEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A delivery id is accepted once. A body already received is a replay
+    /// under a new delivery id, except for the organisation events, whose
+    /// payloads repeat (remove, add, remove again) and only schedule a sync.
+    #[tokio::test]
+    async fn a_repeated_body_is_a_replay_only_where_it_is_acted_on() {
+        let Some(fx) = testing::postgres().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = sqlx::PgPool::connect(fx.url()).await.expect("pool");
+        let run = uuid::Uuid::new_v4();
+        let provider = format!("test-{run}");
+        let removed = br#"{"action":"removed","membership":{"user":{"login":"m"}}}"#;
+        let id = |n: u32| format!("{run}-{n}");
+
+        assert!(
+            first_delivery(&pool, &provider, &id(1), removed, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !first_delivery(&pool, &provider, &id(1), removed, true)
+                .await
+                .unwrap(),
+            "a delivery id was accepted twice"
+        );
+        assert!(
+            first_delivery(&pool, &provider, &id(2), removed, true)
+                .await
+                .unwrap(),
+            "the second removal of the same member was dropped as a replay"
+        );
+        assert!(
+            !first_delivery(&pool, &provider, &id(3), removed, false)
+                .await
+                .unwrap(),
+            "a captured body was replayed as an event that is acted on"
+        );
+        // The refused delivery recorded nothing: its id is still unused.
+        assert!(
+            first_delivery(&pool, &provider, &id(3), b"another body", false)
+                .await
+                .unwrap()
+        );
+    }
     use crate::server::PluginAuthState;
     use crate::server::plugin_auth::{RefreshTokenStore, RefreshTokenStoreBackend};
     use agent_a2a::config::TrustedIdentityConfig;
