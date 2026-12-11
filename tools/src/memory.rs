@@ -26,6 +26,9 @@ pub struct MemoryAddParams {
     pub layer: String,
     #[serde(default)]
     pub metadata: serde_json::Map<String, Value>,
+    /// When the memory happened (RFC 3339); default now.
+    #[serde(default)]
+    pub timestamp: Option<String>,
     #[serde(rename = "tenantContext")]
     pub tenant_context: Option<TenantContext>,
 }
@@ -68,6 +71,10 @@ pub struct MemoryCloseParams {
 
 #[async_trait]
 impl Tool for MemoryAddTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_add"
     }
@@ -83,6 +90,10 @@ impl Tool for MemoryAddTool {
                 "content": { "type": "string" },
                 "layer": { "type": "string" },
                 "metadata": { "type": "object" },
+                "timestamp": { "type": "string", "format": "date-time", "description": "When the memory happened (RFC 3339); default now. Sets its creation time and its graph edges' valid-from. At most 5 minutes ahead of the server." },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["content", "layer"]
@@ -93,7 +104,7 @@ impl Tool for MemoryAddTool {
         let p: MemoryAddParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "agent" => mk_core::types::MemoryLayer::Agent,
@@ -106,7 +117,21 @@ impl Tool for MemoryAddTool {
             _ => return Err(format!("Unknown layer: {}", p.layer).into()),
         };
 
-        let id = self.memory_manager.add(ctx, &p.content, layer).await?;
+        let occurred_at = p
+            .timestamp
+            .as_deref()
+            .map(|raw| memory::manager::parse_occurred_at(raw, chrono::Utc::now()))
+            .transpose()?;
+        let id = self
+            .memory_manager
+            .add_at(
+                ctx,
+                &p.content,
+                layer,
+                p.metadata.into_iter().collect(),
+                occurred_at,
+            )
+            .await?;
         Ok(json!({ "success": true, "memoryId": id }))
     }
 }
@@ -123,6 +148,10 @@ impl MemorySearchTool {
 
 #[async_trait]
 impl Tool for MemorySearchTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_search"
     }
@@ -140,6 +169,9 @@ impl Tool for MemorySearchTool {
                 "threshold": { "type": "number" },
                 "filters": { "type": "object" },
                 "contextSummary": { "type": "string", "description": "Optional context for reasoning" },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["query"]
@@ -150,7 +182,7 @@ impl Tool for MemorySearchTool {
         let p: MemorySearchParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let limit = p.limit.unwrap_or(10);
         let threshold = p.threshold.unwrap_or(0.0);
@@ -200,6 +232,10 @@ impl MemoryDeleteTool {
 
 #[async_trait]
 impl Tool for MemoryDeleteTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_delete"
     }
@@ -214,6 +250,9 @@ impl Tool for MemoryDeleteTool {
             "properties": {
                 "memoryId": { "type": "string" },
                 "layer": { "type": "string" },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["memoryId", "layer"]
@@ -224,7 +263,7 @@ impl Tool for MemoryDeleteTool {
         let p: MemoryDeleteParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "agent" => mk_core::types::MemoryLayer::Agent,
@@ -237,9 +276,15 @@ impl Tool for MemoryDeleteTool {
             _ => return Err(format!("Unknown layer: {}", p.layer).into()),
         };
 
-        self.memory_manager
+        // A memory the caller cannot see is "not found", as over HTTP, and
+        // nothing derived from it changes.
+        if !self
+            .memory_manager
             .delete_from_layer(ctx, layer, &p.memory_id)
-            .await?;
+            .await?
+        {
+            return Err(format!("Memory {} not found in layer {:?}", p.memory_id, layer).into());
+        }
 
         Ok(json!({
             "success": true,
@@ -267,6 +312,10 @@ impl MemoryReasonTool {
 
 #[async_trait]
 impl Tool for MemoryReasonTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_reason"
     }
@@ -311,6 +360,10 @@ impl MemoryCloseTool {
 
 #[async_trait]
 impl Tool for MemoryCloseTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_close"
     }
@@ -325,6 +378,9 @@ impl Tool for MemoryCloseTool {
             "properties": {
                 "id": { "type": "string" },
                 "target": { "type": "string", "enum": ["session", "agent"] },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["id", "target"]
@@ -335,7 +391,7 @@ impl Tool for MemoryCloseTool {
         let p: MemoryCloseParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         match p.target {
             CloseTarget::Session => self.memory_manager.close_session(ctx, &p.id).await?,
@@ -374,6 +430,10 @@ impl MemoryFeedbackTool {
 
 #[async_trait]
 impl Tool for MemoryFeedbackTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "memory_feedback"
     }
@@ -391,6 +451,9 @@ impl Tool for MemoryFeedbackTool {
                 "rewardType": { "type": "string", "enum": ["helpful", "irrelevant", "outdated", "inaccurate", "duplicate"] },
                 "score": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                 "reasoning": { "type": "string" },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["memoryId", "layer", "rewardType", "score"]
@@ -401,7 +464,7 @@ impl Tool for MemoryFeedbackTool {
         let p: MemoryFeedbackParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "agent" => mk_core::types::MemoryLayer::Agent,
@@ -458,6 +521,10 @@ impl MemoryOptimizeTool {
 
 #[async_trait]
 impl Tool for MemoryOptimizeTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "memory_optimize"
     }
@@ -471,6 +538,9 @@ impl Tool for MemoryOptimizeTool {
             "type": "object",
             "properties": {
                 "layer": { "type": "string", "enum": ["agent", "user", "session", "project", "team", "org", "tenant"] },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["layer"]
@@ -481,7 +551,7 @@ impl Tool for MemoryOptimizeTool {
         let p: MemoryOptimizeParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "agent" => mk_core::types::MemoryLayer::Agent,
@@ -850,6 +920,10 @@ impl<G: PromotionGovernance> MemoryPromoteTool<G> {
 
 #[async_trait]
 impl<G: PromotionGovernance + 'static> Tool for MemoryPromoteTool<G> {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_memory_promote"
     }
@@ -881,6 +955,9 @@ impl<G: PromotionGovernance + 'static> Tool for MemoryPromoteTool<G> {
                     "items": { "type": "string" },
                     "description": "Additional people to notify about this promotion"
                 },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["memoryId", "toLayer"]
@@ -891,7 +968,7 @@ impl<G: PromotionGovernance + 'static> Tool for MemoryPromoteTool<G> {
         let p: MemoryPromoteParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let to_layer = Self::parse_layer(&p.to_layer)?;
 
         let result = self
@@ -1107,6 +1184,10 @@ impl MemoryAutoPromoteTool {
 
 #[async_trait]
 impl Tool for MemoryAutoPromoteTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_memory_auto_promote"
     }
@@ -1138,6 +1219,9 @@ impl Tool for MemoryAutoPromoteTool {
                     "default": false,
                     "description": "Preview promotions without making changes"
                 },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["layer"]
@@ -1148,7 +1232,7 @@ impl Tool for MemoryAutoPromoteTool {
         let p: MemoryAutoPromoteParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let layer = Self::parse_layer(&p.layer)?;
         let threshold = p.threshold.unwrap_or(self.default_threshold);
 
@@ -1179,6 +1263,10 @@ impl GraphQueryTool {
 
 #[async_trait]
 impl Tool for GraphQueryTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_query"
     }
@@ -1193,6 +1281,9 @@ impl Tool for GraphQueryTool {
             "properties": {
                 "query": { "type": "string", "description": "Search query for finding nodes" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["query"]
@@ -1203,7 +1294,7 @@ impl Tool for GraphQueryTool {
         let p: GraphQueryParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let limit = p.limit.unwrap_or(10);
 
         let nodes = self.graph_store.search_nodes(ctx, &p.query, limit).await?;
@@ -1237,6 +1328,10 @@ impl GraphNeighborsTool {
 
 #[async_trait]
 impl Tool for GraphNeighborsTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_neighbors"
     }
@@ -1251,6 +1346,9 @@ impl Tool for GraphNeighborsTool {
             "properties": {
                 "nodeId": { "type": "string", "description": "ID of the node to find neighbors for" },
                 "depth": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1, "description": "Traversal depth (hops)" },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["nodeId"]
@@ -1261,7 +1359,7 @@ impl Tool for GraphNeighborsTool {
         let p: GraphNeighborsParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let _depth = p.depth.unwrap_or(1);
 
         let neighbors = self.graph_store.get_neighbors(ctx, &p.node_id).await?;
@@ -1309,6 +1407,10 @@ impl GraphPathTool {
 
 #[async_trait]
 impl Tool for GraphPathTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_path"
     }
@@ -1324,6 +1426,9 @@ impl Tool for GraphPathTool {
                 "sourceId": { "type": "string", "description": "ID of the starting node" },
                 "targetId": { "type": "string", "description": "ID of the target node" },
                 "maxHops": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5, "description": "Maximum path length" },
+                "projectId": { "type": "string", "description": "Project the call acts in (Project, Team and Org layers). The caller needs a role on it." },
+                "projectName": { "type": "string", "description": "The project by name, when it names exactly one project of the tenant. Not with projectId." },
+                "sessionId": { "type": "string", "description": "The caller's client session (Session layer)." },
                 "tenantContext": { "$ref": "#/definitions/TenantContext" }
             },
             "required": ["sourceId", "targetId"]
@@ -1334,7 +1439,7 @@ impl Tool for GraphPathTool {
         let p: GraphPathParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let max_hops = p.max_hops.unwrap_or(5);
 
         let path = self
@@ -1364,6 +1469,7 @@ mod tests {
     use std::collections::HashMap;
     use std::str::FromStr;
 
+    /// A caller in session `s1` of project `p1` (team `t1`, org `o1`).
     fn test_ctx() -> TenantContext {
         TenantContext {
             tenant_id: TenantId::from_str("test-tenant").unwrap(),
@@ -1371,6 +1477,16 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: mk_core::types::MemoryScope {
+                session_id: Some("s1".to_string()),
+                project_id: Some("p1".to_string()),
+                team_id: Some("t1".to_string()),
+                org_id: Some("o1".to_string()),
+                all_owners: false,
+                service_principal: false,
+                agent_capabilities: Vec::new(),
+                write_grant: None,
+            },
         }
     }
 
@@ -1401,6 +1517,61 @@ mod tests {
             manager.register_provider(layer, provider).await;
         }
         manager
+    }
+
+    /// A tool called on behalf of a resolved caller acts in the caller's
+    /// scope (project, session), which a JSON `tenantContext` cannot carry.
+    #[tokio::test]
+    async fn tools_called_for_a_caller_act_in_the_callers_scope() {
+        let manager = Arc::new(
+            MemoryManager::new()
+                .with_embedding_service(Arc::new(memory::embedding::MockEmbeddingService::new(8))),
+        );
+        manager
+            .register_provider(MemoryLayer::Project, Arc::new(MockProvider::new()))
+            .await;
+        let mut registry = crate::tools::ToolRegistry::new();
+        registry.register(Box::new(MemoryAddTool::new(manager.clone())));
+        registry.register(Box::new(MemorySearchTool::new(manager.clone())));
+        let caller = test_ctx();
+        let payload = serde_json::to_value(&caller).unwrap();
+        let added = registry
+            .call_as(
+                "memory_add",
+                &caller,
+                json!({"content": "project fact", "layer": "project", "tenantContext": payload}),
+            )
+            .await
+            .expect("add in the caller's project");
+        assert_eq!(added["success"], true, "{added}");
+        let found = registry
+            .call_as(
+                "memory_search",
+                &caller,
+                json!({"query": "project fact", "tenantContext": payload}),
+            )
+            .await
+            .expect("search");
+        assert!(found.to_string().contains("project fact"), "{found}");
+        let mut other = test_ctx();
+        other.scope.project_id = Some("p2".to_string());
+        let hidden = registry
+            .call_as(
+                "memory_search",
+                &other,
+                json!({"query": "project fact", "tenantContext": payload}),
+            )
+            .await
+            .expect("search");
+        assert!(!hidden.to_string().contains("project fact"), "{hidden}");
+        // Without a caller the payload cannot name a project.
+        let refused = registry
+            .call(
+                "memory_add",
+                json!({"content": "x", "layer": "project", "tenantContext": payload}),
+            )
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     struct TestGovernance {
@@ -1998,19 +2169,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_delete_tool_call() {
-        let manager = setup_manager_with_providers(&[MemoryLayer::Project]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry("mem_to_delete", MemoryLayer::Project);
+        let entry = create_test_entry("mem_to_delete", MemoryLayer::User);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Project, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::User, entry)
             .await
             .unwrap();
 
         let tool = MemoryDeleteTool::new(manager.clone());
         let params = json!({
             "memoryId": "mem_to_delete",
-            "layer": "project",
+            "layer": "user",
             "tenantContext": {
                 "tenant_id": "test-tenant",
                 "user_id": "test-user"
@@ -2021,7 +2192,7 @@ mod tests {
         assert_eq!(result["success"], true);
 
         let retrieved = manager
-            .get_from_layer(ctx, MemoryLayer::Project, "mem_to_delete")
+            .get_from_layer(ctx, MemoryLayer::User, "mem_to_delete")
             .await
             .unwrap();
         assert!(retrieved.is_none());
@@ -2114,19 +2285,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_feedback_helpful() {
-        let manager = setup_manager_with_providers(&[MemoryLayer::Session]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry("mem_feedback", MemoryLayer::Session);
+        let entry = create_test_entry("mem_feedback", MemoryLayer::User);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Session, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::User, entry)
             .await
             .unwrap();
 
         let tool = MemoryFeedbackTool::new(manager);
         let params = json!({
             "memoryId": "mem_feedback",
-            "layer": "session",
+            "layer": "user",
             "rewardType": "helpful",
             "score": 0.9,
             "reasoning": "Very useful information",
@@ -2142,19 +2313,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_feedback_irrelevant() {
-        let manager = setup_manager_with_providers(&[MemoryLayer::Project]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry("mem_irrelevant", MemoryLayer::Project);
+        let entry = create_test_entry("mem_irrelevant", MemoryLayer::User);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Project, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::User, entry)
             .await
             .unwrap();
 
         let tool = MemoryFeedbackTool::new(manager);
         let params = json!({
             "memoryId": "mem_irrelevant",
-            "layer": "project",
+            "layer": "user",
             "rewardType": "irrelevant",
             "score": -0.5,
             "tenantContext": {
@@ -2165,6 +2336,43 @@ mod tests {
 
         let result = tool.call(params).await.unwrap();
         assert_eq!(result["success"], true);
+    }
+
+    /// The tool's tenant context comes from the MCP payload, which cannot
+    /// carry a project (`TenantContext::scope` is not deserialised): a
+    /// Project-layer memory is neither visible nor deletable through it.
+    #[tokio::test]
+    async fn test_payload_context_cannot_reach_a_project_memory() {
+        let manager = setup_manager_with_providers(&[MemoryLayer::Project]).await;
+        let ctx = test_ctx();
+        manager
+            .add_to_layer(
+                ctx.clone(),
+                MemoryLayer::Project,
+                create_test_entry("mem_project", MemoryLayer::Project),
+            )
+            .await
+            .unwrap();
+
+        let params = json!({
+            "memoryId": "mem_project",
+            "layer": "project",
+            "tenantContext": {
+                "tenant_id": "test-tenant",
+                "user_id": "test-user",
+                "scope": {"project_id": "p1"}
+            }
+        });
+        let _ = MemoryDeleteTool::new(manager.clone()).call(params).await;
+
+        let still = manager
+            .get_from_layer(ctx, MemoryLayer::Project, "mem_project")
+            .await
+            .unwrap();
+        assert!(
+            still.is_some(),
+            "a payload context deleted a project memory"
+        );
     }
 
     #[tokio::test]
@@ -2405,19 +2613,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_auto_promote_tool_call() {
-        let manager =
-            setup_manager_with_providers(&[MemoryLayer::Session, MemoryLayer::Project]).await;
+        let manager = setup_manager_with_providers(&[MemoryLayer::Agent, MemoryLayer::User]).await;
         let ctx = test_ctx();
 
-        let entry = create_test_entry_with_score("mem_call", MemoryLayer::Session, 0.85);
+        let entry = create_test_entry_with_score("mem_call", MemoryLayer::Agent, 0.85);
         manager
-            .add_to_layer(ctx.clone(), MemoryLayer::Session, entry)
+            .add_to_layer(ctx.clone(), MemoryLayer::Agent, entry)
             .await
             .unwrap();
 
         let tool = MemoryAutoPromoteTool::new(manager);
         let params = json!({
-            "layer": "session",
+            "layer": "agent",
             "threshold": 0.5,
             "dryRun": false,
             "tenantContext": {
@@ -2427,7 +2634,7 @@ mod tests {
         });
 
         let result = tool.call(params).await.unwrap();
-        assert_eq!(result["layer"], "session");
+        assert_eq!(result["layer"], "agent");
         assert_eq!(result["evaluatedCount"], 1);
         assert_eq!(result["promotedCount"], 1);
         assert_eq!(result["dryRun"], false);

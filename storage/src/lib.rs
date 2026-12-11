@@ -1,5 +1,6 @@
 pub mod account_store;
 pub mod approval_workflow;
+pub mod authz_store;
 pub mod budget_storage;
 pub mod cascade;
 pub mod code_graph;
@@ -21,6 +22,7 @@ pub mod kms_integration;
 pub mod meta_governance;
 pub mod migrations;
 pub mod observability;
+pub mod owner_sql;
 pub mod policy_evaluator;
 pub mod positional_index;
 pub mod postgres;

@@ -4,17 +4,26 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::memory_api::ScopeParams;
 use super::plugin_auth::validate_plugin_bearer;
 use super::{AppState, authenticated_tenant_context};
+use mk_core::types::{MemoryLayer, TenantContext};
+use storage::owner_sql::{layer_name, push_visible};
 use storage::postgres::PostgresBackend;
 
+/// A push of local entries. The scope (`projectId` / `projectName`,
+/// `sessionId`) is resolved and authorised as for the memory API; each
+/// entry is stored with the caller's owner identifiers and is visible to
+/// others only by the memory visibility rule (`mk_core::visibility`).
 #[derive(Debug, Deserialize)]
 pub struct SyncPushRequest {
     pub entries: Vec<SyncPushEntry>,
     pub device_id: String,
+    #[serde(flatten)]
+    pub scope: ScopeParams,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +47,15 @@ pub struct SyncPushResponse {
     pub cursor: String,
     pub conflicts: Vec<SyncConflictEntry>,
     pub embeddings: HashMap<String, Vec<f32>>,
+    /// Entries that were not stored, with the reason. `not_found` covers an
+    /// id the caller cannot see and one it did not write, alike.
+    pub rejected: Vec<SyncRejectedEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncRejectedEntry {
+    pub id: String,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,11 +71,20 @@ pub struct SyncPullQuery {
     pub layers: Option<String>,
     #[serde(default = "default_pull_limit")]
     pub limit: i64,
+    #[serde(rename = "projectId")]
+    pub project_id: Option<String>,
+    #[serde(rename = "projectName")]
+    pub project_name: Option<String>,
+    #[serde(rename = "sessionId")]
+    pub session_id: Option<String>,
 }
 
 fn default_pull_limit() -> i64 {
     100
 }
+
+/// Most entries one pull returns; a larger `limit` is clamped to it.
+pub const MAX_PULL_LIMIT: i64 = 1000;
 
 #[derive(Debug, Serialize)]
 pub struct SyncPullResponse {
@@ -110,7 +137,7 @@ async fn push_handler(
         return response;
     }
 
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let ctx = match tenant_context_from_request(&state, &headers, &req.scope).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -141,69 +168,133 @@ async fn push_handler(
     }
 
     let mut conflicts = Vec::new();
+    let mut rejected = Vec::new();
     let embeddings = HashMap::new();
+    let owner = Owner::of(&ctx);
 
     for entry in &req.entries {
-        let created_at = parse_timestamp(&entry.created_at).unwrap_or(0);
+        let reject = |reason| SyncRejectedEntry {
+            id: entry.id.clone(),
+            reason,
+        };
+        let Some(layer) = super::memory_api::parse_memory_layer(&entry.layer).ok() else {
+            rejected.push(reject("invalid_layer"));
+            continue;
+        };
+        if mk_core::visibility::missing_identifier(layer, &ctx).is_some() {
+            rejected.push(reject("missing_identifier"));
+            continue;
+        }
+        // The client's `updated_at` is when it edited its copy: it only
+        // decides whether a newer stored version conflicts. What is stored
+        // is the server's time, so pull cursors (which every device of the
+        // tenant follows) never move past writes that come later, and no
+        // client can date an entry into the future.
+        let now = chrono::Utc::now().timestamp_millis();
+        let created_at = parse_timestamp(&entry.created_at).unwrap_or(now).min(now);
         let updated_at = parse_timestamp(&entry.updated_at).unwrap_or(0);
-        let deleted_at = entry.deleted_at.as_ref().and_then(|s| parse_timestamp(s));
+        let deleted_at = entry.deleted_at.as_ref().map(|_| now);
 
-        let existing: Option<(String, i64)> = sqlx::query_as(
-            "SELECT content, updated_at FROM memory_entries WHERE id = $1 AND tenant_id = $2",
-        )
-        .bind(&entry.id)
-        .bind(ctx.tenant_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .unwrap_or(None);
-
-        if let Some((remote_content, remote_updated)) = existing
-            && remote_updated > updated_at
+        // The stored entry, if the caller may change it: it sees it and
+        // wrote it. Anything else (another owner's, another tenant's, or
+        // unknown for a delete) is answered alike, without its content.
+        let existing = match stored_entry(&mut tx, &ctx, &entry.id).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!(error = %e, "sync push lookup failed");
+                rejected.push(reject("database_error"));
+                continue;
+            }
+        };
+        let writable = existing.as_ref().map(|row| row.writable_by(&ctx));
+        if writable == Some(false) {
+            rejected.push(reject("not_found"));
+            continue;
+        }
+        // Shared-layer write rights, as for the memory API (a stored entry
+        // the caller may change is its own).
+        let op = if existing.is_some() {
+            mk_core::visibility::WriteOp::Change {
+                author: Some(ctx.user_id.as_str()),
+            }
+        } else {
+            mk_core::visibility::WriteOp::Add
+        };
+        if !mk_core::visibility::may_write(layer, &ctx, op) {
+            rejected.push(reject("forbidden_layer"));
+            continue;
+        }
+        if let Some(row) = existing
+            && row.updated_at > updated_at
         {
             conflicts.push(SyncConflictEntry {
                 id: entry.id.clone(),
-                remote_content,
-                remote_updated_at: format_timestamp(remote_updated),
+                remote_content: row.content,
+                remote_updated_at: format_timestamp(row.updated_at),
             });
             continue;
         }
 
-        let properties = entry.metadata.clone().unwrap_or(serde_json::json!({}));
+        let properties = strip_owner_keys(entry.metadata.clone().unwrap_or(serde_json::json!({})));
         let tags_value = serde_json::to_value(&entry.tags).unwrap_or(serde_json::json!([]));
         let merged_properties = merge_tags_into_properties(properties, tags_value);
 
-        if let Some(deleted_at_value) = deleted_at {
+        let written = if let Some(deleted_at_value) = deleted_at {
             sqlx::query(
-                "UPDATE memory_entries SET deleted_at = $1, updated_at = $2, device_id = $3 WHERE id = $4 AND tenant_id = $5",
+                "UPDATE memory_entries SET deleted_at = $1, updated_at = $2, device_id = $3 \
+                 WHERE id = $4 AND tenant_id = $5 AND user_id = $6",
             )
             .bind(deleted_at_value)
-            .bind(updated_at)
+            .bind(now)
             .bind(&req.device_id)
             .bind(&entry.id)
             .bind(ctx.tenant_id.as_str())
+            .bind(ctx.user_id.as_str())
             .execute(&mut *tx)
             .await
-            .ok();
         } else {
+            // Ids are per tenant (`(tenant_id, id)` is the key). The conflict
+            // update applies only to the caller's own entry, so an id another
+            // user holds is never taken over (also not by a concurrent push).
             sqlx::query(
-                "INSERT INTO memory_entries (id, tenant_id, content, memory_layer, properties, importance_score, device_id, created_at, updated_at, deleted_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL) \
-                 ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, memory_layer = EXCLUDED.memory_layer, \
-                 properties = EXCLUDED.properties, importance_score = EXCLUDED.importance_score, \
-                 device_id = EXCLUDED.device_id, updated_at = EXCLUDED.updated_at, deleted_at = NULL",
+                "INSERT INTO memory_entries (id, tenant_id, content, memory_layer, properties, \
+                 importance_score, device_id, created_at, updated_at, deleted_at, user_id, agent_id, \
+                 session_id, project_id, team_id, org_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, $14, $15) \
+                 ON CONFLICT (tenant_id, id) DO UPDATE SET content = EXCLUDED.content, \
+                 memory_layer = EXCLUDED.memory_layer, properties = EXCLUDED.properties, \
+                 importance_score = EXCLUDED.importance_score, device_id = EXCLUDED.device_id, \
+                 updated_at = EXCLUDED.updated_at, deleted_at = NULL, \
+                 agent_id = EXCLUDED.agent_id, session_id = EXCLUDED.session_id, \
+                 project_id = EXCLUDED.project_id, team_id = EXCLUDED.team_id, \
+                 org_id = EXCLUDED.org_id \
+                 WHERE memory_entries.user_id = EXCLUDED.user_id",
             )
             .bind(&entry.id)
             .bind(ctx.tenant_id.as_str())
             .bind(&entry.content)
-            .bind(&entry.layer)
+            .bind(layer_name(layer))
             .bind(&merged_properties)
             .bind(entry.importance as f32)
             .bind(&req.device_id)
             .bind(created_at)
-            .bind(updated_at)
+            .bind(now)
+            .bind(owner.user)
+            .bind(owner.agent)
+            .bind(owner.session)
+            .bind(owner.project)
+            .bind(owner.team)
+            .bind(owner.org)
             .execute(&mut *tx)
             .await
-            .ok();
+        };
+        match written {
+            Ok(done) if done.rows_affected() == 0 => rejected.push(reject("not_found")),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "sync push write failed");
+                rejected.push(reject("database_error"));
+            }
         }
     }
 
@@ -223,6 +314,7 @@ async fn push_handler(
             cursor,
             conflicts,
             embeddings,
+            rejected,
         }),
     )
         .into_response()
@@ -246,7 +338,12 @@ async fn pull_handler(
         return response;
     }
 
-    let ctx = match tenant_context_from_request(&state, &headers).await {
+    let scope = ScopeParams {
+        project_id: query.project_id.clone(),
+        project_name: query.project_name.clone(),
+        session_id: query.session_id.clone(),
+    };
+    let ctx = match tenant_context_from_request(&state, &headers, &scope).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -281,46 +378,66 @@ async fn pull_handler(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
 
-    let layers: Vec<String> = query
+    // Unknown layer names match nothing.
+    let layers: Vec<MemoryLayer> = query
         .layers
         .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim().to_string()).collect())
+        .map(|s| {
+            s.split(',')
+                .filter_map(|l| super::memory_api::parse_memory_layer(l.trim()).ok())
+                .collect()
+        })
         .unwrap_or_else(|| {
             vec![
-                "project".into(),
-                "team".into(),
-                "org".into(),
-                "tenant".into(),
+                MemoryLayer::Project,
+                MemoryLayer::Team,
+                MemoryLayer::Org,
+                MemoryLayer::Tenant,
             ]
         });
 
-    let limit = query.limit.max(1);
+    let limit = query.limit.clamp(1, MAX_PULL_LIMIT);
     let fetch_limit = limit + 1;
 
-    let rows: Vec<(String, String, String, Option<serde_json::Value>, f32, i64, i64)> =
-        sqlx::query_as(
-            "SELECT id, content, memory_layer, properties, COALESCE(importance_score, 0.0) as importance_score, created_at, updated_at \
-             FROM memory_entries \
-             WHERE tenant_id = $1 AND updated_at > $2 AND deleted_at IS NULL \
-             ORDER BY updated_at ASC, id ASC \
-             LIMIT $3",
-        )
-        .bind(ctx.tenant_id.as_str())
-        .bind(since_cursor)
-        .bind(fetch_limit * 2)
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap_or_default();
+    let mut select = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id, content, memory_layer, properties, \
+         COALESCE(importance_score, 0.0) as importance_score, created_at, updated_at \
+         FROM memory_entries WHERE tenant_id = ",
+    );
+    select
+        .push_bind(ctx.tenant_id.as_str().to_string())
+        .push(" AND updated_at > ")
+        .push_bind(since_cursor)
+        .push(" AND deleted_at IS NULL AND ");
+    push_visible(&mut select, &ctx, &layers);
+    select
+        .push(" ORDER BY updated_at ASC, id ASC LIMIT ")
+        .push_bind(fetch_limit);
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        Option<serde_json::Value>,
+        f32,
+        i64,
+        i64,
+    )> = match select.build_query_as().fetch_all(&mut *tx).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "sync pull query failed");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                "Failed to read entries",
+            );
+        }
+    };
 
     // Pull is read-only: rollback instead of commit. The SET LOCAL is
     // discarded either way, so correctness is unaffected.
     let _ = tx.rollback().await;
 
-    let layer_set: HashSet<&str> = layers.iter().map(String::as_str).collect();
-    let all_matching: Vec<_> = rows
-        .iter()
-        .filter(|row| layer_set.contains(row.2.as_str()))
-        .collect();
+    let all_matching: Vec<_> = rows.iter().collect();
 
     let entries: Vec<SyncPullEntry> = all_matching
         .iter()
@@ -375,20 +492,106 @@ fn extract_auth_token(headers: &HeaderMap) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// Derive the caller's `TenantContext` from a validated Aeterna plugin bearer
-/// token.
-///
-/// When plugin auth is **enabled**: requires a valid bearer token and fails
-/// closed (returns `Err`) when none is present or valid.
-///
-/// When plugin auth is **disabled** (development / service-to-service mode):
-/// falls back to the synthetic `default/system` context with an explicit debug
-/// log.  This fallback is intentional and MUST NOT be used in production.
+/// The caller's `TenantContext` ([`authenticated_tenant_context`]) with the
+/// request's memory scope resolved and authorised
+/// ([`super::memory_api::apply_scope`]), exactly as for the memory API.
 async fn tenant_context_from_request(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<mk_core::types::TenantContext, axum::response::Response> {
-    authenticated_tenant_context(state, headers).await
+    scope: &ScopeParams,
+) -> Result<TenantContext, axum::response::Response> {
+    let ctx = authenticated_tenant_context(state, headers).await?;
+    super::memory_api::apply_scope(state, ctx, scope).await
+}
+
+/// The owner identifiers stamped on a pushed entry: the caller's user and
+/// agent and the scope it acts in (as `memory::scope::stamp` does for
+/// provider-backed memories).
+struct Owner<'a> {
+    user: &'a str,
+    agent: Option<&'a str>,
+    session: Option<&'a str>,
+    project: Option<&'a str>,
+    team: Option<&'a str>,
+    org: Option<&'a str>,
+}
+
+impl<'a> Owner<'a> {
+    fn of(ctx: &'a TenantContext) -> Self {
+        let id = |v: &'a Option<String>| v.as_deref().filter(|s| !s.is_empty());
+        Self {
+            user: ctx.user_id.as_str(),
+            agent: id(&ctx.agent_id),
+            session: id(&ctx.scope.session_id),
+            project: id(&ctx.scope.project_id),
+            team: id(&ctx.scope.team_id),
+            org: id(&ctx.scope.org_id),
+        }
+    }
+}
+
+/// A stored entry of the caller's tenant, with its owner identifiers.
+#[derive(sqlx::FromRow)]
+struct StoredEntry {
+    content: String,
+    memory_layer: String,
+    updated_at: i64,
+    user_id: Option<String>,
+    agent_id: Option<String>,
+    session_id: Option<String>,
+    project_id: Option<String>,
+    team_id: Option<String>,
+    org_id: Option<String>,
+}
+
+impl StoredEntry {
+    /// `true` when `ctx` sees the entry (`mk_core::visibility`) and wrote it.
+    fn writable_by(&self, ctx: &TenantContext) -> bool {
+        let Ok(layer) = super::memory_api::parse_memory_layer(&self.memory_layer) else {
+            return false;
+        };
+        let column = |key: &str| {
+            match key {
+                "user_id" => self.user_id.as_deref(),
+                "agent_id" => self.agent_id.as_deref(),
+                "session_id" => self.session_id.as_deref(),
+                "project_id" => self.project_id.as_deref(),
+                "team_id" => self.team_id.as_deref(),
+                "org_id" => self.org_id.as_deref(),
+                _ => None,
+            }
+            .filter(|v| !v.is_empty())
+        };
+        mk_core::visibility::owner_visible(layer, ctx, column)
+            && self.user_id.as_deref() == Some(ctx.user_id.as_str())
+    }
+}
+
+async fn stored_entry(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ctx: &TenantContext,
+    id: &str,
+) -> Result<Option<StoredEntry>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT content, memory_layer, updated_at, user_id, agent_id, session_id, project_id, \
+         team_id, org_id FROM memory_entries WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.tenant_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// `properties` without the tenant and owner keys: ownership lives in the
+/// owner columns, and a client must not be able to suggest another one.
+fn strip_owner_keys(mut properties: serde_json::Value) -> serde_json::Value {
+    if let serde_json::Value::Object(map) = &mut properties {
+        map.remove(mk_core::visibility::TENANT_KEY);
+        for key in mk_core::visibility::OWNER_KEYS {
+            map.remove(key);
+        }
+    }
+    properties
 }
 
 fn reject_invalid_plugin_bearer(
@@ -449,4 +652,77 @@ fn error_response(status: StatusCode, error: &str, message: &str) -> axum::respo
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mk_core::types::{TenantId, UserId};
+
+    fn ctx(user: &str, project: Option<&str>) -> TenantContext {
+        let mut c = TenantContext::new(
+            TenantId::new("t1".to_string()).expect("tenant"),
+            UserId::new(user.to_string()).expect("user"),
+        );
+        c.scope.project_id = project.map(str::to_string);
+        c
+    }
+
+    fn entry(layer: &str, user: &str, project: Option<&str>) -> StoredEntry {
+        StoredEntry {
+            content: "c".to_string(),
+            memory_layer: layer.to_string(),
+            updated_at: 0,
+            user_id: Some(user.to_string()),
+            agent_id: None,
+            session_id: None,
+            project_id: project.map(str::to_string),
+            team_id: None,
+            org_id: None,
+        }
+    }
+
+    #[test]
+    fn pull_filters_each_layer_by_its_owner_columns() {
+        let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new("");
+        push_visible(
+            &mut q,
+            &ctx("u1", None),
+            &[MemoryLayer::User, MemoryLayer::Project, MemoryLayer::Tenant],
+        );
+        let sql = q.sql().as_str().to_string();
+        // User: same user. Project: no project in the context, so nothing.
+        // Tenant: every entry of the tenant.
+        assert_eq!(
+            sql,
+            "(FALSE OR (lower(memory_layer) = $1 AND user_id = $2) \
+             OR (lower(memory_layer) = $3))"
+        );
+        let mut none = sqlx::QueryBuilder::<sqlx::Postgres>::new("");
+        push_visible(&mut none, &ctx("u1", None), &[]);
+        assert_eq!(none.sql().as_str(), "(FALSE)");
+    }
+
+    #[test]
+    fn only_the_writer_who_sees_an_entry_may_change_it() {
+        let a = ctx("u1", Some("px"));
+        assert!(entry("user", "u1", None).writable_by(&a));
+        assert!(!entry("user", "u2", None).writable_by(&a));
+        assert!(entry("project", "u1", Some("px")).writable_by(&a));
+        // Written by u1 in px, but the caller now acts in py.
+        assert!(!entry("project", "u1", Some("px")).writable_by(&ctx("u1", Some("py"))));
+        // Seen (Tenant layer) but written by someone else.
+        assert!(!entry("tenant", "u2", None).writable_by(&a));
+        let mut legacy = entry("tenant", "u1", None);
+        legacy.user_id = None;
+        assert!(!legacy.writable_by(&a));
+    }
+
+    #[test]
+    fn pushed_properties_cannot_name_an_owner() {
+        let props = strip_owner_keys(serde_json::json!({
+            "tenant_id": "t2", "user_id": "u2", "project_id": "p", "source": "x"
+        }));
+        assert_eq!(props, serde_json::json!({"source": "x"}));
+    }
 }

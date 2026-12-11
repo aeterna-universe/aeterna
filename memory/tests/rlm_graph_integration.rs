@@ -9,12 +9,16 @@ use std::sync::Arc;
 use storage::graph::GraphStore;
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
 
+/// A user of project `p1`: the Project-layer memories below are stamped with
+/// and visible to that project (`memory::scope`).
 pub fn test_ctx() -> TenantContext {
     use std::str::FromStr;
-    TenantContext::new(
+    let mut ctx = TenantContext::new(
         TenantId::from_str("test-tenant").unwrap(),
         UserId::from_str("test-user").unwrap(),
-    )
+    );
+    ctx.scope.project_id = Some("p1".to_string());
+    ctx
 }
 
 #[tokio::test]

@@ -102,13 +102,17 @@ mod tests {
         }
 
         // Acquisition 2: NEW transaction on a fresh (or recycled) connection.
-        // The previous tenant-a context MUST NOT leak. Expected value: empty.
-        let (leaked,): (String,) = sqlx::query_as("SELECT current_setting('app.tenant_id', true)")
-            .fetch_one(pool)
-            .await
-            .expect("fetch current_setting after commit");
+        // The previous tenant-a context MUST NOT leak. Expected value: empty
+        // — `''` on the recycled connection (the transaction-local value was
+        // reset at commit) or NULL on a connection that never defined it.
+        let (leaked,): (Option<String>,) =
+            sqlx::query_as("SELECT current_setting('app.tenant_id', true)")
+                .fetch_one(pool)
+                .await
+                .expect("fetch current_setting after commit");
         assert_eq!(
-            leaked, "",
+            leaked.unwrap_or_default(),
+            "",
             "tenant context leaked across pool acquisitions \
              (regression of issue #57)"
         );

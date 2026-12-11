@@ -109,13 +109,9 @@ async fn test_full_governance_workflow() {
 
     let cedar_policies = format!(
         r#"
-            permit(principal == User::"{}", action == Action::"ActAs", resource == User::"{}");
-            permit(principal == User::"{}", action == Action::"Update", resource == Unit::"{}");
+            permit(principal == Aeterna::Agent::"{}", action == Aeterna::Action::"Update", resource == Unit::"{}");
         "#,
-        agent_id,
-        user_id.as_str(),
-        user_id.as_str(),
-        proj_id
+        agent_id, proj_id
     );
     let cedar_schema = "{}";
     let authorizer =

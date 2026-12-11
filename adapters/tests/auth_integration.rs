@@ -18,6 +18,7 @@ async fn test_permit_authorization_allow() {
         agent_id: None,
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     Mock::given(method("POST"))
@@ -46,6 +47,7 @@ async fn test_permit_authorization_deny() {
         agent_id: None,
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     Mock::given(method("POST"))
@@ -73,6 +75,7 @@ async fn test_permit_api_error() {
         agent_id: None,
         roles: vec![],
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     Mock::given(method("POST"))

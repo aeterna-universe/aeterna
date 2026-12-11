@@ -92,9 +92,11 @@ async fn run_tenant_isolation_test(backend: Arc<dyn VectorBackend>, dim: usize) 
         (0..dim).map(|i| i as f32 * 0.1).collect(),
         HashMap::from([("tenant".to_string(), serde_json::json!("a"))]),
     );
+    // Not a multiple of record_a's vector: cosine backends (Qdrant)
+    // normalise on write, which would make parallel vectors read back equal.
     let record_b = VectorRecord::new(
         "shared-id",
-        (0..dim).map(|i| i as f32 * 0.2).collect(),
+        (0..dim).map(|i| (dim - i) as f32 * 0.2).collect(),
         HashMap::from([("tenant".to_string(), serde_json::json!("b"))]),
     );
 

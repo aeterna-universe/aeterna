@@ -27,7 +27,14 @@ The server startup path wires those factories from deployment configuration in `
 - `openai`
 - `google`
 - `bedrock`
+- `anthropic` (alias `claude`)
 - `none`
+
+`AETERNA_EMBEDDING_PROVIDER` selects the embedding provider (`openai`,
+`google`, `bedrock`, `none`). When it is unset the embedding provider is
+`AETERNA_LLM_PROVIDER`, so one variable keeps configuring both. `anthropic`
+has no embeddings API: with `AETERNA_LLM_PROVIDER=anthropic` the server
+refuses to start until `AETERNA_EMBEDDING_PROVIDER` is set.
 
 Provider construction is fail-closed. Unsupported providers or incomplete provider-specific configuration return an error instead of falling back implicitly.
 
@@ -44,6 +51,12 @@ export AETERNA_OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 # export AETERNA_OPENAI_BASE_URL=http://localhost:11434/v1
 ```
 
+> **`AETERNA_OPENAI_EMBEDDING_DIMENSION`** declares the vector size of an
+> OpenAI-compatible embedding server whose model the service does not know
+> (for example `384` for `BAAI/bge-small-en-v1.5`). Unknown models default
+> to 1536. The value sizes the Qdrant collections; it is not sent to the
+> endpoint.
+>
 > **`AETERNA_OPENAI_BASE_URL`** is honored by both the LLM and embedding
 > services. Empty string is treated as unset. Per-tenant DB-stored
 > providers always use the public OpenAI endpoint; only env-based config
@@ -69,6 +82,33 @@ Authentication behavior:
 3. Otherwise use ambient ADC available in Google Cloud runtimes
 
 The Google adapters target Vertex AI / Gemini server-side APIs, not browser-user federation.
+
+### Anthropic Runtime Configuration
+
+```bash
+export AETERNA_LLM_PROVIDER=anthropic
+export ANTHROPIC_API_KEY=your-api-key
+# Optional:
+# export AETERNA_ANTHROPIC_MODEL=claude-haiku-5-5     # default: claude-haiku-5-5
+# export AETERNA_ANTHROPIC_MAX_TOKENS=4096            # thinking counts toward it
+# export AETERNA_ANTHROPIC_EFFORT=low                 # output_config.effort; empty = model default
+# export AETERNA_ANTHROPIC_BASE_URL=http://localhost:8089   # gateways and test stubs
+# Anthropic has no embeddings API; pick one explicitly:
+export AETERNA_EMBEDDING_PROVIDER=openai
+```
+
+`memory/src/llm/anthropic.rs` calls the Messages API (`POST /v1/messages`)
+over `reqwest` with `anthropic-version: 2026-10-21`. It sends no sampling
+parameters, joins the `text` blocks of a response and skips `thinking`
+blocks, treats a `refusal` stop reason or a response without text as an
+error, and retries `429`, `5xx` and `529` with backoff (honouring
+`retry-after`). Each call increments `llm_requests_total` and
+`llm_tokens_total{kind=input|output|cache_read|cache_creation}` (labels
+`provider`, `model`), so server-side LLM cost is visible on `/metrics`.
+
+A tenant selects it with `llm_provider = anthropic`, `llm_model` (empty: the
+default model) and the `llm_api_key` secret. Tenant-configured providers
+always use the public endpoint.
 
 ### AWS Bedrock Runtime Configuration
 
@@ -102,6 +142,7 @@ The current Google and Bedrock implementations are covered in:
 - `memory/src/embedding/google.rs`
 - `memory/src/llm/bedrock.rs`
 - `memory/src/embedding/bedrock.rs`
+- `memory/src/llm/anthropic.rs`
 - `cli/src/commands/setup/`
 - `charts/aeterna/`
 

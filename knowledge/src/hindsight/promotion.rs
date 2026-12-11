@@ -46,6 +46,11 @@ pub enum HindsightPromotionError {
 
     #[error("Repository error: {0}")]
     Repository(#[from] RepositoryError),
+
+    /// An item already exists at the proposal's path: a promotion never
+    /// replaces one.
+    #[error("A knowledge item already exists at {0}")]
+    AlreadyExists(String),
 }
 
 pub struct HindsightPromoter {
@@ -108,6 +113,14 @@ impl HindsightPromoter {
         }
 
         let path = format!("{}{}.md", self.config.proposal_prefix, request.note_id);
+        if self
+            .repository
+            .get(ctx.clone(), request.target_layer, &path)
+            .await?
+            .is_some()
+        {
+            return Err(HindsightPromotionError::AlreadyExists(path));
+        }
         let entry = KnowledgeEntry {
             path,
             content: request.note_content,
@@ -152,10 +165,16 @@ mod tests {
         async fn get(
             &self,
             _ctx: TenantContext,
-            _layer: KnowledgeLayer,
-            _path: &str,
+            layer: KnowledgeLayer,
+            path: &str,
         ) -> Result<Option<KnowledgeEntry>, Self::Error> {
-            Ok(None)
+            Ok(self
+                .stored
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.layer == layer && e.path == path)
+                .cloned())
         }
 
         async fn store(
@@ -263,5 +282,25 @@ mod tests {
         assert_eq!(stored[0].kind, KnowledgeType::Hindsight);
         assert_eq!(stored[0].status, KnowledgeStatus::Proposed);
         assert!(stored[0].path.starts_with("proposals/hindsight/"));
+    }
+
+    #[tokio::test]
+    async fn test_promote_never_replaces_an_existing_item() {
+        let repo = Arc::new(MockRepository::new());
+        let promoter = HindsightPromoter::new(repo.clone(), HindsightPromotionConfig::default());
+        let request = || HindsightPromotionRequest {
+            note_id: "n1".to_string(),
+            target_layer: KnowledgeLayer::Project,
+            success_count: 5,
+            note_content: "content".to_string(),
+            tags: vec![],
+        };
+        promoter.promote(ctx(), request()).await.unwrap();
+        let again = promoter.promote(ctx(), request()).await;
+        assert!(
+            matches!(again, Err(HindsightPromotionError::AlreadyExists(_))),
+            "{again:?}"
+        );
+        assert_eq!(repo.stored.lock().unwrap().len(), 1);
     }
 }

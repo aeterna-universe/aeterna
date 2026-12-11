@@ -8,7 +8,7 @@ use std::path::Path;
 
 use reqwest::{Certificate, Client};
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use config::KubernetesAuthConfig;
 
@@ -62,6 +62,23 @@ struct TokenReviewUser {
 ///
 /// Returns `None` if the token is invalid, expired, or the API call fails.
 pub async fn validate_k8s_bearer(token: &str, cfg: &KubernetesAuthConfig) -> Option<K8sIdentity> {
+    let dev = std::env::var("AETERNA_ALLOW_PERMISSIVE_AUTH").is_ok_and(|v| v == "dev");
+    validate_with(token, cfg, dev).await
+}
+
+/// [`validate_k8s_bearer`] with the development allowance explicit: only
+/// with `allow_insecure` may the API server be reached without TLS or
+/// without a CA bundle to verify it. Otherwise the reviewer's own token
+/// and the decision would be exposed to whoever answers on that address.
+async fn validate_with(
+    token: &str,
+    cfg: &KubernetesAuthConfig,
+    allow_insecure: bool,
+) -> Option<K8sIdentity> {
+    if !looks_like_service_account_token(token) {
+        debug!("k8s auth: bearer is not a JWT; not reviewed");
+        return None;
+    }
     let reviewer_token_path = cfg
         .sa_token_path
         .as_deref()
@@ -76,12 +93,19 @@ pub async fn validate_k8s_bearer(token: &str, cfg: &KubernetesAuthConfig) -> Opt
         return None;
     }
 
-    let client = build_client(cfg).await?;
     let api_server_url = cfg
         .api_server_url
         .as_deref()
         .unwrap_or(DEFAULT_API_SERVER_URL)
         .trim_end_matches('/');
+    if !api_server_url.starts_with("https://") && !allow_insecure {
+        warn!(
+            url = api_server_url,
+            "k8s auth refuses an API server address without TLS"
+        );
+        return None;
+    }
+    let client = build_client(cfg, allow_insecure).await?;
     let url = format!("{api_server_url}/apis/authentication.k8s.io/v1/tokenreviews");
     let request = TokenReviewRequest {
         api_version: "authentication.k8s.io/v1",
@@ -125,7 +149,36 @@ pub async fn validate_k8s_bearer(token: &str, cfg: &KubernetesAuthConfig) -> Opt
     parse_token_review_response(body)
 }
 
-async fn build_client(cfg: &KubernetesAuthConfig) -> Option<Client> {
+/// Largest bearer sent for review (service-account tokens are a few KB).
+const MAX_REVIEWED_TOKEN_LEN: usize = 8 * 1024;
+
+/// Whether `token` is shaped like a service-account token: a JWT of three
+/// base64url segments whose header is a JSON object naming `alg`. Anything
+/// else is refused without calling the API server, so garbage bearers cost
+/// no TokenReview. (This is not verification: TokenReview decides.)
+fn looks_like_service_account_token(token: &str) -> bool {
+    if token.len() > MAX_REVIEWED_TOKEN_LEN {
+        return false;
+    }
+    let segments: Vec<&str> = token.split('.').collect();
+    if segments.len() != 3
+        || segments.iter().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        return false;
+    }
+    // The header decodes as a JWT header (base64url JSON with `alg`).
+    jsonwebtoken::decode_header(token).is_ok()
+}
+
+/// The HTTP client for the API server. With a CA bundle, it trusts only
+/// that bundle (every certificate in it), not the built-in roots: the
+/// bundle pins the API server.
+async fn build_client(cfg: &KubernetesAuthConfig, allow_insecure: bool) -> Option<Client> {
     let ca_bundle_path = cfg
         .ca_bundle_path
         .as_deref()
@@ -135,11 +188,13 @@ async fn build_client(cfg: &KubernetesAuthConfig) -> Option<Client> {
     let mut builder = Client::builder();
     if ca_path.exists() {
         match tokio::fs::read(ca_path).await {
-            Ok(ca_bytes) => match Certificate::from_pem(&ca_bytes)
-                .or_else(|_| Certificate::from_der(&ca_bytes))
+            Ok(ca_bytes) => match Certificate::from_pem_bundle(&ca_bytes)
+                .ok()
+                .filter(|certs| !certs.is_empty())
+                .map_or_else(|| Certificate::from_der(&ca_bytes).map(|c| vec![c]), Ok)
             {
-                Ok(certificate) => {
-                    builder = builder.add_root_certificate(certificate);
+                Ok(certificates) => {
+                    builder = builder.tls_certs_only(certificates);
                 }
                 Err(error) => {
                     debug!(path = %ca_bundle_path, error = %error, "k8s CA bundle could not be parsed");
@@ -151,9 +206,12 @@ async fn build_client(cfg: &KubernetesAuthConfig) -> Option<Client> {
                 return None;
             }
         }
-    } else {
-        debug!(path = %ca_bundle_path, "k8s CA bundle missing; allowing invalid certs for dev mode");
+    } else if allow_insecure {
+        warn!(path = %ca_bundle_path, "k8s CA bundle missing; accepting any certificate (development mode)");
         builder = builder.danger_accept_invalid_certs(true);
+    } else {
+        warn!(path = %ca_bundle_path, "k8s CA bundle missing; refusing to call the API server");
+        return None;
     }
 
     match builder.build() {
@@ -186,7 +244,101 @@ fn parse_token_review_response(body: TokenReviewResponse) -> Option<K8sIdentity>
 
 #[cfg(test)]
 mod tests {
-    use super::{K8sIdentity, TokenReviewResponse, parse_token_review_response};
+    use super::{K8sIdentity, TokenReviewResponse, parse_token_review_response, validate_with};
+    use config::KubernetesAuthConfig;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A bearer shaped like a service-account token (a JWT whose header is
+    /// `{"alg":"RS256"}`, payload `{"iss":"kubernetes"}`, signature "sig"):
+    /// a test value that signs nothing.
+    fn jwt_shaped() -> String {
+        [
+            "eyJhbGciOiJSUzI1NiJ9",
+            "eyJpc3MiOiJrdWJlcm5ldGVzIn0",
+            "c2ln",
+        ]
+        .join(".")
+    }
+
+    /// An API server that would accept any token, reached over plain HTTP
+    /// with no CA bundle: only development mode may ask it.
+    #[tokio::test]
+    async fn an_unverified_api_server_is_not_asked() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/apis/authentication.k8s.io/v1/tokenreviews"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "status": {"authenticated": true, "user": {"username": "system:serviceaccount:ns:sa"}}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let reviewer = dir.path().join("token");
+        std::fs::write(&reviewer, "reviewer-token").unwrap();
+        let cfg = KubernetesAuthConfig {
+            enabled: true,
+            api_server_url: Some(server.uri()),
+            sa_token_path: Some(reviewer.to_string_lossy().into_owned()),
+            ca_bundle_path: Some(
+                dir.path()
+                    .join("missing-ca.crt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..KubernetesAuthConfig::default()
+        };
+
+        // JWT-shaped, so only the TLS rule can refuse it.
+        let shaped = jwt_shaped();
+        assert!(validate_with(&shaped, &cfg, false).await.is_none());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "the reviewer token was sent to an unverified server"
+        );
+        assert!(validate_with(&shaped, &cfg, true).await.is_some());
+    }
+
+    /// A bearer that is not even shaped like a service-account token (a
+    /// JWT) never causes a TokenReview call: an unauthenticated client
+    /// cannot make the server call the API server for every garbage token.
+    #[tokio::test]
+    async fn a_token_that_is_not_a_jwt_is_not_reviewed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "status": {"authenticated": true, "user": {"username": "u"}}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let reviewer = dir.path().join("token");
+        std::fs::write(&reviewer, "reviewer-token").unwrap();
+        let cfg = KubernetesAuthConfig {
+            enabled: true,
+            api_server_url: Some(server.uri()),
+            sa_token_path: Some(reviewer.to_string_lossy().into_owned()),
+            ca_bundle_path: Some(dir.path().join("none").to_string_lossy().into_owned()),
+            ..KubernetesAuthConfig::default()
+        };
+        for garbage in ["any-token", "a.b.c", "x".repeat(10_000).as_str()] {
+            assert!(validate_with(garbage, &cfg, true).await.is_none());
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a garbage bearer reached the API server"
+        );
+        // A JWT-shaped token is reviewed (development mode, plain HTTP).
+        assert!(validate_with(&jwt_shaped(), &cfg, true).await.is_some());
+    }
 
     #[tokio::test]
     async fn parses_authenticated_tokenreview_response() {

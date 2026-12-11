@@ -181,7 +181,8 @@ pub trait Tool: Send + Sync + 'static {
 Tools are registered in the `ToolRegistry` which provides:
 
 - JSON Schema validation of inputs
-- Cedar authorization check before execution
+- Policy-backend check before execution (an extra layer; tools that change
+  roles, units, policies or knowledge also check the caller's stored roles)
 - Timeout enforcement
 - Error classification (InvalidInput, NotFound, ProviderError, RateLimited, InternalError)
 
@@ -280,7 +281,7 @@ Aeterna runs as a Kubernetes ReplicaSet. Agents connecting via MCP or A2A must a
 - **Request routing is non-sticky** -- consecutive requests from the same agent may hit different replicas. Do not assume in-process state persists between requests.
 - **Memory operations are immediately consistent** -- writes to PostgreSQL/Qdrant are visible to all replicas immediately.
 - **Cache staleness window** -- provider registry and quota caches have TTL (1h and 5min respectively). A config change may take up to TTL to propagate to all replicas.
-- **Export/import jobs** -- job state is stored in Redis, so polling from any replica works. Download requests are served from S3, not local filesystem.
+- **Export/import jobs** -- job state is stored in the Postgres `backup_jobs` table, so polling from any replica works. Archives (exports and uploaded imports) live in the S3 backup bucket, never on a replica's disk; downloads are served from S3.
 - **WebSocket connections are per-replica** -- if a replica restarts, WebSocket clients must reconnect (potentially to a different replica).
 
 ---
@@ -326,12 +327,24 @@ Agents can also use the REST API directly:
 
 ## Authorization for Agents
 
-All tool invocations go through Cedar policy evaluation:
+Privileged operations are authorised in code on the roles the server has
+stored for the caller (`mk_core::authz::Caller`), never on roles the caller
+claims in a header or payload, and never on the policy engine alone:
 
-1. Tool name is mapped to a Cedar action (e.g., `memory_add` -> `AddMemory`)
-2. The agent's `TenantContext` (tenant, user/agent ID, roles) is extracted
-3. Cedar policy is evaluated against the action + principal + resource
-4. If denied, the tool returns an authorization error
+- Role grants and revokes, unit creation, policy changes, governance
+  configuration, audit reads, tenant administration and backups need
+  TenantAdmin of the tenant (PlatformAdmin only from an instance-scope row)
+  or Admin on the unit or one of its ancestors, as the operation requires.
+- Knowledge curation (create, update, delete, approve, reject) needs a role
+  at or above the item's layer: TenantAdmin for every layer, Architect for
+  Org/Team/Project, TechLead for Team/Project, Developer for Project; Viewer
+  and Agent curate nothing.
+- Memories are scoped to their owner and unit.
+
+The policy backend (`AETERNA_AUTH_BACKEND`: Cedar by default, or Permit) is
+an additional layer: each tool name maps to an action (e.g. `memory_add` ->
+`AddMemory`) that the backend may deny, but an allow from it never grants
+anything the code check refuses.
 
 Agents with the `Agent` role have a restricted permission set focused on memory and knowledge read/write operations. Governance and admin operations require higher roles.
 
@@ -424,3 +437,11 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | Variable                    | Default | Description                     |
 | --------------------------- | ------- | ------------------------------- |
 | `GR_EVENT_SOURCING_ENABLED` | `true`  | Enable event-sourced dual-write |
+| `AETERNA_LLM_PROVIDER` | `none` | Platform LLM provider: `openai`, `google`, `bedrock`, `anthropic` (alias `claude`), `none` |
+| `AETERNA_EMBEDDING_PROVIDER` | value of `AETERNA_LLM_PROVIDER` | Platform embedding provider: `openai`, `google`, `bedrock`, `none`; required when the LLM provider is `anthropic` |
+| `ANTHROPIC_API_KEY` | (none) | API key of the `anthropic` LLM provider (secret) |
+| `AETERNA_ANTHROPIC_MODEL` | `claude-haiku-5-5` | Model of the `anthropic` LLM provider |
+| `AETERNA_ANTHROPIC_MAX_TOKENS` | `4096` | `max_tokens` per Anthropic call (thinking counts toward it) |
+| `AETERNA_ANTHROPIC_EFFORT` | `low` | `output_config.effort` of Anthropic calls; empty = model default |
+| `AETERNA_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic API base URL override (gateways, test stubs) |
+| `AETERNA_OPENAI_EMBEDDING_DIMENSION` | table by model, else `1536` | Vector size of an OpenAI-compatible embedding endpoint (e.g. `384` for `BAAI/bge-small-en-v1.5`) |

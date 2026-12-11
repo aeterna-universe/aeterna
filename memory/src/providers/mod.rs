@@ -2,11 +2,124 @@ pub mod qdrant;
 
 use async_trait::async_trait;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryPatch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// Metadata key naming the compaction summary a memory was hidden behind.
+pub const COMPACTED_INTO_KEY: &str = "compacted_into";
+/// Search filter key; `true` returns compacted (hidden) memories too.
+pub const INCLUDE_COMPACTED_FILTER: &str = "include_compacted";
+
+/// Metadata key of the last reward score (`record_reward`).
+pub const REWARD_KEY: &str = "reward";
+/// Metadata key of the last reward reasoning (`record_reward`).
+pub const REWARD_REASONING_KEY: &str = "reward_reasoning";
+
+/// Metadata key of the time (Unix seconds) the server stored a memory. A
+/// memory's `created_at` is when the event happened, which a client may
+/// backdate; age-based processing (compaction's minimum age) counts from
+/// this key instead.
+pub const INGESTED_AT_KEY: &str = "ingested_at";
+
+/// Metadata keys that [`MemoryProviderAdapter::patch`] may change. A
+/// provider that stores metadata as one blob (Qdrant) keeps these keys as
+/// separate, authoritative fields so they can be updated in place.
+pub const PATCHABLE_METADATA_KEYS: [&str; 3] =
+    [COMPACTED_INTO_KEY, REWARD_KEY, REWARD_REASONING_KEY];
+
+/// Metadata keys the system writes or interprets itself. A caller may not
+/// set them when adding a memory (`MemoryManager::add_with_metadata`, `POST
+/// /api/v1/memory/add`): they would let a client forge another tenant or
+/// user, hide memories behind a fake summary, forge summaries, corrective
+/// notes or promotions, or fake rewards and search annotations.
+///
+/// * identity and owning scope, set by the provider from the request
+///   context (`crate::scope::stamp`): `tenant_id`, `user_id`, `agent_id`,
+///   `project_id`, `team_id`, `org_id` (`session_id` stays caller metadata;
+///   a session in the context replaces it);
+/// * patchable fields ([`PATCHABLE_METADATA_KEYS`]): `compacted_into`,
+///   `reward`, `reward_reasoning`;
+/// * compaction summaries (`pruning.rs`) and zoom-in: `kind`,
+///   `compaction_version`, `source_layer`, `compressed_from`,
+///   `compression_ratio`, `source_rewards`, `expanded_from`;
+/// * hindsight corrective memories (`consolidation/replay.rs`):
+///   `source_episode`, `hindsight_note_id`, `failed_memory_ids`;
+/// * promotion (`promotion/mod.rs`): `original_memory_id`, `promoted_at`,
+///   `promotion_score`, `access_count`, `last_accessed_at`;
+/// * search annotations: `score` (similarity), `graph` (graph re-ranking);
+/// * ingestion time: `ingested_at` ([`INGESTED_AT_KEY`]).
+pub const RESERVED_METADATA_KEYS: [&str; 27] = [
+    "tenant_id",
+    "user_id",
+    "agent_id",
+    "project_id",
+    "team_id",
+    "org_id",
+    COMPACTED_INTO_KEY,
+    REWARD_KEY,
+    REWARD_REASONING_KEY,
+    "kind",
+    "compaction_version",
+    "source_layer",
+    "compressed_from",
+    "compression_ratio",
+    "source_rewards",
+    "expanded_from",
+    "source_episode",
+    "hindsight_note_id",
+    "failed_memory_ids",
+    "original_memory_id",
+    "promoted_at",
+    "promotion_score",
+    "access_count",
+    "last_accessed_at",
+    "score",
+    "graph",
+    INGESTED_AT_KEY,
+];
+
+/// The keys among `keys` that are in [`RESERVED_METADATA_KEYS`], sorted and
+/// deduplicated.
+#[must_use]
+pub fn reserved_metadata_keys<'a, I>(keys: I) -> Vec<&'a str>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut out: Vec<&str> = keys
+        .into_iter()
+        .map(String::as_str)
+        .filter(|k| RESERVED_METADATA_KEYS.contains(k))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `true` when `filters["include_compacted"]` is the boolean `true`.
+#[must_use]
+pub fn include_compacted<S: std::hash::BuildHasher>(
+    filters: &HashMap<String, serde_json::Value, S>,
+) -> bool {
+    filters.get(INCLUDE_COMPACTED_FILTER) == Some(&serde_json::Value::Bool(true))
+}
+
+/// `true` when `entry` carries a non-empty `compacted_into`.
+#[must_use]
+pub fn is_compacted(entry: &MemoryEntry) -> bool {
+    entry
+        .metadata
+        .get(COMPACTED_INTO_KEY)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// In-process provider for tests. It applies the production visibility
+/// rules on every path: the tenant and the owner rule of [`crate::scope`]
+/// (search, get, list, update, patch, delete), and in search compacted
+/// entries are hidden unless `include_compacted` is `true`; every other
+/// filter key must equal the entry's metadata value.
 pub struct MockProvider {
     entries: Arc<RwLock<HashMap<String, MemoryEntry>>>,
 }
@@ -25,6 +138,11 @@ impl Default for MockProvider {
     }
 }
 
+/// Error of a write with a context that cannot own a memory.
+fn no_owner_error() -> Box<dyn std::error::Error + Send + Sync> {
+    "a context reading every owner's memories cannot write".into()
+}
+
 #[async_trait]
 impl MemoryProviderAdapter for MockProvider {
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -34,12 +152,13 @@ impl MemoryProviderAdapter for MockProvider {
         ctx: mk_core::types::TenantContext,
         entry: MemoryEntry,
     ) -> Result<String, Self::Error> {
+        if ctx.scope.all_owners {
+            return Err(no_owner_error());
+        }
         let mut entries = self.entries.write().await;
         let id = entry.id.clone();
         let mut entry = entry;
-        entry
-            .metadata
-            .insert("tenant_id".to_string(), serde_json::json!(ctx.tenant_id));
+        crate::scope::stamp(&mut entry, &ctx);
         entries.insert(id.clone(), entry);
         Ok(id)
     }
@@ -55,8 +174,7 @@ impl MemoryProviderAdapter for MockProvider {
         let results: Vec<MemoryEntry> = entries
             .values()
             .filter(|entry| {
-                // Ensure tenant isolation in mock search
-                if entry.metadata.get("tenant_id") != Some(&serde_json::json!(ctx.tenant_id)) {
+                if !crate::scope::is_visible(entry, &ctx) {
                     return false;
                 }
                 for (key, val) in &filters {
@@ -78,14 +196,13 @@ impl MemoryProviderAdapter for MockProvider {
         id: &str,
     ) -> Result<Option<MemoryEntry>, Self::Error> {
         let entries = self.entries.read().await;
-        if let Some(entry) = entries.get(id)
-            && entry.metadata.get("tenant_id") == Some(&serde_json::json!(ctx.tenant_id))
-        {
-            return Ok(Some(entry.clone()));
-        }
-        Ok(None)
+        Ok(entries
+            .get(id)
+            .filter(|e| crate::scope::is_visible(e, &ctx))
+            .cloned())
     }
 
+    /// Replaces a memory visible to `ctx`, keeping its owner.
     async fn update(
         &self,
         ctx: mk_core::types::TenantContext,
@@ -93,12 +210,10 @@ impl MemoryProviderAdapter for MockProvider {
     ) -> Result<(), Self::Error> {
         let mut entries = self.entries.write().await;
         if let Some(existing) = entries.get(&entry.id)
-            && existing.metadata.get("tenant_id") == Some(&serde_json::json!(ctx.tenant_id))
+            && crate::scope::is_visible(existing, &ctx)
         {
             let mut entry = entry;
-            entry
-                .metadata
-                .insert("tenant_id".to_string(), serde_json::json!(ctx.tenant_id));
+            crate::scope::copy_owner(existing, &mut entry);
             entries.insert(entry.id.clone(), entry);
             return Ok(());
         }
@@ -111,8 +226,9 @@ impl MemoryProviderAdapter for MockProvider {
         id: &str,
     ) -> Result<(), Self::Error> {
         let mut entries = self.entries.write().await;
-        if let Some(existing) = entries.get(id)
-            && existing.metadata.get("tenant_id") == Some(&serde_json::json!(ctx.tenant_id))
+        if entries
+            .get(id)
+            .is_some_and(|e| crate::scope::is_visible(e, &ctx))
         {
             entries.remove(id);
         }
@@ -129,12 +245,7 @@ impl MemoryProviderAdapter for MockProvider {
         let entries = self.entries.read().await;
         let mut results: Vec<MemoryEntry> = entries
             .values()
-            .filter(|e| {
-                e.layer == layer
-                    && e.metadata.get("tenant_id") == Some(&serde_json::json!(ctx.tenant_id))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
+            .filter(|e| e.layer == layer && crate::scope::is_visible(e, &ctx))
             .cloned()
             .collect();
 
@@ -164,6 +275,23 @@ impl MemoryProviderAdapter for MockProvider {
 
         Ok((page, next_cursor))
     }
+
+    /// Atomic under the store lock, like Qdrant's per-point payload update.
+    async fn patch(
+        &self,
+        ctx: mk_core::types::TenantContext,
+        id: &str,
+        patch: MemoryPatch,
+    ) -> Result<(), Self::Error> {
+        let mut entries = self.entries.write().await;
+        if let Some(entry) = entries.get_mut(id)
+            && crate::scope::is_visible(entry, &ctx)
+            && patch.matches(entry)
+        {
+            patch.apply_to(entry);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +299,8 @@ mod tests {
     use super::*;
     use mk_core::types::{MemoryLayer, TenantContext};
 
+    /// A user of project `p1` (the default layer of `MemoryEntry` is
+    /// Project, which is visible only with a project).
     fn test_ctx() -> TenantContext {
         use std::str::FromStr;
         TenantContext {
@@ -179,7 +309,93 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: mk_core::types::MemoryScope {
+                project_id: Some("p1".to_string()),
+                ..Default::default()
+            },
         }
+    }
+
+    fn user_ctx(user: &str) -> TenantContext {
+        let mut c = test_ctx();
+        c.user_id = mk_core::types::UserId::new(user.to_string()).unwrap();
+        c
+    }
+
+    fn user_entry(id: &str) -> MemoryEntry {
+        MemoryEntry {
+            id: id.to_string(),
+            content: "private".to_string(),
+            layer: MemoryLayer::User,
+            ..MemoryEntry::default()
+        }
+    }
+
+    /// Every read and write path of the mock honours the owner rule
+    /// (`crate::scope`): another user of the same tenant cannot search,
+    /// get, list, update, patch or delete a User-layer memory.
+    #[tokio::test]
+    async fn mock_provider_hides_another_users_memories_on_every_path() {
+        let provider = MockProvider::new();
+        let a = user_ctx("user-a");
+        let b = user_ctx("user-b");
+        provider.add(a.clone(), user_entry("ua")).await.unwrap();
+
+        let found = provider
+            .search(b.clone(), vec![], 10, HashMap::new())
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "search: {found:?}");
+        assert!(provider.get(b.clone(), "ua").await.unwrap().is_none());
+        let (listed, _) = provider
+            .list(b.clone(), MemoryLayer::User, 10, None)
+            .await
+            .unwrap();
+        assert!(listed.is_empty(), "list: {listed:?}");
+        let mut forged = user_entry("ua");
+        forged.content = "overwritten".to_string();
+        assert!(provider.update(b.clone(), forged).await.is_err());
+        provider
+            .patch(
+                b.clone(),
+                "ua",
+                MemoryPatch {
+                    importance_score: Some(0.0),
+                    ..MemoryPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+        provider.delete(b.clone(), "ua").await.unwrap();
+
+        let kept = provider.get(a.clone(), "ua").await.unwrap().expect("kept");
+        assert_eq!(kept.content, "private");
+        assert_eq!(kept.importance_score, None);
+        assert_eq!(
+            provider
+                .search(a.clone(), vec![], 10, HashMap::new())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// An update keeps the owner of the memory it replaces, also when a
+    /// system job with an all-owners context does it.
+    #[tokio::test]
+    async fn mock_provider_update_keeps_the_owner() {
+        let provider = MockProvider::new();
+        let a = user_ctx("user-a");
+        provider.add(a.clone(), user_entry("ua")).await.unwrap();
+        let mut system = user_ctx("system");
+        system.scope = mk_core::types::MemoryScope::all_owners();
+        let mut changed = user_entry("ua");
+        changed.content = "changed".to_string();
+        provider.update(system.clone(), changed).await.unwrap();
+        let got = provider.get(a, "ua").await.unwrap().expect("owner sees it");
+        assert_eq!(got.content, "changed");
+        assert!(provider.add(system, user_entry("x")).await.is_err());
     }
 
     #[tokio::test]

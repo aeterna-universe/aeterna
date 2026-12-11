@@ -287,6 +287,12 @@ async fn test_postgres_backend_role_management() {
     };
     backend.create_unit(&root_org).await.unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it): a
+    // role grant never creates membership (migration 064).
+    backend
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     backend
         .assign_role(
             &user_id,
@@ -869,4 +875,226 @@ async fn test_postgres_backend_event_publisher_subscribe() {
 
     let events = backend.get_governance_events(ctx, 0, 10).await.unwrap();
     assert!(!events.is_empty());
+}
+
+/// A tenant-scope role is stored on the tenant itself (`unit_id` = the
+/// tenant id), the way `POST /admin/roles/grant` with `resource_type`
+/// `tenant` and tenant manifests without a unit record it. No hierarchy
+/// unit has that id, so the grant must not depend on one.
+#[tokio::test]
+async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let user_id = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), user_id.clone());
+
+    backend
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .expect("membership");
+    backend
+        .assign_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .expect("tenant-scope grant");
+
+    let roles = backend
+        .get_user_roles_for_auth_bootstrap(user_id.as_str(), tenant_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(roles, vec![RoleIdentifier::Known(Role::TenantAdmin)]);
+
+    // The last TenantAdmin cannot be removed; with a second one, it can.
+    assert!(
+        backend
+            .remove_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+            .await
+            .is_err(),
+        "the tenant's last TenantAdmin was removed"
+    );
+    let other = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    // Only an active user's TenantAdmin row counts (migration 065): both
+    // admins are provisioned users.
+    for user in [&user_id, &other] {
+        sqlx::query(
+            "INSERT INTO users (id, email, name, status) VALUES ($1::uuid, $2, $3, 'active')",
+        )
+        .bind(user.as_str())
+        .bind(format!("{}@example.test", user.as_str()))
+        .bind(user.as_str())
+        .execute(backend.admin_pool())
+        .await
+        .expect("provision user");
+    }
+    backend
+        .admit_member_admin(tenant_id.as_str(), other.as_str(), "idp_sync")
+        .await
+        .expect("membership");
+    backend
+        .assign_role_scoped(&ctx, &other, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .expect("second tenant admin");
+    backend
+        .remove_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
+        .await
+        .unwrap();
+    let roles = backend
+        .get_user_roles_for_auth_bootstrap(user_id.as_str(), tenant_id.as_str())
+        .await
+        .unwrap();
+    assert!(roles.is_empty(), "{roles:?}");
+}
+
+/// An administrator the identity provider deactivated (`is_active` cleared,
+/// `status` untouched: what IdP sync writes) cannot log in, so they do not
+/// count as the tenant's remaining TenantAdmin (migration 067).
+#[tokio::test]
+async fn an_idp_deactivated_admin_is_not_the_tenants_remaining_admin() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let working = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let deactivated = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), working.clone());
+    for user in [&working, &deactivated] {
+        sqlx::query(
+            "INSERT INTO users (id, email, name, status) VALUES ($1::uuid, $2, $3, 'active')",
+        )
+        .bind(user.as_str())
+        .bind(format!("{}@example.test", user.as_str()))
+        .bind(user.as_str())
+        .execute(backend.admin_pool())
+        .await
+        .expect("provision user");
+        backend
+            .admit_member_admin(tenant_id.as_str(), user.as_str(), "idp_sync")
+            .await
+            .expect("membership");
+        backend
+            .assign_role_scoped(&ctx, user, tenant_id.as_str(), Role::TenantAdmin.into())
+            .await
+            .expect("tenant admin");
+    }
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1::uuid")
+        .bind(deactivated.as_str())
+        .execute(backend.admin_pool())
+        .await
+        .expect("deactivate");
+
+    let mut conn = backend.admin_pool().acquire().await.expect("conn");
+    assert_eq!(
+        storage::authz_store::tenant_admin_count(&mut conn, tenant_id.as_str())
+            .await
+            .expect("count"),
+        1,
+        "a user who cannot log in was counted as an effective TenantAdmin"
+    );
+    drop(conn);
+    assert!(
+        backend
+            .remove_role_scoped(&ctx, &working, tenant_id.as_str(), Role::TenantAdmin.into())
+            .await
+            .is_err(),
+        "the tenant's last working TenantAdmin was removed"
+    );
+}
+
+/// Re-creating a unit that already exists (same tenant, parent and name)
+/// keeps the stored unit and returns its id, so a manifest re-apply can
+/// attach children to it.
+#[tokio::test]
+async fn create_unit_scoped_returns_the_existing_unit_id_on_reapply() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+
+    let tenant_id = TenantId::new(unique_tenant_id()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), UserId::new("u1".to_string()).unwrap());
+    let unit = |id: String| OrganizationalUnit {
+        id,
+        name: "Engineering".to_string(),
+        unit_type: UnitType::Organization,
+        tenant_id: tenant_id.clone(),
+        parent_id: None,
+        metadata: std::collections::HashMap::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        source_owner: RecordSource::Admin,
+    };
+
+    let first_id = unique_id("org");
+    let stored = backend
+        .create_unit_scoped(&ctx, &unit(first_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(stored, first_id);
+
+    let again = backend
+        .create_unit_scoped(&ctx, &unit(unique_id("org")))
+        .await
+        .unwrap();
+    assert_eq!(again, first_id, "re-apply resolves to the stored unit");
+    assert!(
+        backend
+            .get_unit_scoped(&ctx, &again)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// A tenant-level policy is stored on the tenant itself (`unit_id` = the
+/// tenant id), as `POST /api/v1/govern/policies` with `layer: tenant` writes
+/// it, and only that tenant reads it back.
+#[tokio::test]
+async fn tenant_level_policy_is_stored_on_the_tenant_and_isolated() {
+    let Some(backend) = create_test_backend().await else {
+        eprintln!("Skipping PostgreSQL test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    let ctx = TenantContext::new(tenant_id.clone(), UserId::default());
+    let policy = mk_core::types::Policy {
+        id: unique_id("tenant-policy"),
+        name: "Tenant Policy".to_string(),
+        description: None,
+        layer: mk_core::types::KnowledgeLayer::Tenant,
+        rules: vec![],
+        metadata: std::collections::HashMap::new(),
+        mode: mk_core::types::PolicyMode::Optional,
+        merge_strategy: mk_core::types::RuleMergeStrategy::Merge,
+    };
+
+    backend
+        .add_unit_policy_scoped(&ctx, tenant_id.as_str(), &policy)
+        .await
+        .expect("tenant-level policy");
+    let policies = backend
+        .get_unit_policies_scoped(&ctx, tenant_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].id, policy.id);
+
+    // Another tenant can neither read nor write on this tenant's id.
+    let other = TenantContext::new(
+        TenantId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        UserId::default(),
+    );
+    let foreign = backend
+        .get_unit_policies_scoped(&other, tenant_id.as_str())
+        .await
+        .unwrap();
+    assert!(foreign.is_empty(), "{foreign:?}");
+    assert!(matches!(
+        backend
+            .add_unit_policy_scoped(&other, tenant_id.as_str(), &policy)
+            .await,
+        Err(PostgresError::NotFound(_))
+    ));
 }

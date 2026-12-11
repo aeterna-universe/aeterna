@@ -351,6 +351,14 @@ impl SyncStatePersister for SimplePersister {
     }
 }
 
+/// A caller in project `p1`: the Project-layer knowledge pointers the sync
+/// writes are stamped with and visible to that project (`memory::scope`).
+fn scoped_ctx() -> TenantContext {
+    let mut ctx = TenantContext::default();
+    ctx.scope.project_id = Some("p1".to_string());
+    ctx
+}
+
 #[tokio::test]
 async fn test_sync_persistence_and_delta() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let repo_dir = tempfile::tempdir()?;
@@ -397,12 +405,12 @@ async fn test_sync_persistence_and_delta() -> Result<(), Box<dyn std::error::Err
         updated_at: chrono::Utc::now().timestamp(),
     };
     knowledge_repo
-        .store(TenantContext::default(), entry.clone(), "first commit")
+        .store(scoped_ctx(), entry.clone(), "first commit")
         .await?;
 
-    sync_manager.sync_all(TenantContext::default()).await?;
+    sync_manager.sync_all(scoped_ctx()).await?;
 
-    let ctx = TenantContext::default();
+    let ctx = scoped_ctx();
     assert!(storage.exists(ctx, "sync_state").await?);
     let tenant_id = TenantId::default();
     let state = persister.load(&tenant_id).await?;
@@ -414,41 +422,31 @@ async fn test_sync_persistence_and_delta() -> Result<(), Box<dyn std::error::Err
         ..entry.clone()
     };
     knowledge_repo
-        .store(TenantContext::default(), updated_entry, "second commit")
+        .store(scoped_ctx(), updated_entry, "second commit")
         .await?;
 
-    sync_manager
-        .sync_incremental(TenantContext::default())
-        .await?;
+    sync_manager.sync_incremental(scoped_ctx()).await?;
 
     let state = persister.load(&tenant_id).await?;
     assert_eq!(state.stats.total_syncs, 2);
 
-    sync_manager
-        .run_sync_cycle(TenantContext::default(), 0)
-        .await?;
+    sync_manager.run_sync_cycle(scoped_ctx(), 0).await?;
 
-    let _ = sync_manager
-        .detect_conflicts(TenantContext::default())
-        .await?;
+    let _ = sync_manager.detect_conflicts(scoped_ctx()).await?;
 
     let memory_id = format!("ptr_{}", entry.path);
     memory_manager
-        .delete_from_layer(TenantContext::default(), MemoryLayer::Project, &memory_id)
+        .delete_from_layer(scoped_ctx(), MemoryLayer::Project, &memory_id)
         .await?;
 
-    let conflicts = sync_manager
-        .detect_conflicts(TenantContext::default())
-        .await?;
+    let conflicts = sync_manager.detect_conflicts(scoped_ctx()).await?;
     assert_eq!(conflicts.len(), 1);
 
     sync_manager
-        .resolve_conflicts(TenantContext::default(), conflicts)
+        .resolve_conflicts(scoped_ctx(), conflicts)
         .await?;
 
-    let conflicts = sync_manager
-        .detect_conflicts(TenantContext::default())
-        .await?;
+    let conflicts = sync_manager.detect_conflicts(scoped_ctx()).await?;
     if !conflicts.is_empty() {
         println!("Final conflicts: {:?}", conflicts);
     }
@@ -504,13 +502,13 @@ async fn test_background_sync_trigger() -> Result<(), Box<dyn std::error::Error 
         updated_at: chrono::Utc::now().timestamp(),
     };
     knowledge_repo
-        .store(TenantContext::default(), entry.clone(), "first commit")
+        .store(scoped_ctx(), entry.clone(), "first commit")
         .await?;
 
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let handle = sync_manager
         .clone()
-        .start_background_sync(TenantContext::default(), 1, 0, rx)
+        .start_background_sync(scoped_ctx(), 1, 0, rx)
         .await;
 
     let mut synced = false;
@@ -595,10 +593,10 @@ async fn test_governance_blocking_sync() -> Result<(), Box<dyn std::error::Error
         updated_at: chrono::Utc::now().timestamp(),
     };
     knowledge_repo
-        .store(TenantContext::default(), entry, "secret commit")
+        .store(scoped_ctx(), entry, "secret commit")
         .await?;
 
-    sync_manager.sync_all(TenantContext::default()).await?;
+    sync_manager.sync_all(scoped_ctx()).await?;
 
     let tenant_id = TenantId::default();
     let state = persister.load(&tenant_id).await?;

@@ -13,10 +13,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use storage::dead_letter::DeadLetterQueue;
-use storage::remediation_store::{RemediationStore, RemediationStoreError};
+use storage::remediation_store::RemediationStoreError;
 
-use super::{AppState, authenticated_platform_context};
+use super::AppState;
 
 const RETENTION_PURGE_INTERVAL_SECS: u64 = 86400;
 const JOB_CLEANUP_INTERVAL_SECS: u64 = 3600;
@@ -53,17 +52,7 @@ async fn require_platform_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(), axum::response::Response> {
-    let (_user_id, roles) = authenticated_platform_context(state, headers).await?;
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        ));
-    }
+    crate::server::authz::require_platform_admin(state, headers).await?;
     Ok(())
 }
 
@@ -85,11 +74,15 @@ async fn list_remediations(
         return resp;
     }
 
-    let store = RemediationStore::global();
+    let store = storage::remediation_store::shared();
     let items = if params.all.unwrap_or(false) {
         store.list_all().await
     } else {
         store.list_pending().await
+    };
+    let items = match items {
+        Ok(items) => items,
+        Err(err) => return store_failed(&err),
     };
 
     (
@@ -115,10 +108,11 @@ async fn get_remediation(
         return resp;
     }
 
-    let store = RemediationStore::global();
+    let store = storage::remediation_store::shared();
     match store.get(&id).await {
-        Some(req) => (StatusCode::OK, Json(json!(req))).into_response(),
-        None => error_response(
+        Err(err) => store_failed(&err),
+        Ok(Some(req)) => (StatusCode::OK, Json(json!(req))).into_response(),
+        Ok(None) => error_response(
             StatusCode::NOT_FOUND,
             "not_found",
             "Remediation request not found",
@@ -134,25 +128,15 @@ async fn approve_remediation(
     Path(id): Path<String>,
     body: Option<Json<ApproveBody>>,
 ) -> impl IntoResponse {
-    let (user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let user_id = match crate::server::authz::require_platform_admin(&state, &headers).await {
+        Ok(user_id) => user_id,
         Err(resp) => return resp,
     };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        );
-    }
 
     let reviewer = user_id.as_str().to_string();
     let notes = body.and_then(|b| b.notes.clone());
 
-    let store = RemediationStore::global();
+    let store = storage::remediation_store::shared();
     match store.approve(&id, &reviewer, notes).await {
         Ok(req) => (StatusCode::OK, Json(json!(req))).into_response(),
         Err(RemediationStoreError::NotFound(_)) => error_response(
@@ -160,6 +144,14 @@ async fn approve_remediation(
             "not_found",
             "Remediation request not found",
         ),
+        Err(RemediationStoreError::Backend(e)) => {
+            tracing::error!(error = %e, "remediation store unavailable");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "The remediation store is unavailable; retry",
+            )
+        }
         Err(e) => error_response(StatusCode::CONFLICT, "approve_failed", &e.to_string()),
     }
 }
@@ -177,24 +169,14 @@ async fn reject_remediation(
     Path(id): Path<String>,
     Json(body): Json<RejectBody>,
 ) -> impl IntoResponse {
-    let (user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let user_id = match crate::server::authz::require_platform_admin(&state, &headers).await {
+        Ok(user_id) => user_id,
         Err(resp) => return resp,
     };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        );
-    }
 
     let reviewer = user_id.as_str().to_string();
 
-    let store = RemediationStore::global();
+    let store = storage::remediation_store::shared();
     match store.reject(&id, &reviewer, &body.reason).await {
         Ok(req) => (StatusCode::OK, Json(json!(req))).into_response(),
         Err(RemediationStoreError::NotFound(_)) => error_response(
@@ -202,6 +184,14 @@ async fn reject_remediation(
             "not_found",
             "Remediation request not found",
         ),
+        Err(RemediationStoreError::Backend(e)) => {
+            tracing::error!(error = %e, "remediation store unavailable");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "The remediation store is unavailable; retry",
+            )
+        }
         Err(e) => error_response(StatusCode::CONFLICT, "reject_failed", &e.to_string()),
     }
 }
@@ -224,13 +214,21 @@ async fn lifecycle_status(
         return resp;
     }
 
-    let store = RemediationStore::global();
-    let pending = store.list_pending().await.len();
-    let total = store.list_all().await.len();
-
-    let dlq = DeadLetterQueue::global();
-    let dead_letter_active = dlq.active_count().await;
-    let dead_letter_total = dlq.list_all().await.len();
+    let store = storage::remediation_store::shared();
+    let dlq = storage::dead_letter::shared();
+    let counts = async {
+        anyhow::Ok((
+            store.list_pending().await?.len(),
+            store.list_all().await?.len(),
+            dlq.active_count().await?,
+            dlq.list_all().await?.len(),
+        ))
+    }
+    .await;
+    let (pending, total, dead_letter_active, dead_letter_total) = match counts {
+        Ok(counts) => counts,
+        Err(err) => return store_failed(&err),
+    };
 
     (
         StatusCode::OK,
@@ -294,11 +292,15 @@ async fn list_dead_letter(
         return resp;
     }
 
-    let dlq = DeadLetterQueue::global();
+    let dlq = storage::dead_letter::shared();
     let items = if params.all.unwrap_or(false) {
         dlq.list_all().await
     } else {
         dlq.list_active(params.tenant_id.as_deref()).await
+    };
+    let items = match items {
+        Ok(items) => items,
+        Err(err) => return store_failed(&err),
     };
 
     (
@@ -327,10 +329,10 @@ async fn retry_dead_letter(
         return resp;
     }
 
-    let dlq = DeadLetterQueue::global();
+    let dlq = storage::dead_letter::shared();
     match dlq.mark_retrying(&id).await {
         Ok(()) => {
-            let item = dlq.get(&id).await;
+            let item = dlq.get(&id).await.ok().flatten();
             (
                 StatusCode::OK,
                 Json(json!({ "status": "retrying", "item": item })),
@@ -358,10 +360,10 @@ async fn discard_dead_letter(
         return resp;
     }
 
-    let dlq = DeadLetterQueue::global();
+    let dlq = storage::dead_letter::shared();
     match dlq.discard(&id).await {
         Ok(()) => {
-            let item = dlq.get(&id).await;
+            let item = dlq.get(&id).await.ok().flatten();
             (
                 StatusCode::OK,
                 Json(json!({ "status": "discarded", "item": item })),
@@ -382,6 +384,16 @@ async fn discard_dead_letter(
 
 fn error_response(status: StatusCode, error: &str, message: &str) -> axum::response::Response {
     (status, Json(json!({"error": error, "message": message}))).into_response()
+}
+
+/// The shared lifecycle store (Redis) could not be read or written.
+fn store_failed(err: &anyhow::Error) -> axum::response::Response {
+    tracing::error!(error = %err, "lifecycle store failed");
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "lifecycle_store_unavailable",
+        "The lifecycle store could not be read",
+    )
 }
 
 #[cfg(test)]

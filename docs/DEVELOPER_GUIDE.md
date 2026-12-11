@@ -166,14 +166,100 @@ The backup system (`backup/` crate + `cli/src/server/backup_api.rs`) handles exp
 **Key types**:
 - `BackupManifest` (`backup/src/manifest.rs`) -- Archive metadata
 - `ArchiveWriter` / `ArchiveReader` (`backup/src/archive.rs`) -- Tar/gzip I/O
-- `ExportDestination` (`backup/src/destination.rs`) -- Local or S3 target
+- `ExportDestination` (`backup/src/destination.rs`) -- Local or S3 target (the server's export jobs use S3 only)
 - `JobStatus` (`cli/src/server/backup_api.rs`) -- Pending/Running/Completed/Failed/Cancelled
+
+**Jobs, archives and access** (every replica must see the same jobs and archives):
+- Export and import jobs are rows of the Postgres `backup_jobs` table (migration 049),
+  never process memory; updates run under a row lock. Each job records its tenant.
+- Status, download, cancel, confirm and listing answer "not found" (or leave the job
+  out) unless the caller is a PlatformAdmin or a TenantAdmin acting in the job's tenant.
+- An export builds its archive in a scratch directory (`AETERNA_BACKUP_LOCAL_DIR`,
+  default `/tmp/aeterna-backup-scratch`), uploads it to the tenant's backup bucket
+  (platform default or per-tenant S3 destination) and always deletes the scratch copy.
+  The per-tenant destination (`backup_s3_bucket`, `_endpoint`, `_region`, `_prefix` in
+  the tenant config) is platform-only: the server reaches it with the platform's
+  object-store credentials, so only a PlatformAdmin (or an instance service token) may
+  set these keys, only `Platform`-owned values are used, and a TenantAdmin's config
+  update keeps every platform-owned field.
+  Without a bucket the export fails; there is no local-disk destination. Download
+  reads the object from the bucket.
+- An import reads its archive from the tenant's backup bucket only: server-local
+  paths are refused, and a TenantAdmin may name only keys under `<prefix>/<tenant>/`
+  (a PlatformAdmin may restore any key of the bucket). `aeterna admin import` uploads
+  the archive instead (`POST /api/v1/admin/import` with an `application/gzip` body,
+  query `mode` = `merge` | `replace` | `skip_existing`, `dryRun`); the server stores it
+  at `<prefix>/<tenant>/imports/<job>.tar.gz` (limit `AETERNA_BACKUP_MAX_UPLOAD_BYTES`,
+  default 512 MiB) and imports it. Confirming a dry run runs the import it reported.
+- An uploaded archive is checked before it is stored (`400 invalid_archive`
+  otherwise), and every import checks it again before writing anything: only regular
+  files named `manifest.json`, `SHA256SUMS` or one of the known data files
+  (`memories.ndjson`, `knowledge.ndjson`, `org_units.ndjson`, `policies.ndjson`,
+  `role_assignments.ndjson`, `governance_events.ndjson`, `vector_memories.ndjson`),
+  each once, are accepted (no links, devices, directories, absolute paths or `..`);
+  every data file must be listed in the manifest with a matching SHA-256. Caps on
+  unpacking: `AETERNA_BACKUP_MAX_ARCHIVE_MEMBERS` (default 16),
+  `AETERNA_BACKUP_MAX_MEMBER_BYTES` (default 2 GiB) and
+  `AETERNA_BACKUP_MAX_UNCOMPRESSED_BYTES` (default 4 GiB). Unpacking and reading run
+  on blocking threads, records are streamed, and downloads are streamed from the
+  bucket.
+- Exports are signed: the manifest carries an HMAC-SHA256 over its scope and the
+  checksum of every data file, keyed by `AETERNA_BACKUP_SIGNING_KEY` (a secret, the
+  same on every replica). Without the key an export is refused (`503
+  no_signing_key`). An archive without a valid signature is treated as made by the
+  importer: it may write shared-layer memories (Tenant, Org, Team, Project) of units
+  of the importing tenant, but private-layer memories (User, Agent, Session) and
+  governance events are skipped and reported unless a PlatformAdmin imports it.
+- A job runs on the replica that accepted it under a lease in `backup_jobs`
+  (`claimed_by`, `lease_expires_at`, `attempts`; `AETERNA_BACKUP_JOB_LEASE_SECS`,
+  default 60), renewed every third of the lease. Every replica looks every half lease
+  for pending or running jobs whose lease lapsed and takes each over atomically
+  (exactly one replica wins), so a job whose replica died resumes within about 1.5
+  leases; after 3 claims it is failed as abandoned. A replica that finds its claim gone
+  (taken over or cancelled) stops the job, and job updates are fenced on the claim. A
+  resumed export starts again from scratch; an archive the dead replica may have
+  uploaded is left to the archive retention sweep.
+  A resumed import also starts again: a stored row identical to the archived one
+  (e.g. written by the first run) is neither rewritten nor reported as a conflict,
+  in any mode; vector memories restored by the first run are still reported as
+  kept. Each replica unpacks at most `AETERNA_IMPORT_MAX_CONCURRENT_EXTRACTIONS`
+  archives at once (default 2); further imports wait.
+- An import writes into the caller's tenant only. A row or memory whose id is stored
+  for another tenant is never overwritten (reported as a conflict); references
+  (units, parents, role scopes) must resolve inside the tenant; PlatformAdmin role
+  rows are imported only by a PlatformAdmin. Owner columns and owner stamps
+  (`user_id`, `project_id`, ... of memories) are kept as archived. Only a
+  PlatformAdmin restoring a full-instance archive keeps the archived tenants.
+- An archive contains the Postgres tables (memories, knowledge items, units, unit
+  policies including tenant-level ones, role assignments, governance events) and the
+  vector-store memories of every layer (`vector_memories.ndjson`, with their owner
+  stamps). A tenant-level policy moves to the importing tenant.
+- Archive retention: a lifecycle task (one replica at a time, under a Postgres
+  advisory lock) deletes export and import archives older than
+  `AETERNA_BACKUP_ARCHIVE_RETENTION_DAYS` (default 30, fractions allowed; `0`
+  disables the sweep) every `AETERNA_BACKUP_ARCHIVE_SWEEP_INTERVAL_SECS` (default
+  86400), under every tenant's prefix of its backup bucket (platform default or the
+  tenant's own destination). A swept export's download answers `410 Gone`.
 
 **Adding a new entity type to backup**:
 1. Add the entity to `EntityCounts` in `backup/src/manifest.rs`.
 2. Add NDJSON serialization for the entity in the export task.
 3. Add NDJSON deserialization in the import handler.
 4. Update checksum verification to include the new file.
+
+### IdP Webhooks
+
+`/webhooks/okta` and `/webhooks/azure` (mounted when `AETERNA_IDP_PROVIDER` is set)
+fail closed: without `AETERNA_IDP_WEBHOOK_SECRET` every call is refused with `401`.
+Okta Event Hooks authenticate with the authorization header configured on the hook
+(Okta sends that value verbatim with every request and signs nothing; see Okta's
+"Event hooks concepts", Security): configure the hook's `Authorization` header with the
+secret, and use HTTPS, since the value travels in every request. The one-time
+verification `GET /webhooks/okta` with `x-okta-verification-challenge` is answered with
+`{"verification": "<value>"}`, also only with that header. A captured delivery can be
+replayed; it only makes the server re-read the named users from Okta. An
+Azure AD notification batch is accepted only if every notification carries the secret
+as its `clientState` (set it when creating the Graph subscription).
 
 ### Working with Per-Tenant Providers
 

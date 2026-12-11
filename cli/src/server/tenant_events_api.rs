@@ -100,7 +100,14 @@ async fn stream_tenant_events(
 ) -> Response {
     // B2 §10.5 — accepts PA user OR service token with `tenants:watch`.
     // Read-only stream, no audit rows, principal discarded after gate.
-    if let Err(resp) = require_platform_admin_or_scope(&state, &headers, "tenants:watch").await {
+    if let Err(resp) = require_platform_admin_or_scope(
+        &state,
+        &headers,
+        "tenants:watch",
+        super::tenant_api::ServiceTarget::Tenant(&slug),
+    )
+    .await
+    {
         return resp;
     }
 

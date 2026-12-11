@@ -107,7 +107,7 @@ function PendingApprovalsCard() {
 function QuickStatsCard() {
   const { isAuthenticated } = useAuth()
   const { data: stats } = useQuery<{
-    tenantCount: number
+    tenantCount?: number
     userCount: number
     memoryCount: number
     knowledgeCount: number
@@ -118,8 +118,11 @@ function QuickStatsCard() {
     enabled: isAuthenticated,
   })
 
+  // The instance's tenant count is returned to platform admins only.
   const items = [
-    { label: "Tenants", value: stats?.tenantCount, icon: Building2 },
+    ...(stats?.tenantCount === undefined
+      ? []
+      : [{ label: "Tenants", value: stats.tenantCount, icon: Building2 }]),
     { label: "Users", value: stats?.userCount, icon: Users },
     { label: "Memories", value: stats?.memoryCount, icon: Brain },
     { label: "Knowledge", value: stats?.knowledgeCount, icon: BookOpen },

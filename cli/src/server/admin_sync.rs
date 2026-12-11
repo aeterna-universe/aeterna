@@ -1,26 +1,71 @@
 use std::sync::Arc;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
-use dashmap::DashMap;
 use idp_sync::config::GitHubConfig;
 use idp_sync::sync::SyncReport;
 use memory::provider_registry::github_config_keys;
 use mk_core::traits::TenantConfigProvider;
-use mk_core::types::{Role, TenantId};
+use mk_core::types::TenantId;
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{AppState, authenticated_platform_context, authenticated_tenant_context};
+use super::{AppState, authenticated_tenant_context};
 
-static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-static TENANT_SYNC_LOCKS: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
+/// Name of the lock held by an all-tenants GitHub sync.
+const ALL_TENANTS_SYNC_LOCK: &str = "aeterna:github-sync:all";
+
+/// Name of the lock held while tenant `tenant` is synced from GitHub (by
+/// this route, the all-tenants sync or a webhook-triggered sync).
+pub(crate) fn tenant_sync_lock_name(tenant: &Uuid) -> String {
+    format!("aeterna:github-sync:{tenant}")
+}
+
+/// A session-level Postgres advisory lock, shared by every replica. It holds
+/// its own connection, taken out of the pool, so the lock goes with the
+/// session if the connection is dropped (e.g. the replica dies).
+pub(crate) struct PgAdvisoryLock {
+    conn: sqlx::PgConnection,
+}
+
+impl PgAdvisoryLock {
+    /// Take the lock named `name` if no session holds it.
+    ///
+    /// # Errors
+    /// No connection, or the lock query failed.
+    pub(crate) async fn try_acquire(
+        pool: &sqlx::PgPool,
+        name: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let mut conn = pool.acquire().await?.detach();
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                .bind(name)
+                .fetch_one(&mut conn)
+                .await?;
+        Ok(locked.then_some(Self { conn }))
+    }
+
+    /// Release the lock (closing its session).
+    pub(crate) async fn release(self) {
+        use sqlx::Connection;
+        if let Err(err) = self.conn.close().await {
+            tracing::warn!(error = %err, "closing an advisory lock session failed");
+        }
+    }
+}
+
+fn sync_in_progress(message: &str) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": "sync_in_progress", "message": message})),
+    )
+        .into_response()
+}
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -52,38 +97,26 @@ async fn handle_github_sync(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let (_user_id, roles) = match authenticated_platform_context(&state, &headers).await {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp,
-    };
-    if !roles
-        .iter()
-        .any(|r| *r == mk_core::types::Role::PlatformAdmin.into())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "PlatformAdmin role required",
-        );
+    if let Err(resp) = crate::server::authz::require_platform_admin(&state, &headers).await {
+        return resp;
     }
 
-    if SYNC_IN_PROGRESS
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
+    let lock = match PgAdvisoryLock::try_acquire(state.postgres.pool(), ALL_TENANTS_SYNC_LOCK).await
     {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "sync_in_progress",
-                "message": "A GitHub organization sync is already running"
-            })),
-        )
-            .into_response();
-    }
+        Ok(Some(lock)) => lock,
+        Ok(None) => return sync_in_progress("A GitHub organization sync is already running"),
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sync_lock_failed",
+                &err.to_string(),
+            );
+        }
+    };
 
     let result = run_sync(&state).await;
 
-    SYNC_IN_PROGRESS.store(false, Ordering::SeqCst);
+    lock.release().await;
 
     match result {
         Ok(results) => (StatusCode::OK, Json(json!(results))).into_response(),
@@ -132,10 +165,11 @@ async fn sync_tenant_github(
 
     let same_tenant = ctx.tenant_id.as_str() == tenant_record.0.to_string()
         || ctx.tenant_id.as_str() == tenant_record.1;
-    #[allow(clippy::nonminimal_bool)] // Current form is clearer than De Morgan alternative
-    if !ctx.has_known_role(&Role::PlatformAdmin)
-        && !(ctx.has_known_role(&Role::TenantAdmin) && same_tenant)
-    {
+    let caller = match crate::server::authz::caller_of(&state, &ctx).await {
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
+    if !(caller.is_platform_admin() || (caller.is_tenant_admin() && same_tenant)) {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -143,18 +177,26 @@ async fn sync_tenant_github(
         );
     }
 
-    let tenant_lock_key = tenant_record.0.to_string();
-    if TENANT_SYNC_LOCKS.contains_key(&tenant_lock_key) {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "sync_in_progress",
-                "message": "A GitHub organization sync is already running for this tenant"
-            })),
-        )
-            .into_response();
-    }
-    TENANT_SYNC_LOCKS.insert(tenant_lock_key.clone(), ());
+    let lock = match PgAdvisoryLock::try_acquire(
+        state.postgres.pool(),
+        &tenant_sync_lock_name(&tenant_record.0),
+    )
+    .await
+    {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return sync_in_progress(
+                "A GitHub organization sync is already running for this tenant",
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sync_lock_failed",
+                &err.to_string(),
+            );
+        }
+    };
 
     let result = async {
         initialize_sync_schema(&state).await?;
@@ -165,7 +207,7 @@ async fn sync_tenant_github(
     }
     .await;
 
-    TENANT_SYNC_LOCKS.remove(&tenant_lock_key);
+    lock.release().await;
 
     match result {
         Ok(report) => (StatusCode::OK, Json(json!(report))).into_response(),
@@ -235,19 +277,34 @@ async fn run_sync(state: &Arc<AppState>) -> anyhow::Result<TenantSyncResultsResp
             }
         };
 
-        let tenant_lock_key = parsed_tenant_id.to_string();
-        if TENANT_SYNC_LOCKS.contains_key(&tenant_lock_key) {
-            results.push(TenantSyncResult {
-                tenant_id,
-                status: "error",
-                report: None,
-                error: Some(
-                    "A GitHub organization sync is already running for this tenant".to_string(),
-                ),
-            });
-            continue;
-        }
-        TENANT_SYNC_LOCKS.insert(tenant_lock_key.clone(), ());
+        let lock = match PgAdvisoryLock::try_acquire(
+            state.postgres.pool(),
+            &tenant_sync_lock_name(&parsed_tenant_id),
+        )
+        .await
+        {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                results.push(TenantSyncResult {
+                    tenant_id,
+                    status: "error",
+                    report: None,
+                    error: Some(
+                        "A GitHub organization sync is already running for this tenant".to_string(),
+                    ),
+                });
+                continue;
+            }
+            Err(err) => {
+                results.push(TenantSyncResult {
+                    tenant_id,
+                    status: "error",
+                    report: None,
+                    error: Some(format!("sync lock failed: {err}")),
+                });
+                continue;
+            }
+        };
 
         let tenant_result = async {
             let github_config = build_github_config_for_tenant(&parsed_tenant_id, state).await?;
@@ -255,7 +312,7 @@ async fn run_sync(state: &Arc<AppState>) -> anyhow::Result<TenantSyncResultsResp
         }
         .await;
 
-        TENANT_SYNC_LOCKS.remove(&tenant_lock_key);
+        lock.release().await;
 
         match tenant_result {
             Ok(report) => results.push(TenantSyncResult {
@@ -603,6 +660,7 @@ mod tests {
     use knowledge::tenant_repo_resolver::TenantRepositoryResolver;
     use memory::manager::MemoryManager;
     use mk_core::traits::{AuthorizationService, KnowledgeRepository};
+    use mk_core::types::Role;
     use mk_core::types::{
         KnowledgeEntry, KnowledgeLayer, ReasoningStrategy, ReasoningTrace, RoleIdentifier,
         TenantContext, UserId,
@@ -862,7 +920,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,
@@ -885,22 +942,6 @@ mod tests {
                 crate::server::bootstrap_tracker::BootstrapTracker::new(),
             ),
         })
-    }
-
-    #[test]
-    fn sync_guard_prevents_concurrent_execution() {
-        SYNC_IN_PROGRESS.store(false, Ordering::SeqCst);
-        assert!(
-            SYNC_IN_PROGRESS
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        );
-        assert!(
-            SYNC_IN_PROGRESS
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-        );
-        SYNC_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
 
     #[test]

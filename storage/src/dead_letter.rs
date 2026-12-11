@@ -51,15 +51,179 @@ pub struct DeadLetterItem {
     pub metadata: serde_json::Value,
 }
 
-/// In-memory dead-letter queue for failed sync operations.
-///
-/// Provides thread-safe access to dead-letter items via an async `RwLock`.
-/// A single global instance is available through [`DeadLetterQueue::global`].
+/// In-memory dead-letter queue: one process only (tests, and a single
+/// instance without Redis; see [`shared`]).
 pub struct DeadLetterQueue {
     items: RwLock<HashMap<String, DeadLetterItem>>,
 }
 
-static DEAD_LETTER: LazyLock<DeadLetterQueue> = LazyLock::new(DeadLetterQueue::new);
+/// The queue of a single instance without Redis (see [`shared`]).
+static LOCAL_QUEUE: LazyLock<DeadLetterQueue> = LazyLock::new(DeadLetterQueue::new);
+
+/// Redis connection of the shared queue, set once at startup.
+static SHARED_REDIS: std::sync::OnceLock<std::sync::Arc<redis::aio::ConnectionManager>> =
+    std::sync::OnceLock::new();
+
+/// Keep dead-letter items in Redis from now on (call once at startup).
+/// Later calls are ignored.
+pub fn install_shared_redis(conn: std::sync::Arc<redis::aio::ConnectionManager>) {
+    let _ = SHARED_REDIS.set(conn);
+}
+
+/// The dead-letter queue of this process: Redis (shared by every replica)
+/// once [`install_shared_redis`] ran, otherwise the in-memory queue of a
+/// single instance.
+#[must_use]
+pub fn shared() -> SharedDeadLetterQueue {
+    match SHARED_REDIS.get() {
+        Some(conn) => SharedDeadLetterQueue::Redis(RedisDeadLetterQueue::new(conn.clone())),
+        None => SharedDeadLetterQueue::Local(&LOCAL_QUEUE),
+    }
+}
+
+/// See [`shared`].
+pub enum SharedDeadLetterQueue {
+    /// Shared by every replica.
+    Redis(RedisDeadLetterQueue),
+    /// One process only (no Redis).
+    Local(&'static DeadLetterQueue),
+}
+
+impl SharedDeadLetterQueue {
+    /// See [`DeadLetterQueue::add`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn add(
+        &self,
+        item_type: &str,
+        item_id: &str,
+        tenant_id: &str,
+        error: &str,
+        retry_count: u32,
+        max_retries: u32,
+    ) -> anyhow::Result<String> {
+        match self {
+            Self::Redis(q) => {
+                q.add(
+                    item_type,
+                    item_id,
+                    tenant_id,
+                    error,
+                    retry_count,
+                    max_retries,
+                )
+                .await
+            }
+            Self::Local(q) => Ok(q
+                .add(
+                    item_type,
+                    item_id,
+                    tenant_id,
+                    error,
+                    retry_count,
+                    max_retries,
+                )
+                .await),
+        }
+    }
+
+    /// See [`DeadLetterQueue::get`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn get(&self, id: &str) -> anyhow::Result<Option<DeadLetterItem>> {
+        match self {
+            Self::Redis(q) => q.get(id).await,
+            Self::Local(q) => Ok(q.get(id).await),
+        }
+    }
+
+    /// See [`DeadLetterQueue::list_active`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn list_active(
+        &self,
+        tenant_id: Option<&str>,
+    ) -> anyhow::Result<Vec<DeadLetterItem>> {
+        match self {
+            Self::Redis(q) => q.list_active(tenant_id).await,
+            Self::Local(q) => Ok(q.list_active(tenant_id).await),
+        }
+    }
+
+    /// See [`DeadLetterQueue::list_all`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn list_all(&self) -> anyhow::Result<Vec<DeadLetterItem>> {
+        match self {
+            Self::Redis(q) => q.list_all().await,
+            Self::Local(q) => Ok(q.list_all().await),
+        }
+    }
+
+    /// See [`DeadLetterQueue::mark_retrying`].
+    ///
+    /// # Errors
+    /// Not found, or Redis failed.
+    pub async fn mark_retrying(&self, id: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Redis(q) => q.mark_retrying(id).await,
+            Self::Local(q) => q.mark_retrying(id).await,
+        }
+    }
+
+    /// See [`DeadLetterQueue::retry_result`].
+    ///
+    /// # Errors
+    /// Not found, or Redis failed.
+    pub async fn retry_result(
+        &self,
+        id: &str,
+        success: bool,
+        error: Option<String>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Redis(q) => q.retry_result(id, success, error).await,
+            Self::Local(q) => q.retry_result(id, success, error).await,
+        }
+    }
+
+    /// See [`DeadLetterQueue::discard`].
+    ///
+    /// # Errors
+    /// Not found, or Redis failed.
+    pub async fn discard(&self, id: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Redis(q) => q.discard(id).await,
+            Self::Local(q) => q.discard(id).await,
+        }
+    }
+
+    /// See [`DeadLetterQueue::active_count`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn active_count(&self) -> anyhow::Result<usize> {
+        match self {
+            Self::Redis(q) => q.active_count().await,
+            Self::Local(q) => Ok(q.active_count().await),
+        }
+    }
+
+    /// See [`DeadLetterQueue::cleanup_discarded`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn cleanup_discarded(&self, max_age_secs: i64) -> anyhow::Result<usize> {
+        match self {
+            Self::Redis(q) => q.cleanup_discarded(max_age_secs).await,
+            Self::Local(q) => Ok(q.cleanup_discarded(max_age_secs).await),
+        }
+    }
+}
 
 impl DeadLetterQueue {
     /// Create a new empty dead-letter queue.
@@ -67,11 +231,6 @@ impl DeadLetterQueue {
         Self {
             items: RwLock::new(HashMap::new()),
         }
-    }
-
-    /// Return the process-wide singleton dead-letter queue.
-    pub fn global() -> &'static Self {
-        &DEAD_LETTER
     }
 
     /// Add a failed item to the dead-letter queue.
@@ -132,6 +291,7 @@ impl DeadLetterQueue {
         let item = items
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("Dead-letter item not found: {id}"))?;
+        refuse_discarded(item)?;
         item.status = DeadLetterStatus::Retrying;
         Ok(())
     }
@@ -156,6 +316,7 @@ impl DeadLetterQueue {
         let item = items
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("Dead-letter item not found: {id}"))?;
+        refuse_discarded(item)?;
         item.status = DeadLetterStatus::Active;
         item.retry_count += 1;
         item.last_failed_at = Utc::now().timestamp();
@@ -215,6 +376,17 @@ impl Default for DeadLetterQueue {
 /// Uses [`crate::redis_store::RedisStore`] with prefix `aeterna:dead_letter`.
 pub struct RedisDeadLetterQueue {
     store: crate::redis_store::RedisStore,
+}
+
+/// A discarded item is final: it is neither retried nor made active again.
+fn refuse_discarded(item: &DeadLetterItem) -> anyhow::Result<()> {
+    if item.status == DeadLetterStatus::Discarded {
+        return Err(anyhow::anyhow!(
+            "Dead-letter item was discarded: {}",
+            item.id
+        ));
+    }
+    Ok(())
 }
 
 impl RedisDeadLetterQueue {
@@ -279,21 +451,47 @@ impl RedisDeadLetterQueue {
         self.store.list_all().await
     }
 
-    /// Mark an item for retry (sets status to `Retrying`).
-    pub async fn mark_retrying(&self, id: &str) -> anyhow::Result<()> {
-        let mut item = self
+    /// Apply `change` to the stored item in one atomic step, so that a
+    /// change made by another replica in between is never overwritten. A
+    /// discarded item is final: with `revives` set the change is refused.
+    async fn change(
+        &self,
+        id: &str,
+        revives: bool,
+        mut change: impl FnMut(&mut DeadLetterItem),
+    ) -> anyhow::Result<()> {
+        use crate::redis_store::Transition;
+        let outcome = self
             .store
-            .get::<DeadLetterItem>(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Dead-letter item not found: {id}"))?;
-        item.status = DeadLetterStatus::Retrying;
-        self.store.set(id, &item, None).await
+            .transition::<DeadLetterItem, _>(id, |item| {
+                if revives && item.status == DeadLetterStatus::Discarded {
+                    return false;
+                }
+                change(item);
+                true
+            })
+            .await?;
+        match outcome {
+            Transition::Applied(_) => Ok(()),
+            Transition::Refused(_) => Err(anyhow::anyhow!("Dead-letter item was discarded: {id}")),
+            Transition::Missing => Err(anyhow::anyhow!("Dead-letter item not found: {id}")),
+        }
+    }
+
+    /// Mark an item for retry (sets status to `Retrying`). A discarded item
+    /// is refused.
+    pub async fn mark_retrying(&self, id: &str) -> anyhow::Result<()> {
+        self.change(id, true, |item| {
+            item.status = DeadLetterStatus::Retrying;
+        })
+        .await
     }
 
     /// Report the result of a retry attempt.
     ///
     /// If `success` is true the item is removed from the queue. Otherwise
-    /// the error is updated and the item is set back to `Active`.
+    /// the error is updated and the item is set back to `Active`, unless it
+    /// was discarded in the meantime, which is an error.
     pub async fn retry_result(
         &self,
         id: &str,
@@ -307,29 +505,24 @@ impl RedisDeadLetterQueue {
             }
             return Ok(());
         }
-        let mut item = self
-            .store
-            .get::<DeadLetterItem>(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Dead-letter item not found: {id}"))?;
-        item.status = DeadLetterStatus::Active;
-        item.retry_count += 1;
-        item.last_failed_at = Utc::now().timestamp();
-        if let Some(err) = error {
-            item.error = err;
-        }
-        self.store.set(id, &item, None).await
+        let now = Utc::now().timestamp();
+        self.change(id, true, |item| {
+            item.status = DeadLetterStatus::Active;
+            item.retry_count += 1;
+            item.last_failed_at = now;
+            if let Some(err) = &error {
+                item.error.clone_from(err);
+            }
+        })
+        .await
     }
 
     /// Discard an item permanently (sets status to `Discarded`).
     pub async fn discard(&self, id: &str) -> anyhow::Result<()> {
-        let mut item = self
-            .store
-            .get::<DeadLetterItem>(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Dead-letter item not found: {id}"))?;
-        item.status = DeadLetterStatus::Discarded;
-        self.store.set(id, &item, None).await
+        self.change(id, false, |item| {
+            item.status = DeadLetterStatus::Discarded;
+        })
+        .await
     }
 
     /// Count active items.
@@ -538,5 +731,73 @@ mod tests {
         assert!(value.get("maxRetries").is_some());
         assert!(value.get("firstFailedAt").is_some());
         assert!(value.get("lastFailedAt").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_discarded_item_is_not_revived() {
+        let q = new_queue();
+        let id = q.add("sync_entry", "e1", "t1", "err", 0, 3).await;
+        q.discard(&id).await.unwrap();
+        assert!(q.mark_retrying(&id).await.is_err());
+        assert!(q.retry_result(&id, false, None).await.is_err());
+        assert_eq!(
+            q.get(&id).await.unwrap().status,
+            DeadLetterStatus::Discarded
+        );
+    }
+
+    async fn redis_queue() -> Option<RedisDeadLetterQueue> {
+        let fx = testing::redis().await?;
+        let client = redis::Client::open(fx.url()).ok()?;
+        let conn = redis::aio::ConnectionManager::new(client).await.ok()?;
+        Some(RedisDeadLetterQueue::new(std::sync::Arc::new(conn)))
+    }
+
+    /// The multi-replica rule: failed retries reported by two replicas at
+    /// once are both counted. (A read followed by a write lost one.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_failed_retries_are_all_counted() {
+        let (Some(replica_a), Some(replica_b)) = (redis_queue().await, redis_queue().await) else {
+            eprintln!("skipping: requires Docker (Redis)");
+            return;
+        };
+        let id = replica_a
+            .add("sync_entry", "e1", "t1", "err", 0, 100)
+            .await
+            .unwrap();
+        let (a, b) = (
+            std::sync::Arc::new(replica_a),
+            std::sync::Arc::new(replica_b),
+        );
+        let mut tasks = Vec::new();
+        for n in 0..20 {
+            let q = if n % 2 == 0 { a.clone() } else { b.clone() };
+            let id = id.clone();
+            tasks.push(tokio::spawn(async move {
+                q.retry_result(&id, false, Some(format!("failure {n}")))
+                    .await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert_eq!(a.get(&id).await.unwrap().unwrap().retry_count, 20);
+    }
+
+    #[tokio::test]
+    async fn a_discarded_item_is_not_revived_in_redis() {
+        let Some(q) = redis_queue().await else {
+            eprintln!("skipping: requires Docker (Redis)");
+            return;
+        };
+        let id = q.add("sync_entry", "e1", "t1", "err", 0, 3).await.unwrap();
+        q.discard(&id).await.unwrap();
+        assert!(q.mark_retrying(&id).await.is_err());
+        assert!(q.retry_result(&id, false, None).await.is_err());
+        assert_eq!(
+            q.get(&id).await.unwrap().unwrap().status,
+            DeadLetterStatus::Discarded
+        );
+        assert!(q.mark_retrying("nope").await.is_err());
     }
 }

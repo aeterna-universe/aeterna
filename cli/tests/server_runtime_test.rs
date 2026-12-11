@@ -294,6 +294,26 @@ async fn test_app_state_with_plugin_auth(
     ));
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let tenant_store = Arc::new(TenantStore::new(postgres.pool().clone()));
+    // Requests without a tenant header act in the dev default tenant
+    // ("default"), which must exist like any other tenant. Tests share the
+    // database, so a concurrent create may win the race.
+    if tenant_store.ensure_tenant("default").await.is_err() {
+        tenant_store.ensure_tenant("default").await.ok()?;
+    }
+    // The MCP tools read knowledge through the manager's repository, in the
+    // tenant the caller resolves to: seed it there.
+    let default_tenant = tenant_store.get_tenant("default").await.ok()??;
+    git_repo
+        .store(
+            TenantContext::new(
+                default_tenant.id.clone(),
+                mk_core::types::UserId::new("system".to_string()).unwrap(),
+            ),
+            sample_entry("specs/example.md"),
+            "seed",
+        )
+        .await
+        .unwrap();
     let tenant_repository_binding_store =
         Arc::new(TenantRepositoryBindingStore::new(postgres.pool().clone()));
     let git_provider_connection_registry =
@@ -310,7 +330,6 @@ async fn test_app_state_with_plugin_auth(
     Some((
         Arc::new(AppState {
             config: Arc::new(config::Config::default()),
-            revocation_cache: Default::default(),
             postgres: postgres.clone(),
             memory_manager,
             knowledge_manager,
@@ -371,24 +390,36 @@ async fn test_app_state() -> Option<(Arc<AppState>, TempDir)> {
     test_app_state_with_plugin_auth(config::PluginAuthConfig::default()).await
 }
 
-async fn seed_company_unit(state: &Arc<AppState>, tenant_id: &TenantId) -> String {
-    let unit_id = uuid::Uuid::new_v4().to_string();
+/// The id units of `tenant` are stored under: the tenant record's id when
+/// `tenant` names one (requests resolve a slug to it), else `tenant` itself.
+async fn stored_tenant_id(state: &Arc<AppState>, tenant: &TenantId) -> TenantId {
+    match state.tenant_store.get_tenant(tenant.as_str()).await {
+        Ok(Some(record)) => record.id,
+        _ => tenant.clone(),
+    }
+}
+
+/// Record `user` as a member of `tenant` (as the tenant's identity provider
+/// sync would): a role grant never creates membership (migration 064).
+async fn admit_member(state: &Arc<AppState>, tenant: &str, user: &str) {
+    let tenant = stored_tenant_id(state, &TenantId::new(tenant.to_string()).unwrap()).await;
     state
         .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: unit_id.clone(),
-            name: "Acme".to_string(),
-            unit_type: mk_core::types::UnitType::Organization,
-            parent_id: None,
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
+        .admit_member_admin(tenant.as_str(), user, "idp_sync")
         .await
-        .unwrap();
-    unit_id
+        .expect("admit member");
+}
+
+/// Seeds a root Organization unit in `tenant_id` and returns its id.
+async fn seed_company_unit(state: &Arc<AppState>, tenant_id: &TenantId) -> String {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    seed_unit_of_type(
+        state,
+        tenant_id,
+        mk_core::types::UnitType::Organization,
+        &format!("Acme {}", &suffix[..8]),
+    )
+    .await
 }
 
 /// #44.d §4.1 — seed an Organization unit in the given tenant.
@@ -399,23 +430,49 @@ async fn seed_unit_of_type(
     unit_type: mk_core::types::UnitType,
     name: &str,
 ) -> String {
-    let unit_id = uuid::Uuid::new_v4().to_string();
+    use mk_core::types::UnitType;
+    // Only organizations are roots: a team hangs under an organization, a
+    // project under a team.
+    let parent_type = match unit_type {
+        UnitType::Team => Some(UnitType::Organization),
+        UnitType::Project => Some(UnitType::Team),
+        _ => None,
+    };
+    let parent_id = match parent_type {
+        Some(t) => Some(
+            Box::pin(seed_unit_of_type(
+                state,
+                tenant_id,
+                t,
+                &format!("{name}-parent"),
+            ))
+            .await,
+        ),
+        None => None,
+    };
+    let tenant_id = stored_tenant_id(state, tenant_id).await;
+    let ctx = TenantContext::new(
+        tenant_id.clone(),
+        UserId::new("system".to_string()).unwrap(),
+    );
     state
         .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: unit_id.clone(),
-            name: name.to_string(),
-            unit_type,
-            parent_id: None,
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
+        .create_unit_scoped(
+            &ctx,
+            &mk_core::types::OrganizationalUnit {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.to_string(),
+                unit_type,
+                parent_id,
+                tenant_id,
+                metadata: HashMap::new(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                source_owner: mk_core::types::RecordSource::Admin,
+            },
+        )
         .await
-        .unwrap();
-    unit_id
+        .unwrap()
 }
 
 fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) -> String {
@@ -426,7 +483,7 @@ fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) ->
             sub: github_login.to_string(),
             idp_provider: "github".to_string(),
             tenant_id: tenant_id.to_string(),
-            iss: "aeterna-test".to_string(),
+            iss: "aeterna".to_string(),
             aud: vec![PluginTokenClaims::AUDIENCE.to_string()],
             iat: now,
             exp: now + 3600,
@@ -436,6 +493,7 @@ fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) ->
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
             scopes: Vec::new(),
+            sid: None,
         },
         &EncodingKey::from_secret(secret.as_bytes()),
     )
@@ -494,6 +552,8 @@ async fn server_ready_route_returns_503_with_unavailable_backend() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
+    // Make the backend unavailable: the readiness check's query fails.
+    state.postgres.pool().close().await;
     let app = health::router(state);
     let response = app
         .oneshot(
@@ -591,6 +651,11 @@ async fn server_mcp_message_route_can_call_registered_tool() {
                 .method("POST")
                 .uri("/mcp/message")
                 .header("content-type", "application/json")
+                // Every tool has a role floor: the caller (dev-header mode
+                // here) holds a role in the tenant.
+                .header("x-user-id", "system")
+                .header("x-user-role", "viewer")
+                .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "jsonrpc": "2.0",
@@ -622,9 +687,9 @@ async fn server_mcp_message_route_can_call_registered_tool() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["jsonrpc"], "2.0");
     assert_eq!(json["id"], 2);
-    assert_eq!(json["result"]["success"], true);
+    assert_eq!(json["result"]["success"], true, "{json}");
     let entries = json["result"]["entries"].as_array().unwrap();
-    assert!(!entries.is_empty());
+    assert!(!entries.is_empty(), "{json}");
     assert_eq!(entries[0]["path"], "specs/example.md");
 }
 
@@ -673,7 +738,7 @@ async fn sync_push_stores_entries() {
             {
                 "id": "test-mem-1",
                 "content": "Test memory content",
-                "layer": "project",
+                "layer": "user",
                 "tags": ["test"],
                 "metadata": null,
                 "importance": 0.5,
@@ -711,7 +776,7 @@ async fn sync_push_stores_entries() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/sync/pull?since_cursor=0&layers=project")
+                .uri("/api/v1/sync/pull?since_cursor=0&layers=user")
                 .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -729,7 +794,7 @@ async fn sync_push_stores_entries() {
     assert!(entries.iter().any(|entry| {
         entry["id"] == "test-mem-1"
             && entry["content"] == "Test memory content"
-            && entry["layer"] == "project"
+            && entry["layer"] == "user"
     }));
 }
 
@@ -744,9 +809,9 @@ async fn sync_pull_returns_seeded_data() {
     let push_body = json!({
         "entries": [
             {
-                "id": "test-mem-project",
-                "content": "Project memory",
-                "layer": "project",
+                "id": "test-mem-user",
+                "content": "User memory",
+                "layer": "user",
                 "tags": ["project"],
                 "metadata": null,
                 "importance": 0.7,
@@ -757,7 +822,7 @@ async fn sync_pull_returns_seeded_data() {
             {
                 "id": "test-mem-team",
                 "content": "Team memory",
-                "layer": "team",
+                "layer": "tenant",
                 "tags": ["team"],
                 "metadata": null,
                 "importance": 0.6,
@@ -788,7 +853,7 @@ async fn sync_pull_returns_seeded_data() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/sync/pull?since_cursor=0&layers=project")
+                .uri("/api/v1/sync/pull?since_cursor=0&layers=user")
                 .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -804,9 +869,9 @@ async fn sync_pull_returns_seeded_data() {
 
     let entries = pull_json["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["id"], "test-mem-project");
-    assert_eq!(entries[0]["layer"], "project");
-    assert!(entries.iter().all(|entry| entry["layer"] == "project"));
+    assert_eq!(entries[0]["id"], "test-mem-user");
+    assert_eq!(entries[0]["layer"], "user");
+    assert!(entries.iter().all(|entry| entry["layer"] == "user"));
 
     let cursor = pull_json["cursor"].as_str().unwrap();
     assert!(!cursor.is_empty());
@@ -926,7 +991,8 @@ async fn session_start_rejects_invalid_plugin_bearer_when_plugin_auth_enabled() 
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["error"], "invalid_plugin_token");
+    // The authentication layer rejects the token before any handler runs.
+    assert_eq!(json["error"], "unauthorized");
 }
 
 #[tokio::test]
@@ -942,6 +1008,21 @@ async fn session_start_accepts_valid_plugin_bearer_and_returns_github_login() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
+    // A valid token resolves only for a provisioned identity.
+    sqlx::query(
+        "INSERT INTO users (email, name, idp_provider, idp_subject, status, created_at, updated_at)
+         VALUES ('octocat@example.com', 'octocat', 'github', 'octocat', 'active', NOW(), NOW())
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(state.postgres.pool())
+    .await
+    .expect("seed users row");
+    let octocat_id: String = sqlx::query_scalar(
+        "SELECT id::text FROM users WHERE idp_provider = 'github' AND idp_subject = 'octocat'",
+    )
+    .fetch_one(state.postgres.pool())
+    .await
+    .expect("octocat id");
     let app = router::build_router(state);
     let token = mint_test_plugin_bearer(secret, "tenant-7", "octocat");
 
@@ -969,7 +1050,8 @@ async fn session_start_accepts_valid_plugin_bearer_and_returns_github_login() {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["userId"], "octocat");
+    // The session belongs to the Aeterna user the token resolves to.
+    assert_eq!(json["userId"], octocat_id.as_str());
     assert_eq!(json["project"], "auth-test");
     assert!(!json["sessionId"].as_str().unwrap().is_empty());
 }
@@ -1013,7 +1095,8 @@ async fn sync_push_rejects_invalid_plugin_bearer_when_plugin_auth_enabled() {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["error"], "invalid_plugin_token");
+    // The authentication layer rejects the token before any handler runs.
+    assert_eq!(json["error"], "unauthorized");
 }
 
 #[tokio::test]
@@ -1115,98 +1198,119 @@ async fn tenant_admin_route_group_is_mounted_for_org_team_user_and_govern() {
 
 #[tokio::test]
 async fn user_role_revoke_fails_closed_when_assignment_scope_is_ambiguous() {
-    let Some((state, _tmp)) = test_app_state().await else {
+    // Real authentication: plugin-auth bearer tokens, roles from Postgres.
+    let secret = "super-secret-test-key-at-least-32-chars";
+    let Some((state, _tmp)) = test_app_state_with_plugin_auth(config::PluginAuthConfig {
+        enabled: true,
+        jwt_secret: Some(secret.to_string()),
+        ..Default::default()
+    })
+    .await
+    else {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
-    let tenant_id = TenantId::new("default".to_string()).unwrap();
-    let user_id = UserId::new("test-user".to_string()).unwrap();
-
-    let company_unit_id = "11111111-1111-1111-1111-111111111111".to_string();
-    let org_unit_id = "22222222-2222-2222-2222-222222222222".to_string();
-    let team_unit_id = "33333333-3333-3333-3333-333333333333".to_string();
-
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: company_unit_id.clone(),
-            name: "Acme".to_string(),
-            unit_type: mk_core::types::UnitType::Organization,
-            parent_id: None,
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
+    // The user holds the same role on an org and on a team below it in the
+    // tenant the request resolves to.
+    let tenant_id = state
+        .tenant_store
+        .get_tenant("default")
         .await
-        .unwrap();
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: org_unit_id.clone(),
-            name: "Platform".to_string(),
-            unit_type: mk_core::types::UnitType::Organization,
-            parent_id: Some(company_unit_id.clone()),
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
-        .await
-        .unwrap();
-    state
-        .postgres
-        .create_unit(&mk_core::types::OrganizationalUnit {
-            id: team_unit_id.clone(),
-            name: "API".to_string(),
-            unit_type: mk_core::types::UnitType::Team,
-            parent_id: Some(org_unit_id.clone()),
-            tenant_id: tenant_id.clone(),
-            metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            source_owner: mk_core::types::RecordSource::Admin,
-        })
-        .await
-        .unwrap();
-    state
-        .postgres
-        .assign_role(&user_id, &tenant_id, &org_unit_id, Role::Developer.into())
-        .await
-        .unwrap();
-    state
-        .postgres
-        .assign_role(&user_id, &tenant_id, &team_unit_id, Role::Developer.into())
-        .await
-        .unwrap();
-
-    let secret = "super-secret-test-key-at-least-32-chars";
-    let token = mint_test_plugin_bearer(secret, "default", "admin-user");
-    let mut state = (*state).clone();
-    state.plugin_auth_state = Arc::new(PluginAuthState {
-        config: config::PluginAuthConfig {
-            enabled: true,
-            jwt_secret: Some(secret.to_string()),
-            ..Default::default()
-        },
-        postgres: Some(state.postgres.clone()),
-        refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
-    });
-    let app = router::build_router(Arc::new(state));
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/api/v1/user/test-user/roles/developer")
-                .header(AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
+        .unwrap()
+        .expect("default tenant")
+        .id;
+    let user_id = UserId::new(format!("ambiguous-{}", uuid::Uuid::new_v4().simple())).unwrap();
+    admit_member(&state, "default", user_id.as_str()).await;
+    let org_unit_id = uuid::Uuid::new_v4().to_string();
+    let team_unit_id = uuid::Uuid::new_v4().to_string();
+    for (id, name, unit_type, parent_id) in [
+        (
+            &org_unit_id,
+            format!("org-{org_unit_id}"),
+            mk_core::types::UnitType::Organization,
+            None,
+        ),
+        (
+            &team_unit_id,
+            "API".to_string(),
+            mk_core::types::UnitType::Team,
+            Some(org_unit_id.clone()),
+        ),
+    ] {
+        state
+            .postgres
+            .create_unit(&mk_core::types::OrganizationalUnit {
+                id: id.clone(),
+                name,
+                unit_type,
+                parent_id,
+                tenant_id: tenant_id.clone(),
+                metadata: HashMap::new(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                source_owner: mk_core::types::RecordSource::Admin,
+            })
+            .await
+            .unwrap();
+    }
+    for unit in [&org_unit_id, &team_unit_id] {
+        state
+            .postgres
+            .assign_role(&user_id, &tenant_id, unit, Role::Developer.into())
+            .await
+            .unwrap();
+    }
+    // A tenant admin and a developer of the tenant, each with a token.
+    let mut ids = Vec::new();
+    for login in ["revoke-admin", "revoke-dev"] {
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO users (email, name, idp_provider, idp_subject, status, created_at, updated_at)
+             VALUES ($1, $2, 'github', $2, 'active', NOW(), NOW())
+             ON CONFLICT (email) DO UPDATE SET email = users.email
+             RETURNING id::text",
         )
+        .bind(format!("{login}@example.com"))
+        .bind(login)
+        .fetch_one(state.postgres.pool())
         .await
-        .unwrap();
+        .expect("seed user");
+        ids.push(id);
+    }
+    for (id, role) in [(&ids[0], Role::TenantAdmin), (&ids[1], Role::Developer)] {
+        admit_member(&state, tenant_id.as_str(), id).await;
+        state
+            .postgres
+            .assign_role(
+                &UserId::new(id.clone()).unwrap(),
+                &tenant_id,
+                tenant_id.as_str(),
+                role.into(),
+            )
+            .await
+            .unwrap();
+    }
+    let app = router::build_router(state);
+    let revoke = |login: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/user/{}/roles/developer", user_id.as_str()))
+            .header(
+                AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    mint_test_plugin_bearer(secret, tenant_id.as_str(), login)
+                ),
+            )
+            .header("x-tenant-id", "default")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // A developer may not revoke roles at all.
+    let response = app.clone().oneshot(revoke("revoke-dev")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app.oneshot(revoke("revoke-admin")).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1223,6 +1327,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
+    admit_member(&state, "default", "tenant-member").await;
     let app = router::build_router(state);
 
     let create_response = app
@@ -1233,15 +1338,15 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                 .uri("/api/v1/admin/hierarchy")
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Platform",
-                        "unit_type": "organization",
+                        "unit_type": "Organization",
                         "parent_id": null,
                         "metadata": {},
-                        "source_owner": "admin"
+                        "source_owner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1257,7 +1362,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
     )
     .unwrap();
     let unit_id = create_json["unit"]["id"].as_str().unwrap().to_string();
-    assert_eq!(create_json["unit"]["unitType"], "organization");
+    assert_eq!(create_json["unit"]["unitType"], "Organization");
 
     let assign_response = app
         .clone()
@@ -1267,7 +1372,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1288,7 +1393,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
     )
     .unwrap();
     assert_eq!(assign_json["membership"]["userId"], "tenant-member");
-    assert_eq!(assign_json["membership"]["role"], "developer");
+    assert_eq!(assign_json["membership"]["role"], "Developer");
 
     let list_response = app
         .clone()
@@ -1296,7 +1401,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
             Request::builder()
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1316,7 +1421,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
             .unwrap()
             .iter()
             .any(|member| {
-                member["user_id"] == "tenant-member" && member["role"] == "developer"
+                member["user_id"] == "tenant-member" && member["role"] == "Developer"
             })
     );
 
@@ -1329,7 +1434,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
                     "/api/v1/admin/hierarchy/{unit_id}/members/tenant-member/roles/developer"
                 ))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1350,7 +1455,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
             Request::builder()
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1389,15 +1494,15 @@ async fn tenant_admin_hierarchy_rejects_platform_admin_role_assignment() {
                 .uri("/api/v1/admin/hierarchy")
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Security",
-                        "unit_type": "organization",
+                        "unit_type": "Organization",
                         "parent_id": null,
                         "metadata": {},
-                        "source_owner": "admin"
+                        "source_owner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1421,7 +1526,7 @@ async fn tenant_admin_hierarchy_rejects_platform_admin_role_assignment() {
                 .uri(format!("/api/v1/admin/hierarchy/{unit_id}/members"))
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1450,8 +1555,16 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
-    let tenant_id = TenantId::new("default".to_string()).unwrap();
-    let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    let tenant_uuid = state
+        .tenant_store
+        .get_tenant("default")
+        .await
+        .unwrap()
+        .expect("default tenant")
+        .id
+        .as_str()
+        .to_string();
+    admit_member(&state, "default", "11111111-2222-3333-4444-555555555555").await;
     let app = router::build_router(state);
     let principal = "11111111-2222-3333-4444-555555555555";
 
@@ -1463,7 +1576,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
                 .uri("/api/v1/govern/roles")
                 .header("content-type", "application/json")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
@@ -1487,7 +1600,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
     .unwrap();
     assert_eq!(assign_json["principal"], principal);
     assert_eq!(assign_json["principalType"], "user");
-    assert_eq!(assign_json["role"], "architect");
+    assert_eq!(assign_json["role"], "Architect");
     assert_eq!(assign_json["scope"], "tenant");
 
     let list_response = app
@@ -1496,7 +1609,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             Request::builder()
                 .uri("/api/v1/govern/roles")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1510,11 +1623,15 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             .unwrap(),
     )
     .unwrap();
-    assert!(list_json.as_array().unwrap().iter().any(|entry| {
-        entry["principal"] == principal
-            && entry["role"] == "architect"
-            && entry["scope"] == "tenant"
-    }));
+    assert!(
+        list_json.as_array().unwrap().iter().any(|entry| {
+            // Listed grants name the tenant they are held on.
+            entry["principal"] == principal
+                && entry["role"] == "Architect"
+                && entry["scope"] == format!("tenant:{tenant_uuid}").as_str()
+        }),
+        "assigned role is listed: {list_json}"
+    );
 
     let revoke_response = app
         .clone()
@@ -1523,7 +1640,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
                 .method("DELETE")
                 .uri(format!("/api/v1/govern/roles/{principal}/architect"))
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1546,7 +1663,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             Request::builder()
                 .uri("/api/v1/govern/roles")
                 .header("x-user-id", "tenant-admin")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -1565,7 +1682,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| { entry["principal"] == principal && entry["role"] == "architect" })
+            .any(|entry| { entry["principal"] == principal && entry["role"] == "Architect" })
     );
 }
 
@@ -1585,7 +1702,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
                 .uri("/api/v1/admin/tenants")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "slug": "acme-runtime",
@@ -1612,7 +1729,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
             Request::builder()
                 .uri("/api/v1/admin/tenants/acme-runtime")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1628,7 +1745,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
                 .uri("/api/v1/admin/tenants/acme-runtime")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Acme Runtime Updated"
@@ -1655,7 +1772,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
                 .method("POST")
                 .uri("/api/v1/admin/tenants/acme-runtime/deactivate")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1668,7 +1785,7 @@ async fn tenant_lifecycle_crud_via_rest_api() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(deactivate_json["tenant"]["status"], "inactive");
+    assert_eq!(deactivate_json["tenant"]["status"], "Inactive");
 }
 
 #[tokio::test]
@@ -1692,18 +1809,18 @@ async fn tenant_repo_binding_set_and_show() {
                 .uri("/api/v1/admin/tenants/binding-tenant/repository-binding")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "local",
-                        "local_path": "/tmp/binding-tenant",
+                        "kind": "Local",
+                        "localPath": "/tmp/binding-tenant",
                         "branch": "main",
-                        "branch_policy": "directCommit",
-                        "credential_kind": "none",
-                        "credential_ref": null,
-                        "github_owner": null,
-                        "github_repo": null,
-                        "source_owner": "admin"
+                        "branchPolicy": "DirectCommit",
+                        "credentialKind": "None",
+                        "credentialRef": null,
+                        "githubOwner": null,
+                        "githubRepo": null,
+                        "sourceOwner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1718,8 +1835,8 @@ async fn tenant_repo_binding_set_and_show() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(set_json["binding"]["kind"], "local");
-    assert_eq!(set_json["binding"]["sourceOwner"], "admin");
+    assert_eq!(set_json["binding"]["kind"], "Local");
+    assert_eq!(set_json["binding"]["sourceOwner"], "Admin");
 
     let show_response = app
         .clone()
@@ -1727,7 +1844,7 @@ async fn tenant_repo_binding_set_and_show() {
             Request::builder()
                 .uri("/api/v1/admin/tenants/binding-tenant/repository-binding")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1741,8 +1858,8 @@ async fn tenant_repo_binding_set_and_show() {
     )
     .unwrap();
     assert_eq!(show_json["binding"]["localPath"], "/tmp/binding-tenant");
-    assert_eq!(show_json["binding"]["branchPolicy"], "directCommit");
-    assert_eq!(show_json["binding"]["sourceOwner"], "admin");
+    assert_eq!(show_json["binding"]["branchPolicy"], "DirectCommit");
+    assert_eq!(show_json["binding"]["sourceOwner"], "Admin");
 }
 
 #[tokio::test]
@@ -1764,7 +1881,7 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
             Request::builder()
                 .uri("/api/v1/admin/tenants/validate-tenant/repository-binding")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1787,18 +1904,18 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
                 .uri("/api/v1/admin/tenants/validate-tenant/repository-binding/validate")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "local",
-                        "local_path": "/tmp/validate-tenant",
+                        "kind": "Local",
+                        "localPath": "/tmp/validate-tenant",
                         "branch": "main",
-                        "branch_policy": "directCommit",
-                        "credential_kind": "none",
-                        "credential_ref": null,
-                        "github_owner": null,
-                        "github_repo": null,
-                        "source_owner": "admin"
+                        "branchPolicy": "DirectCommit",
+                        "credentialKind": "None",
+                        "credentialRef": null,
+                        "githubOwner": null,
+                        "githubRepo": null,
+                        "sourceOwner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1814,7 +1931,7 @@ async fn tenant_repo_binding_validate_and_missing_binding_behave_honestly() {
     )
     .unwrap();
     assert_eq!(validate_json["valid"], true);
-    assert_eq!(validate_json["binding"]["sourceOwner"], "admin");
+    assert_eq!(validate_json["binding"]["sourceOwner"], "Admin");
 }
 
 #[tokio::test]
@@ -1838,19 +1955,19 @@ async fn tenant_repo_binding_rejects_invalid_credential_ref() {
                 .uri("/api/v1/admin/tenants/invalid-cred/repository-binding")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "github",
-                        "local_path": null,
-                        "remote_url": "https://github.com/acme/knowledge.git",
+                        "kind": "GitHub",
+                        "localPath": null,
+                        "remoteUrl": "https://github.com/acme/knowledge.git",
                         "branch": "main",
-                        "branch_policy": "requirePullRequest",
-                        "credential_kind": "githubApp",
-                        "credential_ref": "raw-secret-material",
-                        "github_owner": "acme",
-                        "github_repo": "knowledge",
-                        "source_owner": "admin"
+                        "branchPolicy": "RequirePullRequest",
+                        "credentialKind": "GitHubApp",
+                        "credentialRef": "raw-secret-material",
+                        "githubOwner": "acme",
+                        "githubRepo": "knowledge",
+                        "sourceOwner": "Admin"
                     }))
                     .unwrap(),
                 ))
@@ -1928,11 +2045,11 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 .uri("/api/v1/admin/git-provider-connections")
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
                         "name": "Shared GitHub App",
-                        "providerKind": "githubApp",
+                        "providerKind": "GitHubApp",
                         "appId": 12345,
                         "installationId": 67890,
                         "pemSecretRef": "local/github-app-pem",
@@ -1966,7 +2083,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1992,18 +2109,18 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 ))
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "github",
+                        "kind": "GitHub",
                         "remoteUrl": "https://github.com/acme/knowledge.git",
                         "branch": "main",
                         "branchPolicy": "RequirePullRequest",
-                        "credentialKind": "githubApp",
+                        "credentialKind": "GitHubApp",
                         "credentialRef": null,
                         "githubOwner": "acme",
                         "githubRepo": "knowledge",
-                        "sourceOwner": "admin",
+                        "sourceOwner": "Admin",
                         "gitProviderConnectionId": connection_id
                     }))
                     .unwrap(),
@@ -2024,7 +2141,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     connection_id, tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2041,7 +2158,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2068,18 +2185,18 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                 ))
                 .header("content-type", "application/json")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "kind": "github",
+                        "kind": "GitHub",
                         "remoteUrl": "https://github.com/acme/knowledge.git",
                         "branch": "main",
                         "branchPolicy": "RequirePullRequest",
-                        "credentialKind": "githubApp",
+                        "credentialKind": "GitHubApp",
                         "credentialRef": null,
                         "githubOwner": "acme",
                         "githubRepo": "knowledge",
-                        "sourceOwner": "admin",
+                        "sourceOwner": "Admin",
                         "gitProviderConnectionId": connection_id
                     }))
                     .unwrap(),
@@ -2110,7 +2227,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     connection_id, tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2127,7 +2244,7 @@ async fn git_provider_connection_lifecycle_and_binding_visibility_work() {
                     tenant.slug
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2157,7 +2274,7 @@ async fn admin_permissions_matrix_and_effective_endpoints_return_expected_shapes
             Request::builder()
                 .uri("/api/v1/admin/permissions/matrix")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2184,7 +2301,7 @@ async fn admin_permissions_matrix_and_effective_endpoints_return_expected_shapes
             Request::builder()
                 .uri("/api/v1/admin/permissions/effective?user_id=alice&role=developer")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2223,7 +2340,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/tenants")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2249,7 +2366,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/tenants")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2266,7 +2383,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/hierarchy")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2294,7 +2411,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri(format!("/api/v1/admin/hierarchy/{tenant_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2319,7 +2436,7 @@ async fn tenant_list_and_hierarchy_read_operations() {
                 .method("GET")
                 .uri("/api/v1/admin/hierarchy/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2340,7 +2457,9 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let tenant_id = seed_company_unit(&state, &tenant_id).await;
 
-    // Create a child org unit via HTTP so it gets seeded in postgres
+    // Create a team under the seeded org via HTTP (only Org -> Team ->
+    // Project nesting is valid)
+    admit_member(&state, "default", "alice").await;
     let app = router::build_router(state.clone());
     let resp = app
         .clone()
@@ -2349,14 +2468,14 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("POST")
                 .uri("/api/v1/admin/hierarchy")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "name": "Engineering Org",
-                        "unitType": "Organization",
-                        "parentId": tenant_id,
+                        "name": "Engineering Team",
+                        "unit_type": "Team",
+                        "parent_id": tenant_id,
                     }))
                     .unwrap(),
                 ))
@@ -2381,7 +2500,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("PATCH")
                 .uri(format!("/api/v1/admin/hierarchy/{org_unit_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2409,7 +2528,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("PATCH")
                 .uri("/api/v1/admin/hierarchy/00000000-0000-0000-0000-000000000001")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2429,7 +2548,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("GET")
                 .uri(format!("/api/v1/admin/hierarchy/{org_unit_id}/ancestors"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2460,7 +2579,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("GET")
                 .uri(format!("/api/v1/admin/hierarchy/{tenant_id}/descendants"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2491,11 +2610,12 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("POST")
                 .uri(format!("/api/v1/admin/hierarchy/{org_unit_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    serde_json::to_vec(&json!({ "userId": "alice", "role": "Developer" })).unwrap(),
+                    serde_json::to_vec(&json!({ "user_id": "alice", "role": "Developer" }))
+                        .unwrap(),
                 ))
                 .unwrap(),
         )
@@ -2510,7 +2630,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("GET")
                 .uri("/api/v1/admin/memberships?user_id=alice")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2542,7 +2662,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
                 .method("POST")
                 .uri("/api/v1/admin/tenants/default/domain-mappings")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({ "domain": "example.com" })).unwrap(),
@@ -2569,7 +2689,10 @@ async fn org_crud_and_member_lifecycle() {
     };
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    admit_member(&state, "default", "alice").await;
     let app = router::build_router(state);
+    // The database outlives one test run: names are unique per run.
+    let org_name = format!("Platform Engineering {}", uuid::Uuid::new_v4().simple());
 
     // list_orgs – initially empty
     let resp = app
@@ -2579,7 +2702,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2593,7 +2716,16 @@ async fn org_crud_and_member_lifecycle() {
             .unwrap(),
     )
     .unwrap();
-    assert!(body.as_array().unwrap().is_empty());
+    // The tenant is shared with other tests: the org this test creates is
+    // not listed yet.
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|org| org["name"] == org_name.as_str()),
+        "{body}"
+    );
 
     // create_org with invalid tenant_id
     let resp = app
@@ -2603,7 +2735,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2627,12 +2759,12 @@ async fn org_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "name": "Platform Engineering",
+                        "name": org_name,
                         "description": "Core infra org",
                     }))
                     .unwrap(),
@@ -2658,7 +2790,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/org/{org_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2673,7 +2805,7 @@ async fn org_crud_and_member_lifecycle() {
     )
     .unwrap();
     assert_eq!(body["id"], org_id.as_str());
-    assert_eq!(body["name"], "Platform Engineering");
+    assert_eq!(body["name"], org_name.as_str());
 
     // show_org – not found
     let resp = app
@@ -2683,7 +2815,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/org/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2700,7 +2832,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/org/{org_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2724,7 +2856,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri(format!("/api/v1/org/{org_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2744,7 +2876,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/org/{org_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2773,7 +2905,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("PUT")
                 .uri(format!("/api/v1/org/{org_id}/members/alice/role"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2793,7 +2925,7 @@ async fn org_crud_and_member_lifecycle() {
                 .method("DELETE")
                 .uri(format!("/api/v1/org/{org_id}/members/alice"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2813,7 +2945,10 @@ async fn team_crud_and_member_lifecycle() {
     };
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    admit_member(&state, "default", "bob").await;
     let app = router::build_router(state.clone());
+    // The database outlives one test run: names are unique per run.
+    let org_name = format!("Platform Org {}", uuid::Uuid::new_v4().simple());
 
     // Create parent org first
     let resp = app
@@ -2823,12 +2958,12 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/org")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "name": "Platform Org",
+                        "name": org_name,
                     }))
                     .unwrap(),
                 ))
@@ -2845,7 +2980,8 @@ async fn team_crud_and_member_lifecycle() {
     .unwrap();
     let org_id = org_body["id"].as_str().unwrap().to_string();
 
-    // list_teams – initially empty
+    // list_teams – the new org has no team yet (the tenant is shared with
+    // other tests and earlier runs)
     let resp = app
         .clone()
         .oneshot(
@@ -2853,7 +2989,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/team")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2867,7 +3003,14 @@ async fn team_crud_and_member_lifecycle() {
             .unwrap(),
     )
     .unwrap();
-    assert!(body.as_array().unwrap().is_empty());
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|team| team["parentId"] == org_id.as_str()),
+        "{body}"
+    );
 
     // create_team – invalid org
     let resp = app
@@ -2877,7 +3020,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/team")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2901,7 +3044,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri("/api/v1/team")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -2933,7 +3076,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team/{team_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2958,7 +3101,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri("/api/v1/team/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2975,7 +3118,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team/{team_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -2999,7 +3142,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("POST")
                 .uri(format!("/api/v1/team/{team_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3019,7 +3162,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team/{team_id}/members"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3048,7 +3191,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("PUT")
                 .uri(format!("/api/v1/team/{team_id}/members/bob/role"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3068,7 +3211,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("GET")
                 .uri(format!("/api/v1/team?org={org_id}"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3097,7 +3240,7 @@ async fn team_crud_and_member_lifecycle() {
                 .method("DELETE")
                 .uri(format!("/api/v1/team/{team_id}/members/bob"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3110,13 +3253,24 @@ async fn team_crud_and_member_lifecycle() {
 // ─── Test 5: user roles grant/revoke (no users table needed) ─────────────────
 
 #[tokio::test]
-async fn user_roles_grant_revoke_and_unsupported_schema() {
+async fn user_roles_grant_revoke_and_user_endpoints() {
     let Some((state, _tmp)) = test_app_state().await else {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
-    let tenant_id = TenantId::new("default".to_string()).unwrap();
-    let tenant_id = seed_company_unit(&state, &tenant_id).await;
+    // A tenant-scope grant is held on the resolved tenant itself.
+    let tenant_id = state
+        .tenant_store
+        .get_tenant("default")
+        .await
+        .unwrap()
+        .expect("default tenant")
+        .id
+        .as_str()
+        .to_string();
+    // The database outlives one test run: the user is unique per run.
+    let alice = format!("alice-{}", uuid::Uuid::new_v4().simple());
+    admit_member(&state, "default", &alice).await;
     let app = router::build_router(state);
 
     // list_user_roles – no roles yet (just ensures handler runs; no users table needed)
@@ -3125,9 +3279,9 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/user/alice/roles")
+                .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3149,9 +3303,9 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/user/alice/roles")
+                .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3168,8 +3322,8 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["userId"], "alice");
-    assert_eq!(body["role"], "developer");
+    assert_eq!(body["userId"], alice.as_str());
+    assert_eq!(body["role"], "Developer");
     assert_eq!(body["unitId"], tenant_id.as_str());
 
     // list_user_roles – alice now has developer role
@@ -3178,9 +3332,9 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/user/alice/roles")
+                .uri(format!("/api/v1/user/{alice}/roles"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3195,7 +3349,7 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
     )
     .unwrap();
     assert!(body.as_array().unwrap().iter().any(|r| {
-        r["role"].as_str() == Some("developer") && r["unit_id"].as_str() == Some(tenant_id.as_str())
+        r["role"].as_str() == Some("Developer") && r["unitId"].as_str() == Some(tenant_id.as_str())
     }));
 
     // revoke_user_role – success
@@ -3204,9 +3358,9 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/v1/user/alice/roles/developer")
+                .uri(format!("/api/v1/user/{alice}/roles/developer"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3228,9 +3382,9 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/v1/user/alice/roles/developer")
+                .uri(format!("/api/v1/user/{alice}/roles/developer"))
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3239,7 +3393,7 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // list_users – returns 503 service_unavailable when no users table exists
+    // The migrated schema has the users table: the user endpoints serve it.
     let resp = app
         .clone()
         .oneshot(
@@ -3247,30 +3401,30 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
                 .method("GET")
                 .uri("/api/v1/user")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "user_schema_unsupported");
+    assert!(body.is_array(), "user list is an array: {body}");
 
-    // show_user – also returns 503 without users table
+    // show_user – alice holds roles but has no users row
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/user/alice")
-                .header("x-user-id", "alice")
+                .uri(format!("/api/v1/user/{alice}"))
+                .header("x-user-id", alice.as_str())
                 .header("x-user-role", "developer")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
@@ -3278,9 +3432,10 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // invite_user – also returns 503 without users table
+    // invite_user – creates the user and a pending tenant-scope invitation
+    let email = format!("{}@example.com", uuid::Uuid::new_v4().simple());
     let resp = app
         .clone()
         .oneshot(
@@ -3288,17 +3443,26 @@ async fn user_roles_grant_revoke_and_unsupported_schema() {
                 .method("POST")
                 .uri("/api/v1/user/invite")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    serde_json::to_vec(&json!({ "email": "new@example.com" })).unwrap(),
+                    serde_json::to_vec(&json!({ "email": email })).unwrap(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["invitation"]["email"], email.as_str());
+    assert_eq!(body["invitation"]["scope"], "tenant");
+    assert_eq!(body["invitation"]["status"], "pending");
 }
 
 // ─── Test 6: govern status, config, audit and pending ────────────────────────
@@ -3321,14 +3485,24 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/status")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
+    let resp_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let resp = axum::response::Response::new(Body::from(resp_bytes));
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -3346,7 +3520,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3360,7 +3534,12 @@ async fn govern_status_config_audit_and_pending() {
             .unwrap(),
     )
     .unwrap();
-    assert!(config_before["approvalMode"].is_string());
+    // The effective config is the storage row shape (snake_case), which
+    // is what `aeterna govern status/configure` reads.
+    assert!(
+        config_before["approval_mode"].is_string(),
+        "{config_before}"
+    );
 
     // govern/config PUT – update min_approvers
     let resp = app
@@ -3370,7 +3549,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("PUT")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3387,7 +3566,48 @@ async fn govern_status_config_audit_and_pending() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["config"]["minApprovers"], 2);
+    assert_eq!(body["config"]["min_approvers"], 2, "{body}");
+
+    // govern/config PUT – the CLI sends snake_case keys; they must apply
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/govern/config")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "tenantadmin")
+                .header("x-tenant-id", "default")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "approval_mode": "unanimous",
+                        "min_approvers": 3,
+                        "timeout_hours": 12,
+                        "auto_approve_enabled": true,
+                        "escalation_contact": "oncall@example.com",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["config"]["approval_mode"], "unanimous", "{body}");
+    assert_eq!(body["config"]["min_approvers"], 3, "{body}");
+    assert_eq!(body["config"]["timeout_hours"], 12, "{body}");
+    assert_eq!(body["config"]["auto_approve_low_risk"], true, "{body}");
+    assert_eq!(
+        body["config"]["escalation_contact"], "oncall@example.com",
+        "{body}"
+    );
 
     // govern/config PUT – invalid approval_mode
     let resp = app
@@ -3397,7 +3617,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("PUT")
                 .uri("/api/v1/govern/config")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3417,7 +3637,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/audit")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3441,7 +3661,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/audit?since=notadate")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3458,7 +3678,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/pending")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3482,7 +3702,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("GET")
                 .uri("/api/v1/govern/pending?type=not_a_type")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3499,7 +3719,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("POST")
                 .uri("/api/v1/govern/approve/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3524,7 +3744,7 @@ async fn govern_status_config_audit_and_pending() {
                 .method("POST")
                 .uri("/api/v1/govern/reject/00000000-0000-0000-0000-000000000000")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&json!({})).unwrap()))
@@ -3540,6 +3760,47 @@ async fn govern_status_config_audit_and_pending() {
     )
     .unwrap();
     assert_eq!(body["error"], "reason_required");
+}
+
+// ─── Test: POST /api/v1/admin/export without a signing key ───────────────────
+
+/// Exports are signed with the replicas' shared key; without one the
+/// server refuses to start an export rather than write an unsigned archive.
+#[tokio::test]
+async fn export_needs_the_signing_key() {
+    if std::env::var_os("AETERNA_BACKUP_SIGNING_KEY").is_some() {
+        eprintln!("Skipping: AETERNA_BACKUP_SIGNING_KEY is set in this environment");
+        return;
+    }
+    let Some((state, _tmp)) = test_app_state().await else {
+        eprintln!("Skipping server runtime test: Docker not available");
+        return;
+    };
+    let tenant_id = TenantId::new("default".to_string()).unwrap();
+    let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    let app = router::build_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/export")
+                .header("content-type", "application/json")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "tenantadmin")
+                .header("x-tenant-id", "default")
+                .body(Body::from(r#"{"target":"all","scope":"tenant"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"], "no_signing_key");
 }
 
 // ─── Test: GET /api/v1/admin/stats ───────────────────────────────────────────
@@ -3560,7 +3821,7 @@ async fn admin_stats_returns_counts() {
                 .method("GET")
                 .uri("/api/v1/admin/stats")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3575,8 +3836,8 @@ async fn admin_stats_returns_counts() {
     )
     .unwrap();
     assert!(
-        body["tenantCount"].is_number(),
-        "tenantCount must be a number"
+        body.get("tenantCount").is_none(),
+        "the instance's tenant count is for a PlatformAdmin"
     );
     assert!(body["userCount"].is_number(), "userCount must be a number");
     assert!(
@@ -3609,7 +3870,7 @@ async fn govern_policies_list_and_create() {
                 .method("GET")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .body(Body::empty())
                 .unwrap(),
@@ -3633,7 +3894,7 @@ async fn govern_policies_list_and_create() {
                 .method("POST")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3649,7 +3910,17 @@ async fn govern_policies_list_and_create() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    let status = resp.status();
+    let resp_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let resp = axum::response::Response::new(Body::from(resp_bytes));
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -3658,6 +3929,36 @@ async fn govern_policies_list_and_create() {
     .unwrap();
     assert!(body["id"].is_string(), "id must be a string");
     assert_eq!(body["name"], "test-policy");
+    let created_id = body["id"].as_str().unwrap_or_default().to_string();
+
+    // GET /govern/policies – the tenant-level policy is listed
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/govern/policies")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "tenantadmin")
+                .header("x-tenant-id", "default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        body["policies"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|p| p["id"] == created_id.as_str())),
+        "created policy must be listed: {body}"
+    );
 
     // POST /govern/policies – invalid layer returns 422
     let resp = app
@@ -3667,7 +3968,7 @@ async fn govern_policies_list_and_create() {
                 .method("POST")
                 .uri("/api/v1/govern/policies")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3742,7 +4043,7 @@ async fn govern_approve_reject_path_order() {
                 .method("POST")
                 .uri("/api/v1/govern/approve/00000000-0000-0000-0000-000000000001")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3752,8 +4053,15 @@ async fn govern_approve_reject_path_order() {
         )
         .await
         .unwrap();
-    assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_ne!(resp.status(), StatusCode::NOT_FOUND);
+    // The route matched and the handler ran: an unknown request id is the
+    // handler's own 404, not the router's empty one.
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "request_not_found");
 
     // /govern/reject/{id} must be routable (not 404 / 405)
     let resp = app
@@ -3763,7 +4071,7 @@ async fn govern_approve_reject_path_order() {
                 .method("POST")
                 .uri("/api/v1/govern/reject/00000000-0000-0000-0000-000000000001")
                 .header("x-user-id", "admin-user")
-                .header("x-user-role", "admin")
+                .header("x-user-role", "tenantadmin")
                 .header("x-tenant-id", "default")
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3773,8 +4081,15 @@ async fn govern_approve_reject_path_order() {
         )
         .await
         .unwrap();
-    assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_ne!(resp.status(), StatusCode::NOT_FOUND);
+    // The route matched and the handler ran: an unknown request id is the
+    // handler's own 404, not the router's empty one.
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "request_not_found");
 }
 
 /// #44.d §2.5 — GET /govern/audit with the full `?tenant=` grammar.
@@ -3842,7 +4157,7 @@ async fn list_audit_cross_tenant_scope_gates_and_filter_compose() {
                 .method("GET")
                 .uri("/api/v1/govern/audit?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3899,7 +4214,7 @@ async fn list_audit_cross_tenant_scope_gates_and_filter_compose() {
                     "/api/v1/govern/audit?tenant=*&since=1d&actor={actor_uuid}"
                 ))
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3974,8 +4289,8 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
     .unwrap();
     assert_eq!(body["error"], "forbidden_scope");
 
-    // Case 2: ?tenant=<slug> as PlatformAdmin → 501 NotImplemented,
-    // and the error message mentions /org so clients know which endpoint.
+    // Case 2: ?tenant=<slug> as PlatformAdmin names one tenant (#44.d
+    // §5.4); a slug no tenant has is 404 tenant_not_found.
     let resp = app
         .clone()
         .oneshot(
@@ -3983,25 +4298,20 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/org?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "scope_not_implemented");
-    assert!(
-        body["message"].as_str().unwrap_or("").contains("/org"),
-        "501 body should mention the endpoint path, got: {}",
-        body["message"]
-    );
+    assert_eq!(body["error"], "tenant_not_found");
 
     // Case 3: ?tenant=* as PlatformAdmin → 200 with scope=all envelope.
     let resp = app
@@ -4011,7 +4321,7 @@ async fn list_orgs_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/org?tenant=*")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4094,7 +4404,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
     .unwrap();
     assert_eq!(body["error"], "forbidden_scope");
 
-    // Case 2: ?tenant=<slug> as PlatformAdmin → 501 NotImplemented.
+    // Case 2: ?tenant=<slug> as PlatformAdmin names one tenant (#44.d §5.4); a slug no tenant has is 404 tenant_not_found.
     let resp = app
         .clone()
         .oneshot(
@@ -4102,20 +4412,20 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "scope_not_implemented");
+    assert_eq!(body["error"], "tenant_not_found");
 
     // Case 3: ?tenant=* as PlatformAdmin → 200 with scope=all envelope.
     // Unlike /user, /project doesn't depend on a schema variant so this
@@ -4127,7 +4437,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=*")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4152,7 +4462,7 @@ async fn list_projects_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=all")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4206,9 +4516,7 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
     .unwrap();
     assert_eq!(body["error"], "forbidden_scope");
 
-    // Case 2: ?tenant=<slug> as PlatformAdmin → 501 NotImplemented.
-    // This is the "deferred to PR #65" path; we want it to return a
-    // stable, discoverable error so clients know to use ?tenant=* today.
+    // Case 2: ?tenant=<slug> as PlatformAdmin names one tenant (#44.d §5.4); a slug no tenant has is 404 tenant_not_found.
     let resp = app
         .clone()
         .oneshot(
@@ -4216,20 +4524,20 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/user?tenant=acme")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["error"], "scope_not_implemented");
+    assert_eq!(body["error"], "tenant_not_found");
 
     // Case 3: ?tenant=all (deprecated alias) → treated as `*` by
     // PlatformAdmin: reaches the cross-tenant branch. With no users
@@ -4243,7 +4551,7 @@ async fn list_users_cross_tenant_scope_gates_and_aliases() {
                 .method("GET")
                 .uri("/api/v1/user?tenant=all")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4318,7 +4626,7 @@ async fn assert_cross_tenant_envelope_contract(
                 .method("GET")
                 .uri(endpoint_path)
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4446,7 +4754,7 @@ async fn cross_tenant_envelope_contract_user_best_effort() {
                 .method("GET")
                 .uri("/api/v1/user?tenant=*")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4526,7 +4834,7 @@ async fn cross_tenant_s5_3_no_tenant_param_preserves_legacy_shape() {
                     .method("GET")
                     .uri(endpoint)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .header("x-tenant-id", "default")
                     .body(Body::empty())
                     .unwrap(),
@@ -4614,7 +4922,7 @@ async fn cross_tenant_s5_4_slug_returns_only_that_tenant() {
                     .method("GET")
                     .uri(&uri)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4688,7 +4996,7 @@ async fn cross_tenant_s5_5_nonexistent_slug_returns_404() {
                     .method("GET")
                     .uri(&uri)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4738,7 +5046,7 @@ async fn cross_tenant_s5_6_all_alias_emits_deprecation_log() {
                 .method("GET")
                 .uri("/api/v1/project?tenant=all")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4815,7 +5123,7 @@ async fn cross_tenant_s8_legacy_target_tenant_header_emits_deprecation_log() {
                 .method("GET")
                 .uri("/api/v1/project")
                 .header("x-user-id", "platform-admin")
-                .header("x-user-role", "platform_admin")
+                .header("x-user-role", "PlatformAdmin")
                 .header("x-tenant-id", "default")
                 // The legacy header we want to verify. A realistic client
                 // would pass a tenant slug or id here. We use a visually
@@ -4848,8 +5156,9 @@ async fn cross_tenant_s8_legacy_target_tenant_header_emits_deprecation_log() {
         logs_contain("?tenant="),
         "compat warning must point clients at the replacement grammar"
     );
+    // The middleware logs a bounded 16-character prefix of the raw value.
     assert!(
-        logs_contain("legacy-client-abc123"),
+        logs_contain("raw_value_prefix=legacy-client-ab"),
         "compat warning must echo the raw value prefix so operators can correlate with client traffic"
     );
 }
@@ -4900,7 +5209,7 @@ async fn cross_tenant_s5_7_stable_ordering_across_calls() {
                     .method("GET")
                     .uri("/api/v1/project?tenant=*")
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4991,7 +5300,7 @@ async fn cross_tenant_s5_8_post_with_tenant_star_rejected() {
                     .method("POST")
                     .uri(*uri)
                     .header("x-user-id", "platform-admin")
-                    .header("x-user-role", "platform_admin")
+                    .header("x-user-role", "PlatformAdmin")
                     .header("x-tenant-id", "default")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(body_json).unwrap()))
@@ -5044,7 +5353,7 @@ fn pa_wiring_request(uri: &str) -> Request<Body> {
         .method("GET")
         .uri(uri)
         .header("x-user-id", "pa-user")
-        .header("x-user-role", "platform_admin")
+        .header("x-user-role", "PlatformAdmin")
         .body(Body::empty())
         .unwrap()
 }
@@ -5079,7 +5388,7 @@ async fn wiring_list_requires_platform_admin() {
     )
     .unwrap();
     assert_eq!(body["error"], "forbidden");
-    assert_eq!(body["message"], "PlatformAdmin role required");
+    assert_eq!(body["message"], "forbidden: PlatformAdmin role required");
 }
 
 #[tokio::test]
@@ -5306,4 +5615,146 @@ async fn wiring_list_empty_when_no_tenants_have_been_touched() {
     // Empty pod — total is 0 and `tenants` is an empty array (not null).
     assert_eq!(body["total"], 0);
     assert_eq!(body["tenants"].as_array().unwrap().len(), 0);
+}
+
+// ─── Test: the opencode plugin calls only routes and tools that exist ──────
+
+/// Every server path the opencode plugin client requests
+/// (`packages/opencode-plugin/src/client.ts`) and every MCP tool it calls
+/// (`callTool("…")`).
+fn plugin_client_calls() -> (Vec<(String, String)>, Vec<String>) {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packages/opencode-plugin/src/client.ts"),
+    )
+    .expect("read the plugin client");
+    let path = r#"["`](/[^"`]*)["`]"#;
+    let request = regex::Regex::new(&format!(
+        r#"request<?[^(]*>?\(\s*"(GET|POST|PUT|PATCH|DELETE)",\s*{path}"#
+    ))
+    .expect("regex");
+    let fetch = regex::Regex::new(
+        r#"fetch\(\s*`\$\{this\.serverUrl\}(/[^`]*)`,\s*\{\s*method:\s*"(GET|POST|PUT|PATCH|DELETE)""#,
+    )
+    .expect("regex");
+    // `memoryPost(path, …)` posts to `path`.
+    let memory_post =
+        regex::Regex::new(&format!(r#"memoryPost<?[^(]*>?\(\s*{path}"#)).expect("regex");
+    let tool = regex::Regex::new(r#"callTool(?:<[^>]*>)?\(\s*"([a-z_]+)""#).expect("regex");
+    let concrete = |p: &str| {
+        let p = p.split('?').next().unwrap_or(p);
+        regex::Regex::new(r"\$\{[^}]*\}")
+            .expect("regex")
+            .replace_all(p, "x")
+            .into_owned()
+    };
+    let mut routes: Vec<(String, String)> = request
+        .captures_iter(&source)
+        .map(|c| (c[1].to_string(), concrete(&c[2])))
+        .chain(
+            fetch
+                .captures_iter(&source)
+                .map(|c| (c[2].to_string(), concrete(&c[1]))),
+        )
+        .chain(
+            memory_post
+                .captures_iter(&source)
+                .map(|c| ("POST".to_string(), concrete(&c[1]))),
+        )
+        .collect();
+    routes.sort();
+    routes.dedup();
+    let mut tools: Vec<String> = tool
+        .captures_iter(&source)
+        .map(|c| c[1].to_string())
+        .collect();
+    tools.sort();
+    tools.dedup();
+    (routes, tools)
+}
+
+#[tokio::test]
+async fn plugin_client_routes_and_tools_exist_on_the_server() {
+    let (routes, tool_calls) = plugin_client_calls();
+    assert!(
+        routes.iter().any(|(_, p)| p == "/api/v1/memory/add"),
+        "the client was not parsed: {routes:?}"
+    );
+    assert!(
+        routes.iter().any(|(_, p)| p == "/mcp/message")
+            && tool_calls.contains(&"graph_query".to_string()),
+        "the client's MCP calls were not parsed: {routes:?} {tool_calls:?}"
+    );
+    let Some((state, _tmp)) = test_app_state().await else {
+        eprintln!("Skipping server runtime test: Docker not available");
+        return;
+    };
+    // Tools registered by the server; the graph tools only with a graph
+    // store, which production servers have.
+    let graph = Arc::new(
+        storage::graph_duckdb::DuckDbGraphStore::new(
+            storage::graph_duckdb::DuckDbGraphConfig::default(),
+        )
+        .expect("in-memory graph store"),
+    );
+    let mut registered: std::collections::HashSet<String> = state
+        .mcp_server
+        .list_tools()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    {
+        use tools::tools::Tool as _;
+        registered.insert(
+            tools::memory::GraphQueryTool::new(graph.clone())
+                .name()
+                .to_string(),
+        );
+        registered.insert(
+            tools::memory::GraphNeighborsTool::new(graph.clone())
+                .name()
+                .to_string(),
+        );
+        registered.insert(tools::memory::GraphPathTool::new(graph).name().to_string());
+    }
+    let missing_tools: Vec<&String> = tool_calls
+        .iter()
+        .filter(|t| !registered.contains(*t))
+        .collect();
+
+    let app = router::build_router(state);
+    let mut missing_routes = Vec::new();
+    for (method, path) in &routes {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.as_str())
+                    .uri(path.as_str())
+                    .header("x-user-id", "admin-user")
+                    .header("x-tenant-id", "default")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        // A handler's 404 says what was not found; the router's fallback
+        // says "Route not found". 405: the path exists for other methods.
+        let fallback = serde_json::from_slice::<serde_json::Value>(&body)
+            .is_ok_and(|b| b["message"] == "Route not found");
+        if status == StatusCode::METHOD_NOT_ALLOWED
+            || (status == StatusCode::NOT_FOUND && (body.is_empty() || fallback))
+        {
+            missing_routes.push(format!("{method} {path} -> {status}"));
+        }
+    }
+    assert!(
+        missing_routes.is_empty() && missing_tools.is_empty(),
+        "the plugin client calls what the server does not serve:\nroutes: {missing_routes:#?}\ntools: {missing_tools:?}"
+    );
 }

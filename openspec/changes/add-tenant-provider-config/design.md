@@ -4,7 +4,7 @@ Aeterna's LLM and embedding services are initialized once during server bootstra
 
 The factory infrastructure already supports config-driven construction: `create_llm_service(config: LlmProviderConfig)` and `create_embedding_service(config: EmbeddingProviderConfig)` accept config structs with provider type, model, and credentials. The gap is that these configs are only built from environment variables — there is no path from tenant config to provider config.
 
-The tenant config system is mature: `TenantConfigProvider` (trait with `get_config()`, `get_secret_value()`, `set_secret_entry()`, `list_configs()`), `KubernetesTenantConfigProvider` (production implementation backed by ConfigMaps and Secrets), `TenantConfigDocument` (typed fields + secret references), and `TenantManifest` (declaration surface for provisioning). API keys are stored as Kubernetes secrets and accessed via `get_secret_value()`.
+The tenant config system is mature: `TenantConfigProvider` (trait with `get_config()`, `get_secret_value()`, `set_secret_entry()`, `list_configs()`), `KubernetesTenantConfigProvider` (production implementation: despite its name, documents are stored in the Postgres table `tenant_config_documents`, shared by every replica, with a short read cache; secrets go to the configured secret backend, by default the Postgres secret store with envelope encryption under the configured KMS), `TenantConfigDocument` (typed fields + secret references), and `TenantManifest` (declaration surface for provisioning). API keys are stored as tenant secrets in the secret backend and accessed via `get_secret_value()`.
 
 This change bridges tenant config to provider construction: read well-known config fields, resolve secrets, build provider configs, call existing factories, and cache the resulting services per tenant.
 
@@ -54,7 +54,7 @@ This change bridges tenant config to provider construction: read well-known conf
 
 **Decision:** API keys for providers that require them (OpenAI, potentially others) are stored as tenant secrets via `set_secret_entry()` and resolved at service construction time via `get_secret_value()`. The resolution layer reads the `TenantSecretReference` for `llm_api_key` or `embedding_api_key` from the config document, then calls `get_secret_value()` to retrieve the actual key material.
 
-**Why:** This reuses the existing secret management infrastructure without introducing a parallel secret storage mechanism. Kubernetes secrets provide encryption at rest, RBAC, and audit logging. The `TenantConfigProvider` trait abstracts the storage backend, supporting both Kubernetes (production) and in-memory (testing).
+**Why:** This reuses the existing secret management infrastructure without introducing a parallel secret storage mechanism. The default secret backend stores each secret in Postgres encrypted with its own data key, wrapped by the configured KMS. The `TenantConfigProvider` trait abstracts the storage backend, supporting Postgres (production) and in-memory (testing).
 
 **Alternatives considered:**
 - **Embed API keys directly in config fields**: Rejected because `TenantConfigDocument.contains_raw_secret_material()` explicitly guards against this pattern. Config fields are not encrypted and may be logged or exposed in API responses.
@@ -116,3 +116,7 @@ This change bridges tenant config to provider construction: read well-known conf
 - Should we support tenant-level embedding dimension override (e.g., `embedding_dimensions` config field) for models that support configurable output dimensions (OpenAI text-embedding-3-small supports 256/512/1536)?
 - Should the credential validation endpoint actually call the provider API (e.g., list models) or only validate the config structure? API validation catches invalid keys early but adds latency and external dependency to the config save flow.
 - Should we emit a Prometheus metric for cache hit/miss ratio per registry to help operators tune the TTL?
+
+## Capability purpose (tenant-provider-config)
+
+The Tenant Provider Configuration capability enables per-tenant override of LLM and embedding provider settings in a multi-tenant Aeterna deployment. It bridges the existing tenant config infrastructure (`TenantConfigProvider`, `TenantConfigDocument`, the tenant secret backend) to the existing provider factory system (`create_llm_service`, `create_embedding_service`) through a caching service registry that lazily initializes and caches provider instances per tenant with TTL-based invalidation. Tenants without provider configuration automatically fall back to the platform default provider configured via environment variables.

@@ -24,6 +24,37 @@ fn make_tenant_context(tenant: &str, user: &str) -> TenantContext {
     )
 }
 
+/// Store a TenantAdmin role for `user` in `tenant`: the governance tools
+/// decide on the caller's stored roles, and the caller is the context's
+/// user (the `approver_id` / `rejector_id` arguments are not trusted).
+async fn grant_tenant_admin(
+    postgres: &storage::postgres::PostgresBackend,
+    user: Uuid,
+    tenant: Uuid,
+) {
+    let mut tx = postgres.pool().begin().await.unwrap();
+    // The user is a member of the tenant (as an IdP sync records it): a
+    // role grant never creates membership (migration 064).
+    storage::postgres::PostgresBackend::admit_member(
+        &mut tx,
+        &tenant.to_string(),
+        &user.to_string(),
+        "idp_sync",
+    )
+    .await
+    .unwrap();
+    storage::postgres::PostgresBackend::assign_role(
+        &mut tx,
+        &UserId::new(user.to_string()).unwrap(),
+        &TenantId::new(tenant.to_string()).unwrap(),
+        &tenant.to_string(),
+        mk_core::types::Role::TenantAdmin.into(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
 fn create_test_request(requestor_id: Uuid, tenant_id: Uuid) -> CreateApprovalRequest {
     CreateApprovalRequest {
         request_type: RequestType::Policy,
@@ -64,6 +95,7 @@ async fn governance_approve_tool_rejects_requestor_self_approval() {
     let storage = Arc::new(GovernanceStorage::new(postgres.pool().clone()));
     let requestor_id = Uuid::new_v4();
     let tenant_id = Uuid::new_v4();
+    grant_tenant_admin(&postgres, requestor_id, tenant_id).await;
     let created = storage
         .create_request(&create_test_request(requestor_id, tenant_id))
         .await
@@ -76,7 +108,7 @@ async fn governance_approve_tool_rejects_requestor_self_approval() {
             "approver_id": requestor_id.to_string(),
             "approver_email": "requestor@example.com",
             "comment": "self approve attempt",
-            "tenantContext": tenant_context_json(&tenant_id.to_string(), "requestor-user")
+            "tenantContext": tenant_context_json(&tenant_id.to_string(), &requestor_id.to_string())
         }))
         .await
         .unwrap_err();
@@ -111,6 +143,7 @@ async fn governance_reject_tool_rejects_requestor_self_rejection() {
     let storage = Arc::new(GovernanceStorage::new(postgres.pool().clone()));
     let requestor_id = Uuid::new_v4();
     let tenant_id = Uuid::new_v4();
+    grant_tenant_admin(&postgres, requestor_id, tenant_id).await;
     let created = storage
         .create_request(&create_test_request(requestor_id, tenant_id))
         .await
@@ -123,7 +156,7 @@ async fn governance_reject_tool_rejects_requestor_self_rejection() {
             "rejector_id": requestor_id.to_string(),
             "rejector_email": "requestor@example.com",
             "reason": "self reject attempt",
-            "tenantContext": tenant_context_json(&tenant_id.to_string(), "requestor-user")
+            "tenantContext": tenant_context_json(&tenant_id.to_string(), &requestor_id.to_string())
         }))
         .await
         .unwrap_err();
@@ -160,7 +193,10 @@ async fn governance_integrity_allows_distinct_approver_and_rejector() {
     let approver_id = Uuid::new_v4();
     let rejector_id = Uuid::new_v4();
     let tenant_id = Uuid::new_v4();
-    let tenant_context = make_tenant_context(&tenant_id.to_string(), "requestor-user");
+    grant_tenant_admin(&postgres, approver_id, tenant_id).await;
+    grant_tenant_admin(&postgres, rejector_id, tenant_id).await;
+    let approver_context = make_tenant_context(&tenant_id.to_string(), &approver_id.to_string());
+    let rejector_context = make_tenant_context(&tenant_id.to_string(), &rejector_id.to_string());
 
     let approval_request = storage
         .create_request(&create_test_request(requestor_id, tenant_id))
@@ -174,7 +210,7 @@ async fn governance_integrity_allows_distinct_approver_and_rejector() {
             "approver_id": approver_id.to_string(),
             "approver_email": "approver@example.com",
             "comment": "approved by separate user",
-            "tenantContext": tenant_context_json(tenant_context.tenant_id.as_str(), tenant_context.user_id.as_str())
+            "tenantContext": tenant_context_json(approver_context.tenant_id.as_str(), approver_context.user_id.as_str())
         }))
         .await
         .unwrap();
@@ -201,7 +237,7 @@ async fn governance_integrity_allows_distinct_approver_and_rejector() {
             "rejector_id": rejector_id.to_string(),
             "rejector_email": "rejector@example.com",
             "reason": "rejected by separate user",
-            "tenantContext": tenant_context_json(tenant_context.tenant_id.as_str(), tenant_context.user_id.as_str())
+            "tenantContext": tenant_context_json(rejector_context.tenant_id.as_str(), rejector_context.user_id.as_str())
         }))
         .await
         .unwrap();
@@ -238,6 +274,8 @@ async fn governance_integrity_keeps_requestor_denied_across_multiple_pending_req
     let requestor_id = Uuid::new_v4();
     let distinct_approver_id = Uuid::new_v4();
     let tenant_id = Uuid::new_v4();
+    grant_tenant_admin(&postgres, requestor_id, tenant_id).await;
+    grant_tenant_admin(&postgres, distinct_approver_id, tenant_id).await;
     let first_request = storage
         .create_request(&create_test_request(requestor_id, tenant_id))
         .await
@@ -256,7 +294,7 @@ async fn governance_integrity_keeps_requestor_denied_across_multiple_pending_req
             "approver_id": requestor_id.to_string(),
             "approver_email": "requestor@example.com",
             "comment": "still trying to self approve",
-            "tenantContext": tenant_context_json(&tenant_id.to_string(), "requestor-user")
+            "tenantContext": tenant_context_json(&tenant_id.to_string(), &requestor_id.to_string())
         }))
         .await
         .unwrap_err();
@@ -273,7 +311,7 @@ async fn governance_integrity_keeps_requestor_denied_across_multiple_pending_req
             "approver_id": distinct_approver_id.to_string(),
             "approver_email": "approver@example.com",
             "comment": "approved by a distinct user",
-            "tenantContext": tenant_context_json(&tenant_id.to_string(), "requestor-user")
+            "tenantContext": tenant_context_json(&tenant_id.to_string(), &distinct_approver_id.to_string())
         }))
         .await
         .unwrap();

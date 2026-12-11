@@ -61,11 +61,78 @@ use super::request_context::RequestContext;
 #[derive(Clone)]
 pub struct AuthenticationLayer {
     auth_state: Arc<PluginAuthState>,
+    accept_service_tokens: ServiceTokenRoutes,
+    membership: Option<Arc<super::AppState>>,
+}
+
+/// Which routes behind an [`AuthenticationLayer`] let service tokens
+/// through to their handlers.
+#[derive(Clone, Copy, Debug)]
+enum ServiceTokenRoutes {
+    None,
+    All,
+    /// `(method, route pattern)` pairs; the pattern is matched against the
+    /// end of the request's [`axum::extract::MatchedPath`] (so it is written
+    /// relative to any `nest` prefix, e.g. `/admin/tenants/{tenant}`).
+    Only(&'static [(&'static str, &'static str)]),
+}
+
+impl ServiceTokenRoutes {
+    fn accepts(self, method: &axum::http::Method, matched: Option<&str>) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Only(routes) => matched.is_some_and(|path| {
+                routes
+                    .iter()
+                    .any(|(m, pattern)| method.as_str() == *m && path.ends_with(pattern))
+            }),
+        }
+    }
 }
 
 impl AuthenticationLayer {
     pub fn new(auth_state: Arc<PluginAuthState>) -> Self {
-        Self { auth_state }
+        Self {
+            auth_state,
+            accept_service_tokens: ServiceTokenRoutes::None,
+            membership: None,
+        }
+    }
+
+    /// Check, before any handler runs, that a user naming a tenant with
+    /// `X-Tenant-ID` holds a role in it (or is PlatformAdmin), on the
+    /// server's stored memberships ([`super::context::request_context`]):
+    /// `403 forbidden_tenant` otherwise, `404` for an unknown tenant. A
+    /// handler that reads no tenant still cannot be reached in a tenant the
+    /// caller does not belong to. Service tokens are checked by their
+    /// routes (bound to their own tenant).
+    #[must_use]
+    pub fn with_membership_gate(mut self, state: Arc<super::AppState>) -> Self {
+        self.membership = Some(state);
+        self
+    }
+
+    /// Let service tokens through, unresolved, to routes whose handlers
+    /// validate them (`service_token_validator`: revocation, expiry, tenant,
+    /// capability). Without this a service token is refused here.
+    #[must_use]
+    pub fn accepting_service_tokens(mut self) -> Self {
+        self.accept_service_tokens = ServiceTokenRoutes::All;
+        self
+    }
+
+    /// Like [`Self::accepting_service_tokens`], for the listed
+    /// `(method, route pattern)` pairs only; every other route refuses
+    /// service tokens. The handlers of the listed routes must authorise a
+    /// service principal by capability.
+    #[must_use]
+    pub fn accepting_service_tokens_on(
+        mut self,
+        routes: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.accept_service_tokens = ServiceTokenRoutes::Only(routes);
+        self
     }
 }
 
@@ -76,6 +143,8 @@ impl<S> Layer<S> for AuthenticationLayer {
         AuthenticationService {
             inner,
             auth_state: self.auth_state.clone(),
+            accept_service_tokens: self.accept_service_tokens,
+            membership: self.membership.clone(),
         }
     }
 }
@@ -92,6 +161,8 @@ impl<S> Layer<S> for AuthenticationLayer {
 pub struct AuthenticationService<S> {
     inner: S,
     auth_state: Arc<PluginAuthState>,
+    accept_service_tokens: ServiceTokenRoutes,
+    membership: Option<Arc<super::AppState>>,
 }
 
 impl<S> Service<Request<Body>> for AuthenticationService<S>
@@ -113,6 +184,8 @@ where
         std::mem::swap(&mut self.inner, &mut inner);
 
         let auth_state = self.auth_state.clone();
+        let accept_service_tokens = self.accept_service_tokens;
+        let membership = self.membership.clone();
 
         Box::pin(async move {
             // B2 §11.2 / §11.3 — extract the client-kind header ONCE here,
@@ -124,8 +197,15 @@ where
             let request_ctx = RequestContext::from_headers(req.headers());
             req.extensions_mut().insert(request_ctx);
 
-            // ── Pass-through when auth is disabled ──────────────────────
+            // ── Pass-through when plugin auth is disabled ───────────────
             if !auth_state.config.enabled {
+                // Kubernetes authentication: the gate still applies.
+                if let Some(state) = membership.as_deref()
+                    && state.k8s_auth_config.enabled
+                    && let Err(response) = membership_gate(state, req.headers()).await
+                {
+                    return Ok(response);
+                }
                 // Development / service-to-service mode: inject synthetic context
                 // derived from legacy headers (X-Tenant-ID, X-User-ID) or defaults.
                 let ctx = dev_context_from_headers(req.headers());
@@ -156,6 +236,56 @@ where
                 }
             };
 
+            // A service token names an agent, not a user: it is never
+            // resolved as a user here. Routes that accept service tokens
+            // (`accepting_service_tokens`) validate them in the handler;
+            // elsewhere they are refused.
+            if identity.token_type == super::plugin_auth::PluginTokenClaims::TOKEN_TYPE_SERVICE {
+                let matched = req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map(|m| m.as_str().to_string());
+                if accept_service_tokens.accepts(req.method(), matched.as_deref()) {
+                    return inner.call(req).await;
+                }
+                return Ok(error_response(
+                    StatusCode::FORBIDDEN,
+                    "service_token_not_accepted",
+                    "This route does not accept service tokens",
+                ));
+            }
+
+            // A token revoked by logout is refused on every replica.
+            if let Some(postgres) = auth_state.postgres.as_ref() {
+                match postgres
+                    .is_any_access_token_revoked(&identity.revocation_keys())
+                    .await
+                {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Ok(error_response(
+                            StatusCode::UNAUTHORIZED,
+                            "token_revoked",
+                            "The bearer token was revoked",
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "reading token revocations failed");
+                        return Ok(error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "revocation_lookup_failed",
+                            "Token revocations could not be read",
+                        ));
+                    }
+                }
+            }
+
+            if let Some(state) = membership.as_deref()
+                && let Err(response) = membership_gate(state, req.headers()).await
+            {
+                return Ok(response);
+            }
+
             // Build TenantContext from validated identity.
             match tenant_context_from_identity(&auth_state, &identity, req.headers()).await {
                 Some(ctx) => {
@@ -175,6 +305,20 @@ where
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The membership check of [`AuthenticationLayer::with_membership_gate`]:
+/// a request naming a tenant must come from a member of it.
+async fn membership_gate(
+    state: &super::AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), Response> {
+    if super::context::named_tenant(headers).is_none() {
+        return Ok(());
+    }
+    super::context::request_context(state, headers)
+        .await
+        .map(|_| ())
+}
 
 /// Build a `TenantContext` from a validated plugin identity and optional
 /// header overrides (e.g. `X-Target-Tenant-ID` for PlatformAdmin cross-tenant
@@ -215,6 +359,7 @@ async fn tenant_context_from_identity(
         agent_id: None,
         roles,
         target_tenant_id,
+        scope: Default::default(),
     })
 }
 
@@ -286,6 +431,7 @@ fn dev_context_from_headers(headers: &axum::http::HeaderMap) -> TenantContext {
         agent_id: None,
         roles,
         target_tenant_id,
+        scope: Default::default(),
     }
 }
 
@@ -561,6 +707,7 @@ mod tests {
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
             scopes: Vec::new(),
+            sid: None,
         };
         let token = jsonwebtoken::encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),
@@ -592,8 +739,94 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["tenant_id"], "tenant-1");
-        assert_eq!(json["user_id"], "testuser");
+        // The context names the user by its id in `users`, not by the
+        // IdP login the token carries.
+        assert_eq!(json["user_id"], user_id.as_str());
         assert_eq!(json["roles"], serde_json::json!(["PlatformAdmin"]));
+    }
+
+    // ── Service tokens ────────────────────────────────────────────────
+
+    /// A service token is never resolved as a user: it is refused unless
+    /// the route accepts service tokens, and then passed on without a
+    /// context for the handler to validate.
+    #[tokio::test]
+    async fn service_tokens_are_refused_unless_the_route_accepts_them() {
+        use crate::server::plugin_auth::PluginTokenClaims;
+        use jsonwebtoken::{EncodingKey, Header};
+
+        let secret = "test-secret-at-least-32-characters-long";
+        let now = chrono::Utc::now().timestamp();
+        let claims = PluginTokenClaims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            idp_provider: "github".to_string(),
+            tenant_id: uuid::Uuid::new_v4().to_string(),
+            iss: "aeterna".to_string(),
+            aud: vec![PluginTokenClaims::AUDIENCE.to_string()],
+            iat: now,
+            exp: now + 3600,
+            jti: uuid::Uuid::new_v4().to_string(),
+            github_id: 0,
+            email: None,
+            kind: PluginTokenClaims::KIND.to_string(),
+            token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
+            scopes: vec!["memory:read".to_string()],
+            sid: None,
+        };
+        let token = jsonwebtoken::encode(
+            &Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        let request = || {
+            Request::builder()
+                .uri("/protected")
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let state = test_auth_state(true, Some(secret.to_string()), None);
+
+        let refused = app_with_auth(state.clone())
+            .oneshot(request())
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let accepting = Router::new()
+            .route("/protected", get(echo_context))
+            .layer(AuthenticationLayer::new(state).accepting_service_tokens());
+        let passed = accepting.oneshot(request()).await.unwrap();
+        // No context was resolved for it (echo_context answers 500).
+        assert_eq!(passed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Only the listed method and route let it through.
+        static ROUTES: &[(&str, &str)] = &[("GET", "/items/{id}")];
+        let state_for_only = test_auth_state(true, Some(secret.to_string()), None);
+        let only = || {
+            Router::new()
+                .route("/items/{id}", get(echo_context).post(echo_context))
+                .route("/other", get(echo_context))
+                .layer(
+                    AuthenticationLayer::new(state_for_only.clone())
+                        .accepting_service_tokens_on(ROUTES),
+                )
+        };
+        let send = |method: &str, uri: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let listed = only().oneshot(send("GET", "/items/7")).await.unwrap();
+        assert_eq!(listed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let other_method = only().oneshot(send("POST", "/items/7")).await.unwrap();
+        assert_eq!(other_method.status(), StatusCode::FORBIDDEN);
+        let other_route = only().oneshot(send("GET", "/other")).await.unwrap();
+        assert_eq!(other_route.status(), StatusCode::FORBIDDEN);
     }
 
     // ── Auth enabled: missing JWT secret config ───────────────────────

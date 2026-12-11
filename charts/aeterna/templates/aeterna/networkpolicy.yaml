@@ -46,6 +46,10 @@ spec:
     - ports:
         - protocol: TCP
           port: {{ .Values.vectorStore.port | default 6333 }}
+        {{- if eq (include "aeterna.vectorStore.type" .) "qdrant" }}
+        - protocol: TCP
+          port: {{ include "aeterna.vectorStore.grpcPort" . }}
+        {{- end }}
     {{- /* Allow egress to Redis cache (external service) */}}
     - ports:
         - protocol: TCP

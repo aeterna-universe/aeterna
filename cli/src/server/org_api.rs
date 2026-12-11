@@ -16,7 +16,7 @@ use serde_json::json;
 use storage::PrincipalType;
 use uuid::Uuid;
 
-use super::{AppState, tenant_scoped_context};
+use super::AppState;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,8 +150,8 @@ async fn list_orgs(
         super::context::ListDispatch::Response(r) => return r,
     }
 
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_any_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -161,9 +161,18 @@ async fn list_orgs(
             return error_response(StatusCode::BAD_REQUEST, "org_list_failed", &err.to_string());
         }
     };
-    if !ctx.has_known_role(&Role::PlatformAdmin) {
-        units.retain(|unit| unit.tenant_id == ctx.tenant_id);
+    // Tenant-scoped listing: this tenant only, whatever the caller's
+    // instance roles (`?tenant=*` is the cross-tenant route).
+    units.retain(|unit| unit.tenant_id == ctx.tenant_id);
+    let mut visible = Vec::with_capacity(units.len());
+    for unit in units {
+        match super::authz::administers(&state, &caller, &unit.id).await {
+            Ok(true) => visible.push(unit),
+            Ok(false) => {}
+            Err(response) => return response,
+        }
     }
+    let mut units = visible;
     units.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     Json(units).into_response()
 }
@@ -246,8 +255,8 @@ async fn show_org(
     headers: HeaderMap,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_unit_admin(&state, &headers, &org_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -261,14 +270,20 @@ async fn create_org(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    Json(req): Json<CreateOrgRequest>,
+    // Extracted as a Result so the §5.8 scope guard runs before body
+    // validation: a malformed body must not mask the write rejection.
+    body: Result<Json<CreateOrgRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     // #44.d §5.8 — block write-with-?tenant=* (see user_api for rationale).
     if let Some(resp) = super::context::reject_cross_tenant_write(raw_query.as_deref(), "/org") {
         return resp;
     }
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let (ctx, _caller) = match super::authz::require_tenant_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -335,7 +350,7 @@ async fn create_org(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_event(
                 &state,
                 &ctx,
@@ -384,8 +399,8 @@ async fn list_members(
     headers: HeaderMap,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_unit_admin(&state, &headers, &org_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
 
@@ -418,8 +433,8 @@ async fn add_member(
     Path(org_id): Path<String>,
     Json(req): Json<MemberBody>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_unit_admin(&state, &headers, &org_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = require_assign_roles_permission(&state, &ctx).await {
@@ -440,6 +455,14 @@ async fn add_member(
         Ok(role) => role,
         Err(response) => return response,
     };
+    if let Err(response) = super::authz::require_grant(&state, &caller, &org_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
 
     match state
         .postgres
@@ -447,6 +470,15 @@ async fn add_member(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                org_id.as_str(),
+                &role.to_string(),
+            )
+            .await;
             persist_event(
                 &state,
                 &ctx,
@@ -486,8 +518,8 @@ async fn remove_member(
     headers: HeaderMap,
     Path((org_id, user_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_unit_admin(&state, &headers, &org_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = require_assign_roles_permission(&state, &ctx).await {
@@ -507,11 +539,7 @@ async fn remove_member(
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &org_id).await {
         Ok(entries) => entries,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_remove_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_remove_failed");
         }
     };
 
@@ -529,17 +557,29 @@ async fn remove_member(
     }
 
     for role in &current_roles {
+        if let Err(response) =
+            super::authz::require_revoke(&state, &caller, user_id.as_str(), &org_id, role).await
+        {
+            return response;
+        }
+    }
+    for role in &current_roles {
         if let Err(err) = state
             .postgres
             .remove_role_scoped(&ctx, &user_id, &org_id, role.clone())
             .await
         {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_remove_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_remove_failed");
         }
+        super::authz::audit_role_change(
+            &state,
+            &ctx,
+            super::authz::RoleChange::Revoked,
+            user_id.as_str(),
+            org_id.as_str(),
+            &role.to_string(),
+        )
+        .await;
     }
 
     audit_action(
@@ -559,8 +599,8 @@ async fn set_member_role(
     Path((org_id, user_id)): Path<(String, String)>,
     Json(req): Json<RoleBody>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_unit_admin(&state, &headers, &org_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = require_assign_roles_permission(&state, &ctx).await {
@@ -581,32 +621,51 @@ async fn set_member_role(
         Ok(role) => role,
         Err(response) => return response,
     };
+    if let Err(response) = super::authz::require_grant(&state, &caller, &org_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &org_id).await {
         Ok(entries) => entries,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_set_role_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_set_role_failed");
         }
     };
-    for current_role in existing
+    let current_roles: Vec<RoleIdentifier> = existing
         .into_iter()
         .filter(|(candidate, _)| candidate.as_str() == user_id.as_str())
         .map(|(_, role)| role)
-    {
+        .collect();
+    for current_role in &current_roles {
+        if let Err(response) =
+            super::authz::require_revoke(&state, &caller, user_id.as_str(), &org_id, current_role)
+                .await
+        {
+            return response;
+        }
+    }
+    for current_role in current_roles {
+        let removed = current_role.to_string();
         if let Err(err) = state
             .postgres
             .remove_role_scoped(&ctx, &user_id, &org_id, current_role)
             .await
         {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "org_member_set_role_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "org_member_set_role_failed");
         }
+        super::authz::audit_role_change(
+            &state,
+            &ctx,
+            super::authz::RoleChange::Revoked,
+            user_id.as_str(),
+            org_id.as_str(),
+            &removed,
+        )
+        .await;
     }
     match state
         .postgres
@@ -614,6 +673,15 @@ async fn set_member_role(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                org_id.as_str(),
+                &role.to_string(),
+            )
+            .await;
             audit_action(
                 &state,
                 &ctx,
@@ -629,22 +697,6 @@ async fn set_member_role(
             "org_member_set_role_failed",
             &err.to_string(),
         ),
-    }
-}
-
-async fn require_admin_context(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
     }
 }
 

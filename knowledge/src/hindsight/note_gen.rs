@@ -385,6 +385,28 @@ fn format_list(items: &[String]) -> String {
     }
 }
 
+/// `template` with every `{name}` of `values` replaced, in one left-to-right
+/// pass (replaced text is not scanned again).
+fn fill_placeholders(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'outer: while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        for (name, value) in values {
+            if let Some(after) = tail.strip_prefix(name) {
+                out.push_str(value);
+                rest = after;
+                continue 'outer;
+            }
+        }
+        out.push('{');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn format_resolutions(resolutions: &[Resolution]) -> String {
     if resolutions.is_empty() {
         return "None".to_string();

@@ -1,4 +1,4 @@
-const SHARED_LAYERS = ["project", "team", "org", "company"];
+const SHARED_LAYERS = ["project", "team", "org", "tenant"];
 export class SyncEngine {
     manager;
     client;
@@ -74,6 +74,11 @@ export class SyncEngine {
             }
             if (queueIds.length > 0) {
                 this.manager.removeSyncQueueItems(queueIds);
+            }
+            // A rejection is final (no role on the layer, or an id of another
+            // owner): retrying would fail the same way, so say so and move on.
+            for (const rejected of response.rejected ?? []) {
+                console.warn(`[aeterna] sync: the server did not store memory ${rejected.id} (${rejected.reason})`);
             }
             for (const [memoryId, embedding] of Object.entries(response.embeddings ?? {})) {
                 if (embedding.length > 0) {

@@ -69,6 +69,10 @@ pub struct KnowledgeQueryParams {
 
 #[async_trait]
 impl Tool for KnowledgeGetTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "knowledge_get"
     }
@@ -93,7 +97,7 @@ impl Tool for KnowledgeGetTool {
         let p: KnowledgeGetParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "tenant" => mk_core::types::KnowledgeLayer::Tenant,
@@ -122,6 +126,10 @@ impl KnowledgeListTool {
 
 #[async_trait]
 impl Tool for KnowledgeListTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "knowledge_list"
     }
@@ -146,7 +154,7 @@ impl Tool for KnowledgeListTool {
         let p: KnowledgeListParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let layer = match p.layer.to_lowercase().as_str() {
             "tenant" => mk_core::types::KnowledgeLayer::Tenant,
@@ -180,6 +188,10 @@ impl KnowledgeQueryTool {
 
 #[async_trait]
 impl Tool for KnowledgeQueryTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "knowledge_query"
     }
@@ -205,7 +217,7 @@ impl Tool for KnowledgeQueryTool {
         let p: KnowledgeQueryParams = serde_json::from_value(params)?;
         p.validate()?;
 
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let mut layers = Vec::new();
         if p.layers.is_empty() {
@@ -722,6 +734,10 @@ where
     S: KnowledgeProposalStorage + 'static,
     I: KnowledgeInterpreter + 'static,
 {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_propose"
     }
@@ -787,9 +803,9 @@ where
                 "status": format!("{:?}", draft.status).to_lowercase()
             },
             "nextSteps": [
-                "Review and edit the generated draft content",
-                "Submit the draft for approval using the governance workflow",
-                "Once approved, the knowledge will be added to the repository"
+                "Review and edit the generated draft content (the draft is not stored)",
+                "Create the item in its unit (knowledge API) and promote it for review",
+                "Once approved, the knowledge is part of the repository"
             ]
         }))
     }
@@ -975,6 +991,52 @@ impl KnowledgeProposalStorage for InMemoryKnowledgeProposalStorage {
     }
 }
 
+/// Proposal storage that keeps nothing: the propose tool returns the draft
+/// to its caller, and the server registers no tool that reads a draft back
+/// (submission goes through the knowledge promotion workflow, whose state
+/// lives in the knowledge repository). Keeping drafts in a replica's memory
+/// would make them visible on that replica only and grow without bound.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReturnedDraftStorage;
+
+impl KnowledgeProposalStorage for ReturnedDraftStorage {
+    async fn store_draft(&self, _draft: KnowledgeDraft) -> Result<(), KnowledgeToolError> {
+        Ok(())
+    }
+
+    async fn get_draft(
+        &self,
+        _draft_id: &str,
+    ) -> Result<Option<KnowledgeDraft>, KnowledgeToolError> {
+        Ok(None)
+    }
+
+    async fn update_draft(&self, draft: KnowledgeDraft) -> Result<(), KnowledgeToolError> {
+        Err(KnowledgeToolError::DraftNotFound(draft.draft_id))
+    }
+
+    async fn store_proposal(&self, proposal: KnowledgeProposal) -> Result<(), KnowledgeToolError> {
+        Err(KnowledgeToolError::StorageError(format!(
+            "proposal {} cannot be stored: submit knowledge through the promotion workflow",
+            proposal.proposal_id
+        )))
+    }
+
+    async fn get_proposal(
+        &self,
+        _proposal_id: &str,
+    ) -> Result<Option<KnowledgeProposal>, KnowledgeToolError> {
+        Ok(None)
+    }
+
+    async fn list_pending(
+        &self,
+        _layer: Option<mk_core::types::KnowledgeLayer>,
+    ) -> Result<Vec<KnowledgeProposal>, KnowledgeToolError> {
+        Ok(Vec::new())
+    }
+}
+
 pub trait GovernanceIntegration: Send + Sync {
     fn submit_for_approval(
         &self,
@@ -1132,6 +1194,10 @@ where
     S: KnowledgeProposalStorage + 'static,
     G: GovernanceIntegration + 'static,
 {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_submit"
     }
@@ -1230,6 +1296,10 @@ pub struct KnowledgePendingListParams {
 
 #[async_trait]
 impl<S: KnowledgeProposalStorage + 'static> Tool for KnowledgePendingListTool<S> {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_pending"
     }
@@ -1311,6 +1381,10 @@ pub struct KnowledgePromotionPreviewParams {
 
 #[async_trait]
 impl Tool for KnowledgePromotionPreviewTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_promotion_preview"
     }
@@ -1335,7 +1409,7 @@ impl Tool for KnowledgePromotionPreviewTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgePromotionPreviewParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let target_layer = parse_knowledge_layer(&p.target_layer)?;
         let mode = parse_promotion_mode(p.mode.as_deref())?;
         let preview = self
@@ -1373,6 +1447,10 @@ pub struct KnowledgePromoteParams {
 
 #[async_trait]
 impl Tool for KnowledgePromoteTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_promote"
     }
@@ -1402,7 +1480,7 @@ impl Tool for KnowledgePromoteTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgePromoteParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
 
         let existing = self
             .manager
@@ -1460,6 +1538,10 @@ pub struct KnowledgeReviewPendingParams {
 
 #[async_trait]
 impl Tool for KnowledgeReviewPendingTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_review_pending"
     }
@@ -1481,7 +1563,7 @@ impl Tool for KnowledgeReviewPendingTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeReviewPendingParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let status = parse_promotion_status(p.status.as_deref())?;
         let requests = self.manager.list_promotion_requests(ctx, status).await?;
         Ok(json!({ "success": true, "count": requests.len(), "requests": requests }))
@@ -1509,6 +1591,10 @@ pub struct KnowledgeApproveParams {
 
 #[async_trait]
 impl Tool for KnowledgeApproveTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_approve"
     }
@@ -1532,7 +1618,7 @@ impl Tool for KnowledgeApproveTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeApproveParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let decision = PromotionDecision::from_str(&p.decision)?;
         let request = self
             .manager
@@ -1563,6 +1649,10 @@ pub struct KnowledgeRejectParams {
 
 #[async_trait]
 impl Tool for KnowledgeRejectTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_reject"
     }
@@ -1586,7 +1676,7 @@ impl Tool for KnowledgeRejectTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeRejectParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let request = self
             .manager
             .reject_promotion(ctx, &p.promotion_id, &p.reason, None)
@@ -1619,6 +1709,10 @@ pub struct KnowledgeLinkParams {
 
 #[async_trait]
 impl Tool for KnowledgeLinkTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "aeterna_knowledge_link"
     }
@@ -1644,7 +1738,7 @@ impl Tool for KnowledgeLinkTool {
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let p: KnowledgeLinkParams = serde_json::from_value(params)?;
         p.validate()?;
-        let ctx = p.tenant_context.ok_or("Missing tenant context")?;
+        let ctx = crate::tools::caller_context(p.tenant_context).ok_or("Missing tenant context")?;
         let relation = KnowledgeRelation {
             id: uuid::Uuid::new_v4().to_string(),
             source_id: p.source_id,
@@ -1697,6 +1791,27 @@ fn parse_promotion_status(
 
 #[cfg(test)]
 mod tests {
+
+    /// The server's propose tool keeps no draft in process memory, so no
+    /// replica holds state the others cannot see.
+    #[tokio::test]
+    async fn returned_drafts_are_not_kept() {
+        let storage = Arc::new(ReturnedDraftStorage);
+        let tool = KnowledgeProposeTool::new(storage.clone(), Arc::new(SimpleKnowledgeInterpreter));
+        let draft = tool
+            .propose("We use Postgres for metadata", None, None, None, "u1")
+            .await
+            .expect("draft");
+        assert!(
+            storage
+                .get_draft(&draft.draft_id)
+                .await
+                .expect("read")
+                .is_none()
+        );
+        assert!(storage.list_pending(None).await.expect("list").is_empty());
+    }
+
     use super::*;
     use mk_core::types::{TenantId, UserId};
     use std::str::FromStr;
@@ -1708,6 +1823,7 @@ mod tests {
             agent_id: None,
             roles: vec![],
             target_tenant_id: None,
+            scope: Default::default(),
         }
     }
 

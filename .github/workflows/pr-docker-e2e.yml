@@ -1,0 +1,104 @@
+name: PR Docker E2E
+
+# The end-to-end regression tests that need Docker (testcontainers start
+# Postgres, Redis and Qdrant). They are `#[ignore]`d so a plain `cargo test`
+# works without Docker; this workflow runs them with `--include-ignored` on a
+# runner that has Docker, and fails when a run executed zero tests.
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-docker-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-authz:
+    # Every tenant-isolation and authorization regression test, including
+    # the route walk, against both policy backends: the shipped Cedar
+    # policies, and allow-all (the code checks must hold without them).
+    name: e2e-authz (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cedar, allow-all]
+    steps:
+      - name: Free runner disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-docker-e2e
+      - name: Docker is available
+        run: docker info
+      - name: e2e_authz
+        env:
+          AETERNA_E2E_AUTH_BACKEND: ${{ matrix.backend }}
+        run: scripts/ci-run-docker-tests.sh aeterna e2e_authz --include-ignored
+
+  e2e-product:
+    name: e2e-product
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-docker-e2e
+      - name: Docker is available
+        run: docker info
+      - name: e2e_product
+        # Skipped by exact name, and only this one:
+        # gap_default_graph_mode_recalls_the_linked_memory documents an open
+        # product decision (the default graph mode `anchor_intersection` does
+        # not recall a memory linked to a single vector anchor; `ppr` does).
+        # It is expected to fail until that decision is made, and is not
+        # forced green. Every other scenario must pass.
+        run: >
+          scripts/ci-run-docker-tests.sh aeterna e2e_product --include-ignored
+          --skip gap_default_graph_mode_recalls_the_linked_memory --exact
+
+  admin-ui-unit:
+    name: admin-ui unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: admin-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run test:unit
+      - run: npx tsc -b

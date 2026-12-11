@@ -89,10 +89,23 @@ export interface SyncConflictEntry {
   remote_updated_at: string;
 }
 
+/** Layer of an add that names none. The server registers no Session-layer
+ * provider, and the User layer needs no project. */
+export const DEFAULT_MEMORY_LAYER: MemoryLayer = "user";
+
+export interface SyncRejectedEntry {
+  id: string;
+  /** e.g. `not_found` (an id the caller cannot see or did not write),
+   * `forbidden_layer` (no role to write that layer). */
+  reason: string;
+}
+
 export interface SyncPushResponse {
   cursor: string;
   conflicts: SyncConflictEntry[];
   embeddings: Record<string, number[]>;
+  /** Entries the server did not store. */
+  rejected?: SyncRejectedEntry[];
 }
 
 export interface SyncPullParams {
@@ -199,13 +212,15 @@ export interface SyncStatus {
   errors?: string[];
 }
 
-/** Governance status for the project/team/org */
+/** Governance status of the caller's scope (`GET /api/v1/govern/status`) */
 export interface GovernanceStatus {
-  activePolicies: number;
-  pendingProposals: number;
-  recentViolations: number;
-  driftDetected: boolean;
-  notifications: GovernanceEvent[];
+  /** False when the server refused or failed the request (`error` says why). */
+  available: boolean;
+  pendingRequests: number;
+  yourPendingApprovals: number;
+  scope?: string;
+  config?: Record<string, unknown>;
+  error?: string;
 }
 
 // =============================================================================
@@ -322,8 +337,14 @@ export interface PluginAuthTokens {
 
 /** Configuration for the Aeterna client */
 export interface AeternaClientConfig {
-  /** Project name for context */
+  /**
+   * Aeterna project name. Sent as `projectName` on memory calls when no
+   * `projectId` is configured; the server resolves it to the one project of
+   * that name in the tenant and checks the caller's role on it.
+   */
   project: string;
+  /** Aeterna project id (`AETERNA_PROJECT_ID`); preferred over the name. */
+  projectId?: string;
   /** Working directory */
   directory: string;
   /** Aeterna server URL (defaults to AETERNA_SERVER_URL env var) */
@@ -554,13 +575,10 @@ export interface GraphEdge {
   properties?: Record<string, unknown>;
 }
 
-/** Parameters for graph query */
+/** Parameters for graph query (`graph_query` tool) */
 export interface GraphQueryParams {
-  startNodeId: string;
-  relations?: string[];
-  depth?: number;
+  query: string;
   limit?: number;
-  direction?: "outgoing" | "incoming" | "both";
 }
 
 /** Graph query result */
@@ -574,20 +592,21 @@ export interface GraphQueryResult {
   }>;
 }
 
-/** Parameters for finding graph neighbors */
+/** Parameters for finding graph neighbors (`graph_neighbors` tool) */
 export interface GraphNeighborsParams {
   nodeId: string;
-  relations?: string[];
   depth?: number;
-  limit?: number;
+  /** RFC3339 instant; only edges valid then (default: now). */
+  asOf?: string;
 }
 
-/** Parameters for finding graph path */
+/** Parameters for finding graph path (`graph_path` tool) */
 export interface GraphPathParams {
   sourceId: string;
   targetId: string;
-  maxDepth?: number;
-  relations?: string[];
+  maxHops?: number;
+  /** RFC3339 instant; only edges valid then (default: now). */
+  asOf?: string;
 }
 
 /** Graph path result */

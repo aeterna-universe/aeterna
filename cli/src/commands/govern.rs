@@ -167,7 +167,7 @@ pub struct GovernAuditArgs {
     #[arg(short, long, default_value = "all")]
     pub action: String,
 
-    /// Filter by time range (1h, 24h, 7d, 30d, 90d)
+    /// Filter by time range: `<n>h` or `<n>d`, for example 1h, 24h, 1d, 7d, 90d
     #[arg(long, default_value = "7d")]
     pub since: String,
 

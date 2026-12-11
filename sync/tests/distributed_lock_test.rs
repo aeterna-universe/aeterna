@@ -242,6 +242,7 @@ async fn test_concurrent_sync_cycles_one_skipped() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let result = sync_manager.run_sync_cycle(ctx, 60).await;

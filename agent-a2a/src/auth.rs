@@ -85,10 +85,13 @@ impl TenantContext {
         .any(|header| headers.contains_key(*header))
     }
 
+    /// Whether the trusted proxy marked the request: its marker header
+    /// carries the configured value. A wildcard or empty value proves
+    /// nothing (any client can send the header) and never verifies.
     pub fn trusted_proxy_verified(headers: &HeaderMap, config: &TrustedIdentityConfig) -> bool {
-        header_value(headers, &config.proxy_header).is_some_and(|value| {
-            config.proxy_header_value == "*" || value == config.proxy_header_value
-        })
+        proxy_marker_is_usable(&config.proxy_header_value)
+            && header_value(headers, &config.proxy_header)
+                .is_some_and(|value| value == config.proxy_header_value)
     }
 
     pub fn from_auth_header(auth_header: &str) -> Option<Self> {
@@ -143,6 +146,13 @@ impl TrustedIdentityConfig {
     }
 }
 
+/// A proxy marker value that only the trusted proxy can know: not empty and
+/// not the wildcard.
+fn proxy_marker_is_usable(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && value != "*"
+}
+
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -179,6 +189,12 @@ impl AuthState {
             {
                 anyhow::bail!(
                     "Trusted identity auth is enabled but one or more required header names are empty."
+                );
+            }
+            if !proxy_marker_is_usable(&self.trusted_identity.proxy_header_value) {
+                anyhow::bail!(
+                    "Trusted identity auth needs a proxy marker value only the proxy sends \
+                     (AGENT_A2A_AUTH_TRUSTED_PROXY_HEADER_VALUE); a wildcard or empty value is refused."
                 );
             }
             if self
@@ -274,22 +290,32 @@ pub async fn auth_middleware(
     Err(StatusCode::UNAUTHORIZED)
 }
 
+/// The single identity extractor of the A2A agent. With authentication on,
+/// the tenant comes only from a trusted identity the proxy marked
+/// ([`TenantContext::trusted_proxy_verified`]); an API key names no tenant,
+/// so none is set. Only with authentication off (development) do the plain
+/// `x-tenant-id` / `x-user-id` headers name it.
 pub async fn tenant_context_middleware(mut request: Request, next: Next) -> Response {
-    if let Some(auth_state) = request.extensions().get::<Arc<AuthState>>()
-        && auth_state.trusted_identity.enabled
-        && let Some(tenant_context) = TenantContext::from_trusted_identity_headers(
-            request.headers(),
-            &auth_state.trusted_identity,
-        )
-    {
+    let auth_state = request.extensions().get::<Arc<AuthState>>().cloned();
+    let tenant_context = match auth_state {
+        Some(auth) if auth.enabled => {
+            if auth.trusted_identity.enabled
+                && TenantContext::trusted_proxy_verified(request.headers(), &auth.trusted_identity)
+            {
+                TenantContext::from_trusted_identity_headers(
+                    request.headers(),
+                    &auth.trusted_identity,
+                )
+            } else {
+                None
+            }
+        }
+        // No auth state configured, or authentication off: development.
+        _ => TenantContext::from_headers(&request),
+    };
+    if let Some(tenant_context) = tenant_context {
         request.extensions_mut().insert(tenant_context);
-        return next.run(request).await;
     }
-
-    if let Some(tenant_context) = TenantContext::from_headers(&request) {
-        request.extensions_mut().insert(tenant_context);
-    }
-
     next.run(request).await
 }
 
@@ -370,6 +396,7 @@ mod tests {
             enabled: true,
             trusted_identity: TrustedIdentityConfig {
                 enabled: true,
+                proxy_header_value: "proxy-secret".to_string(),
                 role_mappings: vec![RoleMapping {
                     group: "aeterna-users".to_string(),
                     roles: vec!["viewer".to_string()],
@@ -390,6 +417,7 @@ mod tests {
             enabled: true,
             trusted_identity: TrustedIdentityConfig {
                 enabled: true,
+                proxy_header_value: "proxy-secret".to_string(),
                 ..TrustedIdentityConfig::default()
             },
         };
@@ -398,5 +426,120 @@ mod tests {
             .validate()
             .expect_err("missing role mappings must fail closed");
         assert!(err.to_string().contains("group-to-role mappings"));
+    }
+
+    /// A proxy marker any client can send is no proof the trusted proxy
+    /// set the identity headers: the wildcard is refused.
+    #[test]
+    fn test_auth_state_validate_refuses_a_wildcard_proxy_marker() {
+        let state = AuthState {
+            api_key: None,
+            jwt_secret: None,
+            enabled: true,
+            trusted_identity: TrustedIdentityConfig {
+                enabled: true,
+                proxy_header_value: "*".to_string(),
+                role_mappings: vec![RoleMapping {
+                    group: "aeterna-users".to_string(),
+                    roles: vec!["viewer".to_string()],
+                }],
+                ..TrustedIdentityConfig::default()
+            },
+        };
+        let err = state
+            .validate()
+            .expect_err("a wildcard proxy marker must fail closed");
+        assert!(err.to_string().contains("proxy marker"), "{err}");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-auth-request-email",
+            "anyone@example.com".parse().unwrap(),
+        );
+        assert!(!super::TenantContext::trusted_proxy_verified(
+            &headers,
+            &state.trusted_identity
+        ));
+    }
+
+    async fn tenant_seen(auth_state: AuthState, headers: &[(&str, &str)]) -> String {
+        use axum::{Extension, Router, body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/t",
+                get(|ctx: Option<Extension<super::TenantContext>>| async move {
+                    ctx.map(|Extension(c)| c.tenant_id).unwrap_or_default()
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::tenant_context_middleware))
+            .layer(Extension(std::sync::Arc::new(auth_state)));
+        let mut req = Request::builder().uri("/t");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// With authentication on, the tenant is never what a request header
+    /// says: an API key names no tenant, and only the verified trusted
+    /// identity resolves one.
+    #[tokio::test]
+    async fn test_authenticated_requests_never_take_the_tenant_from_headers() {
+        let api_key = AuthState {
+            api_key: Some("k".to_string()),
+            jwt_secret: None,
+            enabled: true,
+            trusted_identity: TrustedIdentityConfig::default(),
+        };
+        assert_eq!(
+            tenant_seen(api_key, &[("x-tenant-id", "tenant-1"), ("x-user-id", "u")]).await,
+            "",
+            "an API-key request chose its tenant by header"
+        );
+
+        let trusted = TrustedIdentityConfig {
+            enabled: true,
+            proxy_header: "x-aeterna-authenticated".to_string(),
+            proxy_header_value: "proxy-secret".to_string(),
+            role_mappings: vec![RoleMapping {
+                group: "aeterna-users".to_string(),
+                roles: vec!["viewer".to_string()],
+            }],
+            ..TrustedIdentityConfig::default()
+        };
+        let state = AuthState {
+            api_key: None,
+            jwt_secret: None,
+            enabled: true,
+            trusted_identity: trusted,
+        };
+        let identity = [
+            ("x-auth-request-email", "alice@example.com"),
+            ("x-auth-request-user", "okta|alice"),
+            ("x-auth-request-groups", "aeterna-users"),
+            ("x-tenant-id", "tenant-1"),
+        ];
+        assert_eq!(
+            tenant_seen(state.clone(), &identity).await,
+            "",
+            "an unverified trusted identity resolved a tenant"
+        );
+        let mut verified = identity.to_vec();
+        verified.push(("x-aeterna-authenticated", "proxy-secret"));
+        assert_eq!(tenant_seen(state, &verified).await, "tenant-1");
+
+        // Development only (authentication off): the headers name the tenant.
+        let dev = AuthState {
+            api_key: None,
+            jwt_secret: None,
+            enabled: false,
+            trusted_identity: TrustedIdentityConfig::default(),
+        };
+        assert_eq!(
+            tenant_seen(dev, &[("x-tenant-id", "tenant-1")]).await,
+            "tenant-1"
+        );
     }
 }

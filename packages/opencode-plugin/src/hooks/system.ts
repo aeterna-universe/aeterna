@@ -11,7 +11,7 @@ type SystemTransformOutput = {
 
 export const createSystemHook = (client: AeternaClient) => {
   return async (_input: SystemTransformInput, output: SystemTransformOutput): Promise<void> => {
-    const projectContext = await client.getProjectContext();
+    const projectContext = client.getProjectContext();
 
     const policiesText = projectContext.policies
       .map((p) => `- ${p.name}: ${p.summary}`)

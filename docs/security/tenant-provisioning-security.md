@@ -54,41 +54,77 @@ To rotate a `secretReferences` target (e.g. the k8s Secret behind a ref), rotate
 
 | Principal      | Check                                                 | Typical caller |
 |----------------|-------------------------------------------------------|----------------|
-| **User**       | Cedar role check: must hold `PlatformAdmin` or `TenantAdmin` on the tenant | Admin UI, interactive CLI |
-| **Service**    | JWT must carry `tenants:provision` in the `scopes` claim | CI / GitOps bots, Terraform, ArgoCD |
+| **User**       | Must hold `PlatformAdmin` | Admin UI, interactive CLI |
+| **Service**    | Service token whose capabilities include `tenants:provision` | CI / GitOps bots, Terraform, ArgoCD |
 
-Either gate is sufficient. A user principal bypasses the scope check (Cedar role is authoritative for users); a service principal bypasses the role check (it has no user identity).
+Either gate is sufficient. A user principal bypasses the capability check (the role is authoritative for users); a service principal bypasses the role check (it has no user identity).
+
+### 2.1.1 Tenant binding
+
+Every service token is minted for one tenant (`tenantId`) and acts on that
+tenant only: a path tenant (`/admin/tenants/{tenant}`, `.../{slug}/manifest`,
+`.../{slug}/events`, `.../git-provider-connections/{id}/tenants/{tenant}`)
+or a manifest tenant (`/admin/tenants/provision`, `/admin/tenants/diff`)
+that is not the token's own tenant is refused with `403 forbidden_tenant`.
+Provisioning a tenant that does not exist yet is an instance-wide operation.
+
+Instance-wide operations (listing every tenant or account, reading another
+tenant, creating a tenant) need an **instance token**: a service token
+whose capabilities also include `instance`. Like every service token it is
+minted only by a PlatformAdmin, and it still needs the route's own
+capability (`instance` alone reaches nothing).
 
 ### 2.2 Scope vocabulary
 
-The complete scope list for tenant lifecycle operations:
+The complete capability list for tenant lifecycle operations. These are the
+only admin routes that accept service tokens (`router::SERVICE_TOKEN_ADMIN_ROUTES`);
+every other admin route answers a service token with `403
+service_token_not_accepted`. All paths are under `/api/v1`.
 
-| Scope                  | Endpoints |
+| Capability             | Endpoints |
 |------------------------|-----------|
-| `tenants:read`         | `GET /admin/tenants`, `GET /admin/tenants/{slug}`, `GET /admin/tenants/{slug}/render` |
+| `tenants:read`         | `GET /admin/tenants`, `GET /admin/tenants/{tenant}`, `GET /admin/accounts`, `GET /admin/accounts/{account}`, `GET /admin/accounts/{account}/tenants` |
 | `tenants:provision`    | `POST /admin/tenants/provision` |
-| `tenants:validate`     | `POST /admin/tenants/validate` |
-| `tenants:diff`         | `POST /admin/tenants/{slug}/diff` |
-| `tenants:watch`        | `GET /admin/tenants/{slug}/watch` (SSE) |
-| `connections:manage`   | `POST/DELETE /admin/git-connections/{id}/tenants/{slug}` |
+| `tenants:diff`         | `POST /admin/tenants/diff` |
+| `tenants:render`       | `GET /admin/tenants/{slug}/manifest` |
+| `tenants:watch`        | `GET /admin/tenants/{slug}/events` (SSE) |
+| `connections:manage`   | `POST/DELETE /admin/git-provider-connections/{connection_id}/tenants/{tenant}` |
+| `instance`             | Not a route capability: makes the token instance-scoped (§2.1.1). Required with `tenants:read` for the list routes and for `/admin/accounts*`. |
+| `tenants:assign-admin` | Not a route capability: with `tenants:provision`, lets a manifest assign `TenantAdmin` (on the tenant itself only). Without it such an assignment is refused and reported in the role step. |
+| `tenants:platform-config` | Not a route capability: with `tenants:provision`, lets a manifest set what only the platform sets: platform-owned config fields and secret references, secret references to the server's environment, files, Kubernetes or Vault, providers that run on the platform's cloud credentials (Google/Vertex, Bedrock, in every spelling), `deployment.*`, the backup destination (`backup_s3_*`) and endpoints outside the operator allowlist. Without it a manifest carrying any of these is refused (`403`) before anything is written, and the token writes configuration exactly as a TenantAdmin would. |
 
-Scopes are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
+A `tenants:provision` token without `tenants:platform-config` can still
+assign every role below TenantAdmin in its tenant, set tenant-owned
+configuration and store inline secrets: treat it as an administrator
+credential of that tenant. With `tenants:platform-config` it also decides
+where the platform's credentials and backups go: treat it as a platform
+administrator credential. Manifest members are admitted to the tenant only
+by a PlatformAdmin or an instance-scoped token; a grant to a user who is not
+a member of the tenant is refused (`409 not_a_member`), so a provisioning
+token cannot pull users of other tenants into its tenant.
+
+Configuration writes are serialised per tenant (advisory lock) and carry a
+version: a write naming a stale version (`If-Match`) answers `409`, and a
+tenant writer never removes or changes platform-owned entries.
+
+Capabilities are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
 
 ### 2.3 Mint → use → revoke lifecycle
 
 ```bash
-# Platform admin mints a scoped service token:
-curl -XPOST $SERVER/api/v1/admin/service-tokens \
+# Platform admin mints a service token with tenant-lifecycle capabilities:
+curl -XPOST $SERVER/api/v1/auth/tokens \
   -H "Authorization: Bearer $ADMIN_USER_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{
-    "name":   "gitops-acme",
-    "scopes": ["tenants:read", "tenants:diff", "tenants:provision"],
-    "ttl_seconds": 3600
+    "name":         "gitops-example",
+    "tenantId":     "<tenant id or slug>",
+    "capabilities": ["tenants:read", "tenants:diff", "tenants:provision"]
   }'
 
-# Response includes {token_type:"Bearer", access_token:"…"}. The access_token is
-# a JWT with "token_type":"service" and "scopes":["tenants:provision", …] as
-# first-class claims, validated on every request by the scope middleware.
+# The response's "token" is a JWT with "token_type":"service" and the
+# capabilities as "scopes"; revocation, expiry and capabilities are checked
+# on every request.
 ```
 
 ### 2.4 Middleware enforcement
@@ -96,10 +132,10 @@ curl -XPOST $SERVER/api/v1/admin/service-tokens \
 Each protected handler calls, in order:
 
 1. `service_token_validator::validate_service_token_from_headers(headers)` → `Option<ServicePrincipal>`
-2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 insufficient_scope` on miss
-3. If `None` (user call): existing Cedar `authorise(user, "<action>", resource)` path
+2. If `Some(principal)`: `require_capability(principal, "<scope>")?` — returns `403 missing_capability` on miss — then the tenant binding of §2.1.1 (`403 forbidden_tenant`)
+3. If `None` (user call): the PlatformAdmin role check
 
-Validator state (principal + scopes + revocation flag) is cached in Redis with a short TTL; mint and revoke operations warm/evict the cache eagerly (see `mint_handler`, `revoke_handler` in `server::auth::service_tokens`).
+Nothing about a service token is cached: every request reads its `agents` row (status, tenant, capabilities, expiry) from Postgres, which all replicas share, so a revocation (`DELETE /api/v1/auth/tokens/{id}`, `revoke_handler` in `cli/src/server/service_tokens.rs`) is refused by every replica on the next request, with or without Redis.
 
 ### 2.5 Audit
 
