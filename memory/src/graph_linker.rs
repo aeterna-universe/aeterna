@@ -486,16 +486,23 @@ impl LinkProposer for LlmLinkProposer {
 }
 
 /// `candidate` as an entry carrying its stamped owner, for the visibility
-/// rule of [`crate::scope`].
-fn candidate_entry(candidate: &LinkCandidate) -> mk_core::types::MemoryEntry {
+/// rule of [`crate::scope`]. The owner ids on a candidate carry no tenant
+/// ([`crate::scope::owner_ids`]); every candidate of a job was read within
+/// `base`'s tenant, so that tenant is stamped here.
+fn candidate_entry(base: &TenantContext, candidate: &LinkCandidate) -> mk_core::types::MemoryEntry {
+    let mut metadata: HashMap<String, serde_json::Value> = candidate
+        .owner
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    metadata.insert(
+        crate::scope::TENANT_KEY.to_string(),
+        serde_json::Value::String(base.tenant_id.as_str().to_string()),
+    );
     mk_core::types::MemoryEntry {
         id: candidate.memory_id.clone(),
         layer: candidate.layer,
-        metadata: candidate
-            .owner
-            .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-            .collect(),
+        metadata,
         ..mk_core::types::MemoryEntry::default()
     }
 }
@@ -513,7 +520,7 @@ pub fn prompt_groups(
 ) -> Vec<Vec<LinkCandidate>> {
     let mut groups: Vec<Vec<(mk_core::types::MemoryEntry, LinkCandidate)>> = Vec::new();
     for n in neighbours {
-        let entry = candidate_entry(n);
+        let entry = candidate_entry(base, n);
         let slot = groups.iter().position(|g| {
             g.iter()
                 .all(|(other, _)| crate::scope::link_allowed(base, &entry, other))
@@ -1419,6 +1426,43 @@ mod tests {
         let same = prompt_groups(&ctx(), &[x, y]);
         assert_eq!(same.len(), 1);
         assert!(prompt_groups(&ctx(), &[]).is_empty());
+    }
+
+    /// A candidate as the provider builds it: owner ids from the stamped
+    /// entry ([`crate::scope::owner_ids`]), which carry no tenant.
+    fn stamped(id: &str, layer: MemoryLayer, owner: &TenantContext) -> LinkCandidate {
+        let mut entry = mk_core::types::MemoryEntry {
+            id: id.to_string(),
+            layer,
+            ..mk_core::types::MemoryEntry::default()
+        };
+        crate::scope::stamp(&mut entry, owner);
+        LinkCandidate {
+            memory_id: id.to_string(),
+            layer,
+            content: format!("content of {id}"),
+            similarity: 0.9,
+            created_at: 1,
+            owner: crate::scope::owner_ids(&entry),
+        }
+    }
+
+    #[test]
+    fn neighbours_of_one_project_as_the_provider_stamps_them_share_one_prompt() {
+        let mut owner = ctx();
+        owner.scope.all_owners = false;
+        owner.scope.project_id = Some("p1".to_string());
+        let neighbours: Vec<LinkCandidate> = (0..8)
+            .map(|i| stamped(&format!("n{i}"), MemoryLayer::Project, &owner))
+            .collect();
+        assert!(!neighbours[0].owner.contains_key("tenant_id"));
+        let groups = prompt_groups(&ctx(), &neighbours);
+        assert_eq!(
+            groups.len(),
+            1,
+            "one LLM call per job, not one per neighbour"
+        );
+        assert_eq!(groups[0].len(), 8);
     }
 
     fn link(target: &str, rel: R, dir: LinkDirection, conf: f32) -> ProposedLink {
