@@ -5155,8 +5155,13 @@ async fn r4_lifecycle_stores_are_shared_between_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker (Postgres, Redis, Qdrant)"]
 async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
+    // The test client reaches the servers over loopback, as a proxy would:
+    // one trusted hop makes the forwarded address the client.
     let opts = ServerOpts {
-        extra_env: vec![("AETERNA_AUTH_RATE_LIMIT_PER_MINUTE".into(), "5".into())],
+        extra_env: vec![
+            ("AETERNA_AUTH_RATE_LIMIT_PER_MINUTE".into(), "5".into()),
+            ("AETERNA_TRUSTED_PROXY_HOPS".into(), "1".into()),
+        ],
         ..ServerOpts::default()
     };
     let w = World::build_with("r4_auth_rate", &opts).await;
@@ -5171,6 +5176,7 @@ async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
         };
         let resp = http
             .post(format!("{base}/api/v1/auth/plugin/refresh"))
+            .header("X-Forwarded-For", "203.0.113.9")
             .json(&json!({"refresh_token": format!("guess-{i}")}))
             .send()
             .await
@@ -5187,6 +5193,32 @@ async fn r4_auth_endpoints_are_rate_limited_across_replicas() {
             .all(|s| *s == StatusCode::TOO_MANY_REQUESTS),
         "the sixth guess within a minute, on any replica, must be refused: {statuses:?}"
     );
+    // One client spending its limit does not spend anyone else's: another
+    // client behind the same proxy is still answered.
+    let resp = http
+        .post(format!("{}/api/v1/auth/plugin/refresh", w.server.base))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .json(&json!({"refresh_token": "another-client"}))
+        .send()
+        .await
+        .expect("refresh");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // Nor do clients that cannot be told apart (no forwarded address, the
+    // peer is the proxy) share the per-client limit: they are counted in
+    // the proxy's own, higher window.
+    for i in 0..8 {
+        let resp = http
+            .post(format!("{}/api/v1/auth/plugin/refresh", w.server.base))
+            .json(&json!({"refresh_token": format!("unforwarded-{i}")}))
+            .send()
+            .await
+            .expect("refresh");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "request {i} from behind the proxy was refused by the per-client limit"
+        );
+    }
     // Authenticated API traffic is not counted against it.
     let (s, b) = w
         .api("alice")
