@@ -44,7 +44,7 @@ on:
       max_input_tokens:
         description: 'Cost guard: stop after this many LLM input tokens (benchmark + server)'
         required: true
-        default: '100000000'
+        default: '250000000'
         type: string
 
 permissions:
@@ -135,7 +135,7 @@ jobs:
           IN_ARMS: ${{ inputs.arms || 'vector,graph_intersection,graph_ppr,graph_ppr_consolidated' }}
           IN_ANSWER_MODEL: ${{ inputs.answer_model || 'claude-haiku-5-5' }}
           IN_JUDGE_MODEL: ${{ inputs.judge_model || 'claude-sonnet-5-5' }}
-          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '100000000' }}
+          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '250000000' }}
         run: |
           set -euo pipefail
           [[ "${IN_QUESTIONS}" =~ ^([0-9]+|all)$ ]] || { echo "::error::questions must be a number or all"; exit 1; }
@@ -265,7 +265,7 @@ jobs:
           IN_ARMS: ${{ inputs.arms || 'vector,graph_intersection,graph_ppr,graph_ppr_consolidated' }}
           IN_ANSWER_MODEL: ${{ inputs.answer_model || 'claude-haiku-5-5' }}
           IN_JUDGE_MODEL: ${{ inputs.judge_model || 'claude-sonnet-5-5' }}
-          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '100000000' }}
+          IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '250000000' }}
         run: |
           ./target/release/aeterna-bench \
             --server-url http://127.0.0.1:8080 \

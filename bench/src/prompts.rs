@@ -99,21 +99,47 @@ pub fn judge_prompt(question: &Question, response: &str) -> String {
 pub enum JudgeVerdict {
     Yes,
     No,
-    /// Neither `yes` nor `no` as the first word.
+    /// Neither `yes` nor `no` as the first word, nor alone on the last line.
     Unparseable,
 }
 
-/// Read a judge reply: the first word, case-insensitive, ignoring
-/// surrounding punctuation and markup.
-#[must_use]
-pub fn parse_judge(reply: &str) -> JudgeVerdict {
-    let first = reply
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .find(|w| !w.is_empty())
-        .map(str::to_ascii_lowercase);
-    match first.as_deref() {
+fn verdict_of(word: Option<&str>) -> JudgeVerdict {
+    match word.map(str::to_ascii_lowercase).as_deref() {
         Some("yes") => JudgeVerdict::Yes,
         Some("no") => JudgeVerdict::No,
+        _ => JudgeVerdict::Unparseable,
+    }
+}
+
+/// Read a judge reply, case-insensitive, ignoring surrounding punctuation
+/// and markup: the first word if it is `yes` or `no`; otherwise the last
+/// non-empty line if that line holds `yes` or `no` and nothing else (judges
+/// sometimes reason first and put the verdict alone at the end). Anything
+/// else is [`JudgeVerdict::Unparseable`].
+///
+/// ```
+/// use aeterna_bench::prompts::{parse_judge, JudgeVerdict};
+/// assert_eq!(parse_judge("Yes."), JudgeVerdict::Yes);
+/// assert_eq!(parse_judge("It matches.\n\n**no**"), JudgeVerdict::No);
+/// assert_eq!(parse_judge("so it is yes"), JudgeVerdict::Unparseable);
+/// ```
+#[must_use]
+pub fn parse_judge(reply: &str) -> JudgeVerdict {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let first = verdict_of(words(reply).first().map(String::as_str));
+    if first != JudgeVerdict::Unparseable {
+        return first;
+    }
+    let Some(last_line) = reply.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return JudgeVerdict::Unparseable;
+    };
+    match words(last_line).as_slice() {
+        [only] => verdict_of(Some(only)),
         _ => JudgeVerdict::Unparseable,
     }
 }
@@ -150,6 +176,37 @@ mod tests {
         );
         assert_eq!(parse_judge("nope"), JudgeVerdict::Unparseable);
         assert_eq!(parse_judge(""), JudgeVerdict::Unparseable);
+    }
+
+    #[test]
+    fn a_reasoned_reply_is_read_from_a_final_line_holding_only_the_verdict() {
+        // Seen from claude-sonnet-5-5 in the first live run: reasoning first,
+        // the verdict alone on the last line.
+        assert_eq!(
+            parse_judge(
+                "The response says \"about two months,\" which matches the correct answer.\n\nyes"
+            ),
+            JudgeVerdict::Yes
+        );
+        assert_eq!(
+            parse_judge("Three months minus one is two, which matches.\n\n**Yes**\n"),
+            JudgeVerdict::Yes
+        );
+        assert_eq!(
+            parse_judge("It names only one of the two items.\nNo."),
+            JudgeVerdict::No
+        );
+        // The first word still wins when it is a verdict.
+        assert_eq!(parse_judge("No.\n\nyes"), JudgeVerdict::No);
+        // A final line with more than the verdict stays unparseable.
+        assert_eq!(
+            parse_judge("Some reasoning.\nSo the answer is yes"),
+            JudgeVerdict::Unparseable
+        );
+        assert_eq!(
+            parse_judge("Some reasoning.\nmaybe"),
+            JudgeVerdict::Unparseable
+        );
     }
 
     #[test]

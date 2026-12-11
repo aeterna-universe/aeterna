@@ -26,7 +26,7 @@ and every report ends with what the run does *not* show.
 | Linking | After ingestion the bench polls `GET /api/v1/memory/link-status?projectId=<its project>` until `open == 0` and `total >=` memories added (timeout: `--link-timeout-secs`). The route counts only link jobs of memories visible in the scope it names. |
 | Arms | `vector` (`graphMode=off`, the baseline), `graph_intersection` (`anchor_intersection`), `graph_ppr` (`ppr`), `graph_ppr_consolidated` (`ppr` after compaction). Same `top_k` (default 10) and threshold 0 for all. |
 | Answering | Answer model (default `claude-haiku-5-5`) sees only the retrieved memories, the question and the question date. |
-| Judging | Judge model (default `claude-sonnet-5-5`) with LongMemEval's own judge prompts (per type and for abstention, word for word). The reply's first word must be `yes` or `no`; anything else is scored incorrect and counted in the warnings (upstream counts any reply containing "yes"). |
+| Judging | Judge model (default `claude-sonnet-5-5`) with LongMemEval's own judge prompts (per type and for abstention, word for word). The verdict is the reply's first word if that is `yes` or `no`, otherwise the last non-empty line if it holds only `yes` or `no` (the judge sometimes reasons first); anything else is scored incorrect and counted in the warnings (upstream counts any reply containing "yes"). |
 | Retrieval metrics | Session-level recall@k (share of evidence sessions found), all-evidence@k, nDCG@k (binary relevance over the ranked distinct sessions); abstention questions have no evidence sessions and are left out of these. A compaction summary counts for the sessions of the sources it replaced (read from `POST /memory/list`, `metadata.compacted_into`). |
 | Other measures | Context tokens (characters / 4, approximate, same for every arm), search latency p50/p95 (HTTP round trip), bench and server LLM calls and tokens. |
 | Statistics | Paired percentile bootstrap of the per-question difference to `vector`, 10 000 resamples, fixed seed, 95 % CI. |
@@ -133,7 +133,10 @@ in-process stub, and runs every arm over the invented fixture
 Prices: Haiku 5.5 $0.10 / $0.50 per million input / output tokens (prompts up
 to 100K tokens), Sonnet 5.5 $2 / $10. Token counts are estimates from the
 dataset's size (about 115K tokens and 40–50 sessions per history) and the
-server's prompt caps; they have not been measured on the real dataset.
+server's prompt caps. The first live run (2 questions, 2026-12-11) measured
+the linker at about 1 900 calls and 3.06M input tokens per question, 12 times
+the linker row below: budget about 184M input tokens and $24 for 60
+questions until a larger run measures it again.
 
 | Spender | Arithmetic | Cost |
 | --- | --- | --- |
@@ -143,10 +146,11 @@ server's prompt caps; they have not been measured on the real dataset.
 | Judge (bench, Sonnet) | 240 calls × ≈ 0.7K tokens = 0.17M × $2/M; output ≤ 240 × 200 × $10/M | ≈ $0.8 |
 | **Total** | | **≈ $8–11** |
 
-The workflow's default `max_input_tokens` (100M) caps input spend at about
-$10 at Haiku prices. Wall time is dominated by linking (≈ 15 000 calls at
-concurrency 8) plus the 30-minute compaction age and two 10-minute passes:
-an estimated 3–4 hours including the build. `--questions all` (≈ 125 000
+The workflow's default `max_input_tokens` (250M) caps input spend at about
+$25 at Haiku prices; the earlier 100M would stop a 60-question run near
+question 32. Wall time is dominated by linking (measured: 7–8 minutes per
+question, four questions at a time) plus the 30-minute compaction age and two
+10-minute passes: an estimated 3.5 hours including the 25-minute build. `--questions all` (≈ 125 000
 linker calls) does not fit the 6-hour limit of hosted runners; use a larger
 runner or a local run.
 
