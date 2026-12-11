@@ -19,6 +19,7 @@ use super::backup_api;
 const RETENTION_PURGE_INTERVAL_SECS: u64 = 86400;
 const JOB_CLEANUP_INTERVAL_SECS: u64 = 3600;
 const REMEDIATION_EXPIRY_INTERVAL_SECS: u64 = 86400;
+const WEBHOOK_SYNC_RECOVERY_INTERVAL_SECS: u64 = 60;
 const DLQ_CLEANUP_INTERVAL_SECS: u64 = 86400;
 const IMPORTANCE_DECAY_INTERVAL_SECS: u64 = 3600;
 const GRAPH_CONSISTENCY_INTERVAL_SECS: u64 = 3600;
@@ -85,6 +86,21 @@ impl LifecycleManager {
                         backup_api::cleanup_expired_jobs(state.postgres.pool()).await;
                         backup_api::cleanup_temp_files().await;
                     }
+                }
+            },
+        );
+
+        // Webhook org syncs left pending by a replica that restarted. Runs
+        // on every replica: the claim is atomic in Postgres, so no lock.
+        Self::spawn_task(
+            "webhook_org_sync_recovery",
+            Duration::from_secs(WEBHOOK_SYNC_RECOVERY_INTERVAL_SECS),
+            self.shutdown_rx.clone(),
+            {
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    async move { super::webhooks::recover_orphaned_org_syncs(&state).await }
                 }
             },
         );
