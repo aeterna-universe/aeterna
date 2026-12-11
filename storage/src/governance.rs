@@ -1141,6 +1141,21 @@ impl GovernanceStorage {
             .collect())
     }
 
+    /// Whether `user_id` is a member of `tenant_id` (a membership record,
+    /// migration 064, or a role held in the tenant). A governance role is
+    /// granted to members only.
+    ///
+    /// # Errors
+    /// The membership tables cannot be read.
+    pub async fn is_tenant_member(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        crate::postgres::PostgresBackend::is_tenant_member(&mut conn, tenant_id, user_id).await
+    }
+
     pub async fn assign_role(&self, role: &CreateGovernanceRole) -> Result<Uuid, sqlx::Error> {
         let row: (Uuid,) = sqlx::query_as(
             r#"

@@ -91,9 +91,21 @@ service_token_not_accepted`. All paths are under `/api/v1`.
 | `connections:manage`   | `POST/DELETE /admin/git-provider-connections/{connection_id}/tenants/{tenant}` |
 | `instance`             | Not a route capability: makes the token instance-scoped (§2.1.1). Required with `tenants:read` for the list routes and for `/admin/accounts*`. |
 | `tenants:assign-admin` | Not a route capability: with `tenants:provision`, lets a manifest assign `TenantAdmin` (on the tenant itself only). Without it such an assignment is refused and reported in the role step. |
+| `tenants:platform-config` | Not a route capability: with `tenants:provision`, lets a manifest set what only the platform sets: platform-owned config fields and secret references, secret references to the server's environment, files, Kubernetes or Vault, providers that run on the platform's cloud credentials (Google/Vertex, Bedrock, in every spelling), `deployment.*`, the backup destination (`backup_s3_*`) and endpoints outside the operator allowlist. Without it a manifest carrying any of these is refused (`403`) before anything is written, and the token writes configuration exactly as a TenantAdmin would. |
 
-A `tenants:provision` token can still assign every role below TenantAdmin
-in its tenant: treat it as an administrator credential of that tenant.
+A `tenants:provision` token without `tenants:platform-config` can still
+assign every role below TenantAdmin in its tenant, set tenant-owned
+configuration and store inline secrets: treat it as an administrator
+credential of that tenant. With `tenants:platform-config` it also decides
+where the platform's credentials and backups go: treat it as a platform
+administrator credential. Manifest members are admitted to the tenant only
+by a PlatformAdmin or an instance-scoped token; a grant to a user who is not
+a member of the tenant is refused (`409 not_a_member`), so a provisioning
+token cannot pull users of other tenants into its tenant.
+
+Configuration writes are serialised per tenant (advisory lock) and carry a
+version: a write naming a stale version (`If-Match`) answers `409`, and a
+tenant writer never removes or changes platform-owned entries.
 
 Capabilities are **additive**: a token that grants `tenants:provision` does not automatically grant `tenants:read`. Mint tokens with the minimum set required.
 

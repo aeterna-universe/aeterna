@@ -73,12 +73,12 @@ pub async fn rate_limit_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    // The tenant the identity extractor resolved, never a request header a
+    // client could rotate to dodge its limit.
     let key = request
-        .headers()
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("default")
-        .to_string();
+        .extensions()
+        .get::<crate::auth::TenantContext>()
+        .map_or_else(|| "anonymous".to_string(), |ctx| ctx.tenant_id.clone());
 
     if limiter.check_rate_limit(&key).await {
         let mut response = next.run(request).await;

@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use memory::consolidation::JobDeadline;
 use memory::decay::DecayConfig;
-use storage::dead_letter::DeadLetterQueue;
 use storage::graph_link_queue::{GraphLinkQueue, LlmJobBudget, PgGraphLinkQueue};
-use storage::remediation_store::RemediationStore;
 use tokio::sync::watch;
 
 use super::AppState;
@@ -99,14 +97,20 @@ impl LifecycleManager {
             rc.clone(),
             {
                 move || async move {
-                    let store = RemediationStore::global();
-                    let expired = store.expire_stale(RETENTION_AGE_7_DAYS_SECS as i64).await;
-                    if expired > 0 {
-                        tracing::info!(count = expired, "Expired stale remediation requests");
+                    let store = storage::remediation_store::shared();
+                    match store.expire_stale(RETENTION_AGE_7_DAYS_SECS as i64).await {
+                        Ok(0) => {}
+                        Ok(expired) => {
+                            tracing::info!(count = expired, "Expired stale remediation requests");
+                        }
+                        Err(err) => tracing::error!(error = %err, "remediation expiry failed"),
                     }
-                    let cleaned = store.cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64).await;
-                    if cleaned > 0 {
-                        tracing::info!(count = cleaned, "Cleaned old remediation records");
+                    match store.cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64).await {
+                        Ok(0) => {}
+                        Ok(cleaned) => {
+                            tracing::info!(count = cleaned, "Cleaned old remediation records");
+                        }
+                        Err(err) => tracing::error!(error = %err, "remediation cleanup failed"),
                     }
                 }
             },
@@ -120,16 +124,23 @@ impl LifecycleManager {
             rc.clone(),
             {
                 move || async move {
-                    let dlq = DeadLetterQueue::global();
-                    let cleaned = dlq
+                    let dlq = storage::dead_letter::shared();
+                    match dlq
                         .cleanup_discarded(RETENTION_AGE_30_DAYS_SECS as i64)
-                        .await;
-                    if cleaned > 0 {
-                        tracing::info!(count = cleaned, "Cleaned old dead-letter items");
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(cleaned) => {
+                            tracing::info!(count = cleaned, "Cleaned old dead-letter items");
+                        }
+                        Err(err) => tracing::error!(error = %err, "dead-letter cleanup failed"),
                     }
-                    let active = dlq.active_count().await;
-                    if active > 0 {
-                        tracing::info!(count = active, "Dead-letter queue has active items");
+                    match dlq.active_count().await {
+                        Ok(0) => {}
+                        Ok(active) => {
+                            tracing::info!(count = active, "Dead-letter queue has active items");
+                        }
+                        Err(err) => tracing::error!(error = %err, "dead-letter count failed"),
                     }
                 }
             },
@@ -646,13 +657,16 @@ async fn run_retention_purge(state: &AppState) {
     let config = storage::retention::RetentionConfig::from_env();
 
     // 1. Remediation request cleanup (30 days for terminal records)
-    let store = RemediationStore::global();
-    let cleaned = store.cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64).await;
-    if cleaned > 0 {
-        tracing::info!(
+    match storage::remediation_store::shared()
+        .cleanup_old(RETENTION_AGE_30_DAYS_SECS as i64)
+        .await
+    {
+        Ok(0) => {}
+        Ok(cleaned) => tracing::info!(
             count = cleaned,
             "Retention purge: removed old remediation records"
-        );
+        ),
+        Err(err) => tracing::error!(error = %err, "retention purge of remediations failed"),
     }
 
     // 2. Export/import job cleanup is handled by the separate job_cleanup task.

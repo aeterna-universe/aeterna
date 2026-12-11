@@ -1797,9 +1797,22 @@ impl Tool for GovernanceRoleAssignTool {
             .expires_in_days
             .map(|d| chrono::Utc::now() + chrono::Duration::days(d));
 
+        let principal_type: storage::governance::PrincipalType =
+            p.principal_type.parse().map_err(|e: String| e)?;
+        let principal_id: uuid::Uuid = p.principal_id.parse()?;
+        // A role is granted to a member of the tenant only: a grant never
+        // creates membership (migration 064).
+        if principal_type == storage::governance::PrincipalType::User
+            && !self
+                .storage
+                .is_tenant_member(&tenant.to_string(), &principal_id.to_string())
+                .await?
+        {
+            return Err("not_a_member: the user is not a member of this tenant".into());
+        }
         let role = CreateGovernanceRole {
-            principal_type: p.principal_type.parse().map_err(|e: String| e)?,
-            principal_id: p.principal_id.parse()?,
+            principal_type,
+            principal_id,
             role: p.role.clone(),
             tenant_id: Some(tenant),
             org_id: p.org_id.as_ref().and_then(|s| s.parse().ok()),

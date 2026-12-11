@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "@/auth/AuthContext"
-import type { AuthTokens } from "@/api/types"
+import { beginLogin, tokensFromFragment } from "@/auth/login-nonce"
 
 export default function LoginPage() {
   const { login } = useAuth()
@@ -9,39 +9,35 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    const hash = window.location.hash.slice(1)
-    if (!hash) return
+    const result = tokensFromFragment(
+      window.location.hash,
+      window.sessionStorage,
+      window.location.search,
+    )
+    if (result.kind === "none") return
+    // Tokens never stay in the address bar or the history.
+    window.history.replaceState(null, "", window.location.pathname)
 
-    const params = new URLSearchParams(hash)
-    const accessToken = params.get("access_token")
-    const refreshToken = params.get("refresh_token")
-    const expiresIn = params.get("expires_in")
-
-    if (accessToken && refreshToken) {
-      const tokens: AuthTokens = {
-        access_token: accessToken,
-        refresh_token: refreshToken,
-        expires_in: expiresIn ? parseInt(expiresIn, 10) : 3600,
-      }
-      login(tokens)
+    if (result.kind === "tokens") {
+      login(result.tokens)
         .then(() => navigate("/admin"))
         .catch((err: unknown) => {
           setError(err instanceof Error ? err.message : "Authentication failed")
         })
       return
     }
-
-    const oauthError = params.get("error")
-    if (oauthError) {
-      // TODO(wave-2a-followup): refactor to derive error state from URL params
-      // via useMemo / useSyncExternalStore instead of setState in effect.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setError(`GitHub OAuth error: ${oauthError}`)
-    }
+    // TODO(wave-2a-followup): refactor to derive error state from URL params
+    // via useMemo / useSyncExternalStore instead of setState in effect.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setError(
+      result.kind === "rejected"
+        ? "This sign-in was not started in this browser and was ignored. Sign in again."
+        : `GitHub OAuth error: ${result.error}`,
+    )
   }, [login, navigate])
 
   const handleLogin = () => {
-    window.location.href = "/api/v1/auth/web/authorize"
+    window.location.href = beginLogin(window.sessionStorage)
   }
 
   return (

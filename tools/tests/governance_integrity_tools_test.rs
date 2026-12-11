@@ -33,6 +33,16 @@ async fn grant_tenant_admin(
     tenant: Uuid,
 ) {
     let mut tx = postgres.pool().begin().await.unwrap();
+    // The user is a member of the tenant (as an IdP sync records it): a
+    // role grant never creates membership (migration 064).
+    storage::postgres::PostgresBackend::admit_member(
+        &mut tx,
+        &tenant.to_string(),
+        &user.to_string(),
+        "idp_sync",
+    )
+    .await
+    .unwrap();
     storage::postgres::PostgresBackend::assign_role(
         &mut tx,
         &UserId::new(user.to_string()).unwrap(),

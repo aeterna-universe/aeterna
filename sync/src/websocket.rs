@@ -132,9 +132,43 @@ pub struct WsServer {
     token_validator: Arc<dyn TokenValidator>,
     client_senders: Arc<DashMap<ClientId, mpsc::Sender<WsServerMessage>>>,
     shutdown: Arc<RwLock<bool>>,
+    recheck_interval: std::time::Duration,
 }
 
+/// How often an open socket's token and membership are checked again, by
+/// default (besides before every client message).
+pub const DEFAULT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl WsServer {
+    /// Check an open socket's token and membership every `interval` (and
+    /// before every client message).
+    #[must_use]
+    pub fn with_recheck_interval(mut self, interval: std::time::Duration) -> Self {
+        self.recheck_interval = interval;
+        self
+    }
+
+    /// Whether the socket of `client_id`, opened with `token`, may stay
+    /// open: the token still validates (not revoked or expired, the user
+    /// still active and a member) for the same user and tenant.
+    async fn still_authorized(&self, client_id: ClientId, token: &str) -> bool {
+        let Some((user, tenant)) = self
+            .clients
+            .get(&client_id)
+            .map(|c| (c.user_id.clone(), c.tenant_id.clone()))
+        else {
+            return false;
+        };
+        match self.token_validator.validate(token).await {
+            Ok(auth) => {
+                auth.user_id == user
+                    && auth.tenant_id == tenant
+                    && auth.expires_at > chrono::Utc::now().timestamp()
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn new(token_validator: Arc<dyn TokenValidator>) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
@@ -142,6 +176,7 @@ impl WsServer {
             token_validator,
             client_senders: Arc::new(DashMap::new()),
             shutdown: Arc::new(RwLock::new(false)),
+            recheck_interval: DEFAULT_RECHECK_INTERVAL,
         }
     }
 
@@ -234,12 +269,24 @@ impl WsServer {
         self.client_senders.insert(client_id, msg_tx);
 
         let server = Arc::clone(self);
+        let mut recheck = tokio::time::interval(self.recheck_interval);
+        recheck.tick().await;
         let result: WsResult<()> = async {
             loop {
                 tokio::select! {
+                    _ = recheck.tick() => {
+                        if !server.still_authorized(client_id, &token).await {
+                            let _ = ws_sender.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
                     incoming = ws_receiver.next() => {
                         match incoming {
                             Some(Ok(Message::Text(text))) => {
+                                if !server.still_authorized(client_id, &token).await {
+                                    let _ = ws_sender.send(Message::Close(None)).await;
+                                    break;
+                                }
                                 let msg: WsClientMessage = serde_json::from_str(&text)?;
                                 let response = server.handle_client_message(client_id, msg).await?;
                                 if let Some(resp) = response {
@@ -466,12 +513,24 @@ impl WsServer {
         self.client_senders.insert(client_id, msg_tx);
 
         let server = Arc::clone(&self);
+        let mut recheck = tokio::time::interval(self.recheck_interval);
+        recheck.tick().await;
         let result: WsResult<()> = async {
             loop {
                 tokio::select! {
+                    _ = recheck.tick() => {
+                        if !server.still_authorized(client_id, &token).await {
+                            let _ = ws_sender.send(AxumWsMessage::Close(None)).await;
+                            break;
+                        }
+                    }
                     incoming = ws_receiver.next() => {
                         match incoming {
                             Some(Ok(AxumWsMessage::Text(text))) => {
+                                if !server.still_authorized(client_id, &token).await {
+                                    let _ = ws_sender.send(AxumWsMessage::Close(None)).await;
+                                    break;
+                                }
                                 let msg: WsClientMessage = serde_json::from_str(text.as_str())?;
                                 let response = server.handle_client_message(client_id, msg).await?;
                                 if let Some(resp) = response {
@@ -559,6 +618,77 @@ mod tests {
                 expires_at: chrono::Utc::now().timestamp() + 3600,
             })
         }
+    }
+
+    /// A client of the axum `/ws` route, authenticated with `token`.
+    async fn connected_client(
+        server: Arc<WsServer>,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let app = server.router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let auth =
+            serde_json::to_string(&WsClientMessage::Authenticate { token: "t".into() }).unwrap();
+        ws.send(Message::Text(auth.into())).await.unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert!(reply.to_string().contains("authenticated"), "{reply}");
+        ws
+    }
+
+    /// Whether the server ends the connection within `wait`.
+    async fn closed_within(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        wait: std::time::Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Err(_) => return false,
+                Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    /// C6: a token revoked (or a membership removed) after connect ends the
+    /// socket at the next message, not only at the next connect.
+    #[tokio::test]
+    async fn a_revoked_token_ends_the_socket_at_the_next_message() {
+        let validator = Arc::new(MockValidator::new(false));
+        let server = Arc::new(WsServer::new(validator.clone()));
+        let mut ws = connected_client(server).await;
+        validator.should_fail.store(true, Ordering::Relaxed);
+        let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap();
+        ws.send(Message::Text(ping.into())).await.unwrap();
+        assert!(
+            closed_within(&mut ws, std::time::Duration::from_secs(2)).await,
+            "the socket outlived its token"
+        );
+    }
+
+    /// C6: an idle socket is re-checked periodically.
+    #[tokio::test]
+    async fn an_idle_socket_is_rechecked_periodically() {
+        let validator = Arc::new(MockValidator::new(false));
+        let server = Arc::new(
+            WsServer::new(validator.clone())
+                .with_recheck_interval(std::time::Duration::from_millis(100)),
+        );
+        let mut ws = connected_client(server).await;
+        validator.should_fail.store(true, Ordering::Relaxed);
+        assert!(
+            closed_within(&mut ws, std::time::Duration::from_secs(2)).await,
+            "an idle socket outlived its token"
+        );
     }
 
     #[test]

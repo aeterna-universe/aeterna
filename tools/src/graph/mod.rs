@@ -1062,6 +1062,43 @@ mod tests {
         assert!(!tool.description().is_empty());
     }
 
+    /// The tools work on the store the server builds (they used tables
+    /// nobody created, so every call failed with "graph query failed"), and
+    /// a tenant reads only its own edges there.
+    #[tokio::test]
+    async fn the_tools_work_on_the_server_graph_store() {
+        let store = storage::graph_duckdb::DuckDbGraphStore::new(
+            storage::graph_duckdb::DuckDbGraphConfig::default(),
+        )
+        .expect("store");
+        let db = store.db_handle();
+        let link = GraphLinkTool::new(db.clone());
+        let result = link
+            .call(json!({
+                "source_id": "a", "target_id": "b", "edge_type": "violates",
+                "tenantContext": tctx("t1")
+            }))
+            .await
+            .expect("link");
+        assert_eq!(result["success"], true);
+        let traverse = GraphTraverseTool::new(db.clone());
+        let mine = traverse
+            .call(json!({"node_id": "a", "tenantContext": tctx("t1")}))
+            .await
+            .expect("traverse");
+        assert!(mine.to_string().contains("\"b\""), "{mine}");
+        let theirs = traverse
+            .call(json!({"node_id": "a", "tenantContext": tctx("t2")}))
+            .await
+            .expect("traverse");
+        assert!(!theirs.to_string().contains("\"b\""), "{theirs}");
+        let violations = GraphViolationsTool::new(db)
+            .call(json!({"tenantContext": tctx("t1")}))
+            .await
+            .expect("violations");
+        assert!(violations.to_string().contains("\"a\""), "{violations}");
+    }
+
     #[tokio::test]
     async fn test_graph_link_and_unlink() {
         let db = test_db();

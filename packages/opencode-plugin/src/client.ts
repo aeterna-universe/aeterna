@@ -918,21 +918,27 @@ export class AeternaClient {
   }
 
   /**
-   * Revoke the current refresh token on the server and clear local auth state.
+   * End the login session on the server (access and refresh token) and
+   * clear local auth state.
    *
    * Safe to call even when no refresh token is held (no-op in that case).
    */
   async logoutAuth(): Promise<void> {
     const tokenToRevoke = this.refreshTokenValue;
+    const accessToken = this.accessToken;
     // Clear local state first so we don't retry on network failure
     this.refreshTokenValue = null;
     this.accessToken = "";
 
     if (!tokenToRevoke) return;
 
+    // The access token goes as bearer: the server then ends the whole login
+    // session, so the access token stops working on every replica.
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
     await fetch(`${this.serverUrl}/api/v1/auth/plugin/logout`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ refresh_token: tokenToRevoke }),
     }).catch(() => {
       // Logout is best-effort; local state is already cleared

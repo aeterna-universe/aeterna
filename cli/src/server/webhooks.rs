@@ -22,7 +22,11 @@ pub(crate) const MAX_WEBHOOK_BODY: usize = 25 * 1024 * 1024;
 /// The GitHub webhook. It is mounted outside the bearer-token layer (GitHub
 /// cannot present a token): every delivery is authenticated by its
 /// `X-Hub-Signature-256` HMAC over the raw body, checked before anything
-/// else is read, and each `X-GitHub-Delivery` id is accepted once.
+/// else is read. The signature covers only the body (`X-GitHub-Delivery` and
+/// `X-GitHub-Event` are unsigned), so a delivery is accepted once by its
+/// delivery id and once by the SHA-256 of its body, for a week, on every
+/// replica (Postgres): a captured body cannot be replayed under a new
+/// delivery id or another event type.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/webhooks/github", post(handle_github_webhook))
@@ -47,23 +51,45 @@ fn github_signature_is_valid(secret: &str, signature: Option<&str>, body: &[u8])
     mac.verify_slice(&expected).is_ok()
 }
 
-/// Record delivery `id` of `provider`; `false` when it was seen before (a
-/// replay). Deliveries older than a week are forgotten.
-async fn first_delivery(state: &AppState, provider: &str, id: &str) -> Result<bool, sqlx::Error> {
+/// Record delivery `id` of `provider` and the SHA-256 of its `body`;
+/// `false` when either was seen before (a replay), and then nothing is
+/// recorded. Deliveries older than a week are forgotten.
+async fn first_delivery(
+    state: &AppState,
+    provider: &str,
+    id: &str,
+    body: &[u8],
+) -> Result<bool, sqlx::Error> {
+    use sha2::Digest;
+    let body_key = format!("{provider}:body");
+    let body_hash = hex::encode(sha2::Sha256::digest(body));
     let pool = state.postgres.pool();
-    sqlx::query("DELETE FROM webhook_deliveries WHERE received_at < NOW() - INTERVAL '7 days'")
-        .execute(pool)
-        .await?;
-    let inserted = sqlx::query(
-        "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
-         ON CONFLICT (provider, delivery_id) DO NOTHING",
+    sqlx::query(
+        "DELETE FROM webhook_deliveries WHERE received_at < NOW() - INTERVAL '7 days' \
+         AND provider NOT LIKE '%:sync-pending'",
     )
-    .bind(provider)
-    .bind(id)
     .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(inserted == 1)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let mut first = true;
+    for (provider, key) in [(provider, id), (body_key.as_str(), body_hash.as_str())] {
+        first &= sqlx::query(
+            "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
+             ON CONFLICT (provider, delivery_id) DO NOTHING",
+        )
+        .bind(provider)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+    }
+    if first {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(first)
 }
 
 fn webhook_error(status: StatusCode, message: &str) -> axum::response::Response {
@@ -92,7 +118,7 @@ async fn handle_github_webhook(
     else {
         return webhook_error(StatusCode::BAD_REQUEST, "Missing X-GitHub-Delivery header");
     };
-    match first_delivery(&state, "github", delivery).await {
+    match first_delivery(&state, "github", delivery, &body).await {
         Ok(true) => {}
         Ok(false) => return webhook_error(StatusCode::CONFLICT, "Delivery already received"),
         Err(err) => {
@@ -288,13 +314,78 @@ async fn handle_org_sync_webhook(
         }
     }
 
-    trigger_incremental_sync(state, org_name).await;
+    let sync = match schedule_org_sync(state, org_name).await {
+        Ok(true) => "triggered",
+        Ok(false) => "coalesced",
+        Err(err) => {
+            tracing::error!(error = %err, "scheduling the org sync failed");
+            return webhook_error(StatusCode::INTERNAL_SERVER_ERROR, "Webhook storage failed");
+        }
+    };
 
-    (
-        StatusCode::OK,
-        Json(json!({"status": "ok", "sync": "triggered"})),
+    (StatusCode::OK, Json(json!({"status": "ok", "sync": sync}))).into_response()
+}
+
+/// Provider key of the pending org-sync markers in `webhook_deliveries`.
+const SYNC_PENDING: &str = "github:sync-pending";
+
+/// How long a webhook-triggered org sync waits for more deliveries of the
+/// same organisation (`AETERNA_WEBHOOK_SYNC_DEBOUNCE_SECS`, default 10).
+fn sync_debounce() -> std::time::Duration {
+    let secs = std::env::var("AETERNA_WEBHOOK_SYNC_DEBOUNCE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Schedule one org sync for `org_name`, debounced across replicas: the
+/// first delivery records a pending marker (Postgres) and starts a sync
+/// after the debounce window; later deliveries while it is pending are
+/// covered by it (`Ok(false)`). The marker is removed just before the sync
+/// reads the organisation, so a change after that schedules another sync:
+/// nothing is lost. A marker left by a replica that died is dropped after
+/// the window plus a minute.
+async fn schedule_org_sync(state: &Arc<AppState>, org_name: &str) -> Result<bool, sqlx::Error> {
+    let pool = state.postgres.pool();
+    let debounce = sync_debounce();
+    sqlx::query(
+        "DELETE FROM webhook_deliveries WHERE provider = $1 \
+         AND received_at < NOW() - make_interval(secs => $2)",
     )
-        .into_response()
+    .bind(SYNC_PENDING)
+    .bind(debounce.as_secs_f64() + 60.0)
+    .execute(pool)
+    .await?;
+    let scheduled = sqlx::query(
+        "INSERT INTO webhook_deliveries (provider, delivery_id) VALUES ($1, $2) \
+         ON CONFLICT (provider, delivery_id) DO NOTHING",
+    )
+    .bind(SYNC_PENDING)
+    .bind(org_name)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    if scheduled {
+        let state = state.clone();
+        let org_name = org_name.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(debounce).await;
+            if let Err(err) = sqlx::query(
+                "DELETE FROM webhook_deliveries WHERE provider = $1 AND delivery_id = $2",
+            )
+            .bind(SYNC_PENDING)
+            .bind(&org_name)
+            .execute(state.postgres.pool())
+            .await
+            {
+                tracing::warn!(error = %err, "clearing the pending org sync failed");
+            }
+            trigger_incremental_sync(&state, &org_name).await;
+        });
+    }
+    Ok(scheduled)
 }
 
 #[tracing::instrument(skip_all, fields(org_name))]
@@ -324,11 +415,12 @@ async fn trigger_incremental_sync(state: &Arc<AppState>, org_name: &str) {
     tokio::spawn({
         let pool = state.postgres.pool().clone();
         async move {
-            // One sync at a time across every replica: a delivery that
-            // arrives while one runs is covered by it (a full sync reads the
-            // organisation as it is), so it is coalesced, not queued.
-            let Some(lock) = SyncLock::try_acquire(&pool).await else {
-                tracing::info!("GitHub org sync already running; webhook trigger coalesced");
+            // One sync at a time across every replica. A sync that is
+            // already running may have read the organisation before this
+            // delivery's change, so this one waits for it rather than being
+            // dropped (deliveries meanwhile are debounced into this one).
+            let Some(lock) = acquire_sync_lock_waiting(&pool, &tenant_id).await else {
+                tracing::warn!("GitHub org sync lock not available; webhook sync skipped");
                 return;
             };
             match idp_sync::github::run_github_sync(&github_config, &pool, tenant_id).await {
@@ -350,33 +442,22 @@ async fn trigger_incremental_sync(state: &Arc<AppState>, org_name: &str) {
     });
 }
 
-/// Advisory-lock key of the GitHub org sync.
-const GITHUB_SYNC_LOCK_KEY: i64 = 0x6165_7465_7267_6873;
-
-/// The session-level advisory lock that serialises GitHub org syncs across
-/// replicas. It holds its own connection, taken out of the pool, so the lock
-/// goes with the session when the connection is closed or dropped.
-struct SyncLock {
-    conn: sqlx::PgConnection,
-}
-
-impl SyncLock {
-    async fn try_acquire(pool: &sqlx::PgPool) -> Option<Self> {
-        let mut conn = pool.acquire().await.ok()?.detach();
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(GITHUB_SYNC_LOCK_KEY)
-            .fetch_one(&mut conn)
-            .await
-            .ok()?;
-        locked.then_some(Self { conn })
-    }
-
-    async fn release(self) {
-        use sqlx::Connection;
-        if let Err(err) = self.conn.close().await {
-            tracing::warn!(error = %err, "closing the org sync lock connection failed");
+/// The tenant sync lock ([`super::admin_sync::tenant_sync_lock_name`]),
+/// shared with the admin sync routes, retried for up to ten minutes.
+async fn acquire_sync_lock_waiting(
+    pool: &sqlx::PgPool,
+    tenant: &uuid::Uuid,
+) -> Option<super::admin_sync::PgAdvisoryLock> {
+    let name = super::admin_sync::tenant_sync_lock_name(tenant);
+    for _ in 0..300 {
+        match super::admin_sync::PgAdvisoryLock::try_acquire(pool, &name).await {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "org sync lock attempt failed"),
         }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
+    None
 }
 
 /// Derive the `TenantContext` for webhook-triggered governance events.

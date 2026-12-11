@@ -287,6 +287,12 @@ async fn test_postgres_backend_role_management() {
     };
     backend.create_unit(&root_org).await.unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it): a
+    // role grant never creates membership (migration 064).
+    backend
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     backend
         .assign_role(
             &user_id,
@@ -886,6 +892,10 @@ async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
     let ctx = TenantContext::new(tenant_id.clone(), user_id.clone());
 
     backend
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .expect("membership");
+    backend
         .assign_role_scoped(&ctx, &user_id, tenant_id.as_str(), Role::TenantAdmin.into())
         .await
         .expect("tenant-scope grant");
@@ -905,6 +915,23 @@ async fn tenant_scope_role_is_stored_without_a_hierarchy_unit() {
         "the tenant's last TenantAdmin was removed"
     );
     let other = UserId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    // Only an active user's TenantAdmin row counts (migration 065): both
+    // admins are provisioned users.
+    for user in [&user_id, &other] {
+        sqlx::query(
+            "INSERT INTO users (id, email, name, status) VALUES ($1::uuid, $2, $3, 'active')",
+        )
+        .bind(user.as_str())
+        .bind(format!("{}@example.test", user.as_str()))
+        .bind(user.as_str())
+        .execute(backend.admin_pool())
+        .await
+        .expect("provision user");
+    }
+    backend
+        .admit_member_admin(tenant_id.as_str(), other.as_str(), "idp_sync")
+        .await
+        .expect("membership");
     backend
         .assign_role_scoped(&ctx, &other, tenant_id.as_str(), Role::TenantAdmin.into())
         .await

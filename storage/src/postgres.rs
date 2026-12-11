@@ -17,6 +17,10 @@ pub enum PostgresError {
     Serialization(#[from] serde_json::Error),
     #[error("Unit not found: {0}")]
     NotFound(String),
+    /// A role grant to a user who is not a member of the tenant
+    /// ([`PostgresBackend::admit_member`], migration 064).
+    #[error("user {0} is not a member of this tenant")]
+    NotAMember(String),
 }
 
 /// SQLSTATE raised by the `user_roles_keep_a_tenant_admin` trigger
@@ -1467,6 +1471,85 @@ impl PostgresBackend {
         Ok(policies)
     }
 
+    /// Whether `user_id` is a member of `tenant_id`: a membership record
+    /// (migration 064) or a role already held in the tenant.
+    ///
+    /// # Errors
+    /// The membership tables cannot be read.
+    pub async fn is_tenant_member(
+        conn: &mut sqlx::PgConnection,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2)
+                 OR EXISTS (SELECT 1 FROM user_roles WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_one(conn)
+        .await
+    }
+
+    /// Record `user_id` as a member of `tenant_id`, through `source`
+    /// (`registered`, `invited`, `idp_sync`, `platform`, `role`). Only paths
+    /// the user or their home tenant controls call this: never a plain role
+    /// grant by a tenant's administrator.
+    ///
+    /// # Errors
+    /// The membership table cannot be written.
+    pub async fn admit_member(
+        conn: &mut sqlx::PgConnection,
+        tenant_id: &str,
+        user_id: &str,
+        source: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO tenant_members (tenant_id, user_id, source) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, user_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(source)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// [`Self::admit_member`] on the admin pool.
+    ///
+    /// # Errors
+    /// The membership table cannot be written.
+    pub async fn admit_member_admin(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        source: &str,
+    ) -> Result<(), PostgresError> {
+        let mut conn = self.admin_pool().acquire().await?;
+        Self::admit_member(&mut conn, tenant_id, user_id, source).await?;
+        Ok(())
+    }
+
+    /// [`Self::is_tenant_member`] on the admin pool.
+    ///
+    /// # Errors
+    /// The membership tables cannot be read.
+    pub async fn is_tenant_member_admin(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> Result<bool, PostgresError> {
+        let mut conn = self.admin_pool().acquire().await?;
+        Ok(Self::is_tenant_member(&mut conn, tenant_id, user_id).await?)
+    }
+
+    /// Grant `role` on `unit_id` to `user_id`, who must already be a member
+    /// of the tenant ([`Self::is_tenant_member`]); otherwise
+    /// [`PostgresError::NotAMember`]. A grant never creates membership.
+    ///
+    /// # Errors
+    /// [`PostgresError::NotAMember`], or a database error.
     pub async fn assign_role(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: &mk_core::types::UserId,
@@ -1474,6 +1557,10 @@ impl PostgresBackend {
         unit_id: &str,
         role: RoleIdentifier,
     ) -> Result<(), PostgresError> {
+        if !Self::is_tenant_member(tx, tenant_id.as_str(), user_id.as_str()).await? {
+            return Err(PostgresError::NotAMember(user_id.as_str().to_string()));
+        }
+        Self::admit_member(tx, tenant_id.as_str(), user_id.as_str(), "role").await?;
         sqlx::query(
             "INSERT INTO user_roles (user_id, tenant_id, unit_id, role, created_at)
              VALUES ($1, $2, $3, $4, $5)
@@ -2072,6 +2159,24 @@ impl PostgresBackend {
                 .bind(jti)
                 .fetch_optional(&self.pool)
                 .await?;
+        Ok(found.is_some())
+    }
+
+    /// Whether any of `keys` (an access token `jti`, or a session key) was
+    /// revoked ([`Self::revoke_access_token`]).
+    ///
+    /// # Errors
+    /// The revocations cannot be read (callers fail closed).
+    pub async fn is_any_access_token_revoked(
+        &self,
+        keys: &[String],
+    ) -> Result<bool, PostgresError> {
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM revoked_access_tokens WHERE jti = ANY($1) AND expires_at >= now() LIMIT 1",
+        )
+        .bind(keys)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(found.is_some())
     }
 
@@ -4495,6 +4600,7 @@ mod tests {
             PostgresError::Database(_) => (),
             PostgresError::Serialization(_) => (),
             PostgresError::NotFound(_) => (),
+            PostgresError::NotAMember(_) => (),
         }
     }
 

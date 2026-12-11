@@ -239,6 +239,7 @@ impl Stub {
             .route("/v1/embeddings", post(stub_embeddings))
             .route("/v1/chat/completions", post(stub_chat))
             .route("/v1/messages", post(stub_messages))
+            .route("/user", axum::routing::get(stub_github_user))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -313,6 +314,26 @@ pub fn embed_dim(text: &str, dim: usize) -> Vec<f32> {
         }
     }
     v
+}
+
+/// GitHub's `GET /user` for the OAuth bootstrap: the access token
+/// `gh:<login>` belongs to `<login>`, whose email is `<login>@example.com`.
+pub async fn stub_github_user(headers: axum::http::HeaderMap) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let login = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer gh:"))
+        .map(str::to_string);
+    match login {
+        Some(login) => axum::Json(json!({
+            "id": 4242,
+            "login": login,
+            "email": format!("{login}@example.com"),
+        }))
+        .into_response(),
+        None => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+    }
 }
 
 pub async fn stub_embeddings(
@@ -562,11 +583,30 @@ pub fn e2e_auth_backend() -> String {
     std::env::var("AETERNA_E2E_AUTH_BACKEND").unwrap_or_else(|_| "cedar".to_string())
 }
 
+/// A port no other test in this process has been given and nothing holds.
+///
+/// Asking the kernel for port 0 and closing the socket is a race: the
+/// kernel may hand the same port to another test, or to an outgoing
+/// connection, before the server binds it ("Address already in use"). So
+/// ports come from a process-wide counter over a range below the kernel's
+/// ephemeral range (32768 and up on Linux), which outgoing connections and
+/// Docker's published ports never use. The start depends on the process id
+/// so that test binaries running side by side begin apart.
 pub fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .expect("free port")
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const FIRST: u16 = 12_000;
+    const SPAN: u16 = 18_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    static START: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(|| (std::process::id() % u32::from(SPAN)) as u16);
+    for _ in 0..SPAN {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed) % SPAN;
+        let port = FIRST + (start + offset) % SPAN;
+        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port between {FIRST} and {}", FIRST + SPAN);
 }
 
 pub fn read_tail(path: &Path) -> String {
@@ -998,6 +1038,35 @@ impl Api {
             .bearer_auth(&self.token);
         if let Some(t) = tenant {
             req = req.header("X-Tenant-ID", t);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.expect("http request");
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, value)
+    }
+
+    /// One request, sent as written, with extra `headers`.
+    pub async fn send_with_headers(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        tenant: Option<&str>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut req = self
+            .http
+            .request(method, format!("{}/api/v1{path}", self.base))
+            .bearer_auth(&self.token);
+        if let Some(t) = tenant {
+            req = req.header("X-Tenant-ID", t);
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
         }
         if let Some(b) = body {
             req = req.json(&b);

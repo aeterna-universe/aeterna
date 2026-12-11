@@ -31,8 +31,25 @@ Every bearer token must carry this server's issuer
 (`AETERNA_PLUGIN_AUTH_TOKEN_ISSUER`, default `aeterna`) and audience; the
 user it names must be provisioned and active (`users.status = 'active'`,
 not deactivated or deleted). Logging out (`/auth/plugin/logout`,
-`/auth/admin-ui/revoke`) with the access token as bearer revokes that token
-on every replica until it expires (`revoked_access_tokens`).
+`/auth/admin-ui/revoke`) ends the login session: with the access token as
+bearer, or with the session's refresh token alone, every access token issued
+in that session (bootstrap and each refresh share its `sid` claim) is refused
+on every replica until it would have expired (`revoked_access_tokens`), and
+the refresh token is gone. A refresh token of an ended session is refused. A
+logout that revokes nothing (no token of that login kind) answers 404
+`nothing_revoked`. Tokens minted before sessions existed carry no `sid`:
+for those only the bearer itself is revoked. The CLI (`aeterna auth logout`)
+and the OpenCode plugin send both tokens.
+
+The unauthenticated authentication endpoints (`/api/v1/auth/plugin/*`,
+`/api/v1/auth/admin-ui/*`, `/api/v1/auth/web/*`) are rate limited per client
+address in one-minute windows counted in Redis, so the count is shared by
+every replica: `AETERNA_AUTH_RATE_LIMIT_PER_MINUTE` (default 30) requests,
+then `429` with `Retry-After`. The client address is the TCP peer; behind
+load balancers set `AETERNA_TRUSTED_PROXY_HOPS` to the number of proxies
+that append to `X-Forwarded-For` (entries further left are client-supplied
+and ignored). Without Redis the limit is not enforced, and a Redis error
+lets the request through (logged).
 
 Cross-origin requests are allowed only from the origins listed in
 `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated); without a list, none
@@ -43,14 +60,25 @@ its OAuth `state` to the browser that started it with an HttpOnly,
 `SameSite=Lax` cookie (`Secure` when the redirect base is `https://`); a
 callback without that browser's cookie is refused with
 `error=invalid_state`, so a callback link made by someone else cannot log a
-victim into the sender's account.
+victim into the sender's account. Every value the callback puts into the
+redirect is percent-encoded (an `error` from the provider cannot plant a
+token fragment), and the admin UI starts each login with a random nonce
+kept in `sessionStorage` (`/auth/web/authorize?nonce=…`, 16-128 URL-safe
+characters, kept with the OAuth state in Redis): it accepts tokens from the
+fragment only when they come back with that nonce, once.
 
 Kubernetes authentication calls the TokenReview API only over `https://`
 and only with a CA bundle to verify the API server
 (`AETERNA_K8S_AUTH_CA_BUNDLE_PATH`, default the in-cluster service account
 CA). Without one the token is refused, so the reviewer's own token is
 never sent to an unverified server; plain HTTP or an unverified
-certificate is accepted only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`.
+certificate is accepted only under `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`. The
+bundle pins the API server: the client trusts every certificate in it and
+nothing else (not the built-in public roots). A bearer that is not shaped
+like a service-account token (a JWT, at most 8 KB) is refused without a
+TokenReview call. Token reviews are not cached: a cache would not reduce the
+calls forged tokens cause (each differs), and would keep a deleted service
+account's token valid on each replica until it expired.
 
 ### Required configuration
 

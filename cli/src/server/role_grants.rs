@@ -226,6 +226,19 @@ async fn handle_grant_role(
     if let Err(resp) = policy_allows_assign_roles(&state, &ctx).await {
         return resp;
     }
+    if scope == GrantScope::Instance {
+        // Only a PlatformAdmin grants at instance scope
+        // (`authorize_grant`): the grant admits the user to the instance.
+        if let Err(err) = state
+            .postgres
+            .admit_member_admin(instance_tenant().as_str(), user_id.as_str(), "platform")
+            .await
+        {
+            return authz::role_grant_failed(&err, "role_grant_failed");
+        }
+    } else if let Err(resp) = authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await {
+        return resp;
+    }
 
     let written = if scope == GrantScope::Instance {
         state
@@ -264,11 +277,7 @@ async fn handle_grant_role(
             })
             .into_response()
         }
-        Err(err) => error_response(
-            StatusCode::BAD_REQUEST,
-            "role_grant_failed",
-            &err.to_string(),
-        ),
+        Err(err) => authz::role_grant_failed(&err, "role_grant_failed"),
     }
 }
 

@@ -37,6 +37,15 @@ The response lists `erasedVectorMemoryIds` and the Postgres result
 (`deleted_memory_ids`, counts). A failed call can be repeated: it finds what is
 left. Other users' data is never touched.
 
+Erasure stays inside the erasing tenant: it removes the user's roles and
+membership of that tenant only, writing a `role_revoked` row to the governance
+audit log for each removed role (target: the user's pseudonym, reason
+`gdpr_erasure`). Records of other tenants are untouched. The user's identity
+row is erased only when the user has no role or membership in any other tenant
+and is not homed in another tenant; then audit records that name the user with
+no tenant are pseudonymised too. One tenant's erasure never blocks or changes
+another tenant's view of the user.
+
 **Step-by-Step**:
 1. Verify the requester's identity.
 2. Call the erase route for the user.

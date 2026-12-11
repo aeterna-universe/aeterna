@@ -10,7 +10,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use sha2::Sha256;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, warn};
@@ -40,7 +39,10 @@ pub fn router(
     };
 
     Router::new()
-        .route("/okta", post(handle_okta_webhook))
+        .route(
+            "/okta",
+            post(handle_okta_webhook).get(handle_okta_verification),
+        )
         .route("/azure", post(handle_azure_webhook))
         .route("/health", axum::routing::get(health_check))
         .with_state(state)
@@ -118,14 +120,9 @@ async fn handle_okta_webhook(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> StatusCode {
-    // The signature covers the raw body: verify it before parsing anything.
-    if !okta_request_is_authentic(
-        state.webhook_secret.as_deref(),
-        &headers,
-        &body,
-        Utc::now().timestamp(),
-    ) {
-        warn!("Refused an Okta webhook without a valid, fresh signature");
+    // Authenticate before parsing anything.
+    if !okta_request_is_authentic(state.webhook_secret.as_deref(), &headers) {
+        warn!("Refused an Okta webhook without the configured authorization header");
         return StatusCode::UNAUTHORIZED;
     }
     let Ok(payload) = serde_json::from_slice::<OktaWebhookPayload>(&body) else {
@@ -177,40 +174,57 @@ async fn process_okta_event(state: &AppState, event: &OktaEvent) -> IdpSyncResul
     Ok(())
 }
 
-/// How far an Okta webhook timestamp may be from the server clock.
-const OKTA_MAX_SKEW_SECS: i64 = 300;
-
-/// An Okta webhook is accepted only when a secret is configured (no secret
-/// means every call is refused), the signature is the HMAC-SHA256 of the
-/// timestamp and the raw body under the secret, and the timestamp is within
-/// [`OKTA_MAX_SKEW_SECS`] of `now`. Covering the body means a captured
-/// signature cannot authenticate any other payload.
-fn okta_request_is_authentic(
-    secret: Option<&str>,
-    headers: &HeaderMap,
-    body: &[u8],
-    now: i64,
-) -> bool {
+/// Okta Event Hooks authenticate every request (the one-time verification
+/// and each delivery) with the authorization header configured on the hook:
+/// Okta sends that value verbatim and signs nothing
+/// (developer.okta.com, "Event hooks concepts", Security). A request is
+/// accepted only when a secret is configured (`webhook_secret`; none means
+/// every call is refused) and the `Authorization` header equals it
+/// (constant-time). The value travels in every request, so the hook must use
+/// HTTPS; a captured request can be replayed, which only makes the handler
+/// re-read the named users from Okta.
+fn okta_request_is_authentic(secret: Option<&str>, headers: &HeaderMap) -> bool {
     let Some(secret) = secret.filter(|s| !s.is_empty()) else {
         return false;
     };
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let (Some(signature), Some(timestamp)) = (
-        header("x-okta-request-signature"),
-        header("x-okta-request-timestamp"),
-    ) else {
-        return false;
-    };
-    let Ok(sent_at) = timestamp.parse::<i64>() else {
-        return false;
-    };
-    if (now - sent_at).abs() > OKTA_MAX_SKEW_SECS {
-        return false;
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), secret.as_bytes()))
+}
+
+/// The answer to Okta's one-time verification request (`GET` with
+/// `x-okta-verification-challenge`): the challenge echoed as
+/// `{"verification": "<value>"}`, to an authenticated request only.
+fn okta_verification(
+    secret: Option<&str>,
+    headers: &HeaderMap,
+) -> (StatusCode, Option<serde_json::Value>) {
+    if !okta_request_is_authentic(secret, headers) {
+        return (StatusCode::UNAUTHORIZED, None);
     }
-    constant_time_eq(
-        signature.as_bytes(),
-        compute_okta_signature(secret, timestamp, body).as_bytes(),
-    )
+    match headers
+        .get("x-okta-verification-challenge")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 256)
+    {
+        Some(challenge) => (
+            StatusCode::OK,
+            Some(serde_json::json!({ "verification": challenge })),
+        ),
+        None => (StatusCode::BAD_REQUEST, None),
+    }
+}
+
+async fn handle_okta_verification(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match okta_verification(state.webhook_secret.as_deref(), &headers) {
+        (status, Some(body)) => (status, Json(body)).into_response(),
+        (status, None) => status.into_response(),
+    }
 }
 
 /// An Azure AD change notification batch is accepted only when a secret is
@@ -230,18 +244,6 @@ fn azure_payload_is_authentic(secret: Option<&str>, payload: &AzureWebhookPayloa
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Hex HMAC-SHA256 of `timestamp`, `.`, `body` under `secret`.
-fn compute_okta_signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
-    use hmac::{KeyInit, Mac};
-    let Ok(mut mac) = hmac::Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
-        return String::new();
-    };
-    mac.update(timestamp.as_bytes());
-    mac.update(b".");
-    mac.update(body);
-    hex::encode(mac.finalize().into_bytes())
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,84 +331,64 @@ async fn process_azure_notification(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_compute_okta_signature() {
-        let secret = "test-secret";
-        let timestamp = "1234567890";
-        let sig = compute_okta_signature(secret, timestamp, b"{}");
-        assert!(!sig.is_empty());
-        assert_eq!(sig.len(), 64);
-    }
-
-    fn okta_headers(signature: &str, timestamp: &str) -> HeaderMap {
+    fn with_authorization(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert("x-okta-request-signature", signature.parse().unwrap());
-        headers.insert("x-okta-request-timestamp", timestamp.parse().unwrap());
+        headers.insert("authorization", value.parse().unwrap());
         headers
     }
 
+    /// Okta Event Hooks are authenticated by the authorization header value
+    /// configured on the hook (Okta signs nothing): exact, constant-time
+    /// match, refused when no secret is configured.
     #[test]
-    fn okta_webhooks_are_refused_without_a_configured_secret() {
-        let now = Utc::now().timestamp();
-        let ts = now.to_string();
-        let headers = okta_headers(&compute_okta_signature("anything", &ts, b"{}"), &ts);
-        assert!(!okta_request_is_authentic(None, &headers, b"{}", now));
-    }
-
-    #[test]
-    fn okta_webhooks_need_a_fresh_signed_timestamp() {
-        let now = Utc::now().timestamp();
-        let ts = now.to_string();
-        let good = okta_headers(&compute_okta_signature("s3cret", &ts, b"{}"), &ts);
-        assert!(okta_request_is_authentic(Some("s3cret"), &good, b"{}", now));
-
-        let wrong = okta_headers(&compute_okta_signature("other", &ts, b"{}"), &ts);
-        assert!(!okta_request_is_authentic(
-            Some("s3cret"),
-            &wrong,
-            b"{}",
-            now
-        ));
-
-        let old = (now - 3600).to_string();
-        let replayed = okta_headers(&compute_okta_signature("s3cret", &old, b"{}"), &old);
-        assert!(!okta_request_is_authentic(
-            Some("s3cret"),
-            &replayed,
-            b"{}",
-            now
-        ));
-
-        assert!(!okta_request_is_authentic(
-            Some("s3cret"),
-            &HeaderMap::new(),
-            b"{}",
-            now
-        ));
-    }
-
-    /// F14: the signature covers the body, so a captured header pair does
-    /// not sign another payload.
-    #[test]
-    fn okta_signature_covers_the_body() {
-        let now = Utc::now().timestamp();
-        let ts = now.to_string();
-        let signed = okta_headers(
-            &compute_okta_signature("s3cret", &ts, br#"{"eventType":"a"}"#),
-            &ts,
-        );
+    fn okta_event_hooks_authenticate_with_the_configured_authorization_header() {
         assert!(okta_request_is_authentic(
             Some("s3cret"),
-            &signed,
-            br#"{"eventType":"a"}"#,
-            now
+            &with_authorization("s3cret")
         ));
         assert!(!okta_request_is_authentic(
             Some("s3cret"),
-            &signed,
-            br#"{"eventType":"b"}"#,
-            now
+            &with_authorization("guess")
         ));
+        assert!(!okta_request_is_authentic(
+            Some("s3cret"),
+            &with_authorization("s3cret2")
+        ));
+        assert!(!okta_request_is_authentic(
+            Some("s3cret"),
+            &HeaderMap::new()
+        ));
+        assert!(!okta_request_is_authentic(
+            None,
+            &with_authorization("s3cret")
+        ));
+        assert!(!okta_request_is_authentic(
+            Some(""),
+            &with_authorization("")
+        ));
+    }
+
+    /// The one-time verification request: the `x-okta-verification-challenge`
+    /// value is echoed as `{"verification": …}`, only to an authenticated
+    /// request.
+    #[test]
+    fn okta_verification_challenge_is_echoed_only_when_authenticated() {
+        let mut headers = with_authorization("s3cret");
+        headers.insert("x-okta-verification-challenge", "abc123".parse().unwrap());
+        let (status, body) = okta_verification(Some("s3cret"), &headers);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, Some(serde_json::json!({"verification": "abc123"})));
+
+        let mut unauthenticated = HeaderMap::new();
+        unauthenticated.insert("x-okta-verification-challenge", "abc123".parse().unwrap());
+        assert_eq!(
+            okta_verification(Some("s3cret"), &unauthenticated),
+            (StatusCode::UNAUTHORIZED, None)
+        );
+        assert_eq!(
+            okta_verification(Some("s3cret"), &with_authorization("s3cret")).0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     fn azure(client_state: Option<&str>) -> AzureWebhookPayload {

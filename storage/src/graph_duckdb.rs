@@ -1310,6 +1310,10 @@ impl DuckDbGraphStore {
         conn.execute_batch(&MEMORY_EDGES_V2_DDL.replace("{table}", "memory_edges"))?;
         conn.execute_batch(&ENTITIES_DDL.replace("{table}", "entities"))?;
         conn.execute_batch(&ENTITY_EDGES_DDL.replace("{table}", "entity_edges"))?;
+        // The knowledge/code graph the MCP graph tools read and write
+        // (`graph_link`, `graph_traverse`, `graph_violations`, ...); every
+        // row carries its tenant and every tool query filters by it.
+        crate::code_graph::initialize_unified_graph_schema(&conn)?;
 
         conn.execute_batch(
             r#"

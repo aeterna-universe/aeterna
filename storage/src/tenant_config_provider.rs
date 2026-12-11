@@ -57,6 +57,35 @@ pub enum TenantConfigProviderError {
 
     #[error("tenant config store error: {0}")]
     Store(String),
+
+    /// A compare-and-swap write named a version that is no longer the
+    /// stored one: someone else changed the document first.
+    #[error("tenant config changed concurrently: expected version {expected}, stored {stored}")]
+    VersionConflict { expected: i64, stored: i64 },
+}
+
+/// Who writes a tenant config document ([`KubernetesTenantConfigProvider::write_config`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigWriter {
+    /// The platform (a PlatformAdmin, or a token with the platform-config
+    /// capability): writes platform-owned entries, and tenant-owned secret
+    /// references of any kind (the platform vouches for them).
+    Platform,
+    /// The tenant (a TenantAdmin, a tenant-bound provisioning token): the
+    /// stored platform-owned entries are kept whatever the request says,
+    /// and a tenant-owned secret reference must name a secret the tenant
+    /// stored.
+    Tenant,
+}
+
+/// How [`KubernetesTenantConfigProvider::write_config`] applies a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    /// The document replaces the stored one.
+    Replace,
+    /// The document's entries are set on the stored one; a field whose
+    /// value is `null` is removed.
+    Merge,
 }
 
 impl From<sqlx::Error> for TenantConfigProviderError {
@@ -74,7 +103,7 @@ impl From<serde_json::Error> for TenantConfigProviderError {
 /// Where the documents live.
 #[derive(Clone)]
 enum DocumentStore {
-    Memory(Arc<RwLock<HashMap<String, TenantConfigDocument>>>),
+    Memory(Arc<RwLock<HashMap<String, (TenantConfigDocument, i64)>>>),
     Postgres(PgPool),
 }
 
@@ -148,7 +177,7 @@ impl KubernetesTenantConfigProvider {
             return Ok(doc.clone());
         }
         let doc = match &self.store {
-            DocumentStore::Memory(map) => map.read().await.get(&key).cloned(),
+            DocumentStore::Memory(map) => map.read().await.get(&key).map(|(d, _)| d.clone()),
             DocumentStore::Postgres(pool) => {
                 let row: Option<serde_json::Value> = sqlx::query_scalar(
                     "SELECT document FROM tenant_config_documents WHERE tenant_id = $1",
@@ -166,30 +195,206 @@ impl KubernetesTenantConfigProvider {
         Ok(doc)
     }
 
-    async fn save(&self, doc: &TenantConfigDocument) -> Result<(), TenantConfigProviderError> {
+    /// Write `doc` as `writer` (`mode`: replace or merge), compare-and-swap
+    /// on `expected_version` when given. Every write takes the tenant's
+    /// advisory lock and reads the stored document in the same transaction
+    /// (never the cache), so a write on one replica never undoes a change
+    /// made on another, and a stale writer that names a version fails with
+    /// [`TenantConfigProviderError::VersionConflict`]. Returns the stored
+    /// document and its new version.
+    ///
+    /// # Errors
+    /// A validation failure, a version conflict, or a store error; nothing
+    /// is written then.
+    pub async fn write_config(
+        &self,
+        doc: TenantConfigDocument,
+        writer: ConfigWriter,
+        mode: WriteMode,
+        expected_version: Option<i64>,
+    ) -> Result<(TenantConfigDocument, i64), TenantConfigProviderError> {
+        let tenant_uuid = Self::tenant_uuid(&doc.tenant_id)?;
         let key = doc.tenant_id.as_str().to_string();
-        match &self.store {
+        let (stored_doc, version) = match &self.store {
             DocumentStore::Memory(map) => {
-                map.write().await.insert(key.clone(), doc.clone());
+                let mut map = map.write().await;
+                let (stored, version) = map
+                    .get(&key)
+                    .map_or((None, 0), |(d, v)| (Some(d.clone()), *v));
+                let next = Self::next_document(
+                    doc,
+                    stored.as_ref(),
+                    writer,
+                    mode,
+                    version,
+                    expected_version,
+                )?;
+                self.validate_as(&next, writer, tenant_uuid).await?;
+                map.insert(key.clone(), (next.clone(), version + 1));
+                (next, version + 1)
             }
             DocumentStore::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO tenant_config_documents (tenant_id, document, updated_at) \
-                     VALUES ($1, $2, NOW()) \
-                     ON CONFLICT (tenant_id) DO UPDATE \
-                     SET document = EXCLUDED.document, updated_at = NOW()",
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(format!("aeterna:tenant-config:{key}"))
+                    .execute(&mut *tx)
+                    .await?;
+                let row: Option<(serde_json::Value, i64)> = sqlx::query_as(
+                    "SELECT document, version FROM tenant_config_documents WHERE tenant_id = $1",
                 )
                 .bind(&key)
-                .bind(serde_json::to_value(doc)?)
-                .execute(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+                let (stored, version) = match row {
+                    Some((value, version)) => (Some(serde_json::from_value(value)?), version),
+                    None => (None, 0),
+                };
+                let next = Self::next_document(
+                    doc,
+                    stored.as_ref(),
+                    writer,
+                    mode,
+                    version,
+                    expected_version,
+                )?;
+                self.validate_as(&next, writer, tenant_uuid).await?;
+                sqlx::query(
+                    "INSERT INTO tenant_config_documents (tenant_id, document, version, updated_at) \
+                     VALUES ($1, $2, $3, NOW()) \
+                     ON CONFLICT (tenant_id) DO UPDATE \
+                     SET document = EXCLUDED.document, version = EXCLUDED.version, updated_at = NOW()",
+                )
+                .bind(&key)
+                .bind(serde_json::to_value(&next)?)
+                .bind(version + 1)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                (next, version + 1)
             }
-        }
+        };
         self.cache
             .write()
             .await
-            .insert(key, (Instant::now(), Some(doc.clone())));
-        Ok(())
+            .insert(key, (Instant::now(), Some(stored_doc.clone())));
+        Ok((stored_doc, version))
+    }
+
+    /// The tenant's document and its version, read from the store (not the
+    /// cache): what a client edits and names in a compare-and-swap write.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn get_config_versioned(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<(Option<TenantConfigDocument>, i64), TenantConfigProviderError> {
+        Self::tenant_uuid(tenant_id)?;
+        match &self.store {
+            DocumentStore::Memory(map) => Ok(map
+                .read()
+                .await
+                .get(tenant_id.as_str())
+                .map_or((None, 0), |(d, v)| (Some(d.clone()), *v))),
+            DocumentStore::Postgres(pool) => {
+                let row: Option<(serde_json::Value, i64)> = sqlx::query_as(
+                    "SELECT document, version FROM tenant_config_documents WHERE tenant_id = $1",
+                )
+                .bind(tenant_id.as_str())
+                .fetch_optional(pool)
+                .await?;
+                match row {
+                    Some((value, version)) => Ok((Some(serde_json::from_value(value)?), version)),
+                    None => Ok((None, 0)),
+                }
+            }
+        }
+    }
+
+    /// The stored version of the tenant's document (0 when there is none),
+    /// read from the store, not the cache.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn config_version(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<i64, TenantConfigProviderError> {
+        match &self.store {
+            DocumentStore::Memory(map) => Ok(map
+                .read()
+                .await
+                .get(tenant_id.as_str())
+                .map_or(0, |(_, v)| *v)),
+            DocumentStore::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT version FROM tenant_config_documents WHERE tenant_id = $1",
+            )
+            .bind(tenant_id.as_str())
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(0)),
+        }
+    }
+
+    /// The document `writer` leaves after applying `doc` to `stored`.
+    fn next_document(
+        doc: TenantConfigDocument,
+        stored: Option<&TenantConfigDocument>,
+        writer: ConfigWriter,
+        mode: WriteMode,
+        version: i64,
+        expected_version: Option<i64>,
+    ) -> Result<TenantConfigDocument, TenantConfigProviderError> {
+        if let Some(expected) = expected_version
+            && expected != version
+        {
+            return Err(TenantConfigProviderError::VersionConflict {
+                expected,
+                stored: version,
+            });
+        }
+        let mut next = match (mode, stored) {
+            (WriteMode::Merge, Some(stored)) => {
+                let mut next = stored.clone();
+                for (key, field) in doc.fields {
+                    if field.value.is_null() {
+                        next.fields.remove(&key);
+                    } else {
+                        next.fields.insert(key, field);
+                    }
+                }
+                next.secret_references.extend(doc.secret_references);
+                next
+            }
+            (WriteMode::Merge, None) => {
+                let mut next = doc;
+                next.fields.retain(|_, f| !f.value.is_null());
+                next
+            }
+            (WriteMode::Replace, _) => doc,
+        };
+        if writer == ConfigWriter::Tenant {
+            // The platform's entries are the stored ones, whatever the
+            // tenant's document says.
+            next.fields
+                .retain(|_, f| f.ownership != TenantConfigOwnership::Platform);
+            next.secret_references
+                .retain(|_, r| r.ownership != TenantConfigOwnership::Platform);
+            if let Some(stored) = stored {
+                for (key, field) in &stored.fields {
+                    if field.ownership == TenantConfigOwnership::Platform {
+                        next.fields.insert(key.clone(), field.clone());
+                    }
+                }
+                for (key, reference) in &stored.secret_references {
+                    if reference.ownership == TenantConfigOwnership::Platform {
+                        next.secret_references
+                            .insert(key.clone(), reference.clone());
+                    }
+                }
+            }
+        }
+        Ok(next)
     }
 
     /// Change the tenant's document with `change`, reading the stored one
@@ -209,8 +414,9 @@ impl KubernetesTenantConfigProvider {
         let (out, doc) = match &self.store {
             DocumentStore::Memory(map) => {
                 let mut map = map.write().await;
-                let doc = map.entry(key.clone()).or_insert_with(empty);
+                let (doc, version) = map.entry(key.clone()).or_insert_with(|| (empty(), 0));
                 let out = change(doc);
+                *version += 1;
                 (out, doc.clone())
             }
             DocumentStore::Postgres(pool) => {
@@ -231,10 +437,11 @@ impl KubernetesTenantConfigProvider {
                 };
                 let out = change(&mut doc);
                 sqlx::query(
-                    "INSERT INTO tenant_config_documents (tenant_id, document, updated_at) \
-                     VALUES ($1, $2, NOW()) \
+                    "INSERT INTO tenant_config_documents (tenant_id, document, version, updated_at) \
+                     VALUES ($1, $2, 1, NOW()) \
                      ON CONFLICT (tenant_id) DO UPDATE \
-                     SET document = EXCLUDED.document, updated_at = NOW()",
+                     SET document = EXCLUDED.document, \
+                         version = tenant_config_documents.version + 1, updated_at = NOW()",
                 )
                 .bind(&key)
                 .bind(serde_json::to_value(&doc)?)
@@ -277,7 +484,9 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
 
     async fn list_configs(&self) -> Result<Vec<TenantConfigDocument>, Self::Error> {
         let mut values: Vec<TenantConfigDocument> = match &self.store {
-            DocumentStore::Memory(map) => map.read().await.values().cloned().collect(),
+            DocumentStore::Memory(map) => {
+                map.read().await.values().map(|(d, _)| d.clone()).collect()
+            }
             DocumentStore::Postgres(pool) => {
                 let rows: Vec<serde_json::Value> =
                     sqlx::query_scalar("SELECT document FROM tenant_config_documents")
@@ -296,9 +505,10 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
         &self,
         config: TenantConfigDocument,
     ) -> Result<TenantConfigDocument, Self::Error> {
-        self.validate(&config).await?;
-        self.save(&config).await?;
-        Ok(config)
+        let (stored, _) = self
+            .write_config(config, ConfigWriter::Tenant, WriteMode::Replace, None)
+            .await?;
+        Ok(stored)
     }
 
     async fn set_secret_entry(
@@ -389,7 +599,21 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
 
     async fn validate(&self, config: &TenantConfigDocument) -> Result<(), Self::Error> {
         let tenant_uuid = Self::tenant_uuid(&config.tenant_id)?;
+        self.validate_as(config, ConfigWriter::Tenant, tenant_uuid)
+            .await
+    }
+}
 
+impl KubernetesTenantConfigProvider {
+    /// Validate `config` as written by `writer`: a tenant-owned secret
+    /// reference written by the tenant must name a secret the tenant
+    /// stored; the platform may write one of any kind.
+    async fn validate_as(
+        &self,
+        config: &TenantConfigDocument,
+        writer: ConfigWriter,
+        tenant_uuid: Uuid,
+    ) -> Result<(), TenantConfigProviderError> {
         if config.contains_raw_secret_material() {
             return Err(TenantConfigProviderError::Validation(
                 "config payload contains raw secret material in non-secret fields".to_string(),
@@ -408,7 +632,9 @@ impl TenantConfigProvider for KubernetesTenantConfigProvider {
                     "secret reference logical_name must not be empty".to_string(),
                 ));
             }
-            if reference.ownership == TenantConfigOwnership::Tenant {
+            if reference.ownership == TenantConfigOwnership::Tenant
+                && writer == ConfigWriter::Tenant
+            {
                 match &reference.reference {
                     SecretReference::Postgres { secret_id } => {
                         if !self.tenant_owns_secret(tenant_uuid, secret_id).await? {

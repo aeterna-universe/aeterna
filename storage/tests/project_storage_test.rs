@@ -205,6 +205,12 @@ async fn test_get_effective_roles_at_scope_inherited_from_ancestor() {
     let (_, team_id, proj_id) = create_hierarchy(&storage, &tenant_id).await;
     let user_id = UserId::new(unique_id("user")).unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it):
+    // a role grant never creates membership (migration 064).
+    storage
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     storage
         .assign_role(&user_id, &tenant_id, &team_id, Role::TechLead.into())
         .await
@@ -229,6 +235,12 @@ async fn test_get_effective_roles_at_scope_multiple_roles_different_scopes() {
     let (org_id, team_id, proj_id) = create_hierarchy(&storage, &tenant_id).await;
     let user_id = UserId::new(unique_id("user")).unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it):
+    // a role grant never creates membership (migration 064).
+    storage
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     storage
         .assign_role(&user_id, &tenant_id, &team_id, Role::Developer.into())
         .await
@@ -260,6 +272,12 @@ async fn test_get_effective_roles_at_scope_tenant_isolation() {
     let (_, team_id, proj_id) = create_hierarchy(&storage, &tenant_a).await;
     let user_id = UserId::new(unique_id("user")).unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it):
+    // a role grant never creates membership (migration 064).
+    storage
+        .admit_member_admin(tenant_a.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     storage
         .assign_role(&user_id, &tenant_a, &team_id, Role::TechLead.into())
         .await

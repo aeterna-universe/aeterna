@@ -476,6 +476,15 @@ async fn create_handler(
     if let Some(response) = require_item_curation(&state, &ctx, layer, Some(&owner)).await {
         return response;
     }
+    // A create never replaces an item: that would hand the existing item
+    // (and its owning unit) to whoever names a unit they curate.
+    match path_taken(&state, &ctx, &req.path).await {
+        Ok(false) => {}
+        Ok(true) => return path_taken_response(&req.path),
+        Err(e) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "create_failed", &e);
+        }
+    }
 
     let mut metadata = match req.metadata {
         serde_json::Value::Object(map) => metadata_with_tags(req.tags, map),
@@ -557,6 +566,16 @@ async fn update_handler(
         entry.content = content;
     }
     if let Some(path) = req.path {
+        // A rename never lands on another item's id.
+        if path != entry.path {
+            match path_taken(&state, &ctx, &path).await {
+                Ok(false) => {}
+                Ok(true) => return path_taken_response(&path),
+                Err(e) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "update_failed", &e);
+                }
+            }
+        }
         entry.path = path;
     }
     // Tags live in the metadata: the request's tags apply last, and a
@@ -690,6 +709,17 @@ async fn batch_handler(
                         .await
                         .map_err(|e| e.to_string()),
                     Err(msg) => Err(msg.clone()),
+                };
+                let allowed = match allowed {
+                    Ok(()) => match path_taken(&state, &ctx, &create_req.path).await {
+                        Ok(false) => Ok(()),
+                        Ok(true) => Err(format!(
+                            "already_exists: a knowledge item with id {} already exists",
+                            create_req.path
+                        )),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
                 };
                 if let Err(e) = allowed {
                     results.push(BatchOperationResult {
@@ -1648,6 +1678,45 @@ fn knowledge_entry_with_relations_to_item(
         variant_role,
         relations: ewr.relations,
     }
+}
+
+/// Whether an item with id `path` exists at any layer of the tenant. Item ids
+/// are paths across layers ([`find_entry_by_id`]), so a create at another
+/// layer would shadow the existing item. A repository error refuses (500):
+/// a create must never proceed on an unknown answer.
+async fn path_taken(
+    state: &AppState,
+    ctx: &mk_core::types::TenantContext,
+    path: &str,
+) -> Result<bool, String> {
+    for layer in [
+        mk_core::types::KnowledgeLayer::Project,
+        mk_core::types::KnowledgeLayer::Team,
+        mk_core::types::KnowledgeLayer::Org,
+        mk_core::types::KnowledgeLayer::Tenant,
+    ] {
+        match state
+            .knowledge_repository
+            .get(ctx.clone(), layer, path)
+            .await
+        {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(false)
+}
+
+fn path_taken_response(path: &str) -> axum::response::Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "already_exists",
+        &format!(
+            "A knowledge item with id {path} already exists; a create never replaces one. \
+             Use PUT /knowledge/{{id}} with curation rights on its unit."
+        ),
+    )
 }
 
 async fn find_entry_by_id(

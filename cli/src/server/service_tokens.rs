@@ -73,6 +73,10 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "tenants:provision",
     // With `tenants:provision`: a manifest may make someone TenantAdmin.
     crate::server::tenant_api::ASSIGN_TENANT_ADMIN_CAPABILITY,
+    // With `tenants:provision`: a manifest may set what only the platform
+    // sets (platform-owned config, server secret references, ambient
+    // credential providers, `deployment.*`).
+    crate::server::tenant_api::PLATFORM_CONFIG_CAPABILITY,
     "tenants:diff",
     "tenants:render",
     "tenants:watch",
@@ -235,6 +239,7 @@ pub fn mint_service_jwt(
         kind: PluginTokenClaims::KIND.to_string(),
         token_type: PluginTokenClaims::TOKEN_TYPE_SERVICE.to_string(),
         scopes: capabilities.to_vec(),
+        sid: None,
     };
     let key = EncodingKey::from_secret(jwt_secret.as_bytes());
     encode(&Header::new(jsonwebtoken::Algorithm::HS256), &claims, &key)

@@ -190,6 +190,7 @@ fn mint_jwt() -> String {
         kind: PluginTokenClaims::KIND.to_string(),
         token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
         scopes: Vec::new(),
+        sid: None,
     };
     encode(
         &Header::new(jsonwebtoken::Algorithm::HS256),

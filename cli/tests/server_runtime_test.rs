@@ -399,6 +399,17 @@ async fn stored_tenant_id(state: &Arc<AppState>, tenant: &TenantId) -> TenantId 
     }
 }
 
+/// Record `user` as a member of `tenant` (as the tenant's identity provider
+/// sync would): a role grant never creates membership (migration 064).
+async fn admit_member(state: &Arc<AppState>, tenant: &str, user: &str) {
+    let tenant = stored_tenant_id(state, &TenantId::new(tenant.to_string()).unwrap()).await;
+    state
+        .postgres
+        .admit_member_admin(tenant.as_str(), user, "idp_sync")
+        .await
+        .expect("admit member");
+}
+
 /// Seeds a root Organization unit in `tenant_id` and returns its id.
 async fn seed_company_unit(state: &Arc<AppState>, tenant_id: &TenantId) -> String {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -482,6 +493,7 @@ fn mint_test_plugin_bearer(secret: &str, tenant_id: &str, github_login: &str) ->
             kind: PluginTokenClaims::KIND.to_string(),
             token_type: PluginTokenClaims::TOKEN_TYPE_USER.to_string(),
             scopes: Vec::new(),
+            sid: None,
         },
         &EncodingKey::from_secret(secret.as_bytes()),
     )
@@ -1208,6 +1220,7 @@ async fn user_role_revoke_fails_closed_when_assignment_scope_is_ambiguous() {
         .expect("default tenant")
         .id;
     let user_id = UserId::new(format!("ambiguous-{}", uuid::Uuid::new_v4().simple())).unwrap();
+    admit_member(&state, "default", user_id.as_str()).await;
     let org_unit_id = uuid::Uuid::new_v4().to_string();
     let team_unit_id = uuid::Uuid::new_v4().to_string();
     for (id, name, unit_type, parent_id) in [
@@ -1264,6 +1277,7 @@ async fn user_role_revoke_fails_closed_when_assignment_scope_is_ambiguous() {
         ids.push(id);
     }
     for (id, role) in [(&ids[0], Role::TenantAdmin), (&ids[1], Role::Developer)] {
+        admit_member(&state, tenant_id.as_str(), id).await;
         state
             .postgres
             .assign_role(
@@ -1313,6 +1327,7 @@ async fn tenant_admin_hierarchy_role_crud_via_rest_api() {
         eprintln!("Skipping server runtime test: Docker not available");
         return;
     };
+    admit_member(&state, "default", "tenant-member").await;
     let app = router::build_router(state);
 
     let create_response = app
@@ -1549,6 +1564,7 @@ async fn govern_roles_assign_and_revoke_via_rest_api() {
         .id
         .as_str()
         .to_string();
+    admit_member(&state, "default", "11111111-2222-3333-4444-555555555555").await;
     let app = router::build_router(state);
     let principal = "11111111-2222-3333-4444-555555555555";
 
@@ -2443,6 +2459,7 @@ async fn hierarchy_update_ancestors_descendants_memberships() {
 
     // Create a team under the seeded org via HTTP (only Org -> Team ->
     // Project nesting is valid)
+    admit_member(&state, "default", "alice").await;
     let app = router::build_router(state.clone());
     let resp = app
         .clone()
@@ -2672,6 +2689,7 @@ async fn org_crud_and_member_lifecycle() {
     };
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    admit_member(&state, "default", "alice").await;
     let app = router::build_router(state);
     // The database outlives one test run: names are unique per run.
     let org_name = format!("Platform Engineering {}", uuid::Uuid::new_v4().simple());
@@ -2927,6 +2945,7 @@ async fn team_crud_and_member_lifecycle() {
     };
     let tenant_id = TenantId::new("default".to_string()).unwrap();
     let _tenant_id = seed_company_unit(&state, &tenant_id).await;
+    admit_member(&state, "default", "bob").await;
     let app = router::build_router(state.clone());
     // The database outlives one test run: names are unique per run.
     let org_name = format!("Platform Org {}", uuid::Uuid::new_v4().simple());
@@ -3249,9 +3268,10 @@ async fn user_roles_grant_revoke_and_user_endpoints() {
         .id
         .as_str()
         .to_string();
-    let app = router::build_router(state);
     // The database outlives one test run: the user is unique per run.
     let alice = format!("alice-{}", uuid::Uuid::new_v4().simple());
+    admit_member(&state, "default", &alice).await;
+    let app = router::build_router(state);
 
     // list_user_roles – no roles yet (just ensures handler runs; no users table needed)
     let resp = app

@@ -734,21 +734,47 @@ async fn write_row(
         }
     }
 
+    // The archived columns this table has, in a stable order.
+    let mut cols: Vec<&str> = row
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .map(String::as_str)
+                .filter(|k| columns.contains(*k))
+                .collect()
+        })
+        .unwrap_or_default();
+    cols.sort_unstable();
+    // Whether the stored row already holds exactly the archived values
+    // (e.g. written by an earlier run of this same import, resumed on
+    // another replica): then there is nothing to restore and nothing to
+    // report.
+    let identical_expr = if cols.is_empty() {
+        "FALSE".to_string()
+    } else {
+        cols.iter()
+            .map(|c| format!("t.{q} IS NOT DISTINCT FROM r.{q}", q = quoted(c)))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
     let sql = format!(
-        "SELECT {stored_tenant_expr}, {newer_expr} FROM {table} t, \
+        "SELECT {stored_tenant_expr}, {newer_expr}, {identical_expr} FROM {table} t, \
          json_populate_record(NULL::{table}, $1::json) r WHERE {key_match} FOR UPDATE OF t"
     );
-    let stored: Option<(Option<String>, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+    let stored: Option<(Option<String>, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(row)
         .fetch_optional(&mut *tx)
         .await?;
     let existed = stored.is_some();
-    if let Some((stored_tenant, newer)) = stored {
+    if let Some((stored_tenant, newer, identical)) = stored {
         if stored_tenant.as_deref() != Some(row_tenant) {
             return Ok(Err((
                 "the id belongs to another tenant".to_string(),
                 "skipped",
             )));
+        }
+        if identical {
+            return Ok(Ok(()));
         }
         match mode {
             RestoreMode::SkipExisting => {
@@ -767,16 +793,6 @@ async fn write_row(
         return Ok(Ok(()));
     }
 
-    let mut cols: Vec<&str> = row
-        .as_object()
-        .map(|o| {
-            o.keys()
-                .map(String::as_str)
-                .filter(|k| columns.contains(*k))
-                .collect()
-        })
-        .unwrap_or_default();
-    cols.sort_unstable();
     let col_list = cols
         .iter()
         .map(|c| quoted(c))
@@ -1154,6 +1170,62 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("memory row")
+    }
+
+    /// An import that is run again (a job resumed on another replica after
+    /// its first replica died) does not report the rows it wrote itself as
+    /// conflicts, in skip or merge mode; a row that differs still does.
+    #[tokio::test]
+    async fn a_resumed_import_does_not_report_its_own_rows_as_conflicts() {
+        let Some(pool) = pool().await else {
+            eprintln!("skipping: requires Docker (Postgres)");
+            return;
+        };
+        let pool = &pool;
+        seed_memory(pool, "m-resume-1", "t-r", "one", 10).await;
+        seed_memory(pool, "m-resume-2", "t-r", "two", 10).await;
+        let rows = table_rows(pool, &MEMORY_ENTRIES, Some("t-r"), None)
+            .await
+            .expect("export");
+        sqlx::query("DELETE FROM memory_entries WHERE tenant_id = 't-r'")
+            .execute(pool)
+            .await
+            .expect("clear");
+        for mode in [RestoreMode::SkipExisting, RestoreMode::Merge] {
+            let run = || {
+                import_rows(
+                    pool,
+                    &MEMORY_ENTRIES,
+                    rows.iter().cloned().map(Ok).collect(),
+                    admin_of("t-r"),
+                    mode,
+                    false,
+                )
+            };
+            let (written, conflicts) = run().await.expect("first run");
+            assert_eq!(conflicts.len(), 0, "{mode:?} first run: {conflicts:?}");
+            assert!(written <= 2);
+            let (written, conflicts) = run().await.expect("resumed run");
+            assert_eq!(
+                (written, conflicts.len()),
+                (2, 0),
+                "{mode:?}: the resumed run reported its own rows: {conflicts:?}"
+            );
+        }
+        // A row that differs from the stored one is still a conflict.
+        let mut changed = rows[0].clone();
+        changed["content"] = json!("changed");
+        let (_, conflicts) = import_rows(
+            pool,
+            &MEMORY_ENTRIES,
+            vec![Ok(changed)],
+            admin_of("t-r"),
+            RestoreMode::SkipExisting,
+            false,
+        )
+        .await
+        .expect("skip changed");
+        assert_eq!(conflicts.len(), 1, "a differing row was not reported");
     }
 
     /// Rows exported for tenant `t-a` and imported by another tenant's

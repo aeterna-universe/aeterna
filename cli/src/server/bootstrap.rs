@@ -679,6 +679,14 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         }
     }
 
+    // Remediation requests and dead-letter items are shared by every
+    // replica when Redis is there (without Redis the server is a single
+    // instance and keeps them in memory).
+    if let Some(conn) = &redis_conn {
+        storage::remediation_store::install_shared_redis(conn.clone());
+        storage::dead_letter::install_shared_redis(conn.clone());
+    }
+
     let refresh_store = match &redis_conn {
         Some(conn) => {
             let store = storage::RedisStore::new(conn.clone(), "aeterna:refresh_tokens");
@@ -1701,7 +1709,7 @@ impl TokenValidator for PluginWsTokenValidator {
         // token not revoked, and the tenant from stored membership.
         if self
             .postgres
-            .is_access_token_revoked(&identity.jti)
+            .is_any_access_token_revoked(&identity.revocation_keys())
             .await
             .unwrap_or(true)
         {
@@ -2000,6 +2008,7 @@ mod tests {
             kind: crate::server::plugin_auth::PluginTokenClaims::KIND.into(),
             token_type: token_type.into(),
             scopes: Vec::new(),
+            sid: None,
         };
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
@@ -2175,10 +2184,12 @@ mod tests {
         register_qdrant_providers(&manager, "bootstrap_it", &url, None, 8)
             .await
             .expect("register");
-        let ctx = TenantContext::new(
+        let mut ctx = TenantContext::new(
             TenantId::new("bootstrap-it".to_string()).expect("tenant id"),
             UserId::new("bootstrap-it".to_string()).expect("user id"),
         );
+        // A Project-layer memory belongs to a project (memory scope rules).
+        ctx.scope.project_id = Some("bootstrap-it-project".to_string());
         let id = manager
             .add(ctx.clone(), "hello", MemoryLayer::Project)
             .await
