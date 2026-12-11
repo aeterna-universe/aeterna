@@ -4,6 +4,7 @@ pub mod authz_store;
 pub mod budget_storage;
 pub mod cascade;
 pub mod code_graph;
+pub mod consolidation_store;
 pub mod dead_letter;
 pub mod encryption;
 pub mod events;
@@ -47,11 +48,24 @@ pub mod tenant_config_provider;
 pub mod tenant_router;
 pub mod tenant_store;
 pub mod tool_graph;
+pub mod trajectory_store;
 
 // Re-export graph link queue types
 pub use graph_link_queue::{
     GraphLinkQueue, InMemoryGraphLinkQueue, JobStatus, LinkJob, LlmJobBudget, PgGraphLinkQueue,
     QueueError,
+};
+
+// Re-export sleep-consolidation storage types
+pub use consolidation_store::{
+    BeginOutcome, CompactionStore, ConsolidationCursor, ConsolidationLedger,
+    InMemoryCompactionStore, InMemoryConsolidationCursor, InMemoryConsolidationLedger, JobKind,
+    LedgerError, LedgerRow, LedgerStatus, PgCompactionStore, PgConsolidationCursor,
+    PgConsolidationLedger,
+};
+pub use trajectory_store::{
+    EpisodeSummary, InMemoryTrajectoryStore, PgTrajectoryStore, RewardStats, TrajectoryError,
+    TrajectoryRecord, TrajectoryStore,
 };
 
 // Re-export Redis lock types for job coordination

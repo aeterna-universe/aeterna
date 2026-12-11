@@ -544,6 +544,20 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         }
     }
 
+    memory_manager = wire_consolidation(
+        memory_manager,
+        Arc::new(storage::trajectory_store::PgTrajectoryStore::new(
+            postgres.clone(),
+        )),
+        Arc::new(storage::consolidation_store::PgCompactionStore::new(
+            postgres.clone(),
+        )),
+        Arc::new(storage::consolidation_store::PgConsolidationLedger::new(
+            postgres.clone(),
+        )),
+        &memory::consolidation::ConsolidationConfig::from_env(),
+    );
+
     let governance_engine = Arc::new(build_governance_engine(
         postgres.clone(),
         knowledge_repository.clone(),
@@ -1054,6 +1068,27 @@ async fn vault_marker_self_test(registry: &TenantProviderRegistry) {
             );
         }
     }
+}
+
+/// Wire the sleep-consolidation services into the memory manager: the shared
+/// trajectory store (every replica records into and reads from Postgres, not
+/// a process-local map), the episode window, and compaction support (zoom-in,
+/// `uncompact` and the summary cleanup when a source is deleted).
+///
+/// This is independent of `AETERNA_CONSOLIDATION_ENABLED`: trajectories are
+/// recorded and compaction summaries stay reversible even while the jobs are
+/// switched off.
+pub(crate) fn wire_consolidation(
+    memory_manager: MemoryManager,
+    trajectories: Arc<dyn storage::trajectory_store::TrajectoryStore>,
+    compaction_store: Arc<dyn storage::consolidation_store::CompactionStore>,
+    ledger: Arc<dyn storage::consolidation_store::ConsolidationLedger>,
+    config: &memory::consolidation::ConsolidationConfig,
+) -> MemoryManager {
+    memory_manager
+        .with_trajectory_store(trajectories)
+        .with_episode_window_secs(config.trajectory_episode_window_secs)
+        .with_compaction(compaction_store, ledger, config.zoom_in.clone())
 }
 
 /// How often the projector discovery loop looks for tenants that have graph
@@ -2775,6 +2810,39 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("conflicts with existing registry metadata")
+        );
+    }
+
+    // ----- consolidation wiring (task 4.4) -----------------------------------
+
+    #[tokio::test]
+    async fn consolidation_wiring_installs_the_shared_trajectory_store_and_compaction() {
+        use memory::consolidation::ConsolidationConfig;
+        use storage::consolidation_store::{InMemoryCompactionStore, InMemoryConsolidationLedger};
+        use storage::trajectory_store::{InMemoryTrajectoryStore, TrajectoryStore};
+
+        let trajectories: Arc<dyn TrajectoryStore> = Arc::new(InMemoryTrajectoryStore::new());
+        let mut config = ConsolidationConfig::default();
+        config.trajectory_episode_window_secs = 120;
+        let manager = wire_consolidation(
+            MemoryManager::new(),
+            trajectories.clone(),
+            Arc::new(InMemoryCompactionStore::new()),
+            Arc::new(InMemoryConsolidationLedger::new()),
+            &config,
+        );
+        assert!(
+            Arc::ptr_eq(&manager.trajectory_store(), &trajectories),
+            "the manager must record into the injected (shared) store"
+        );
+        // Compaction is configured: an unknown summary is "not found", not
+        // "Compaction is not configured".
+        let ctx = memory::consolidation::system_context("t1").expect("ctx");
+        assert!(
+            !manager
+                .uncompact(&ctx, "unknown")
+                .await
+                .expect("configured")
         );
     }
 }

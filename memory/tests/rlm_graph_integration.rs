@@ -184,7 +184,8 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
     assert!(m1.metadata.contains_key("reward"));
     assert!(m2.metadata.contains_key("reward"));
 
-    let trajectories = manager.get_trajectories(&ctx).await;
+    let mut trajectories = manager.get_trajectories(&ctx, "mem1").await;
+    trajectories.extend(manager.get_trajectories(&ctx, "mem2").await);
     let reward_events: Vec<_> = trajectories.iter().filter(|e| e.reward.is_some()).collect();
 
     assert!(
@@ -385,7 +386,8 @@ async fn test_rlm_multi_hop_reward_propagation()
         "hop2 should have reward metadata"
     );
 
-    let trajectories = manager.get_trajectories(&ctx).await;
+    let mut trajectories = manager.get_trajectories(&ctx, "hop1").await;
+    trajectories.extend(manager.get_trajectories(&ctx, "hop2").await);
     let reward_events: Vec<_> = trajectories.iter().filter(|e| e.reward.is_some()).collect();
 
     assert!(

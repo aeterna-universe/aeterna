@@ -36,6 +36,22 @@ pub const TEAM_KEY: &str = "team_id";
 /// Payload / metadata key of the owning org.
 pub const ORG_KEY: &str = "org_id";
 
+/// Prefix of the user id of a service principal: a service token's agent
+/// `a` acts as user `agent:a` (human user ids never take this form).
+pub const SERVICE_USER_PREFIX: &str = "agent:";
+
+/// The user id a service token's agent `agent` acts as.
+#[must_use]
+pub fn service_user_id(agent: &str) -> String {
+    format!("{SERVICE_USER_PREFIX}{agent}")
+}
+
+/// `true` when `user_id` is a service principal's ([`service_user_id`]).
+#[must_use]
+pub fn is_service_user_id(user_id: &str) -> bool {
+    user_id.starts_with(SERVICE_USER_PREFIX)
+}
+
 /// The owner identifiers below the tenant, stamped on every memory.
 pub const OWNER_KEYS: [&str; 6] = [
     USER_KEY,
