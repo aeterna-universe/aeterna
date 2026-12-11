@@ -1,4 +1,4 @@
-# Authorization migrations 059-066: rollback and locking
+# Authorization migrations 059-067: rollback and locking
 
 Migrations are forward-only (`aeterna admin migrate down` answers
 `down_migrations_not_supported`). This page says what each authorization
@@ -19,6 +19,7 @@ Take a database backup before applying them, and before any manual undo.
 | 064 `tenant_members` | Tenant membership separate from roles; `users.home_tenant_id`. Backfilled from `user_roles`. | Ignores both; membership is again implied by a role. |
 | 065 `effective_tenant_admins` | Redefines `aeterna_check_tenant_admins()` to count only tenant-scope TenantAdmin rows of active users; deletes sub-unit TenantAdmin rows. | The deleted rows are gone (they granted nothing). The redefined check stays. |
 | 066 `tenant_config_version` | `tenant_config_documents.version` for compare-and-swap writes. | Ignores the column. |
+| 067 `login_capable_tenant_admins` | Redefines `aeterna_check_tenant_admins()` again: a user the identity provider deactivated (`is_active = false`) is not counted as a remaining TenantAdmin. | The redefined check stays. |
 
 ## Undo by hand before deploying an older binary
 

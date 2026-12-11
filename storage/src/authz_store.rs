@@ -133,8 +133,8 @@ async fn legacy_chain(
 }
 
 /// Distinct effective holders of TenantAdmin in `tenant_id`: a row on the
-/// tenant itself, held by an active, not deleted user (as migration 065
-/// counts them).
+/// tenant itself, held by a user who can log in: active, not deactivated by
+/// the identity provider, not deleted (as migration 067 counts them).
 pub async fn tenant_admin_count(
     conn: &mut PgConnection,
     tenant_id: &str,
@@ -144,7 +144,7 @@ pub async fn tenant_admin_count(
            JOIN users u ON u.id::text = r.user_id
           WHERE r.tenant_id = $1 AND r.unit_id = r.tenant_id
             AND lower(r.role) = 'tenantadmin'
-            AND u.status = 'active' AND u.deleted_at IS NULL",
+            AND u.status = 'active' AND u.is_active AND u.deleted_at IS NULL",
     )
     .bind(tenant_id)
     .fetch_one(&mut *conn)
