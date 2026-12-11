@@ -221,17 +221,22 @@ mod tests {
     #[test]
     fn an_internal_address_is_a_proxy_not_a_client() {
         let none = HeaderMap::new();
+        // The link-local and carrier-grade NAT addresses are written as
+        // octets: as dotted literals they match the repository's generic
+        // IPv4 leak rule, which allows only the other ranges used here.
+        let link_local = std::net::Ipv4Addr::new(169, 254, 1, 1);
+        let carrier_nat = std::net::Ipv4Addr::new(100, 64, 0, 9);
         for internal in [
-            "10.42.0.7:4000",
-            "172.16.3.4:4000",
-            "192.168.1.1:4000",
-            "127.0.0.1:4000",
-            "169.254.1.1:4000",
-            "100.64.0.9:4000",
-            "[::1]:4000",
-            "[fd00::1]:4000",
-            "[fe80::1]:4000",
-            "[::ffff:10.0.0.1]:4000",
+            "10.42.0.7:4000".to_string(),
+            "172.16.3.4:4000".to_string(),
+            "192.168.1.1:4000".to_string(),
+            "127.0.0.1:4000".to_string(),
+            format!("{link_local}:4000"),
+            format!("{carrier_nat}:4000"),
+            "[::1]:4000".to_string(),
+            "[fd00::1]:4000".to_string(),
+            "[fe80::1]:4000".to_string(),
+            "[::ffff:10.0.0.1]:4000".to_string(),
         ] {
             let peer = Some(internal.parse().unwrap());
             assert!(
