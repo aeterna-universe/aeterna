@@ -292,6 +292,39 @@ jobs:
             echo "No report was written; see the job log and the server log artifact." >> "${GITHUB_STEP_SUMMARY}"
           fi
 
+      - name: Diagnostics
+        # What the report does not show: how the link jobs ended, what the
+        # graph holds, what the server complained about, and any judge reply
+        # the benchmark could not read. Counts and public-dataset text only.
+        if: always()
+        env:
+          PGPASSWORD: bench-only
+        run: |
+          set +e
+          q() { psql -h 127.0.0.1 -U aeterna -d aeterna_bench -P pager=off -c "$1"; }
+          echo "## Link jobs by status and attempts"
+          q "SELECT status, attempts, count(*) FROM graph_link_jobs GROUP BY 1,2 ORDER BY 1,2"
+          echo "## Link job errors (most frequent)"
+          q "SELECT left(last_error, 160) AS error, count(*) FROM graph_link_jobs WHERE last_error IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 15"
+          echo "## Graph events by kind"
+          q "SELECT kind, count(*) FROM graph_events GROUP BY 1 ORDER BY 2 DESC"
+          echo "## Background LLM calls by job kind"
+          q "SELECT job_kind, sum(calls) AS calls, count(DISTINCT tenant_id) AS tenants FROM llm_job_budget GROUP BY 1 ORDER BY 2 DESC"
+          log="${RUNNER_TEMP}/server/server.log"
+          if [ -f "${log}" ]; then
+            echo "## Server log lines by level"
+            sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -oE ' (TRACE|DEBUG|INFO|WARN|ERROR) ' | sort | uniq -c
+            echo "## Most frequent WARN and ERROR messages"
+            sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -E ' (WARN|ERROR) ' \
+              | sed -E 's/^[^ ]+ +//; s/[0-9a-f]{8}-[0-9a-f-]{27}/<uuid>/g; s/[0-9]+/N/g' \
+              | cut -c1-200 | sort | uniq -c | sort -rn | head -25
+          fi
+          if [ -f bench-results/results.json ]; then
+            echo "## Judge replies the benchmark could not read"
+            jq -r '[.. | objects | select(.judge_unparseable? == true) | (.judge_reply // "" | .[0:400])] | .[]' bench-results/results.json
+          fi
+          exit 0
+
       - name: Stop the server
         if: always()
         run: |
