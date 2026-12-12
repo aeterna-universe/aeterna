@@ -9,12 +9,16 @@ use std::sync::Arc;
 use storage::graph::GraphStore;
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
 
+/// A user of project `p1`: the Project-layer memories below are stamped with
+/// and visible to that project (`memory::scope`).
 pub fn test_ctx() -> TenantContext {
     use std::str::FromStr;
-    TenantContext::new(
+    let mut ctx = TenantContext::new(
         TenantId::from_str("test-tenant").unwrap(),
         UserId::from_str("test-user").unwrap(),
-    )
+    );
+    ctx.scope.project_id = Some("p1".to_string());
+    ctx
 }
 
 #[tokio::test]
@@ -91,6 +95,7 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
                 label: "Memory".to_string(),
                 properties: serde_json::json!({}),
                 tenant_id: ctx.tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await?;
@@ -103,6 +108,7 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
                 label: "target".to_string(),
                 properties: serde_json::json!({}),
                 tenant_id: ctx.tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await?;
@@ -110,14 +116,13 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
     graph_store
         .add_edge(
             ctx.clone(),
-            storage::graph::GraphEdge {
-                id: "edge1".to_string(),
-                source_id: "mem1".to_string(),
-                target_id: "mem2".to_string(),
-                relation: "RELATES_TO".to_string(),
-                properties: serde_json::json!({}),
-                tenant_id: ctx.tenant_id.to_string(),
-            },
+            storage::graph::GraphEdge::new(
+                "edge1".to_string(),
+                "mem1".to_string(),
+                "mem2".to_string(),
+                "relates_to".parse().unwrap(),
+                ctx.tenant_id.to_string(),
+            ),
         )
         .await?;
 
@@ -179,7 +184,8 @@ async fn test_rlm_graph_reward_propagation() -> Result<(), Box<dyn std::error::E
     assert!(m1.metadata.contains_key("reward"));
     assert!(m2.metadata.contains_key("reward"));
 
-    let trajectories = manager.get_trajectories(&ctx).await;
+    let mut trajectories = manager.get_trajectories(&ctx, "mem1").await;
+    trajectories.extend(manager.get_trajectories(&ctx, "mem2").await);
     let reward_events: Vec<_> = trajectories.iter().filter(|e| e.reward.is_some()).collect();
 
     assert!(
@@ -276,6 +282,7 @@ async fn test_rlm_multi_hop_reward_propagation()
                     label: label.to_string(),
                     properties: serde_json::json!({}),
                     tenant_id: ctx.tenant_id.to_string(),
+                    memory_id: None,
                 },
             )
             .await?;
@@ -284,28 +291,26 @@ async fn test_rlm_multi_hop_reward_propagation()
     graph_store
         .add_edge(
             ctx.clone(),
-            storage::graph::GraphEdge {
-                id: "edge_1_2".to_string(),
-                source_id: "hop1".to_string(),
-                target_id: "hop2".to_string(),
-                relation: "LEADS_TO".to_string(),
-                properties: serde_json::json!({}),
-                tenant_id: ctx.tenant_id.to_string(),
-            },
+            storage::graph::GraphEdge::new(
+                "edge_1_2".to_string(),
+                "hop1".to_string(),
+                "hop2".to_string(),
+                "leads_to".parse().unwrap(),
+                ctx.tenant_id.to_string(),
+            ),
         )
         .await?;
 
     graph_store
         .add_edge(
             ctx.clone(),
-            storage::graph::GraphEdge {
-                id: "edge_2_3".to_string(),
-                source_id: "hop2".to_string(),
-                target_id: "hop3".to_string(),
-                relation: "LEADS_TO".to_string(),
-                properties: serde_json::json!({}),
-                tenant_id: ctx.tenant_id.to_string(),
-            },
+            storage::graph::GraphEdge::new(
+                "edge_2_3".to_string(),
+                "hop2".to_string(),
+                "hop3".to_string(),
+                "leads_to".parse().unwrap(),
+                ctx.tenant_id.to_string(),
+            ),
         )
         .await?;
 
@@ -381,7 +386,8 @@ async fn test_rlm_multi_hop_reward_propagation()
         "hop2 should have reward metadata"
     );
 
-    let trajectories = manager.get_trajectories(&ctx).await;
+    let mut trajectories = manager.get_trajectories(&ctx, "hop1").await;
+    trajectories.extend(manager.get_trajectories(&ctx, "hop2").await);
     let reward_events: Vec<_> = trajectories.iter().filter(|e| e.reward.is_some()).collect();
 
     assert!(

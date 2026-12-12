@@ -660,7 +660,7 @@ mod layer_parsing_tests {
     #[test]
     fn test_parse_layers_case_insensitive() {
         assert_eq!(
-            "COMPANY".parse::<PolicyLayer>().unwrap(),
+            "TENANT".parse::<PolicyLayer>().unwrap(),
             PolicyLayer::Tenant
         );
         assert_eq!("Team".parse::<PolicyLayer>().unwrap(), PolicyLayer::Team);

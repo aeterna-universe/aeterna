@@ -369,6 +369,10 @@ mod tests {
 
     #[async_trait]
     impl crate::tools::Tool for EchoTool {
+        fn required_role(&self) -> crate::tools::RoleFloor {
+            crate::tools::RoleFloor::Member
+        }
+
         fn name(&self) -> &str {
             "echo"
         }

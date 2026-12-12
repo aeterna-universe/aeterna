@@ -82,7 +82,7 @@ fn admin_request(method: &str, uri: &str, body: Option<Value>) -> Request<Body> 
         .method(method)
         .uri(uri)
         .header("x-user-id", "platform-admin")
-        .header("x-user-role", "platform_admin")
+        .header("x-user-role", "PlatformAdmin")
         .header(CLIENT_KIND_HEADER, "api");
     let body = match body {
         Some(v) => {
@@ -120,12 +120,12 @@ async fn provision(app: &axum::Router, manifest: &Value) -> (StatusCode, Value) 
     (status, body_json(resp).await)
 }
 
-async fn render_manifest(app: &axum::Router, slug: &str) -> Value {
+async fn render_manifest(app: &axum::Router, slug: &str, redact: bool) -> Value {
     let resp = app
         .clone()
         .oneshot(admin_request(
             "GET",
-            &format!("/api/v1/admin/tenants/{}/manifest?redact=true", slug),
+            &format!("/api/v1/admin/tenants/{slug}/manifest?redact={redact}"),
             None,
         ))
         .await
@@ -242,18 +242,52 @@ async fn consistency_api_runner_full_sequence() {
         );
 
         let scenario_status = body["status"].as_str().unwrap_or("").to_string();
-        // Sequence invariant: 04-noop-reapply MUST be reported as a no-op.
+        // Sequence invariant: 04-noop-reapply MUST be reported as "unchanged" (hash short-circuit).
         if scenario == "04-noop-reapply.json" {
             assert_eq!(
-                scenario_status, "no_op",
-                "scenario {}: expected no_op, got {} (last={:?})",
+                scenario_status, "unchanged",
+                "scenario {}: expected unchanged, got {} (last={:?})",
                 scenario, scenario_status, last_status
             );
         }
         last_status = Some(scenario_status);
 
-        let rendered = render_manifest(&app, &slug).await;
+        // The full render replays the manifest; the redacted render keeps
+        // every secret reference but hides where it points.
+        let rendered = render_manifest(&app, &slug, false).await;
         assert_round_trip(&manifest, &rendered);
+        let redacted = render_manifest(&app, &slug, true).await;
+        assert_references_redacted(&manifest, &redacted);
+    }
+}
+
+/// A redacted render returns one opaque placeholder per declared secret
+/// reference and nothing of the reference itself.
+fn assert_references_redacted(input: &Value, rendered: &Value) {
+    let declared = input["config"]["secretReferences"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let refs = rendered["config"]["secretReferences"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        refs.len(),
+        declared.len(),
+        "redacted render keeps every reference"
+    );
+    for (name, sref) in &refs {
+        assert_eq!(
+            sref["kind"], "redacted",
+            "reference {name} is redacted: {sref}"
+        );
+    }
+    for key in declared.keys() {
+        assert!(
+            !refs.contains_key(key),
+            "redacted render hides the name {key}"
+        );
     }
 }
 

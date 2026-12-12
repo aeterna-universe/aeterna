@@ -1,5 +1,5 @@
 import type { AeternaClient } from "../client.js";
-import { detectSignificance, recordExecution } from "../utils/detect.js";
+import { recordExecution } from "../utils/detect.js";
 
 type ToolExecuteBeforeInput = {
   tool: string;
@@ -53,11 +53,5 @@ export const createToolHooks = (client: AeternaClient) => ({
     });
 
     recordExecution(sessionContext.sessionId, input.tool, "success");
-
-    const isSignificant = detectSignificance(input, output);
-
-    if (isSignificant) {
-      await client.flagForPromotion(sessionContext.sessionId, input.callID);
-    }
   },
 });

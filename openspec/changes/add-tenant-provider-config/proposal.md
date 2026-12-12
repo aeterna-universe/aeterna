@@ -6,7 +6,7 @@ Aeterna currently initializes LLM and embedding services once at server boot fro
 2. **Credential isolation**: All tenants share a single API key. A compromised or rate-limited key affects every tenant. Per-tenant keys enable independent rotation, cost attribution, and blast-radius containment.
 3. **Model flexibility**: Tenants need to select models appropriate to their workload — smaller/cheaper models for high-volume low-complexity tasks, larger models for reasoning-heavy workflows — without affecting other tenants.
 
-The infrastructure to support per-tenant configuration already exists: `TenantConfigProvider` with `get_config()`, `get_secret_value()`, and `set_secret_entry()`; `TenantConfigDocument` with typed fields and secret references; `TenantManifest` with config and secrets declarations; and Kubernetes-backed secret storage. The LLM and embedding factory functions already accept config structs (`LlmProviderConfig`, `EmbeddingProviderConfig`). The missing piece is the resolution layer that reads tenant config, builds provider configs, and caches the resulting service instances.
+The infrastructure to support per-tenant configuration already exists: `TenantConfigProvider` with `get_config()`, `get_secret_value()`, and `set_secret_entry()`; `TenantConfigDocument` with typed fields and secret references; `TenantManifest` with config and secrets declarations; and the tenant secret backend (Postgres, envelope-encrypted under the configured KMS). The LLM and embedding factory functions already accept config structs (`LlmProviderConfig`, `EmbeddingProviderConfig`). The missing piece is the resolution layer that reads tenant config, builds provider configs, and caches the resulting service instances.
 
 ## What Changes
 
@@ -31,4 +31,4 @@ The infrastructure to support per-tenant configuration already exists: `TenantCo
 
 - Affected code: `memory/src/llm/factory.rs` and `memory/src/embedding/factory.rs` (new `from_tenant_config()` constructors), `memory/src/manager.rs` (tenant-aware service resolution), `cli/src/server/bootstrap.rs` (registry initialization and AppState wiring), `cli/src/server/router.rs` (new admin API routes), `admin-ui/` (new settings page).
 - Affected APIs: New `/api/v1/admin/tenants/{tenant_id}/provider-config` endpoint family under the existing authenticated admin API surface.
-- Affected systems: TenantConfigProvider (new well-known field names), Kubernetes secrets (per-tenant API keys), MemoryManager (per-request provider resolution), embedding storage (dimension consistency checks).
+- Affected systems: TenantConfigProvider (new well-known field names), the tenant secret backend (per-tenant API keys), MemoryManager (per-request provider resolution), embedding storage (dimension consistency checks).

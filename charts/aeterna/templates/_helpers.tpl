@@ -177,6 +177,13 @@ Return vector store port
 {{- end }}
 
 {{/*
+Return the Qdrant gRPC port (the port the server's Qdrant client uses)
+*/}}
+{{- define "aeterna.vectorStore.grpcPort" -}}
+{{- .Values.vectorStore.grpcPort | default 6334 }}
+{{- end }}
+
+{{/*
 Return checksum annotation for ConfigMap/Secret changes
 */}}
 {{- define "aeterna.checksumAnnotations" -}}

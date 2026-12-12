@@ -466,7 +466,8 @@ mod tests {
         let k_manager = Arc::new(KnowledgeManager::new(repo, engine));
 
         let manager = Arc::new(MemoryManager::new());
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.scope.session_id = Some("s1".to_string());
         let mock_session: Arc<
             dyn mk_core::traits::MemoryProviderAdapter<
                     Error = Box<dyn std::error::Error + Send + Sync>,

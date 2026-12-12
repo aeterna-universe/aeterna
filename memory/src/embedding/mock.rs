@@ -47,7 +47,11 @@ impl EmbeddingService for MockEmbeddingService {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     async fn embed(&self, text: &str) -> Result<Vec<f32>, Self::Error> {
-        Ok(Self::generate_mock_embedding(text))
+        // Honour the configured dimension: callers size vector collections
+        // from `dimension()`, so a fixed-length vector is rejected by them.
+        let mut embedding = Self::generate_mock_embedding(text);
+        embedding.resize(self.dimension, 0.0);
+        Ok(embedding)
     }
 
     fn dimension(&self) -> usize {
@@ -139,5 +143,13 @@ mod tests {
         let long_text = service.embed(&"a".repeat(500)).await.unwrap();
 
         assert!(long_text[10] > short_text[10]);
+    }
+
+    #[tokio::test]
+    async fn embeddings_have_the_configured_dimension() {
+        for dim in [8, 384, 1536] {
+            let service = MockEmbeddingService::new(dim);
+            assert_eq!(service.embed("rust api").await.unwrap().len(), dim);
+        }
     }
 }

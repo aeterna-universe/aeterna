@@ -2,6 +2,7 @@ use chrono::Utc;
 use mk_core::types::{TenantContext, TenantId, UserId};
 use serde_json::json;
 use std::str::FromStr;
+use storage::graph::TemporalFilter;
 use storage::graph::{GraphEdge, GraphNode, GraphStore};
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore, Entity, EntityEdge};
 use uuid::Uuid;
@@ -50,6 +51,7 @@ async fn test_duckdb_tenant_validation() {
         label: "Test".to_string(),
         properties: json!({}),
         tenant_id: "valid-tenant_123".to_string(),
+        memory_id: None,
     };
     let _: () = store
         .add_node(ctx, node)
@@ -63,6 +65,7 @@ async fn test_duckdb_tenant_validation() {
         label: "Test".to_string(),
         properties: json!({}),
         tenant_id: "invalid;tenant".to_string(),
+        memory_id: None,
     };
     let result: Result<(), _> = store.add_node(ctx_invalid, node_invalid).await;
     assert!(result.is_err());
@@ -73,6 +76,7 @@ async fn test_duckdb_tenant_validation() {
         label: "Test".to_string(),
         properties: json!({}),
         tenant_id: "tenant' OR '1'='1".to_string(),
+        memory_id: None,
     };
     let result: Result<(), _> = store.add_node(ctx_sql, node_sql).await;
     assert!(result.is_err());
@@ -97,6 +101,7 @@ async fn test_duckdb_graph_operations() {
                 label: "User".to_string(),
                 properties: json!({"name": "Alice"}),
                 tenant_id: tenant_str.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -110,6 +115,7 @@ async fn test_duckdb_graph_operations() {
                 label: "User".to_string(),
                 properties: json!({"name": "Bob"}),
                 tenant_id: tenant_str.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -119,23 +125,34 @@ async fn test_duckdb_graph_operations() {
         .add_edge(
             ctx.clone(),
             GraphEdge {
-                id: "edge1".to_string(),
-                source_id: node1_id.to_string(),
-                target_id: node2_id.to_string(),
-                relation: "FOLLOWS".to_string(),
                 properties: json!({"since": "2023-01-01"}),
-                tenant_id: tenant_str.to_string(),
+                ..GraphEdge::new(
+                    "edge1".to_string(),
+                    node1_id.to_string(),
+                    node2_id.to_string(),
+                    "follows".parse().unwrap(),
+                    tenant_str.to_string(),
+                )
             },
         )
         .await
         .unwrap();
 
-    let neighbors: Vec<_> = store.get_neighbors(ctx.clone(), node1_id).await.unwrap();
+    let neighbors: Vec<_> = store
+        .get_neighbors(ctx.clone(), node1_id, TemporalFilter::current())
+        .await
+        .unwrap();
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].1.id, node2_id);
 
     let path: Vec<_> = store
-        .find_path(ctx.clone(), node1_id, node2_id, 2)
+        .find_path(
+            ctx.clone(),
+            node1_id,
+            node2_id,
+            2,
+            TemporalFilter::current(),
+        )
         .await
         .unwrap();
     assert_eq!(path.len(), 1);
@@ -159,6 +176,7 @@ async fn test_duckdb_records_monotonic_mutation_seq() {
                 label: "Person".to_string(),
                 properties: json!({}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -171,6 +189,7 @@ async fn test_duckdb_records_monotonic_mutation_seq() {
                 label: "Person".to_string(),
                 properties: json!({}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -178,14 +197,13 @@ async fn test_duckdb_records_monotonic_mutation_seq() {
     store
         .add_edge(
             ctx,
-            GraphEdge {
-                id: "edge-ab".to_string(),
-                source_id: "node-a".to_string(),
-                target_id: "node-b".to_string(),
-                relation: "KNOWS".to_string(),
-                properties: json!({}),
-                tenant_id: tenant.to_string(),
-            },
+            GraphEdge::new(
+                "edge-ab".to_string(),
+                "node-a".to_string(),
+                "node-b".to_string(),
+                "knows".parse().unwrap(),
+                tenant.to_string(),
+            ),
         )
         .await
         .unwrap();
@@ -236,6 +254,7 @@ async fn test_duckdb_snapshot_delta_exports_since_seq() {
                 label: "Alpha".to_string(),
                 properties: json!({}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -248,6 +267,7 @@ async fn test_duckdb_snapshot_delta_exports_since_seq() {
                 label: "Beta".to_string(),
                 properties: json!({}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -269,14 +289,13 @@ async fn test_duckdb_snapshot_delta_exports_since_seq() {
     store
         .add_edge(
             ctx,
-            GraphEdge {
-                id: "edge-ab".to_string(),
-                source_id: "node-a".to_string(),
-                target_id: "node-b".to_string(),
-                relation: "KNOWS".to_string(),
-                properties: json!({}),
-                tenant_id: tenant.to_string(),
-            },
+            GraphEdge::new(
+                "edge-ab".to_string(),
+                "node-a".to_string(),
+                "node-b".to_string(),
+                "knows".parse().unwrap(),
+                tenant.to_string(),
+            ),
         )
         .await
         .unwrap();
@@ -365,6 +384,7 @@ async fn test_duckdb_soft_delete_and_cleanup() {
                 label: "Item".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_str.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -373,25 +393,27 @@ async fn test_duckdb_soft_delete_and_cleanup() {
     let _: () = store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "edge_to_delete".to_string(),
-                source_id: node_id.to_string(),
-                target_id: node_id.to_string(),
-                relation: "SELF".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_str.to_string(),
-            },
+            GraphEdge::new(
+                "edge_to_delete".to_string(),
+                node_id.to_string(),
+                node_id.to_string(),
+                "self".parse().unwrap(),
+                tenant_str.to_string(),
+            ),
         )
         .await
         .unwrap();
 
-    store.soft_delete_node(ctx.clone(), node_id).unwrap();
+    store.soft_delete_node(ctx.clone(), node_id).await.unwrap();
 
-    let neighbors: Vec<_> = store.get_neighbors(ctx.clone(), node_id).await.unwrap();
+    let neighbors: Vec<_> = store
+        .get_neighbors(ctx.clone(), node_id, TemporalFilter::current())
+        .await
+        .unwrap();
     assert!(neighbors.is_empty());
 
     let older_than = Utc::now() + chrono::Duration::hours(1);
-    let deleted = store.cleanup_deleted(older_than).unwrap();
+    let deleted = store.cleanup_deleted(older_than).await.unwrap();
     assert!(deleted >= 2);
 }
 
@@ -409,29 +431,31 @@ async fn test_duckdb_atomic_operations() {
             label: "Node".to_string(),
             properties: json!({}),
             tenant_id: tenant_str.to_string(),
+            memory_id: None,
         },
         GraphNode {
             id: "b".to_string(),
             label: "Node".to_string(),
             properties: json!({}),
             tenant_id: tenant_str.to_string(),
+            memory_id: None,
         },
     ];
 
-    let edges = vec![GraphEdge {
-        id: "e1".to_string(),
-        source_id: "a".to_string(),
-        target_id: "b".to_string(),
-        relation: "CONNECTS".to_string(),
-        properties: json!({}),
-        tenant_id: tenant_str.to_string(),
-    }];
+    let edges = vec![GraphEdge::new(
+        "e1".to_string(),
+        "a".to_string(),
+        "b".to_string(),
+        "connects".parse().unwrap(),
+        tenant_str.to_string(),
+    )];
 
     store
         .add_nodes_and_edges_atomic(&ctx, tenant_str, nodes, edges)
+        .await
         .unwrap();
 
-    let stats = store.get_stats(ctx).unwrap();
+    let stats = store.get_stats(ctx, TemporalFilter::current()).unwrap();
     assert_eq!(stats.node_count, 2);
     assert_eq!(stats.edge_count, 1);
 }
@@ -469,7 +493,7 @@ async fn test_duckdb_entities_atomic() {
         .add_entities_atomic(&ctx, tenant_id_str, entities, edges)
         .unwrap();
 
-    let stats = store.get_stats(ctx).unwrap();
+    let stats = store.get_stats(ctx, TemporalFilter::current()).unwrap();
     assert_eq!(stats.entity_count, 1);
     assert_eq!(stats.entity_edge_count, 1);
 }
@@ -492,6 +516,7 @@ async fn test_duckdb_shortest_path() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -504,6 +529,7 @@ async fn test_duckdb_shortest_path() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -516,6 +542,7 @@ async fn test_duckdb_shortest_path() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -524,33 +551,33 @@ async fn test_duckdb_shortest_path() {
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E1".to_string(),
-                source_id: "A".to_string(),
-                target_id: "B".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E1".to_string(),
+                "A".to_string(),
+                "B".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E2".to_string(),
-                source_id: "B".to_string(),
-                target_id: "C".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E2".to_string(),
+                "B".to_string(),
+                "C".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
 
-    let path = store.shortest_path(ctx, "A", "C", Some(5)).unwrap();
+    let path = store
+        .shortest_path(ctx, "A", "C", Some(5), TemporalFilter::current())
+        .unwrap();
     assert_eq!(path.len(), 2);
     assert_eq!(path[0].id, "E1");
     assert_eq!(path[1].id, "E2");
@@ -607,6 +634,7 @@ async fn test_duckdb_parquet_export_import() {
                 label: "L".to_string(),
                 properties: json!({"k": "v"}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -620,7 +648,7 @@ async fn test_duckdb_parquet_export_import() {
         .import_from_parquet(tenant_id, &parquet_data)
         .unwrap();
 
-    let stats = store2.get_stats(ctx).unwrap();
+    let stats = store2.get_stats(ctx, TemporalFilter::current()).unwrap();
     assert_eq!(stats.node_count, 1);
 }
 
@@ -642,6 +670,7 @@ async fn test_duckdb_community_detection() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -654,6 +683,7 @@ async fn test_duckdb_community_detection() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -666,6 +696,7 @@ async fn test_duckdb_community_detection() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -674,47 +705,46 @@ async fn test_duckdb_community_detection() {
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E1".to_string(),
-                source_id: "A".to_string(),
-                target_id: "B".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E1".to_string(),
+                "A".to_string(),
+                "B".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E2".to_string(),
-                source_id: "B".to_string(),
-                target_id: "C".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E2".to_string(),
+                "B".to_string(),
+                "C".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E3".to_string(),
-                source_id: "C".to_string(),
-                target_id: "A".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E3".to_string(),
+                "C".to_string(),
+                "A".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
 
-    let communities = store.detect_communities(ctx, 2).unwrap();
+    let communities = store
+        .detect_communities(ctx, 2, TemporalFilter::current())
+        .unwrap();
     assert_eq!(communities.len(), 1);
     assert_eq!(communities[0].member_node_ids.len(), 3);
     assert!(communities[0].density >= 1.0);
@@ -757,7 +787,9 @@ async fn test_duckdb_entity_crud_and_linking() {
         .link_entities(ctx.clone(), "e1", "e2", "RELATES_TO", Some(json!({})))
         .unwrap();
 
-    let stats = store.get_stats(ctx.clone()).unwrap();
+    let stats = store
+        .get_stats(ctx.clone(), TemporalFilter::current())
+        .unwrap();
     assert_eq!(stats.entity_count, 2);
     assert_eq!(stats.entity_edge_count, 1);
 }
@@ -770,14 +802,13 @@ async fn test_duckdb_referential_integrity_violation() {
     let tenant_id = TenantId::from_str(tenant_str).unwrap();
     let ctx = TenantContext::new(tenant_id, UserId::from_str("user-1").unwrap());
 
-    let edge = GraphEdge {
-        id: "edge1".to_string(),
-        source_id: "non-existent-source".to_string(),
-        target_id: "non-existent-target".to_string(),
-        relation: "RELATES".to_string(),
-        properties: json!({}),
-        tenant_id: tenant_str.to_string(),
-    };
+    let edge = GraphEdge::new(
+        "edge1".to_string(),
+        "non-existent-source".to_string(),
+        "non-existent-target".to_string(),
+        "relates".parse().unwrap(),
+        tenant_str.to_string(),
+    );
 
     let result = store.add_edge(ctx.clone(), edge).await;
     assert!(result.is_err());
@@ -805,19 +836,19 @@ async fn test_duckdb_referential_integrity_violation() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_str.to_string(),
+                memory_id: None,
             },
         )
         .await
         .unwrap();
 
-    let edge2 = GraphEdge {
-        id: "edge2".to_string(),
-        source_id: "source".to_string(),
-        target_id: "non-existent-target".to_string(),
-        relation: "RELATES".to_string(),
-        properties: json!({}),
-        tenant_id: tenant_str.to_string(),
-    };
+    let edge2 = GraphEdge::new(
+        "edge2".to_string(),
+        "source".to_string(),
+        "non-existent-target".to_string(),
+        "relates".parse().unwrap(),
+        tenant_str.to_string(),
+    );
 
     let result2 = store.add_edge(ctx, edge2).await;
     assert!(result2.is_err());
@@ -854,6 +885,7 @@ async fn test_duckdb_search_edge_cases() {
                 label: "Node".to_string(),
                 properties: json!({"desc": "Special characters like % _ and ' quotes"}),
                 tenant_id: tenant_str.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -890,6 +922,7 @@ async fn test_duckdb_detect_communities_multi_cluster() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -902,6 +935,7 @@ async fn test_duckdb_detect_communities_multi_cluster() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -909,14 +943,13 @@ async fn test_duckdb_detect_communities_multi_cluster() {
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E1".to_string(),
-                source_id: "A1".to_string(),
-                target_id: "A2".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E1".to_string(),
+                "A1".to_string(),
+                "A2".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
@@ -929,6 +962,7 @@ async fn test_duckdb_detect_communities_multi_cluster() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -941,6 +975,7 @@ async fn test_duckdb_detect_communities_multi_cluster() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -948,19 +983,20 @@ async fn test_duckdb_detect_communities_multi_cluster() {
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "E2".to_string(),
-                source_id: "B1".to_string(),
-                target_id: "B2".to_string(),
-                relation: "R".to_string(),
-                properties: json!({}),
-                tenant_id: tenant_id.to_string(),
-            },
+            GraphEdge::new(
+                "E2".to_string(),
+                "B1".to_string(),
+                "B2".to_string(),
+                "r".parse().unwrap(),
+                tenant_id.to_string(),
+            ),
         )
         .await
         .unwrap();
 
-    let communities = store.detect_communities(ctx, 2).unwrap();
+    let communities = store
+        .detect_communities(ctx, 2, TemporalFilter::current())
+        .unwrap();
     assert!(communities.len() >= 2);
 }
 
@@ -980,10 +1016,12 @@ async fn test_duckdb_tenant_isolation_atomic() {
         label: "L".to_string(),
         properties: json!({}),
         tenant_id: tenant1.to_string(),
+        memory_id: None,
     }];
 
     store
         .add_nodes_and_edges_atomic(&ctx1, tenant1, nodes1, vec![])
+        .await
         .unwrap();
 
     let tenant2 = "tenant2";
@@ -997,12 +1035,15 @@ async fn test_duckdb_tenant_isolation_atomic() {
         label: "L".to_string(),
         properties: json!({}),
         tenant_id: tenant1.to_string(),
+        memory_id: None,
     }];
 
-    let result = store.add_nodes_and_edges_atomic(&ctx2, tenant2, nodes2, vec![]);
+    let result = store
+        .add_nodes_and_edges_atomic(&ctx2, tenant2, nodes2, vec![])
+        .await;
     assert!(result.is_err());
 
-    let stats2 = store.get_stats(ctx2).unwrap();
+    let stats2 = store.get_stats(ctx2, TemporalFilter::current()).unwrap();
     assert_eq!(stats2.node_count, 0);
 }
 
@@ -1016,7 +1057,7 @@ async fn test_duckdb_soft_delete_node_not_found() {
         UserId::from_str("user-1").unwrap(),
     );
 
-    let result = store.soft_delete_node(ctx, "non-existent");
+    let result = store.soft_delete_node(ctx, "non-existent").await;
     assert!(result.is_err());
     match result {
         Err(storage::graph_duckdb::GraphError::NodeNotFound(_)) => {}
@@ -1037,7 +1078,9 @@ async fn test_duckdb_find_path_max_depth_exceeded() {
         UserId::from_str("user-1").unwrap(),
     );
 
-    let result = store.find_path(ctx.clone(), "A", "B", 5).await;
+    let result = store
+        .find_path(ctx.clone(), "A", "B", 5, TemporalFilter::current())
+        .await;
     assert!(result.is_err());
     match result {
         Err(err) => {
@@ -1053,7 +1096,7 @@ async fn test_duckdb_find_path_max_depth_exceeded() {
         Ok(_) => panic!("Expected error, got Ok"),
     }
 
-    let result_shortest = store.shortest_path(ctx, "A", "B", Some(5));
+    let result_shortest = store.shortest_path(ctx, "A", "B", Some(5), TemporalFilter::current());
     assert!(result_shortest.is_err());
     match result_shortest {
         Err(storage::graph_duckdb::GraphError::MaxDepthExceeded(_)) => {}
@@ -1095,6 +1138,7 @@ async fn test_duckdb_serialization_error() {
         label: "L".to_string(),
         properties: json!({}),
         tenant_id: tenant_id.to_string(),
+        memory_id: None,
     };
 
     let result = store.add_node(ctx.clone(), node).await;
@@ -1217,7 +1261,10 @@ async fn test_duckdb_edge_not_found() {
         UserId::from_str("user-1").unwrap(),
     );
 
-    let neighbors = store.get_neighbors(ctx, "non-existent").await.unwrap();
+    let neighbors = store
+        .get_neighbors(ctx, "non-existent", TemporalFilter::current())
+        .await
+        .unwrap();
     assert!(neighbors.is_empty());
 }
 #[tokio::test]
@@ -1237,6 +1284,7 @@ async fn test_duckdb_invalid_tenant_context() {
         label: "L".to_string(),
         properties: json!({}),
         tenant_id: tenant2.to_string(),
+        memory_id: None,
     };
 
     let result = store.add_node(ctx, node).await;
@@ -1421,7 +1469,9 @@ async fn test_duckdb_detect_communities_empty_graph() {
     );
 
     // Test with empty graph (no nodes)
-    let communities = store.detect_communities(ctx.clone(), 2).unwrap();
+    let communities = store
+        .detect_communities(ctx.clone(), 2, TemporalFilter::current())
+        .unwrap();
     assert!(
         communities.is_empty(),
         "Empty graph should have no communities"
@@ -1436,19 +1486,24 @@ async fn test_duckdb_detect_communities_empty_graph() {
                 label: "L".to_string(),
                 properties: json!({}),
                 tenant_id: tenant_id.to_string(),
+                memory_id: None,
             },
         )
         .await
         .unwrap();
 
-    let communities = store.detect_communities(ctx.clone(), 2).unwrap();
+    let communities = store
+        .detect_communities(ctx.clone(), 2, TemporalFilter::current())
+        .unwrap();
     assert!(
         communities.is_empty(),
         "Single node with min_community_size=2 should not form a community"
     );
 
     // Test with min_community_size=1 to verify single nodes can form communities
-    let communities_single = store.detect_communities(ctx, 1).unwrap();
+    let communities_single = store
+        .detect_communities(ctx, 1, TemporalFilter::current())
+        .unwrap();
     assert_eq!(
         communities_single.len(),
         1,
@@ -1492,6 +1547,7 @@ async fn test_duckdb_concurrent_readers_plus_writer_qps_scaling() {
                     label: "Seed".to_string(),
                     properties: json!({"i": i}),
                     tenant_id: tenant.to_string(),
+                    memory_id: None,
                 },
             )
             .await
@@ -1517,6 +1573,7 @@ async fn test_duckdb_concurrent_readers_plus_writer_qps_scaling() {
                         label: "Written".to_string(),
                         properties: json!({}),
                         tenant_id: "tenant-concurrent-rw".to_string(),
+                        memory_id: None,
                     },
                 )
                 .await
@@ -1532,7 +1589,9 @@ async fn test_duckdb_concurrent_readers_plus_writer_qps_scaling() {
         let rctx = ctx.clone();
         reader_handles.push(tokio::spawn(async move {
             for _ in 0..reads_per_reader {
-                let _ = s.get_stats(rctx.clone()).unwrap();
+                let _ = s
+                    .get_stats(rctx.clone(), TemporalFilter::current())
+                    .unwrap();
             }
         }));
     }
@@ -1582,6 +1641,7 @@ async fn test_duckdb_round_trip_full_plus_deltas_restore() {
                 label: "Alpha".to_string(),
                 properties: json!({"v": 1}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -1594,6 +1654,7 @@ async fn test_duckdb_round_trip_full_plus_deltas_restore() {
                 label: "Beta".to_string(),
                 properties: json!({"v": 2}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -1620,6 +1681,7 @@ async fn test_duckdb_round_trip_full_plus_deltas_restore() {
                 label: "Gamma".to_string(),
                 properties: json!({"v": 3}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -1627,14 +1689,13 @@ async fn test_duckdb_round_trip_full_plus_deltas_restore() {
     store
         .add_edge(
             ctx.clone(),
-            GraphEdge {
-                id: "edge-ac".to_string(),
-                source_id: "node-a".to_string(),
-                target_id: "node-c".to_string(),
-                relation: "LINKS".to_string(),
-                properties: json!({}),
-                tenant_id: tenant.to_string(),
-            },
+            GraphEdge::new(
+                "edge-ac".to_string(),
+                "node-a".to_string(),
+                "node-c".to_string(),
+                "links".parse().unwrap(),
+                tenant.to_string(),
+            ),
         )
         .await
         .unwrap();
@@ -1651,7 +1712,9 @@ async fn test_duckdb_round_trip_full_plus_deltas_restore() {
         TenantId::from_str(tenant).unwrap(),
         UserId::from_str("user-1").unwrap(),
     );
-    let stats_after_full = store2.get_stats(ctx2.clone()).unwrap();
+    let stats_after_full = store2
+        .get_stats(ctx2.clone(), TemporalFilter::current())
+        .unwrap();
     assert_eq!(stats_after_full.node_count, 2);
     assert_eq!(stats_after_full.edge_count, 0);
 
@@ -1659,11 +1722,16 @@ async fn test_duckdb_round_trip_full_plus_deltas_restore() {
         .import_delta_from_parquet(tenant, &delta_data)
         .unwrap();
 
-    let stats_after_delta = store2.get_stats(ctx2.clone()).unwrap();
+    let stats_after_delta = store2
+        .get_stats(ctx2.clone(), TemporalFilter::current())
+        .unwrap();
     assert_eq!(stats_after_delta.node_count, 3);
     assert_eq!(stats_after_delta.edge_count, 1);
 
-    let neighbors = store2.get_neighbors(ctx2, "node-a").await.unwrap();
+    let neighbors = store2
+        .get_neighbors(ctx2, "node-a", TemporalFilter::current())
+        .await
+        .unwrap();
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].1.id, "node-c");
 }
@@ -1685,6 +1753,7 @@ async fn test_duckdb_delta_with_no_events_is_noop() {
                 label: "Only".to_string(),
                 properties: json!({}),
                 tenant_id: tenant.to_string(),
+                memory_id: None,
             },
         )
         .await
@@ -1716,6 +1785,366 @@ async fn test_duckdb_delta_with_no_events_is_noop() {
         TenantId::from_str(tenant).unwrap(),
         UserId::from_str("user-1").unwrap(),
     );
-    let stats = store2.get_stats(ctx2).unwrap();
+    let stats = store2.get_stats(ctx2, TemporalFilter::current()).unwrap();
     assert_eq!(stats.node_count, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Bi-temporal reads (tasks 1.6, 1.7)
+// ---------------------------------------------------------------------------
+
+mod temporal {
+    use super::*;
+    use chrono::Duration;
+    use proptest::prelude::*;
+    use storage::graph::{EdgeInvalidation, EdgeRelation};
+
+    fn ctx(t: &str) -> TenantContext {
+        TenantContext::new(
+            TenantId::new(t.to_string()).unwrap(),
+            UserId::new("u".to_string()).unwrap(),
+        )
+    }
+
+    fn node(id: &str, t: &str) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            label: id.to_string(),
+            properties: json!({}),
+            tenant_id: t.to_string(),
+            memory_id: None,
+        }
+    }
+
+    async fn chain_store(t: &str) -> DuckDbGraphStore {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        for id in ["a", "b", "c"] {
+            store.add_node(ctx(t), node(id, t)).await.unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn add_edge_rejects_invalid_at_and_non_finite_weight() {
+        let t = "temporal-reject";
+        let store = chain_store(t).await;
+        let mut closed = GraphEdge::new("e-closed", "a", "b", EdgeRelation::RelatedTo, t);
+        closed.invalid_at = Some(Utc::now());
+        assert!(store.add_edge(ctx(t), closed).await.is_err());
+        for w in [f64::NAN, f64::INFINITY, -1.0, 2e6] {
+            let mut e = GraphEdge::new("e-w", "a", "b", EdgeRelation::RelatedTo, t);
+            e.weight = w;
+            assert!(store.add_edge(ctx(t), e).await.is_err(), "weight {w}");
+        }
+        let stats = store.get_stats(ctx(t), TemporalFilter::current()).unwrap();
+        assert_eq!(stats.edge_count, 0);
+    }
+
+    #[tokio::test]
+    async fn re_adding_an_edge_refreshes_properties_and_keeps_created_at() {
+        let t = "temporal-readd";
+        let store = chain_store(t).await;
+        let mut e = GraphEdge::new("e-ab", "a", "b", EdgeRelation::RelatedTo, t);
+        e.properties = json!({"v": 1});
+        store.add_edge(ctx(t), e.clone()).await.unwrap();
+        let first = store
+            .get_neighbors(ctx(t), "a", TemporalFilter::current())
+            .await
+            .unwrap();
+        e.properties = json!({"v": 2});
+        e.weight = 0.25;
+        store.add_edge(ctx(t), e).await.unwrap();
+        let second = store
+            .get_neighbors(ctx(t), "a", TemporalFilter::current())
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0.properties, json!({"v": 2}));
+        assert_eq!(second[0].0.weight, 0.25);
+        assert_eq!(second[0].0.valid_from, first[0].0.valid_from);
+    }
+
+    #[tokio::test]
+    async fn invalidated_edge_hidden_now_visible_as_of_before() {
+        let t = "temporal-1";
+        let store = chain_store(t).await;
+        let now = Utc::now();
+        let mut e = GraphEdge::new("e-ab", "a", "b", EdgeRelation::RelatedTo, t);
+        e.valid_from = Some(now - Duration::days(10));
+        store.add_edge(ctx(t), e).await.unwrap();
+        let mut e2 = GraphEdge::new("e-bc", "b", "c", EdgeRelation::DependsOn, t);
+        e2.valid_from = Some(now - Duration::days(10));
+        store.add_edge(ctx(t), e2).await.unwrap();
+
+        let matched = store
+            .invalidate_edges(
+                ctx(t),
+                EdgeInvalidation {
+                    edge_ids: vec!["e-ab".into(), "unknown".into()],
+                    invalid_at: now - Duration::days(1),
+                    invalidated_by: Some("e-super".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(matched, 1, "unknown ids are ignored");
+
+        let current = TemporalFilter::current();
+        let before = TemporalFilter::as_of(now - Duration::days(5));
+        let before_valid = TemporalFilter::as_of(now - Duration::days(20));
+
+        assert!(
+            store
+                .get_neighbors(ctx(t), "a", current)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let old = store.get_neighbors(ctx(t), "a", before).await.unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(
+            old[0].0.invalid_at.map(|d| d.timestamp()),
+            Some((now - Duration::days(1)).timestamp())
+        );
+        assert!(
+            store
+                .get_neighbors(ctx(t), "a", before_valid)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            store.find_related(ctx(t), "a", 2, current).unwrap().len(),
+            0
+        );
+        assert_eq!(store.find_related(ctx(t), "a", 2, before).unwrap().len(), 2);
+        assert!(
+            store
+                .shortest_path(ctx(t), "a", "c", Some(3), current)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .shortest_path(ctx(t), "a", "c", Some(3), before)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .find_path(ctx(t), "a", "c", 3, current)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.get_stats(ctx(t), current).unwrap().edge_count, 1);
+        assert_eq!(store.get_stats(ctx(t), before).unwrap().edge_count, 2);
+        let has_a = |cs: &Vec<storage::graph_duckdb::Community>| {
+            cs.iter()
+                .any(|c| c.member_node_ids.iter().any(|n| n == "a"))
+        };
+        assert!(!has_a(
+            &store.detect_communities(ctx(t), 2, current).unwrap()
+        ));
+        assert!(has_a(&store.detect_communities(ctx(t), 2, before).unwrap()));
+
+        // Min-merge: a later invalidation does not move invalid_at forward...
+        store
+            .invalidate_edges(
+                ctx(t),
+                EdgeInvalidation {
+                    edge_ids: vec!["e-ab".into()],
+                    invalid_at: now,
+                    invalidated_by: Some("later".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let old = store.get_neighbors(ctx(t), "a", before).await.unwrap();
+        assert_eq!(old.len(), 1);
+        // ...and invalidating never deletes.
+        assert_eq!(store.get_stats(ctx(t), before).unwrap().edge_count, 2);
+    }
+
+    #[tokio::test]
+    async fn future_valid_from_is_hidden_until_then() {
+        let t = "temporal-2";
+        let store = chain_store(t).await;
+        let mut e = GraphEdge::new("e-future", "a", "b", EdgeRelation::References, t);
+        e.valid_from = Some(Utc::now() + Duration::days(1));
+        store.add_edge(ctx(t), e).await.unwrap();
+        assert!(
+            store
+                .get_neighbors(ctx(t), "a", TemporalFilter::current())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let later = TemporalFilter::as_of(Utc::now() + Duration::days(2));
+        assert_eq!(
+            store.get_neighbors(ctx(t), "a", later).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_edges_is_tenant_scoped_and_bounded() {
+        let store = chain_store("temporal-3").await;
+        store
+            .add_edge(
+                ctx("temporal-3"),
+                GraphEdge::new("e1", "a", "b", EdgeRelation::RelatedTo, "temporal-3"),
+            )
+            .await
+            .unwrap();
+        let inv = EdgeInvalidation {
+            edge_ids: vec!["e1".into()],
+            invalid_at: Utc::now(),
+            invalidated_by: None,
+        };
+        assert_eq!(
+            store
+                .invalidate_edges(ctx("other-tenant"), inv.clone())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .get_neighbors(ctx("temporal-3"), "a", TemporalFilter::current())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let empty = EdgeInvalidation {
+            edge_ids: vec![],
+            ..inv.clone()
+        };
+        assert!(
+            store
+                .invalidate_edges(ctx("temporal-3"), empty)
+                .await
+                .is_err()
+        );
+        let too_many = EdgeInvalidation {
+            edge_ids: (0..501).map(|i| format!("x{i}")).collect(),
+            ..inv
+        };
+        assert!(
+            store
+                .invalidate_edges(ctx("temporal-3"), too_many)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn soft_delete_by_memory_id_column() {
+        let t = "temporal-4";
+        let store = chain_store(t).await;
+        let mut m = node("mem-node", t);
+        m.memory_id = Some("mem-9".into());
+        store.add_node(ctx(t), m).await.unwrap();
+        store
+            .add_edge(
+                ctx(t),
+                GraphEdge::new("e-m", "mem-node", "a", EdgeRelation::RelatedTo, t),
+            )
+            .await
+            .unwrap();
+        let mut by_prop = node("prop-node", t);
+        by_prop.properties = json!({"source_memory_id": "mem-9"});
+        store.add_node(ctx(t), by_prop).await.unwrap();
+        let mut other = node("other-node", t);
+        other.properties = json!({"source_memory_id": "mem-99"});
+        store.add_node(ctx(t), other).await.unwrap();
+
+        let deleted = GraphStore::soft_delete_nodes_by_source_memory_id(&store, ctx(t), "mem-9")
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(
+            store
+                .get_neighbors(ctx(t), "a", TemporalFilter::current())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search_nodes(ctx(t), "other-node", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Raw edge rows for the predicate-equivalence property.
+    #[derive(Debug, Clone)]
+    struct RawEdge {
+        valid_from_h: i64,
+        invalid_at_h: Option<i64>,
+        deleted_h: Option<i64>,
+    }
+
+    fn raw_edge() -> impl Strategy<Value = RawEdge> {
+        (
+            -500i64..500,
+            proptest::option::of(-500i64..500),
+            proptest::option::of(-500i64..-1),
+        )
+            .prop_map(|(v, i, d)| RawEdge {
+                valid_from_h: v,
+                invalid_at_h: i,
+                deleted_h: d,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+        /// The cheap current-state predicate equals the full D2 predicate at
+        /// `valid_at = known_at = now` when nothing was written in the future.
+        #[test]
+        fn current_state_shortcut_equals_full_predicate(edges in proptest::collection::vec(raw_edge(), 200)) {
+            let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+            let handle = store.db_handle();
+            let conn = handle.lock();
+            let now = storage::graph::now_micros();
+            let h = |x: i64| storage::graph::format_sql_ts(now + Duration::hours(x));
+            for (i, e) in edges.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO memory_edges (id, source_id, target_id, relation, properties, tenant_id, \
+                     weight, created_at, valid_from, invalid_at, deleted_at, seq) \
+                     VALUES (?, 's', 't', 'related_to', '{}', 'tp', 1.0, CAST(? AS TIMESTAMP), \
+                     CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?)",
+                    duckdb::params![
+                        format!("e{i}"),
+                        h(-600),
+                        h(e.valid_from_h),
+                        e.invalid_at_h.map(h),
+                        e.deleted_h.map(h),
+                        i as i64
+                    ],
+                ).unwrap();
+            }
+            let at = TemporalFilter { valid_at: now, known_at: now };
+            let (full, binds) = at.sql_predicate("e");
+            let ids = |sql: String, b: Vec<String>| -> Vec<String> {
+                let mut stmt = conn.prepare(&sql).unwrap();
+                stmt.query_map(duckdb::params_from_iter(b.iter()), |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            let a = ids(format!("SELECT id FROM memory_edges e WHERE {full} ORDER BY id"), binds.to_vec());
+            let short = TemporalFilter::current_state_predicate("e");
+            let ts = storage::graph::format_sql_ts(now);
+            let b = ids(format!("SELECT id FROM memory_edges e WHERE {short} ORDER BY id"), vec![ts.clone(), ts]);
+            prop_assert_eq!(a, b);
+        }
+    }
 }

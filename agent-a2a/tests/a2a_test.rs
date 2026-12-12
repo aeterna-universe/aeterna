@@ -204,6 +204,8 @@ async fn test_interactive_identity_access_with_trusted_headers_reaches_health_ha
         enabled: true,
         trusted_identity: TrustedIdentityConfig {
             enabled: true,
+            proxy_header: "x-aeterna-authenticated".to_string(),
+            proxy_header_value: "true".to_string(),
             role_mappings: vec![RoleMapping {
                 group: "aeterna-users".to_string(),
                 roles: vec!["viewer".to_string()],
@@ -216,6 +218,7 @@ async fn test_interactive_identity_access_with_trusted_headers_reaches_health_ha
         .oneshot(
             Request::builder()
                 .uri("/health")
+                .header("x-aeterna-authenticated", "true")
                 .header("x-auth-request-email", "alice@example.com")
                 .header("x-auth-request-user", "okta|alice")
                 .header("x-auth-request-groups", "aeterna-users,aeterna-admins")
@@ -371,6 +374,8 @@ async fn test_interactive_identity_supports_tenant_mapping_pattern() {
         enabled: true,
         trusted_identity: TrustedIdentityConfig {
             enabled: true,
+            proxy_header: "x-aeterna-authenticated".to_string(),
+            proxy_header_value: "true".to_string(),
             tenant_mapping: agent_a2a::config::TenantMappingConfig {
                 pattern: "tenant::{tenant}".to_string(),
                 default_tenant: None,
@@ -387,6 +392,7 @@ async fn test_interactive_identity_supports_tenant_mapping_pattern() {
         .oneshot(
             Request::builder()
                 .uri("/health")
+                .header("x-aeterna-authenticated", "true")
                 .header("x-auth-request-email", "alice@example.com")
                 .header("x-auth-request-user", "okta|alice")
                 .header("x-auth-request-groups", "aeterna-users")

@@ -28,8 +28,9 @@ pub use cca::{
     CcaConfig, ContextArchitectConfig, HindsightConfig, MetaAgentConfig, NoteTakingConfig,
 };
 pub use config::{
-    AdminBootstrapConfig, Config, DeploymentConfig, GraphConfig, JobConfig, KnowledgeRepoConfig,
-    KubernetesAuthConfig, MemoryConfig, ObservabilityConfig, PluginAuthConfig, ProviderConfig,
+    AdminBootstrapConfig, Config, DeploymentConfig, GraphConfig, GraphRetrievalConfig,
+    GraphRetrievalDefaultMode, JobConfig, KnowledgeRepoConfig, KubernetesAuthConfig, LinkerConfig,
+    MemoryConfig, ObservabilityConfig, PluginAuthConfig, PprConfig, ProviderConfig,
     ProvisioningConfig, ReasoningConfig, RlmConfig, SyncConfig, ToolConfig,
 };
 pub use file_loader::{load_from_file, load_from_toml, load_from_yaml};

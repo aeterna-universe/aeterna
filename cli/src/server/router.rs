@@ -16,29 +16,76 @@ use tower_http::trace::TraceLayer;
 
 use super::auth_middleware::AuthenticationLayer;
 use super::{
-    AppState, admin_sync, backup_api, bootstrap_api, govern_api, graph_digest_api, health,
-    knowledge_api, lifecycle_api, manifest_api, mcp_transport, memory_api, org_api, plugin_auth,
-    project_api, role_grants, service_tokens, sessions, sync, team_api, tenant_api,
-    tenant_events_api, tenant_wiring_api, user_api, webhooks,
+    AppState, admin_sync, backup_api, bootstrap_api, gdpr_api, govern_api, governance_api,
+    graph_digest_api, health, knowledge_api, lifecycle_api, manifest_api, mcp_transport,
+    memory_api, org_api, plugin_auth, project_api, role_grants, service_tokens, sessions, sync,
+    team_api, tenant_api, tenant_events_api, tenant_wiring_api, user_api, webhooks,
 };
 
+/// Admin routes of `protected_api` that also accept service tokens. Their
+/// handlers authorise a service principal by capability
+/// (`tenant_api::require_platform_admin_or_scope`) and a user as
+/// PlatformAdmin; see `docs/security/tenant-provisioning-security.md` §2.
+/// Every other protected route refuses service tokens
+/// (`service_token_not_accepted`).
+pub(crate) const SERVICE_TOKEN_ADMIN_ROUTES: &[(&str, &str)] = &[
+    // tenants:read
+    ("GET", "/admin/accounts"),
+    ("GET", "/admin/accounts/{account}"),
+    ("GET", "/admin/accounts/{account}/tenants"),
+    ("GET", "/admin/tenants"),
+    ("GET", "/admin/tenants/{tenant}"),
+    // tenants:provision
+    ("POST", "/admin/tenants/provision"),
+    // tenants:diff
+    ("POST", "/admin/tenants/diff"),
+    // tenants:render
+    ("GET", "/admin/tenants/{slug}/manifest"),
+    // tenants:watch
+    ("GET", "/admin/tenants/{slug}/events"),
+    // connections:manage
+    (
+        "POST",
+        "/admin/git-provider-connections/{connection_id}/tenants/{tenant}",
+    ),
+    (
+        "DELETE",
+        "/admin/git-provider-connections/{connection_id}/tenants/{tenant}",
+    ),
+];
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let auth_layer = AuthenticationLayer::new(state.plugin_auth_state.clone());
+    let auth_layer = AuthenticationLayer::new(state.plugin_auth_state.clone())
+        .with_membership_gate(state.clone());
 
     // Routes excluded from the global auth layer:
     // - Health probes: /health, /live, /ready
     // - Auth bootstrap: /api/v1/auth/plugin/{bootstrap,refresh,logout}
+    // - The GitHub webhook, authenticated by the HMAC signature of each
+    //   delivery (GitHub cannot present a bearer token)
+    // The authentication endpoints are rate limited per client across
+    // replicas (`auth_rate_limit`).
+    let auth_limit = axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::auth_rate_limit::limit_auth_requests,
+    );
     let unauthenticated = Router::new()
         .merge(health::router(state.clone()))
-        .nest("/api/v1", plugin_auth::router(state.clone()))
-        .nest("/api/v1", plugin_auth::web_oauth_router(state.clone()));
+        .nest(
+            "/api/v1",
+            plugin_auth::router(state.clone()).layer(auth_limit.clone()),
+        )
+        .nest(
+            "/api/v1",
+            plugin_auth::web_oauth_router(state.clone()).layer(auth_limit),
+        )
+        .nest("/api/v1", webhooks::router(state.clone()));
 
     // All other /api/v1/* routes go through the auth layer.
     let protected_api = Router::new()
         .merge(knowledge_api::router(state.clone()))
-        .merge(knowledge::api::router(state.governance_dashboard.clone()))
+        .merge(governance_api::router(state.clone()))
         .merge(sessions::router(state.clone()))
-        .merge(webhooks::router(state.clone()))
         .merge(admin_sync::router(state.clone()))
         // B2 task 6.1: PA-only bootstrap introspection. Returns the
         // per-pod phase log captured during startup.
@@ -66,20 +113,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(service_tokens::router(state.clone()))
         .merge(govern_api::router(state.clone()))
         .merge(sync::router(state.clone()))
-        .merge(memory_api::router(state.clone()))
         .merge(backup_api::router(state.clone()))
+        .merge(gdpr_api::router(state.clone()))
         .merge(lifecycle_api::router(state.clone()))
         .merge(graph_digest_api::router(state.clone()))
         .merge(plugin_auth::admin_session_router(state.clone()))
-        .layer(auth_layer.clone());
+        .layer(
+            auth_layer
+                .clone()
+                .accepting_service_tokens_on(SERVICE_TOKEN_ADMIN_ROUTES),
+        );
 
-    let protected_mcp =
-        mcp_transport::router(state.mcp_server.clone(), state.clone()).layer(auth_layer.clone());
+    // Routes that also accept service tokens; their handlers validate them
+    // (`service_token_validator`) and resolve users as usual.
+    let service_api =
+        memory_api::router(state.clone()).layer(auth_layer.clone().accepting_service_tokens());
+
+    let protected_mcp = mcp_transport::router(state.mcp_server.clone(), state.clone())
+        .layer(auth_layer.clone().accepting_service_tokens());
 
     let protected_openspec = knowledge_api::router(state.clone()).layer(auth_layer);
 
     let mut app = unauthenticated
         .nest("/api/v1", protected_api)
+        .nest("/api/v1", service_api)
         .nest("/mcp", protected_mcp)
         .nest("/openspec/v1", protected_openspec)
         .nest("/ws", state.ws_server.clone().router())
@@ -154,7 +211,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn(record_http_metrics))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer())
         .layer(TraceLayer::new_for_http())
         .fallback(not_found)
 }
@@ -162,7 +219,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[tracing::instrument(skip_all, fields(method, path))]
 async fn record_http_metrics(request: Request, next: axum::middleware::Next) -> impl IntoResponse {
     let method = request.method().to_string();
-    let path = request.uri().path().to_string();
+    // The route template (`/api/v1/knowledge/{id}`), never the raw path:
+    // labels stay bounded whatever paths clients send.
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let start = Instant::now();
     let response = next.run(request).await;
     let status = response.status().as_u16().to_string();
@@ -183,6 +245,44 @@ async fn record_http_metrics(request: Request, next: axum::middleware::Next) -> 
     .record(start.elapsed().as_secs_f64() * 1000.0);
 
     response
+}
+
+/// Cross-origin access: only the origins listed in
+/// `AETERNA_CORS_ALLOWED_ORIGINS` (comma-separated, e.g.
+/// `https://admin.example.com`). Without a list no cross-origin request is
+/// allowed, except under the development flag
+/// (`AETERNA_ALLOW_PERMISSIVE_AUTH=dev`), where any origin is.
+fn cors_layer() -> CorsLayer {
+    cors_layer_for(
+        std::env::var("AETERNA_CORS_ALLOWED_ORIGINS")
+            .ok()
+            .as_deref(),
+        std::env::var("AETERNA_ALLOW_PERMISSIVE_AUTH")
+            .ok()
+            .as_deref()
+            == Some("dev"),
+    )
+}
+
+fn cors_layer_for(origins: Option<&str>, dev: bool) -> CorsLayer {
+    let listed: Vec<axum::http::HeaderValue> = origins
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
+        .collect();
+    if listed.is_empty() {
+        return if dev {
+            CorsLayer::permissive()
+        } else {
+            CorsLayer::new()
+        };
+    }
+    CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::list(listed))
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
 }
 
 #[tracing::instrument(skip_all)]
@@ -349,6 +449,80 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn preflight_origin(layer: CorsLayer, origin: &str) -> Option<String> {
+        let app = Router::new()
+            .route("/x", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(layer);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/x")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn cross_origin_access_is_limited_to_the_configured_origins() {
+        let ok = "https://admin.example.com";
+        let evil = "https://evil.example.net";
+        assert_eq!(
+            preflight_origin(cors_layer_for(None, false), evil).await,
+            None
+        );
+        assert_eq!(
+            preflight_origin(cors_layer_for(Some(ok), false), ok)
+                .await
+                .as_deref(),
+            Some(ok)
+        );
+        assert_eq!(
+            preflight_origin(cors_layer_for(Some(ok), false), evil).await,
+            None
+        );
+        assert!(
+            preflight_origin(cors_layer_for(None, true), evil)
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_metrics_are_labelled_by_route_template() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let app = Router::new()
+            .route(
+                "/items/{id}",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn(record_http_metrics));
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/items/secret-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let rendered = handle.render();
+        assert!(!rendered.contains("secret-123"), "{rendered}");
+        assert!(rendered.contains("/items/{id}"), "{rendered}");
     }
 
     #[tokio::test]

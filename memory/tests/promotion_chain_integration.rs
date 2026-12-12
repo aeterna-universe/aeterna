@@ -10,16 +10,26 @@ use knowledge::repository::GitRepository;
 use memory::manager::MemoryManager;
 use memory::providers::MockProvider;
 use mk_core::traits::MemoryProviderAdapter;
-use mk_core::types::{MemoryEntry, MemoryLayer, TenantContext, TenantId, UserId};
+use mk_core::types::{MemoryEntry, MemoryLayer, MemoryScope, TenantContext, TenantId, UserId};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
+/// A user in session `s1` of project `p1` (team `t1`, org `o1`): every layer
+/// is visible and writable (`memory::scope`).
 fn test_ctx() -> TenantContext {
-    TenantContext::new(
+    let mut ctx = TenantContext::new(
         TenantId::from_str("test-tenant").unwrap(),
         UserId::from_str("test-user").unwrap(),
-    )
+    );
+    ctx.scope = MemoryScope {
+        session_id: Some("s1".to_string()),
+        project_id: Some("p1".to_string()),
+        team_id: Some("t1".to_string()),
+        org_id: Some("o1".to_string()),
+        ..MemoryScope::default()
+    };
+    ctx
 }
 
 /// Helper to create a memory entry with high importance metadata so it qualifies for promotion.

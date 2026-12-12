@@ -3,43 +3,25 @@ import type { AeternaClient } from "../client.js";
 
 const z = tool.schema;
 
+/** A tool result as text: the server's JSON, indented. */
+const show = (title: string, result: unknown): string =>
+  `${title}\n${JSON.stringify(result, null, 2)}`;
+
+/**
+ * Graph tools. Each calls the server tool of the same name over MCP
+ * (`graph_query`, `graph_neighbors`, `graph_path`) and shows its result.
+ */
 export const createGraphTools = (client: AeternaClient): Record<string, ToolDefinition> => ({
   aeterna_graph_query: tool({
-    description: "Query memory relationships and traversals in the knowledge graph",
+    description: "Find nodes of the memory graph matching a query",
     args: {
-      startNodeId: z.string().describe("Starting memory/node ID"),
-      relations: z.array(z.string()).optional()
-        .describe("Relationship types to follow (e.g., 'references', 'implements')"),
-      depth: z.number().min(1).max(5).optional()
-        .describe("Traversal depth (default: 2)"),
+      query: z.string().describe("Search query for finding nodes"),
       limit: z.number().min(1).max(100).optional()
-        .describe("Max results (default: 50)"),
-      direction: z.enum(["outgoing", "incoming", "both"] as const).optional()
-        .describe("Direction of traversal (default: outgoing)"),
+        .describe("Max results (default: 10)"),
     },
     async execute(args, _context) {
-      const result = await client.graphQuery({
-        startNodeId: args.startNodeId,
-        relations: args.relations,
-        depth: args.depth ?? 2,
-        limit: args.limit ?? 50,
-        direction: args.direction ?? "outgoing",
-      });
-
-      if (result.nodes.length === 0) {
-        return `No related nodes found for: ${args.startNodeId}`;
-      }
-
-      const nodesList = result.nodes.map((n) => `  [${n.id}] ${n.label}: ${Object.keys(n.properties).join(", ")}`);
-      const edgesList = result.edges.map((e) => `  ${e.source} -> ${e.target} (${e.relation})`);
-      const pathsSection = result.paths
-        ? result.paths.map(
-            (p, i) => `Path ${i + 1}: ${p.nodes.join(" -> ")} (weight: ${p.totalWeight})`
-          )
-            .join("\n")
-        : "";
-
-      return `Found ${result.nodes.length} nodes:\n${nodesList}\n\nRelationships:\n${edgesList}\n\n${pathsSection}`;
+      const result = await client.graphQuery({ query: args.query, limit: args.limit });
+      return show(`Graph nodes for "${args.query}":`, result);
     },
   }),
 
@@ -47,28 +29,18 @@ export const createGraphTools = (client: AeternaClient): Record<string, ToolDefi
     description: "Find memories directly related to a given memory",
     args: {
       nodeId: z.string().describe("Memory/node ID"),
-      relations: z.array(z.string()).optional()
-        .describe("Filter by relationship types"),
-      depth: z.number().min(1).max(3).optional()
-        .describe("Search depth (default: 2)"),
-      limit: z.number().min(1).max(50).optional()
-        .describe("Max results (default: 20)"),
+      depth: z.number().min(1).max(5).optional()
+        .describe("Traversal depth in hops (default: 1)"),
+      asOf: z.string().optional()
+        .describe("RFC3339 instant: only relationships valid then (default: now)"),
     },
     async execute(args, _context) {
       const result = await client.graphNeighbors({
         nodeId: args.nodeId,
-        relations: args.relations,
-        depth: args.depth ?? 2,
-        limit: args.limit ?? 20,
+        depth: args.depth,
+        asOf: args.asOf,
       });
-
-      if (result.nodes.length === 0) {
-        return `No neighbors found for: ${args.nodeId}`;
-      }
-
-      return result.nodes
-        .map((n) => `- [${n.id}] ${n.label}: ${n.properties.description ?? "No description"}`)
-        .join("\n");
+      return show(`Neighbors of ${args.nodeId}:`, result);
     },
   }),
 
@@ -77,26 +49,19 @@ export const createGraphTools = (client: AeternaClient): Record<string, ToolDefi
     args: {
       sourceId: z.string().describe("Source memory/node ID"),
       targetId: z.string().describe("Target memory/node ID"),
-      maxDepth: z.number().min(1).max(10).optional()
-        .describe("Maximum path depth (default: 5)"),
-      relations: z.array(z.string()).optional()
-        .describe("Relationship types to traverse"),
+      maxHops: z.number().min(1).max(10).optional()
+        .describe("Maximum path length (default: 5)"),
+      asOf: z.string().optional()
+        .describe("RFC3339 instant: only relationships valid then (default: now)"),
     },
     async execute(args, _context) {
       const result = await client.graphPath({
         sourceId: args.sourceId,
         targetId: args.targetId,
-        maxDepth: args.maxDepth ?? 5,
-        relations: args.relations,
+        maxHops: args.maxHops,
+        asOf: args.asOf,
       });
-
-      if (result.nodes.length === 0) {
-        return `No path found between ${args.sourceId} and ${args.targetId}`;
-      }
-
-      const pathStr = result.nodes.map((n) => n.id).join(" -> ");
-      const weightStr = result.totalWeight.toFixed(2);
-      return `Path found (${result.length} hops, weight: ${weightStr}):\n${pathStr}`;
+      return show(`Path ${args.sourceId} -> ${args.targetId}:`, result);
     },
   }),
 });

@@ -178,6 +178,20 @@ pub trait GitProvider: Send + Sync {
     async fn get_default_branch_sha(&self) -> Result<String, GitProviderError>;
 
     async fn get_installation_token(&self) -> Result<String, GitProviderError>;
+
+    /// Git blob SHA-1 of `path` on `branch`, or `Ok(None)` when the file does
+    /// not exist there. Lets callers skip a commit whose content is already
+    /// on the branch (see `PrProposalStorage::propose_on_branch`).
+    ///
+    /// The default reports `Ok(None)` ("unknown"), so providers that cannot
+    /// look files up stay correct: the caller then commits.
+    async fn file_blob_sha(
+        &self,
+        _branch: &str,
+        _path: &str,
+    ) -> Result<Option<String>, GitProviderError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -637,6 +651,14 @@ impl GitProvider for GitHubProvider {
             }
         };
         Ok(sha)
+    }
+
+    async fn file_blob_sha(
+        &self,
+        branch: &str,
+        path: &str,
+    ) -> Result<Option<String>, GitProviderError> {
+        self.get_file_sha(branch, path).await
     }
 
     async fn get_installation_token(&self) -> Result<String, GitProviderError> {

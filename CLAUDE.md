@@ -26,7 +26,7 @@ Universal Memory & Knowledge Framework for Enterprise AI Agent Systems. Provides
 | **Graph layer**     | DuckDB 0.9+                                                                                                             |
 | **Embeddings**      | rust-genai 0.4+ (OpenAI, Anthropic, Gemini, Z.AI, xAI, Ollama, Groq, Cohere…)                                           |
 | **Authorization**   | Cedar policies + Permit.io + OPAL                                                                                       |
-| **MCP interface**   | 11 unified tools (memory, knowledge, graph)                                                                             |
+| **MCP interface**   | 53 tools (memory, knowledge, graph, governance, sync)                                                                   |
 | **A2A protocol**    | Radkit SDK 0.0.4                                                                                                        |
 | **Error handling**  | `anyhow` (apps), `thiserror` (libs)                                                                                     |
 | **Serialisation**   | serde / serde_json / serde_yaml / toml                                                                                  |
@@ -44,7 +44,7 @@ aeterna/
 ├── memory/         # Memory system (7 layers, R1 optimization, DuckDB graph)
 ├── knowledge/      # Knowledge repository (Git-backed, constraint DSL)
 ├── sync/           # Memory ↔ Knowledge sync bridge
-├── tools/          # MCP tool interface (11 tools)
+├── tools/          # MCP tool interface (53 tools)
 ├── adapters/       # Ecosystem adapters (OpenCode, LangChain, Radkit)
 ├── storage/        # Storage layer (Postgres, Qdrant, Redis, DuckDB)
 ├── config/         # Configuration management, hot-reload
@@ -93,10 +93,17 @@ Policies flow **down**; projects can override with `Merge` or `Override` strateg
 
 Every operation scoped to: `tenant → org → team → project → user → agent`
 
-### Authorization (Cedar + OPAL)
+### Authorization
 
-- **Cedar files** hold authorization rules (not OPAL)
-- **OPAL + Cedar Agent** synchronize and evaluate at runtime
+- **Every privileged operation is checked in code** on the caller's roles as
+  stored by the server (`mk_core::authz::Caller`: role grants, units,
+  policies, governance config, audit, tenant admin, backups, knowledge
+  curation). Never trust roles from headers or payloads, and never make the
+  policy engine the only gate.
+- **Cedar files** (default backend) or Permit are an additional layer
+  (`AETERNA_AUTH_BACKEND`); OPAL optionally supplies Cedar entities. An allow
+  from the policy layer grants nothing the code check refuses; `allow-all`
+  is refused unless `AETERNA_ALLOW_PERMISSIVE_AUTH=dev`.
 - **Postgres-backed Aeterna** stores memberships, assignments, hierarchy
 - **Okta** is the identity authority; Google/GitHub only via Okta federation
 
@@ -227,11 +234,20 @@ openspec archive <change-id> --yes    # Archive after deployment
 
 ---
 
-## MCP Tools (11 total)
+## MCP Tools (53 registered by the server)
 
-**Memory**: `memory_add`, `memory_search`, `memory_delete`, `memory_feedback`, `memory_optimize`  
-**Knowledge**: `knowledge_query`, `knowledge_check`, `knowledge_show`  
-**Graph**: `graph_query`, `graph_neighbors`, `graph_path`
+The server's `tools/list` (registered in `tools/src/server.rs`; the graph
+tools only when the DuckDB graph store is enabled):
+
+**Memory**: `memory_add`, `memory_search`, `memory_delete`, `memory_close`, `memory_feedback`, `memory_optimize`, `memory_reason`, `hindsight_query`, `note_capture`, `context_assemble`, `meta_loop_status`  
+**Knowledge**: `knowledge_get`, `knowledge_list`, `knowledge_query`, `knowledge_resolve_conflict`  
+**Promotion**: `aeterna_knowledge_propose`, `aeterna_knowledge_promote`, `aeterna_knowledge_promotion_preview`, `aeterna_knowledge_review_pending`, `aeterna_knowledge_approve`, `aeterna_knowledge_reject`, `aeterna_knowledge_link`, `aeterna_memory_promote`, `aeterna_memory_auto_promote`  
+**Graph**: `graph_query`, `graph_neighbors`, `graph_path`, `graph_link`, `graph_unlink`, `graph_traverse`, `graph_find_path`, `graph_violations`, `graph_implementations`, `graph_context`, `graph_related`  
+**Governance**: `governance_configure`, `governance_config_get`, `governance_request_create`, `governance_request_get`, `governance_request_list`, `governance_approve`, `governance_reject`, `governance_audit_list`, `governance_hierarchy_navigate`, `governance_unit_create`, `governance_policy_add`, `governance_role_assign`, `governance_role_remove`, `governance_role_list`, `governance_principal_role_assign`, `governance_role_revoke`  
+**Sync**: `sync_now`, `sync_status`
+
+Every tool declares a role floor enforced at dispatch, and acts in the
+caller's tenant as the server resolved it.
 
 ---
 
@@ -316,7 +332,8 @@ Aeterna runs as a Kubernetes ReplicaSet with N replicas. Every feature MUST work
 - **Singleton tasks** -> Redis distributed lock before execution
 - **Caches** -> DashMap with TTL only (read-through, tolerate staleness)
 - **File output** -> S3/object storage (never local filesystem as final destination)
-- **Tokens** -> Redis with TTL (never in-process store)
+- **Tokens** -> Redis with TTL (never in-process store); service tokens are
+  checked against PostgreSQL on every request, so a revocation applies at once
 
 Before implementing any new feature, ask: "Does this work with 3 replicas behind a load balancer?"
 
@@ -328,14 +345,16 @@ Managed by `TenantProviderRegistry` in `memory/src/provider_registry.rs`:
 
 | Config Key           | Purpose                                      |
 | -------------------- | -------------------------------------------- |
-| `llm_provider`       | Provider type: `openai`, `google`, `bedrock` |
+| `llm_provider`       | Provider type: `openai`, `google`, `bedrock`, `anthropic` |
 | `llm_model`          | Model identifier                             |
 | `llm_api_key`        | Secret logical name for API key              |
 | `embedding_provider` | Embedding provider type                      |
 | `embedding_model`    | Embedding model identifier                   |
 | `embedding_api_key`  | Secret logical name                          |
 
-Cloud-specific keys: `llm_google_project_id`, `llm_google_location`, `llm_bedrock_region` (and `embedding_*` equivalents).
+Cloud-specific keys: `llm_google_project_id`, `llm_google_location`, `llm_bedrock_region` (and `embedding_*` equivalents), set by the platform only.
+
+`llm_base_url` / `embedding_base_url` (OpenAI-compatible endpoints) are read only when `AETERNA_TENANT_ENDPOINT_ALLOWLIST` admits them (`memory::provider_registry::endpoint_policy`).
 
 Platform defaults from env vars; tenant overrides from `TenantConfigDocument`; `DashMap` cache with TTL.
 

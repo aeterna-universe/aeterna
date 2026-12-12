@@ -216,3 +216,182 @@ fn test_backup_config_retention_calculations() {
     assert_eq!(expected_daily_snapshots, 24);
     assert!(config.retention_count >= expected_daily_snapshots as usize);
 }
+
+/// Task 2.5: named-column Parquet snapshots (format_version = 2).
+///
+/// These need DuckDB's `parquet` extension, which the bundled build does not
+/// contain and cannot download offline, so they are ignored by default (run
+/// with `--include-ignored` where the extension is installable).
+mod parquet_v2 {
+    use chrono::{TimeZone, Utc};
+    use mk_core::types::{TenantContext, TenantId, UserId};
+    use storage::graph::{EdgeInvalidation, EdgeRelation, GraphEdge, GraphNode, GraphStore};
+    use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
+    use storage::graph_verify;
+
+    fn ctx(t: &str) -> TenantContext {
+        TenantContext::new(
+            TenantId::new(t.to_string()).unwrap(),
+            UserId::new("u".to_string()).unwrap(),
+        )
+    }
+
+    type EdgeRow = (String, String, f64, String, Option<String>, Option<String>);
+
+    fn edge_rows(store: &DuckDbGraphStore, t: &str) -> Vec<EdgeRow> {
+        let handle = store.db_handle();
+        let conn = handle.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, relation, weight, CAST(valid_from AS VARCHAR), \
+                 CAST(invalid_at AS VARCHAR), invalidated_by FROM memory_edges \
+                 WHERE tenant_id = ? ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([t], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the DuckDB parquet extension"]
+    async fn v2_round_trip_keeps_temporal_columns_and_weight() {
+        let t = "parquet-v2";
+        let a = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        for id in ["x", "y", "z"] {
+            a.add_node(
+                ctx(t),
+                GraphNode {
+                    id: id.into(),
+                    label: id.into(),
+                    properties: serde_json::json!({}),
+                    tenant_id: t.into(),
+                    memory_id: Some(format!("m-{id}")),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let past = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).single().unwrap();
+        let mut e1 = GraphEdge::new("e1", "x", "y", EdgeRelation::DependsOn, t);
+        e1.weight = 0.25;
+        e1.valid_from = Some(past);
+        a.add_edge(ctx(t), e1).await.unwrap();
+        let e2 = GraphEdge::new("e2", "y", "z", "works_at".parse().unwrap(), t);
+        a.add_edge(ctx(t), e2).await.unwrap();
+        a.invalidate_edges(
+            ctx(t),
+            EdgeInvalidation {
+                edge_ids: vec!["e2".into()],
+                invalid_at: past,
+                invalidated_by: Some("m-z".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let bytes = a.export_to_parquet(t).unwrap();
+        let b = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        b.import_from_parquet(t, &bytes).unwrap();
+
+        assert_eq!(edge_rows(&a, t), edge_rows(&b, t));
+        let rows = edge_rows(&b, t);
+        assert_eq!(rows[0].2, 0.25);
+        assert!(rows[0].3.starts_with("2024-01-02 03:04:05"));
+        assert_eq!(rows[1].1, "works_at");
+        assert_eq!(rows[1].5.as_deref(), Some("m-z"));
+        let da = graph_verify::compute_digest_hex(&a.db_handle().lock(), t).unwrap();
+        let db = graph_verify::compute_digest_hex(&b.db_handle().lock(), t).unwrap();
+        assert_eq!(da, db);
+    }
+
+    /// `fixtures/graph_snapshot_v1.parquet` was written with the pre-v2 export
+    /// query (no `format_version`, VARCHAR `created_at`/`weight`/`seq`).
+    #[test]
+    #[ignore = "needs the DuckDB parquet extension"]
+    fn v1_fixture_still_imports() {
+        let bytes = include_bytes!("fixtures/graph_snapshot_v1.parquet");
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        store.import_from_parquet("fixture", bytes).unwrap();
+        let rows = edge_rows(&store, "fixture");
+        assert_eq!(rows.len(), 2);
+        // e1: RELATES_TO is a known spelling -> related_to, valid_from = created_at.
+        assert_eq!(rows[0].1, "related_to");
+        assert_eq!(rows[0].2, 0.75);
+        assert!(
+            rows[0].3.starts_with("2024-05-01 10:00:00"),
+            "{:?}",
+            rows[0]
+        );
+        assert_eq!(rows[0].4, None);
+        // e2: unknown `has` -> related_to with legacy_relation.
+        assert_eq!(rows[1].1, "related_to");
+        let handle = store.db_handle();
+        let conn = handle.lock();
+        let props: String = conn
+            .query_row(
+                "SELECT properties FROM memory_edges WHERE id = 'e2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(props.contains("\"legacy_relation\":\"has\""), "{props}");
+        let memory_id: Option<String> = conn
+            .query_row(
+                "SELECT memory_id FROM memory_nodes WHERE id = 'a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(memory_id.as_deref(), Some("m-a"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the DuckDB parquet extension"]
+    async fn delta_import_is_last_writer_wins_by_seq() {
+        let t = "parquet-delta";
+        let a = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        for id in ["x", "y"] {
+            a.add_node(
+                ctx(t),
+                GraphNode {
+                    id: id.into(),
+                    label: id.into(),
+                    properties: serde_json::json!({}),
+                    tenant_id: t.into(),
+                    memory_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        a.add_edge(
+            ctx(t),
+            GraphEdge::new("e1", "x", "y", EdgeRelation::RelatedTo, t),
+        )
+        .await
+        .unwrap();
+        let full = a.export_to_parquet(t).unwrap();
+        let (_, _, since) = a.export_delta_to_parquet(t, 0).unwrap();
+        let mut refreshed = GraphEdge::new("e1", "x", "y", EdgeRelation::RelatedTo, t);
+        refreshed.weight = 0.5;
+        a.add_edge(ctx(t), refreshed).await.unwrap();
+        let (delta, rows, _) = a.export_delta_to_parquet(t, since).unwrap();
+        assert_eq!(rows, 1);
+
+        let b = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        b.import_from_parquet(t, &full).unwrap();
+        b.import_delta_from_parquet(t, &delta).unwrap();
+        assert_eq!(edge_rows(&b, t)[0].2, 0.5);
+    }
+}

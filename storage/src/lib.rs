@@ -1,8 +1,10 @@
 pub mod account_store;
 pub mod approval_workflow;
+pub mod authz_store;
 pub mod budget_storage;
 pub mod cascade;
 pub mod code_graph;
+pub mod consolidation_store;
 pub mod dead_letter;
 pub mod encryption;
 pub mod events;
@@ -12,6 +14,8 @@ pub mod governance;
 pub mod graph;
 pub mod graph_duckdb;
 pub mod graph_event_log;
+pub mod graph_link_queue;
+pub mod graph_ppr;
 pub mod graph_projector;
 pub mod graph_verify;
 pub mod graphrag;
@@ -21,6 +25,7 @@ pub mod kms_integration;
 pub mod meta_governance;
 pub mod migrations;
 pub mod observability;
+pub mod owner_sql;
 pub mod policy_evaluator;
 pub mod positional_index;
 pub mod postgres;
@@ -42,9 +47,29 @@ pub mod shard_router;
 pub mod tenant_config_provider;
 pub mod tenant_router;
 pub mod tenant_store;
+pub mod trajectory_store;
+
+// Re-export graph link queue types
+pub use graph_link_queue::{
+    GraphLinkQueue, InMemoryGraphLinkQueue, JobStatus, LinkJob, LlmJobBudget, PgGraphLinkQueue,
+    QueueError,
+};
+
+// Re-export sleep-consolidation storage types
+pub use consolidation_store::{
+    BeginOutcome, CompactionStore, ConsolidationCursor, ConsolidationLedger,
+    InMemoryCompactionStore, InMemoryConsolidationCursor, InMemoryConsolidationLedger, JobKind,
+    LedgerError, LedgerRow, LedgerStatus, PgCompactionStore, PgConsolidationCursor,
+    PgConsolidationLedger,
+};
+pub use trajectory_store::{
+    EpisodeSummary, InMemoryTrajectoryStore, PgTrajectoryStore, RewardStats, TrajectoryError,
+    TrajectoryRecord, TrajectoryStore,
+};
 
 // Re-export Redis lock types for job coordination
 pub use account_store::AccountStore;
+pub use graph_ppr::{PprError, PprParams, PprResult, RelationWeights, personalized_pagerank};
 pub use redis::{JobSkipReason, LockResult};
 
 // Re-export generic Redis-backed store

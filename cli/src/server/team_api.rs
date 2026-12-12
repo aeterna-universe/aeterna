@@ -16,7 +16,7 @@ use serde_json::json;
 use storage::PrincipalType;
 use uuid::Uuid;
 
-use super::{AppState, tenant_scoped_context};
+use super::AppState;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,8 +75,8 @@ async fn list_teams(
     headers: HeaderMap,
     Query(query): Query<TeamListQuery>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_any_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let mut units = match state.postgres.list_all_units().await {
@@ -93,6 +93,15 @@ async fn list_teams(
     if let Some(org_id) = query.org.as_deref() {
         units.retain(|unit| unit.parent_id.as_deref() == Some(org_id));
     }
+    let mut visible = Vec::with_capacity(units.len());
+    for unit in units {
+        match super::authz::administers(&state, &caller, &unit.id).await {
+            Ok(true) => visible.push(unit),
+            Ok(false) => {}
+            Err(response) => return response,
+        }
+    }
+    let mut units = visible;
     units.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     Json(units).into_response()
 }
@@ -102,8 +111,8 @@ async fn show_team(
     headers: HeaderMap,
     Path(team_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_unit_admin(&state, &headers, &team_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     match get_unit_of_type(&state, &ctx, &team_id, UnitType::Team).await {
@@ -117,8 +126,8 @@ async fn create_team(
     headers: HeaderMap,
     Json(req): Json<CreateTeamRequest>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_any_admin(&state, &headers).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if get_unit_of_type(&state, &ctx, &req.org_id, UnitType::Organization)
@@ -130,6 +139,9 @@ async fn create_team(
             "invalid_org",
             "orgId must reference an existing organization unit in the target tenant",
         );
+    }
+    if let Err(response) = super::authz::require_admin_on(&state, &caller, &req.org_id).await {
+        return response;
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -150,7 +162,7 @@ async fn create_team(
     };
 
     match state.postgres.create_unit_scoped(&ctx, &unit).await {
-        Ok(()) => {
+        Ok(_) => {
             persist_event(
                 &state,
                 &ctx,
@@ -186,8 +198,8 @@ async fn list_members(
     headers: HeaderMap,
     Path(team_id): Path<String>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, _caller) = match super::authz::require_unit_admin(&state, &headers, &team_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = get_unit_of_type(&state, &ctx, &team_id, UnitType::Team).await {
@@ -219,8 +231,8 @@ async fn add_member(
     Path(team_id): Path<String>,
     Json(req): Json<MemberBody>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_unit_admin(&state, &headers, &team_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = require_assign_roles_permission(&state, &ctx).await {
@@ -241,6 +253,14 @@ async fn add_member(
         Ok(role) => role,
         Err(response) => return response,
     };
+    if let Err(response) = super::authz::require_grant(&state, &caller, &team_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
 
     match state
         .postgres
@@ -248,6 +268,15 @@ async fn add_member(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                team_id.as_str(),
+                &role.to_string(),
+            )
+            .await;
             persist_event(
                 &state,
                 &ctx,
@@ -287,8 +316,8 @@ async fn remove_member(
     headers: HeaderMap,
     Path((team_id, user_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_unit_admin(&state, &headers, &team_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = require_assign_roles_permission(&state, &ctx).await {
@@ -307,11 +336,7 @@ async fn remove_member(
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &team_id).await {
         Ok(entries) => entries,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "team_member_remove_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "team_member_remove_failed");
         }
     };
     let current_roles: Vec<RoleIdentifier> = existing
@@ -327,17 +352,29 @@ async fn remove_member(
         );
     }
     for role in &current_roles {
+        if let Err(response) =
+            super::authz::require_revoke(&state, &caller, user_id.as_str(), &team_id, role).await
+        {
+            return response;
+        }
+    }
+    for role in &current_roles {
         if let Err(err) = state
             .postgres
             .remove_role_scoped(&ctx, &user_id, &team_id, role.clone())
             .await
         {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "team_member_remove_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "team_member_remove_failed");
         }
+        super::authz::audit_role_change(
+            &state,
+            &ctx,
+            super::authz::RoleChange::Revoked,
+            user_id.as_str(),
+            team_id.as_str(),
+            &role.to_string(),
+        )
+        .await;
     }
     audit_action(
         &state,
@@ -356,8 +393,8 @@ async fn set_member_role(
     Path((team_id, user_id)): Path<(String, String)>,
     Json(req): Json<RoleBody>,
 ) -> impl IntoResponse {
-    let ctx = match require_admin_context(&state, &headers).await {
-        Ok(ctx) => ctx,
+    let (ctx, caller) = match super::authz::require_unit_admin(&state, &headers, &team_id).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     if let Err(response) = require_assign_roles_permission(&state, &ctx).await {
@@ -378,32 +415,51 @@ async fn set_member_role(
         Ok(role) => role,
         Err(response) => return response,
     };
+    if let Err(response) = super::authz::require_grant(&state, &caller, &team_id, &role).await {
+        return response;
+    }
+    if let Err(response) =
+        super::authz::admit_grantee(&state, &caller, &ctx, user_id.as_str()).await
+    {
+        return response;
+    }
     let existing = match state.postgres.list_unit_roles_scoped(&ctx, &team_id).await {
         Ok(entries) => entries,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "team_member_set_role_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "team_member_set_role_failed");
         }
     };
-    for current_role in existing
+    let current_roles: Vec<RoleIdentifier> = existing
         .into_iter()
         .filter(|(candidate, _)| candidate.as_str() == user_id.as_str())
         .map(|(_, role)| role)
-    {
+        .collect();
+    for current_role in &current_roles {
+        if let Err(response) =
+            super::authz::require_revoke(&state, &caller, user_id.as_str(), &team_id, current_role)
+                .await
+        {
+            return response;
+        }
+    }
+    for current_role in current_roles {
+        let removed = current_role.to_string();
         if let Err(err) = state
             .postgres
             .remove_role_scoped(&ctx, &user_id, &team_id, current_role)
             .await
         {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "team_member_set_role_failed",
-                &err.to_string(),
-            );
+            return super::authz::role_removal_failed(&err, "team_member_set_role_failed");
         }
+        super::authz::audit_role_change(
+            &state,
+            &ctx,
+            super::authz::RoleChange::Revoked,
+            user_id.as_str(),
+            team_id.as_str(),
+            &removed,
+        )
+        .await;
     }
     match state
         .postgres
@@ -411,6 +467,15 @@ async fn set_member_role(
         .await
     {
         Ok(()) => {
+            super::authz::audit_role_change(
+                &state,
+                &ctx,
+                super::authz::RoleChange::Granted,
+                user_id.as_str(),
+                team_id.as_str(),
+                &role.to_string(),
+            )
+            .await;
             audit_action(
                 &state,
                 &ctx,
@@ -426,22 +491,6 @@ async fn set_member_role(
             "team_member_set_role_failed",
             &err.to_string(),
         ),
-    }
-}
-
-async fn require_admin_context(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<TenantContext, axum::response::Response> {
-    let ctx = tenant_scoped_context(state, headers).await?;
-    if ctx.has_known_role(&Role::PlatformAdmin) || ctx.has_known_role(&Role::Admin) {
-        Ok(ctx)
-    } else {
-        Err(error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Admin or PlatformAdmin role required",
-        ))
     }
 }
 

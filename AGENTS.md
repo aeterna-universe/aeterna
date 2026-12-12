@@ -181,7 +181,8 @@ pub trait Tool: Send + Sync + 'static {
 Tools are registered in the `ToolRegistry` which provides:
 
 - JSON Schema validation of inputs
-- Cedar authorization check before execution
+- Policy-backend check before execution (an extra layer; tools that change
+  roles, units, policies or knowledge also check the caller's stored roles)
 - Timeout enforcement
 - Error classification (InvalidInput, NotFound, ProviderError, RateLimited, InternalError)
 
@@ -280,7 +281,7 @@ Aeterna runs as a Kubernetes ReplicaSet. Agents connecting via MCP or A2A must a
 - **Request routing is non-sticky** -- consecutive requests from the same agent may hit different replicas. Do not assume in-process state persists between requests.
 - **Memory operations are immediately consistent** -- writes to PostgreSQL/Qdrant are visible to all replicas immediately.
 - **Cache staleness window** -- provider registry and quota caches have TTL (1h and 5min respectively). A config change may take up to TTL to propagate to all replicas.
-- **Export/import jobs** -- job state is stored in Redis, so polling from any replica works. Download requests are served from S3, not local filesystem.
+- **Export/import jobs** -- job state is stored in the Postgres `backup_jobs` table, so polling from any replica works. Archives (exports and uploaded imports) live in the S3 backup bucket, never on a replica's disk; downloads are served from S3.
 - **WebSocket connections are per-replica** -- if a replica restarts, WebSocket clients must reconnect (potentially to a different replica).
 
 ---
@@ -326,12 +327,24 @@ Agents can also use the REST API directly:
 
 ## Authorization for Agents
 
-All tool invocations go through Cedar policy evaluation:
+Privileged operations are authorised in code on the roles the server has
+stored for the caller (`mk_core::authz::Caller`), never on roles the caller
+claims in a header or payload, and never on the policy engine alone:
 
-1. Tool name is mapped to a Cedar action (e.g., `memory_add` -> `AddMemory`)
-2. The agent's `TenantContext` (tenant, user/agent ID, roles) is extracted
-3. Cedar policy is evaluated against the action + principal + resource
-4. If denied, the tool returns an authorization error
+- Role grants and revokes, unit creation, policy changes, governance
+  configuration, audit reads, tenant administration and backups need
+  TenantAdmin of the tenant (PlatformAdmin only from an instance-scope row)
+  or Admin on the unit or one of its ancestors, as the operation requires.
+- Knowledge curation (create, update, delete, approve, reject) needs a role
+  at or above the item's layer: TenantAdmin for every layer, Architect for
+  Org/Team/Project, TechLead for Team/Project, Developer for Project; Viewer
+  and Agent curate nothing.
+- Memories are scoped to their owner and unit.
+
+The policy backend (`AETERNA_AUTH_BACKEND`: Cedar by default, or Permit) is
+an additional layer: each tool name maps to an action (e.g. `memory_add` ->
+`AddMemory`) that the backend may deny, but an allow from it never grants
+anything the code check refuses.
 
 Agents with the `Agent` role have a restricted permission set focused on memory and knowledge read/write operations. Governance and admin operations require higher roles.
 
@@ -387,6 +400,9 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | Flag                                     | Default | Description                                               |
 | ---------------------------------------- | ------- | --------------------------------------------------------- |
 | `providers.graph.event_sourcing_enabled` | `true`  | Dual-write mutations to Postgres event log + local DuckDB |
+| `providers.graph.retrieval.default_mode` | `anchor_intersection` | Default graph re-ranking mode for memory search (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) |
+| `providers.graph.linker.enabled` | `false` | Run the write-time memory linker worker |
+| `providers.graph.linker.require_event_sourcing` | `true` | Linker worker refuses to start unless event sourcing is enabled |
 
 ### Metrics (Prometheus)
 
@@ -397,7 +413,33 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `graph_traversal_depth`     | Histogram | Traversal depth per query         |
 | `graph_duckdb_lock_wait_ms` | Histogram | Writer lock acquisition latency   |
 | `graph_partition_load_ms`   | Histogram | Cold-start partition load latency |
-| `graph_snapshot_bytes`      | Counter   | Bytes written in snapshot uploads |
+| `graph_snapshot_bytes`      | Histogram | Bytes written in snapshot uploads |
+| `graph_ppr_latency_ms` | Histogram | PPR latency by `phase` (`load`, `iterate`, `total`) |
+| `graph_ppr_subgraph_nodes` | Histogram | Nodes in the loaded PPR subgraph |
+| `graph_ppr_subgraph_edges` | Histogram | Edges in the loaded PPR subgraph |
+| `graph_ppr_truncated_total` | Counter | Subgraph loads truncated by the bounds |
+| `graph_ppr_fallbacks_total` | Counter | Fallbacks to vector-only results, by `reason` (`timeout`, `error`, `no_seeds`) |
+| `graph_ppr_iterations` | Histogram | Power-iteration rounds per query |
+| `graph_linker_jobs_total` | Counter | Linker job outcomes by `outcome` (`linked`, `skipped`, `deferred`, `failed`, `dead`) |
+| `graph_linker_queue_depth` | Gauge | Pending link jobs (sampled every 30 s under the lifecycle lock) |
+| `graph_linker_job_latency_ms` | Histogram | Linker job latency |
+| `graph_linker_edges_written_total` | Counter | Edges written by the linker, by `relation` |
+| `graph_linker_invalidations_total` | Counter | Edges invalidated by the linker |
+| `graph_linker_rejected_links_total` | Counter | Proposed links dropped, by `reason` (`unknown_target`, `bad_relation`, `low_confidence`, `over_cap`, `parse`) |
+| `graph_linker_budget_exhausted_total` | Counter | Linker LLM budget refusals |
+| `graph_linker_enqueue_failures_total` | Counter | Failed link-job enqueues from `add` |
+| `graph_linker_worker_enabled` | Gauge | `1` when the linker worker runs on this pod, `0` when it refused to start |
+| `graph_projector_apply_skipped_total` | Counter | Events skipped by the projector, by `reason` (`stale_seq`, `unknown_kind`, `tenant_mismatch`, `malformed`, `apply_error`, `invalid_relation`) |
+| `lifecycle_task_skipped_total` | Counter | Lock-required task ticks that did not run, by `task` and `reason` (`no_lock`, `held_elsewhere`, `lock_error`) |
+| `lifecycle_task_duration_seconds` | Histogram | Wall time of a lock-required task body, by `task` |
+| `lifecycle_task_deadline_hit_total` | Counter | Task runs stopped by the job deadline, by `task` |
+| `consolidation_items_total` | Counter | Consolidation items by `job` and `outcome` (`done`, `skipped`, `failed`, `already_handled`) |
+| `consolidation_budget_exhausted_total` | Counter | Consolidation items stopped by the LLM budget, by `job` |
+| `consolidation_proposals_total` | Counter | Reward proposals by `outcome` (`proposed`, `no_provider`, `provider_error`) |
+| `memory_compaction_sources_hidden_total` | Counter | Source memories marked as compacted |
+| `memory_zoom_in_total` | Counter | Zoom-in results by `outcome` (`expanded`, `kept_summary`, `timeout`, `error`) |
+| `memory_zoom_in_latency_ms` | Histogram | Zoom-in latency |
+| `memory_trajectory_record_failures_total` | Counter | Trajectory writes that failed (the user operation still succeeds) |
 
 ### Key Modules
 
@@ -423,4 +465,72 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 
 | Variable                    | Default | Description                     |
 | --------------------------- | ------- | ------------------------------- |
-| `GR_EVENT_SOURCING_ENABLED` | `true`  | Enable event-sourced dual-write |
+| `GR_EVENT_SOURCING_ENABLED` | `false` | Enable event-sourced dual-write |
+| `GR_PROJECTOR_POLL_INTERVAL_MS` | `500` | Per-tenant graph projector poll interval (10 to 60000) |
+| `GR_RETRIEVAL_DEFAULT_MODE` | `anchor_intersection` | Default graph retrieval mode (`off`, `fixed_depth`, `anchor_intersection`, `ppr`) |
+| `GR_PPR_ANCHORS` | `10` | Vector hits used as graph seeds (max 50) |
+| `GR_PPR_MAX_HOPS` | `3` | Subgraph hop bound (max 4) |
+| `GR_PPR_MAX_NODES` | `5000` | Subgraph node bound (max 20000) |
+| `GR_PPR_MAX_EDGES` | `50000` | Subgraph edge bound (max 200000) |
+| `GR_PPR_DAMPING` | `0.5` | PPR damping (0.05 to 0.95) |
+| `GR_PPR_MAX_ITERATIONS` | `30` | PPR iteration cap (max 100) |
+| `GR_PPR_TOLERANCE` | `1e-6` | PPR L1 convergence tolerance |
+| `GR_PPR_TIMEOUT_MS` | `80` | Time bound for subgraph load and iteration |
+| `GR_PPR_FUSION_LAMBDA` | `0.5` | Weight of the graph score in fusion (0 to 1) |
+| `GR_PPR_SUPERSEDED_PENALTY` | `0.3` | Score multiplier for superseded memories |
+| `GR_LINKER_ENABLED` | `false` | Enable the write-time linker worker |
+| `GR_LINKER_REQUIRE_EVENT_SOURCING` | `true` | Linker refuses to start without event sourcing |
+| `GR_LINKER_TOP_K` | `8` | Neighbours offered to the LLM per memory |
+| `GR_LINKER_MIN_SIMILARITY` | `0.55` | Neighbour similarity floor |
+| `GR_LINKER_MIN_CONFIDENCE` | `0.6` | Confidence floor for proposed links |
+| `GR_LINKER_MAX_EDGES_PER_MEMORY` | `5` | Links kept per memory |
+| `GR_LINKER_LLM_CALLS_PER_HOUR` | `120` | Linker LLM budget per tenant per hour |
+| `GR_LINKER_MAX_ATTEMPTS` | `5` | Attempts before a link job is dead |
+| `GR_LINKER_LEASE_SECS` | `120` | Link job lease length |
+| `GR_LINKER_POLL_INTERVAL_MS` | `1000` | Worker poll interval |
+| `GR_LINKER_CONCURRENCY` | `2` | Link jobs per pod at once |
+| `GR_LINKER_MAX_INFLIGHT_PER_TENANT` | `2` | Leased link jobs per tenant |
+| `GR_LINKER_BARRIER_TIMEOUT_MS` | `2000` | Projector barrier wait before a job is deferred |
+| `AETERNA_LLM_PROVIDER` | `none` | Platform LLM provider: `openai`, `google`, `bedrock`, `anthropic` (alias `claude`), `none` |
+| `AETERNA_EMBEDDING_PROVIDER` | value of `AETERNA_LLM_PROVIDER` | Platform embedding provider: `openai`, `google`, `bedrock`, `none`; required when the LLM provider is `anthropic` |
+| `ANTHROPIC_API_KEY` | (none) | API key of the `anthropic` LLM provider (secret) |
+| `AETERNA_ANTHROPIC_MODEL` | `claude-haiku-5-5` | Model of the `anthropic` LLM provider |
+| `AETERNA_ANTHROPIC_MAX_TOKENS` | `4096` | `max_tokens` per Anthropic call (thinking counts toward it) |
+| `AETERNA_ANTHROPIC_EFFORT` | `low` | `output_config.effort` of Anthropic calls; empty = model default |
+| `AETERNA_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic API base URL override (gateways, test stubs) |
+| `AETERNA_OPENAI_EMBEDDING_DIMENSION` | table by model, else `1536` | Vector size of an OpenAI-compatible embedding endpoint (e.g. `384` for `BAAI/bge-small-en-v1.5`) |
+| `AETERNA_BENCH_SERVER_URL` | `http://127.0.0.1:8080` | `aeterna-bench`: base URL of the server under test (`docs/benchmarks/memory-value.md`) |
+| `AETERNA_BENCH_METRICS_URL` | (none) | `aeterna-bench`: server Prometheus endpoint; needed for server cost accounting and `graph_ppr_consolidated` |
+| `AETERNA_BENCH_ADMIN_LOGIN` | `bench-admin` | `aeterna-bench`: login of the bootstrapped platform admin used to create tenants |
+| `AETERNA_BENCH_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | `aeterna-bench`: answer/judge API base URL override (test stubs) |
+| `AETERNA_CONSOLIDATION_ENABLED` | `false` | Master switch for the consolidation job schedules |
+| `AETERNA_CONSOLIDATION_DEADLINE_FRACTION` | `0.8` | Share of the interval a consolidation run may use |
+| `AETERNA_CONSOLIDATION_LEASE_SECS` | `600` | Consolidation ledger lease length |
+| `AETERNA_HINDSIGHT_REPLAY_ENABLED` | `true` | Enable `hindsight_replay` |
+| `AETERNA_HINDSIGHT_REPLAY_INTERVAL_SECS` | `3600` | Replay job interval |
+| `AETERNA_HINDSIGHT_REPLAY_EPISODE_IDLE_SECS` | `1800` | Idle time before an episode counts as closed |
+| `AETERNA_HINDSIGHT_REPLAY_LOOKBACK_SECS` | `604800` | How far back replay reads episodes |
+| `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE` | `2` | Negative rewards that mark an episode failed |
+| `AETERNA_HINDSIGHT_REPLAY_MAX_REWARD_SUM` | `-0.5` | Reward sum at or below which an episode counts as failed |
+| `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR` | `20` | Replay LLM budget per tenant per hour |
+| `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` | `3600` | Window for agent and user episode ids |
+| `AETERNA_TRAJECTORY_RETENTION_DAYS` | `90` | Trajectory event retention |
+| `AETERNA_COMPACTION_ENABLED` | `true` | Enable `memory_compaction` |
+| `AETERNA_COMPACTION_INTERVAL_SECS` | `86400` | Compaction job interval |
+| `AETERNA_COMPACTION_MIN_AGE_SECS` | `604800` | Minimum age of a compaction candidate |
+| `AETERNA_COMPACTION_MAX_IMPORTANCE` | `0.5` | Importance below which a memory is a candidate |
+| `AETERNA_COMPACTION_SIMILARITY` | `0.85` | Neighbour similarity threshold for clusters |
+| `AETERNA_COMPACTION_MIN_CLUSTER` | `3` | Minimum cluster size |
+| `AETERNA_COMPACTION_MAX_CLUSTER` | `20` | Maximum cluster size |
+| `AETERNA_COMPACTION_MAX_CLUSTERS_PER_TENANT` | `50` | Clusters processed per tenant per run |
+| `AETERNA_COMPACTION_LLM_CALLS_PER_HOUR` | `30` | Compaction LLM budget per tenant per hour |
+| `AETERNA_ZOOM_IN_THRESHOLD` | `0.6` | Summary score below which zoom-in runs |
+| `AETERNA_ZOOM_IN_MAX_SOURCES` | `10` | Sources fetched per zoom-in |
+| `AETERNA_ZOOM_IN_TIMEOUT_MS` | `50` | Zoom-in time bound |
+| `AETERNA_REWARD_PROPOSAL_ENABLED` | `true` | Enable `reward_proposal_drafting` |
+| `AETERNA_REWARD_PROPOSAL_INTERVAL_SECS` | `21600` | Reward proposal job interval |
+| `AETERNA_REWARD_PROPOSAL_MIN_IMPORTANCE` | `0.85` | Minimum importance for a proposal candidate |
+| `AETERNA_REWARD_PROPOSAL_MIN_POSITIVE` | `3` | Positive rewards required for a proposal candidate |
+| `AETERNA_REWARD_PROPOSAL_LOOKBACK_SECS` | `2592000` | Reward lookback for proposal candidates |
+| `AETERNA_REWARD_PROPOSAL_MAX_PER_TENANT` | `20` | Proposal candidates per tenant per run |
+| `AETERNA_REWARD_PROPOSAL_BASE_BRANCH` | `main` | Branch the proposal pull requests target |

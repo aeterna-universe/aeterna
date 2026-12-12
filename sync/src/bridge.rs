@@ -13,7 +13,6 @@ use mk_core::types::{KnowledgeEntry, KnowledgeLayer, MemoryEntry, TenantContext}
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use storage::dead_letter::DeadLetterQueue;
 use tokio::sync::RwLock;
 
 /// Maximum number of sync retries before an item is moved to the dead-letter
@@ -1296,7 +1295,7 @@ impl SyncManager {
                 );
                 metrics::counter!("sync.dead_letter.items_added", "tenant" => tenant_id.to_string())
                     .increment(1);
-                DeadLetterQueue::global()
+                if let Err(err) = storage::dead_letter::shared()
                     .add(
                         "sync_entry",
                         &failure.knowledge_id,
@@ -1305,7 +1304,10 @@ impl SyncManager {
                         failure.retry_count,
                         MAX_SYNC_RETRIES,
                     )
-                    .await;
+                    .await
+                {
+                    tracing::error!(error = %err, "recording a dead-letter item failed");
+                }
             } else {
                 state.failed_items.push(failure);
             }
@@ -1406,6 +1408,19 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Instant;
     use tokio::sync::RwLock;
+
+    /// A caller in project `p1` (team `t1`, org `o1`): knowledge pointers of
+    /// every shared layer are writable and visible (`memory::scope`).
+    fn scoped_ctx() -> TenantContext {
+        let mut ctx = TenantContext::default();
+        ctx.scope = mk_core::types::MemoryScope {
+            project_id: Some("p1".to_string()),
+            team_id: Some("t1".to_string()),
+            org_id: Some("o1".to_string()),
+            ..mk_core::types::MemoryScope::default()
+        };
+        ctx
+    }
 
     struct MockPersister;
     #[async_trait]
@@ -1783,7 +1798,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_summary_empty_content() {
-        let _ctx = TenantContext::default();
+        let _ctx = scoped_ctx();
         let sync_manager = SyncManager {
             memory_manager: Arc::new(MemoryManager::new()),
             knowledge_manager: Arc::new(KnowledgeManager::new(
@@ -1853,7 +1868,7 @@ mod tests {
         let mut state = SyncState::default();
         let k_id = "moved_item.md".to_string();
         let m_id = format!("ptr_{}", k_id);
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
 
         state.pointer_mapping.insert(m_id.clone(), k_id.clone());
         state
@@ -1967,7 +1982,7 @@ mod tests {
         let mut state = SyncState::default();
         let k_id = "moved_item.md".to_string();
         let m_id = format!("ptr_{}", k_id);
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
 
         state.pointer_mapping.insert(m_id.clone(), k_id.clone());
         state
@@ -2057,7 +2072,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_federation_general_error() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let sync_manager = SyncManager::new(
             Arc::new(MemoryManager::new()),
             Arc::new(KnowledgeManager::new(
@@ -2125,7 +2140,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_background_sync_shutdown_with_receiver() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let sync_manager = Arc::new(SyncManager {
             memory_manager: Arc::new(MemoryManager::new()),
             knowledge_manager: Arc::new(KnowledgeManager::new(
@@ -2153,7 +2168,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_background_sync_runs_cycle() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let sync_manager = Arc::new(
             SyncManager::new(
                 Arc::new(MemoryManager::new()),
@@ -2180,7 +2195,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_initialize_shutdown() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let sync_manager = SyncManager::new(
             Arc::new(MemoryManager::new()),
             Arc::new(KnowledgeManager::new(
@@ -2249,7 +2264,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_failures_hardening() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let memory = Arc::new(MemoryManager::new());
         let persister = Arc::new(MockPersister);
         let sync_manager = SyncManager::new(
@@ -2316,7 +2331,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_conflicts_hash_mismatch() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
         let k_id = "hash_mismatch.md".to_string();
 
@@ -2363,7 +2378,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_conflicts_orphaned_pointer() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
         let k_id = "orphaned.md".to_string();
         let m_id = format!("ptr_{}", k_id);
@@ -2417,7 +2432,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_conflicts_duplicate_pointer() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
         let k_id = "duplicate.md".to_string();
         let m_id1 = format!("ptr_1_{}", k_id);
@@ -2473,7 +2488,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_conflicts_status_change() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
         let k_id = "status_change.md".to_string();
         let m_id = format!("ptr_{}", k_id);
@@ -2521,7 +2536,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_conflicts_layer_mismatch_resolution() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
         let k_id = "layer_mismatch.md".to_string();
         let m_id = format!("ptr_{}", k_id);
@@ -2667,7 +2682,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_prune_failed_items() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
         let now = chrono::Utc::now().timestamp();
 
@@ -2713,7 +2728,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_detect_delta() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut state = SyncState::default();
 
         state.knowledge_hashes.insert(
@@ -2924,7 +2939,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_entry_hybrid_mode_valid_governance() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let deployment_config = DeploymentConfig {
             mode: "hybrid".to_string(),
             remote_url: Some("http://test".to_string()),
@@ -2967,7 +2982,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_entry_remote_mode_valid_governance() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let deployment_config = DeploymentConfig {
             mode: "remote".to_string(),
             remote_url: Some("http://test".to_string()),
@@ -3009,7 +3024,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_entry_hybrid_mode_warn_violation() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let deployment_config = DeploymentConfig {
             mode: "hybrid".to_string(),
             remote_url: Some("http://test".to_string()),
@@ -3054,7 +3069,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_entry_hybrid_mode_block_violation() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let deployment_config = DeploymentConfig {
             mode: "hybrid".to_string(),
             remote_url: Some("http://test".to_string()),
@@ -3105,7 +3120,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_entry_hybrid_mode_remote_failure() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let deployment_config = DeploymentConfig {
             mode: "hybrid".to_string(),
             remote_url: Some("http://test".to_string()),
@@ -3148,7 +3163,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_entry_local_mode_no_remote_validation() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let deployment_config = DeploymentConfig {
             mode: "local".to_string(),
             remote_url: None,
@@ -3238,7 +3253,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_sync_cycle_without_lock_provider() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let sync_manager = SyncManager {
             memory_manager: Arc::new(MemoryManager::new()),
             knowledge_manager: Arc::new(KnowledgeManager::new(
@@ -3260,7 +3275,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_sync_cycle_hybrid_disabled_skips_locking() {
-        let ctx = TenantContext::default();
+        let ctx = scoped_ctx();
         let mut config = DeploymentConfig::default();
         config.mode = "hybrid".to_string();
         config.sync_enabled = false;

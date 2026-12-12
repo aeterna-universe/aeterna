@@ -127,7 +127,9 @@ async fn test_knowledge_promotion_preview_tool()
 
     assert!(preview["success"].as_bool().unwrap());
     assert_eq!(preview["preview"]["sourceItemId"], "patterns/retry.md");
-    assert_eq!(preview["preview"]["targetLayer"], "team");
+    // Knowledge enums (layer, promotion status) serialise as their variant
+    // names, as the admin UI and the HTTP API read them.
+    assert_eq!(preview["preview"]["targetLayer"], "Team");
 
     Ok(())
 }
@@ -191,7 +193,7 @@ async fn test_knowledge_promote_tool_creates_request()
         result["promotionRequest"]["id"].as_str().is_some(),
         "promote result must include a request id"
     );
-    assert_eq!(result["promotionRequest"]["status"], "pendingReview");
+    assert_eq!(result["promotionRequest"]["status"], "PendingReview");
 
     Ok(())
 }
@@ -326,7 +328,7 @@ async fn test_knowledge_approve_tool_approves_pending_request()
         result["success"].as_bool().unwrap_or(false),
         "approve tool must succeed: {result}"
     );
-    assert_eq!(result["promotionRequest"]["status"], "approved");
+    assert_eq!(result["promotionRequest"]["status"], "Approved");
 
     Ok(())
 }
@@ -396,7 +398,7 @@ async fn test_knowledge_reject_tool_rejects_pending_request()
         result["success"].as_bool().unwrap_or(false),
         "reject tool must succeed: {result}"
     );
-    assert_eq!(result["promotionRequest"]["status"], "rejected");
+    assert_eq!(result["promotionRequest"]["status"], "Rejected");
 
     Ok(())
 }

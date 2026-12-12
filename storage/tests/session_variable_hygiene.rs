@@ -60,10 +60,14 @@ async fn session_variable_does_not_leak_across_pooled_connections() {
     // connection ever leaks this setting," not "the very next acquire."
     let pool = backend.pool().clone();
     for attempt in 0..16 {
-        let (leaked,): (String,) = sqlx::query_as("SELECT current_setting('app.tenant_id', true)")
-            .fetch_one(&pool)
-            .await
-            .expect("phase-2 current_setting must succeed");
+        // NULL (a connection that never defined the setting) and '' (the
+        // transaction-local value reset at commit) both mean "no tenant".
+        let (leaked,): (Option<String>,) =
+            sqlx::query_as("SELECT current_setting('app.tenant_id', true)")
+                .fetch_one(&pool)
+                .await
+                .expect("phase-2 current_setting must succeed");
+        let leaked = leaked.unwrap_or_default();
         assert_eq!(
             leaked, "",
             "H1 regression on attempt {attempt}: a pooled connection observed \

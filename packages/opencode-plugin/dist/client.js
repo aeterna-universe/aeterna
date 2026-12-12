@@ -1,4 +1,59 @@
-import { DEFAULT_CONFIG } from "./types.js";
+import { DEFAULT_CONFIG, DEFAULT_MEMORY_LAYER } from "./types.js";
+function isoFromSeconds(seconds) {
+    return seconds ? new Date(seconds * 1000).toISOString() : "";
+}
+function toSearchResult(item) {
+    const metadata = item.metadata ?? {};
+    const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
+    const score = typeof metadata.score === "number" ? metadata.score : 0;
+    return {
+        memory: {
+            id: item.id,
+            content: item.content,
+            layer: item.layer.toLowerCase(),
+            importance: item.importanceScore ?? (typeof metadata.importance === "number" ? metadata.importance : 0.5),
+            tags,
+            createdAt: isoFromSeconds(item.createdAt),
+            updatedAt: isoFromSeconds(item.updatedAt),
+            metadata,
+        },
+        score,
+    };
+}
+/** Layers whose memories belong to the call's project (or its team/org). */
+const PROJECT_LAYERS = ["project", "team", "org"];
+function isProjectNotFound(error) {
+    const body = error;
+    return body.error === "project_not_found" || body.code === "project_not_found";
+}
+const KNOWLEDGE_TYPES = ["adr", "pattern", "policy", "reference"];
+function toKnowledgeSearchResult(item) {
+    const metadata = item.metadata ?? {};
+    const declared = typeof metadata.type === "string" ? metadata.type.toLowerCase() : "";
+    const type = KNOWLEDGE_TYPES.includes(declared)
+        ? declared
+        : "reference";
+    const title = typeof metadata.title === "string" ? metadata.title : item.path;
+    return {
+        knowledge: {
+            id: item.id,
+            type,
+            title,
+            content: item.content,
+            scope: item.layer,
+            tags: item.tags ?? [],
+            createdAt: "",
+            updatedAt: "",
+            status: "approved",
+            metadata,
+        },
+        score: typeof metadata.score === "number" ? metadata.score : 1,
+    };
+}
+/** `args` without the keys whose value is `undefined`. */
+function withoutUndefined(args) {
+    return Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined));
+}
 export class AeternaClient {
     serverUrl;
     accessToken;
@@ -7,12 +62,16 @@ export class AeternaClient {
     sessionContext = null;
     pluginConfig = DEFAULT_CONFIG;
     knowledgeCache = new Map();
-    governanceSubscription = null;
     pendingCaptures = new Map();
     captureDebounceTimer = null;
     router = null;
     localManager = null;
     syncEngine = null;
+    /**
+     * Set when the server did not resolve the configured project name: memory
+     * calls then go without a project, to the layers that need none.
+     */
+    projectUnresolved = false;
     constructor(config) {
         this.config = config;
         this.serverUrl =
@@ -26,7 +85,6 @@ export class AeternaClient {
                 headers: {
                     "Content-Type": "application/json",
                     Authorization: `Bearer ${this.accessToken}`,
-                    "X-Aeterna-Project": this.config.project,
                     ...(this.config.team && { "X-Aeterna-Team": this.config.team }),
                     ...(this.config.org && { "X-Aeterna-Org": this.config.org }),
                     ...(this.sessionContext && {
@@ -67,7 +125,6 @@ export class AeternaClient {
         if (result.ok) {
             this.sessionContext = result.value;
             await this.prefetchKnowledge();
-            this.subscribeToGovernance();
             return result.value;
         }
         this.sessionContext = {
@@ -83,33 +140,100 @@ export class AeternaClient {
     async sessionEnd() {
         if (!this.sessionContext)
             return;
-        await this.flushPendingCaptures();
-        if (this.governanceSubscription) {
-            this.governanceSubscription.abort();
-            this.governanceSubscription = null;
+        if (this.captureDebounceTimer) {
+            clearTimeout(this.captureDebounceTimer);
+            this.captureDebounceTimer = null;
         }
+        const summary = await this.generateSessionSummary();
+        this.pendingCaptures.clear();
         await this.request("POST", `/api/v1/sessions/${this.sessionContext.sessionId}/end`, {
-            summary: await this.generateSessionSummary(),
+            summary,
         });
         this.sessionContext = null;
         this.knowledgeCache.clear();
     }
     async memoryAdd(params) {
-        const layer = params.layer ?? "session";
+        const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
         if (this.router && ["agent", "user", "session"].includes(layer)) {
             return this.router.add({ ...params, layer });
         }
         return this.memoryAddRemote({ ...params, layer });
     }
+    /**
+     * The project and session of memory calls, as the server's memory API
+     * takes them: the configured project id, else the project name.
+     */
+    memoryScope(sessionId) {
+        const scope = {};
+        if (this.config.projectId) {
+            scope.projectId = this.config.projectId;
+        }
+        else if (!this.projectUnresolved && this.config.project) {
+            scope.projectName = this.config.project;
+        }
+        const session = sessionId ?? this.sessionContext?.sessionId;
+        if (session) {
+            scope.sessionId = session;
+        }
+        return scope;
+    }
+    /**
+     * A POST to the memory API with the call's scope. When the server does
+     * not resolve the configured project *name* (404 `project_not_found`:
+     * unknown, or the caller holds no role on it), the client warns once and
+     * continues without a project, so the layers that need none (agent,
+     * user, session, tenant) keep working; a call for a layer that needs the
+     * project fails. A project configured by id is never dropped.
+     */
+    async memoryPost(path, body, sessionId, layer, options) {
+        return this.withProjectFallback(() => this.request("POST", path, { ...body, ...this.memoryScope(sessionId) }, options), layer);
+    }
+    /** Runs `send` (which reads the scope anew on each call) and retries it
+     * once without the project when the project name did not resolve. */
+    async withProjectFallback(send, layer) {
+        const first = await send();
+        if (first.ok || !isProjectNotFound(first.error) || this.config.projectId || this.projectUnresolved) {
+            return first;
+        }
+        this.projectUnresolved = true;
+        console.warn(`[aeterna] project "${this.config.project}" was not found or you hold no role on it; ` +
+            "memory calls continue without a project (agent, user, session and tenant layers only). " +
+            "Set AETERNA_PROJECT or AETERNA_PROJECT_ID to an Aeterna project you belong to.");
+        if (layer && PROJECT_LAYERS.includes(layer)) {
+            return first;
+        }
+        return send();
+    }
     async memoryAddRemote(params) {
-        const result = await this.request("POST", "/api/v1/memories", {
-            ...params,
-            sessionId: params.sessionId ?? this.sessionContext?.sessionId,
-        });
+        const layer = params.layer ?? DEFAULT_MEMORY_LAYER;
+        const metadata = { ...(params.metadata ?? {}) };
+        if (params.tags)
+            metadata.tags = params.tags;
+        if (params.importance !== undefined)
+            metadata.importance = params.importance;
+        if (this.projectUnresolved && !this.config.projectId && PROJECT_LAYERS.includes(layer)) {
+            throw new Error(`Failed to add memory: the ${layer} layer needs a project and project "${this.config.project}" was not found`);
+        }
+        const result = await this.memoryPost("/api/v1/memory/add", {
+            content: params.content,
+            layer,
+            metadata,
+        }, params.sessionId, layer);
         if (!result.ok) {
             throw new Error(`Failed to add memory: ${result.error.message}`);
         }
-        return result.value;
+        const now = new Date().toISOString();
+        return {
+            id: result.value.memoryId,
+            content: params.content,
+            layer: (result.value.layer ?? layer).toLowerCase(),
+            importance: params.importance ?? 0.5,
+            tags: params.tags ?? [],
+            createdAt: now,
+            updatedAt: now,
+            sessionId: params.sessionId ?? this.sessionContext?.sessionId,
+            metadata,
+        };
     }
     async memorySearch(params) {
         if (this.router) {
@@ -118,17 +242,18 @@ export class AeternaClient {
         return this.memorySearchRemote(params);
     }
     async memorySearchRemote(params) {
-        const result = await this.request("POST", "/api/v1/memories/search", {
-            ...params,
-            sessionId: params.sessionId ?? this.sessionContext?.sessionId,
-        });
+        const result = await this.memoryPost("/api/v1/memory/search", {
+            query: params.query,
+            ...(params.limit !== undefined && { limit: params.limit }),
+            ...(params.threshold !== undefined && { threshold: params.threshold }),
+        }, params.sessionId);
         if (!result.ok) {
             throw new Error(`Failed to search memories: ${result.error.message}`);
         }
-        return result.value;
+        return (result.value.items ?? []).map(toSearchResult);
     }
     async syncPush(payload, options) {
-        const result = await this.request("POST", "/api/v1/sync/push", payload, options);
+        const result = await this.memoryPost("/api/v1/sync/push", { ...payload }, undefined, undefined, options);
         if (!result.ok) {
             throw new Error(`Sync push failed: ${result.error.message}`);
         }
@@ -142,27 +267,44 @@ export class AeternaClient {
             qs.set("layers", params.layers.join(","));
         if (params.limit)
             qs.set("limit", String(params.limit));
-        const result = await this.request("GET", `/api/v1/sync/pull?${qs.toString()}`, undefined, options);
+        const result = await this.withProjectFallback(() => {
+            const scoped = new URLSearchParams(qs);
+            for (const [key, value] of Object.entries(this.memoryScope())) {
+                scoped.set(key, value);
+            }
+            return this.request("GET", `/api/v1/sync/pull?${scoped.toString()}`, undefined, options);
+        });
         if (!result.ok) {
             throw new Error(`Sync pull failed: ${result.error.message}`);
         }
         return result.value;
     }
-    async memoryGet(memoryId) {
-        const result = await this.request("GET", `/api/v1/memories/${memoryId}`);
-        if (!result.ok)
-            return null;
-        return result.value;
-    }
-    async memoryPromote(params) {
-        const result = await this.request("POST", `/api/v1/memories/${params.memoryId}/promote`, {
-            targetLayer: params.targetLayer,
-            reason: params.reason,
+    /**
+     * Call a tool of the server's MCP endpoint (`POST /mcp/message`,
+     * JSON-RPC `tools/call`) and return its result. The server resolves the
+     * tenant and user from the credential, as for the HTTP API.
+     */
+    async callTool(name, args = {}) {
+        const result = await this.request("POST", "/mcp/message", {
+            jsonrpc: "2.0",
+            id: crypto.randomUUID(),
+            method: "tools/call",
+            params: { name, arguments: withoutUndefined(args) },
         });
         if (!result.ok) {
-            throw new Error(`Failed to promote memory: ${result.error.message}`);
+            throw new Error(`${name} failed: ${result.error.message}`);
         }
-        return result.value;
+        if (result.value.error) {
+            throw new Error(`${name} failed: ${result.value.error.message ?? "unknown error"}`);
+        }
+        return result.value.result;
+    }
+    async memoryPromote(params) {
+        return this.callTool("aeterna_memory_promote", {
+            memoryId: params.memoryId,
+            toLayer: params.targetLayer,
+            reason: params.reason,
+        });
     }
     async knowledgeQuery(params) {
         const cacheKey = JSON.stringify(params);
@@ -175,23 +317,19 @@ export class AeternaClient {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeout);
         try {
-            const response = await fetch(`${this.serverUrl}/api/v1/knowledge/search`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${this.accessToken}`,
-                    "X-Aeterna-Project": this.config.project,
-                },
-                body: JSON.stringify(params),
-                signal: controller.signal,
-            });
+            const result = await this.request("POST", "/api/v1/knowledge/query", {
+                query: params.query,
+                limit: params.limit ?? 10,
+                layer: params.scope,
+            }, { signal: controller.signal });
             clearTimeout(timeoutId);
-            if (!response.ok) {
-                if (cached)
-                    return cached.results;
-                return [];
+            if (!result.ok) {
+                return cached ? cached.results : [];
             }
-            const results = (await response.json());
+            const types = params.types;
+            const results = (result.value.items ?? [])
+                .map(toKnowledgeSearchResult)
+                .filter((r) => !types || types.includes(r.knowledge.type));
             this.knowledgeCache.set(cacheKey, {
                 results,
                 timestamp: Date.now(),
@@ -200,57 +338,60 @@ export class AeternaClient {
             return results;
         }
         catch {
-            if (cached)
-                return cached.results;
-            return [];
+            clearTimeout(timeoutId);
+            return cached ? cached.results : [];
         }
     }
     async knowledgePropose(params) {
-        const result = await this.request("POST", "/api/v1/knowledge/proposals", {
-            ...params,
-            proposer: this.config.userId,
+        return this.callTool("aeterna_knowledge_propose", {
+            title: params.title,
+            description: params.content,
+            knowledgeType: params.type,
+            layer: params.scope,
+            proposedBy: this.config.userId ?? "opencode-plugin",
         });
-        if (!result.ok) {
-            throw new Error(`Failed to propose knowledge: ${result.error.message}`);
-        }
-        return result.value;
     }
+    /** The server's sync state (`sync_status` tool). */
     async getSyncStatus() {
-        const result = await this.request("GET", "/api/v1/sync/status");
-        if (!result.ok) {
-            return {
-                lastSync: new Date().toISOString(),
-                pendingPromotions: 0,
-                pendingProposals: 0,
-                syncHealth: "error",
-                errors: [result.error.message],
-            };
-        }
-        return result.value;
+        return this.callTool("sync_status");
     }
+    /**
+     * Governance status of the caller's scope (`GET /api/v1/govern/status`;
+     * the server requires an admin role).
+     */
     async getGovernanceStatus() {
-        const result = await this.request("GET", "/api/v1/governance/status");
+        const result = await this.request("GET", "/api/v1/govern/status");
         if (!result.ok) {
             return {
-                activePolicies: 0,
-                pendingProposals: 0,
-                recentViolations: 0,
-                driftDetected: false,
-                notifications: [],
+                available: false,
+                pendingRequests: 0,
+                yourPendingApprovals: 0,
+                error: result.error.message,
             };
         }
-        return result.value;
+        return {
+            available: true,
+            pendingRequests: result.value.metrics?.pendingRequests ?? 0,
+            yourPendingApprovals: result.value.metrics?.yourPendingApprovals ?? 0,
+            scope: result.value.metrics?.scope,
+            config: result.value.config,
+        };
     }
-    async getProjectContext() {
-        const result = await this.request("GET", "/api/v1/context/project");
-        if (!result.ok) {
-            return {
-                project: { name: this.config.project, path: this.config.directory },
-                policies: [],
-                recentMemories: [],
-            };
-        }
-        return result.value;
+    /**
+     * The project the plugin works in, from its configuration and session
+     * (no server call: the server has no project-context route).
+     */
+    getProjectContext() {
+        const session = this.sessionContext;
+        const team = session?.team ?? this.config.team;
+        const org = session?.org ?? this.config.org;
+        return {
+            project: { name: session?.project ?? this.config.project, path: this.config.directory },
+            ...(team ? { team: { name: team } } : {}),
+            ...(org ? { org: { name: org } } : {}),
+            policies: [],
+            recentMemories: [],
+        };
     }
     async queryRelevantKnowledge(message, options) {
         if (!this.pluginConfig.knowledge.injectionEnabled) {
@@ -270,33 +411,20 @@ export class AeternaClient {
             sessionId: this.sessionContext?.sessionId,
         });
     }
+    /**
+     * Record a tool execution for the session summary sent when the session
+     * ends (kept in the plugin; the server has no capture route).
+     */
     async captureToolExecution(record) {
         if (!this.pluginConfig.capture.enabled)
             return;
         this.pendingCaptures.set(record.callId, record);
-        if (this.captureDebounceTimer) {
-            clearTimeout(this.captureDebounceTimer);
-        }
-        const debounceMs = this.pluginConfig.capture.debounceMs ?? 500;
-        this.captureDebounceTimer = setTimeout(() => {
-            this.flushPendingCaptures();
-        }, debounceMs);
     }
     async enrichToolArgs(_tool, args) {
         if (this.sessionContext) {
             args.sessionId = this.sessionContext.sessionId;
         }
         return args;
-    }
-    async checkProposalPermission() {
-        const result = await this.request("GET", "/api/v1/governance/permissions/propose");
-        return result.ok && result.value.allowed;
-    }
-    async flagForPromotion(sessionId, callId) {
-        await this.request("POST", "/api/v1/memories/flag-promotion", {
-            sessionId,
-            callId,
-        });
     }
     async detectSignificance(input, output) {
         const toolPatterns = [
@@ -354,40 +482,6 @@ export class AeternaClient {
             // Prefetch failures are non-critical
         }
     }
-    subscribeToGovernance() {
-        if (!this.pluginConfig.governance.notifications)
-            return;
-        this.governanceSubscription = new AbortController();
-        this.pollGovernanceEvents(this.governanceSubscription.signal);
-    }
-    async pollGovernanceEvents(signal) {
-        while (!signal.aborted) {
-            try {
-                const result = await this.request("GET", "/api/v1/governance/events");
-                if (result.ok && result.value.length > 0) {
-                    for (const event of result.value) {
-                        this.handleGovernanceEvent(event);
-                    }
-                }
-                await new Promise((resolve) => setTimeout(resolve, 30000));
-            }
-            catch {
-                if (!signal.aborted) {
-                    await new Promise((resolve) => setTimeout(resolve, 60000));
-                }
-            }
-        }
-    }
-    handleGovernanceEvent(_event) {
-        // Events are surfaced through the governance status endpoint
-    }
-    async flushPendingCaptures() {
-        if (this.pendingCaptures.size === 0)
-            return;
-        const captures = Array.from(this.pendingCaptures.values());
-        this.pendingCaptures.clear();
-        await this.request("POST", "/api/v1/captures/batch", { captures });
-    }
     async generateSessionSummary() {
         const captures = Array.from(this.pendingCaptures.values());
         const successCount = captures.filter((c) => c.success).length;
@@ -395,114 +489,47 @@ export class AeternaClient {
         return `Session completed with ${captures.length} tool executions (${successCount} successful). Tools used: ${toolsUsed.join(", ") || "none"}`;
     }
     async contextAssemble(params) {
-        const result = await this.request("POST", "/api/v1/cca/context-assemble", {
+        return this.callTool("context_assemble", {
             query: params.query,
             tokenBudget: params.tokenBudget ?? 8000,
             layers: params.layers ?? ["project", "team"],
-            viewMode: params.viewMode ?? "AX",
-            includeKnowledge: params.includeKnowledge ?? true,
         });
-        if (!result.ok) {
-            return {
-                context: "",
-                tokensUsed: 0,
-                tokenBudget: params.tokenBudget ?? 8000,
-                layerBreakdown: { agent: 0, user: 0, session: 0, project: 0, team: 0, org: 0, company: 0 },
-                truncated: false,
-                sources: [],
-            };
-        }
-        return result.value;
     }
     async noteCapture(params) {
-        const result = await this.request("POST", "/api/v1/cca/note-capture", {
+        return this.callTool("note_capture", {
             description: params.description,
             toolName: params.toolName,
             success: params.success,
             tags: params.tags,
         });
-        if (!result.ok) {
-            throw new Error(`Failed to capture note: ${result.error.message}`);
-        }
-        return result.value;
     }
     async hindsightQuery(params) {
-        const result = await this.request("POST", "/api/v1/cca/hindsight-query", {
+        return this.callTool("hindsight_query", {
             errorType: params.errorType,
             messagePattern: params.messagePattern,
             contextPatterns: params.contextPatterns,
-            limit: params.limit ?? 10,
         });
-        if (!result.ok) {
-            throw new Error(`Failed to query hindsight: ${result.error.message}`);
-        }
-        return result.value;
     }
     async metaLoopStatus(loopId) {
-        const path = loopId ? `/api/v1/cca/meta-loop-status?loopId=${loopId}` : "/api/v1/cca/meta-loop-status";
-        const result = await this.request("GET", path);
-        if (!result.ok) {
-            return {
-                loopId: loopId ?? "",
-                phase: "idle",
-                iteration: 0,
-                maxIterations: 0,
-                startedAt: new Date().toISOString(),
-                qualityScore: 0,
-                improvements: [],
-                errors: [],
-            };
-        }
-        return result.value;
+        return this.callTool("meta_loop_status", { loopId, includeDetails: true });
     }
     async graphQuery(params) {
-        const result = await this.request("POST", "/api/v1/graph/query", {
-            startNodeId: params.startNodeId,
-            relations: params.relations,
-            depth: params.depth ?? 2,
-            limit: params.limit ?? 50,
-            direction: params.direction ?? "outgoing",
-        });
-        if (!result.ok) {
-            throw new Error(`Failed to query graph: ${result.error.message}`);
-        }
-        return result.value;
+        return this.callTool("graph_query", { query: params.query, limit: params.limit ?? 10 });
     }
     async graphNeighbors(params) {
-        const result = await this.request("POST", "/api/v1/graph/neighbors", {
+        return this.callTool("graph_neighbors", {
             nodeId: params.nodeId,
-            relations: params.relations,
-            depth: params.depth ?? 2,
-            limit: params.limit ?? 20,
+            depth: params.depth ?? 1,
+            asOf: params.asOf,
         });
-        if (!result.ok) {
-            throw new Error(`Failed to query graph neighbors: ${result.error.message}`);
-        }
-        return result.value;
     }
     async graphPath(params) {
-        const result = await this.request("POST", "/api/v1/graph/path", {
+        return this.callTool("graph_path", {
             sourceId: params.sourceId,
             targetId: params.targetId,
-            maxDepth: params.maxDepth ?? 5,
-            relations: params.relations,
+            maxHops: params.maxHops ?? 5,
+            asOf: params.asOf,
         });
-        if (!result.ok) {
-            throw new Error(`Failed to find graph path: ${result.error.message}`);
-        }
-        return result.value;
-    }
-    async memoryOptimize(params) {
-        const result = await this.request("POST", "/api/v1/memory/optimize", {
-            targetLayer: params?.targetLayer,
-            maxPromotions: params?.maxPromotions,
-            minImportance: params?.minImportance,
-            dryRun: params?.dryRun ?? false,
-        });
-        if (!result.ok) {
-            throw new Error(`Failed to optimize memory: ${result.error.message}`);
-        }
-        return result.value;
     }
     // ---------------------------------------------------------------------------
     // Plugin auth lifecycle (task 3.2)

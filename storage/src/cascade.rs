@@ -76,9 +76,45 @@ pub struct TenantPurgeReport {
     pub org_units_deleted: u64,
     pub user_roles_deleted: u64,
     pub unit_policies_deleted: u64,
+    /// Rows removed from [`CONSOLIDATION_TENANT_TABLES`].
+    #[serde(default)]
+    pub consolidation_rows_deleted: u64,
     pub redis_tenant_keys_deleted: u64,
     pub errors: Vec<String>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Tenant-scoped tables written by the sleep-consolidation and graph
+/// features. A tenant purge deletes every row of the tenant from each of
+/// them. Most have row-level security on `app.tenant_id`, so the delete
+/// runs in a transaction that sets it (harmless for the two control-plane
+/// tables without RLS, `graph_link_jobs` and `llm_job_budget`).
+/// `graph_events` holds node properties and linker rationales, i.e. content.
+pub const CONSOLIDATION_TENANT_TABLES: &[&str] = &[
+    "memory_trajectory_events",
+    "memory_compaction_members",
+    "consolidation_ledger",
+    "graph_link_jobs",
+    "llm_job_budget",
+    "graph_events",
+];
+
+/// `DELETE` statement for one of [`CONSOLIDATION_TENANT_TABLES`]. Static
+/// strings only: the query text is never built from data.
+fn consolidation_delete_sql(table: &str) -> Option<&'static str> {
+    match table {
+        "memory_trajectory_events" => {
+            Some("DELETE FROM memory_trajectory_events WHERE tenant_id = $1")
+        }
+        "memory_compaction_members" => {
+            Some("DELETE FROM memory_compaction_members WHERE tenant_id = $1")
+        }
+        "consolidation_ledger" => Some("DELETE FROM consolidation_ledger WHERE tenant_id = $1"),
+        "graph_link_jobs" => Some("DELETE FROM graph_link_jobs WHERE tenant_id = $1"),
+        "llm_job_budget" => Some("DELETE FROM llm_job_budget WHERE tenant_id = $1"),
+        "graph_events" => Some("DELETE FROM graph_events WHERE tenant_id = $1"),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +206,7 @@ impl CascadeDeleter {
                         continue;
                     }
                 };
-                match graph.soft_delete_nodes_by_source_memory_id(ctx, id) {
+                match graph.soft_delete_nodes_by_source_memory_id(ctx, id).await {
                     Ok(n) => report.graph_deleted += n as u64,
                     Err(e) => report.record_error(format!("Graph delete {id}: {e}")),
                 }
@@ -419,7 +455,16 @@ impl CascadeDeleter {
             }
         }
 
-        // 6. Redis tenant keys ----------------------------------------------
+        // 6. Sleep-consolidation data (trajectories, compaction membership,
+        //    ledger) ----------------------------------------------------------
+        match self.pg_delete_tenant_consolidation_data(tenant_id).await {
+            Ok(count) => report.consolidation_rows_deleted = count,
+            Err(e) => report
+                .errors
+                .push(format!("PG tenant consolidation data: {e}")),
+        }
+
+        // 7. Redis tenant keys ----------------------------------------------
         if let Some(redis_conn) = redis {
             match Self::redis_delete_tenant_keys(redis_conn, tenant_id).await {
                 Ok(n) => report.redis_tenant_keys_deleted = n,
@@ -573,11 +618,45 @@ impl CascadeDeleter {
     }
 
     async fn pg_delete_all_tenant_user_roles(&self, tenant_id: &str) -> Result<u64, sqlx::Error> {
+        // The whole tenant goes, so the last-TenantAdmin guard (migration
+        // 059) is lifted for this tenant and this transaction only.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('aeterna.purging_tenant', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
         let result = sqlx::query("DELETE FROM user_roles WHERE tenant_id = $1")
             .bind(tenant_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
+    }
+
+    /// Delete the tenant's rows from [`CONSOLIDATION_TENANT_TABLES`] in one
+    /// transaction with `app.tenant_id` set, so the RLS policies match.
+    async fn pg_delete_tenant_consolidation_data(
+        &self,
+        tenant_id: &str,
+    ) -> Result<u64, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        let mut total = 0;
+        for table in CONSOLIDATION_TENANT_TABLES {
+            let sql = consolidation_delete_sql(table).ok_or_else(|| {
+                sqlx::Error::Protocol(format!("no purge statement for table {table}"))
+            })?;
+            total += sqlx::query(sql)
+                .bind(tenant_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(total)
     }
 
     async fn pg_delete_all_tenant_unit_policies(
@@ -585,9 +664,10 @@ impl CascadeDeleter {
         tenant_id: &str,
     ) -> Result<u64, sqlx::Error> {
         // unit_policies table does not have tenant_id column directly,
-        // so we join through organizational_units.
+        // so we join through organizational_units; tenant-level policies
+        // are stored on the tenant id itself (migration 055).
         let result = sqlx::query(
-            "DELETE FROM unit_policies WHERE unit_id IN \
+            "DELETE FROM unit_policies WHERE unit_id = $1 OR unit_id IN \
              (SELECT id FROM organizational_units WHERE tenant_id = $1)",
         )
         .bind(tenant_id)
@@ -861,6 +941,7 @@ mod tests {
             org_units_deleted: 3,
             user_roles_deleted: 2,
             unit_policies_deleted: 1,
+            consolidation_rows_deleted: 4,
             redis_tenant_keys_deleted: 7,
             errors: vec![],
             completed_at: Some(Utc::now()),
@@ -870,6 +951,57 @@ mod tests {
         let deserialized: TenantPurgeReport = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(deserialized.memories.postgres_deleted, 10);
         assert_eq!(deserialized.knowledge_items_deleted, 5);
+        assert_eq!(deserialized.consolidation_rows_deleted, 4);
+    }
+
+    #[test]
+    fn test_purge_report_deserializes_without_consolidation_field() {
+        // Reports persisted before the field existed must still load.
+        let json = r#"{"memories":{"postgres_deleted":0,"qdrant_deleted":0,"graph_deleted":0,
+            "redis_deleted":0,"errors":[],"completed_at":null},"knowledge_items_deleted":0,
+            "org_units_deleted":0,"user_roles_deleted":0,"unit_policies_deleted":0,
+            "redis_tenant_keys_deleted":0,"errors":[],"completed_at":null}"#;
+        let report: TenantPurgeReport = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(report.consolidation_rows_deleted, 0);
+    }
+
+    #[test]
+    fn test_tenant_purge_covers_every_consolidation_table() {
+        // Tenant deletion must remove the data of the sleep-consolidation
+        // feature: trajectories, compaction membership and the ledger.
+        for table in [
+            "memory_trajectory_events",
+            "memory_compaction_members",
+            "consolidation_ledger",
+            "graph_link_jobs",
+            "llm_job_budget",
+            "graph_events",
+        ] {
+            assert!(
+                CONSOLIDATION_TENANT_TABLES.contains(&table),
+                "{table} missing from the tenant purge list"
+            );
+            assert_eq!(
+                consolidation_delete_sql(table),
+                Some(format!("DELETE FROM {table} WHERE tenant_id = $1").as_str())
+            );
+        }
+        assert_eq!(consolidation_delete_sql("memory_entries"), None);
+        // The cursor is control plane and holds tenant ids of the platform
+        // only, so it is intentionally not purged per tenant.
+        assert!(!CONSOLIDATION_TENANT_TABLES.contains(&"consolidation_cursor"));
+    }
+
+    #[test]
+    fn test_consolidation_tables_exist_in_migrations() {
+        for table in CONSOLIDATION_TENANT_TABLES {
+            assert!(
+                crate::migrations::MIGRATIONS.iter().any(|m| m
+                    .sql
+                    .contains(&format!("CREATE TABLE IF NOT EXISTS {table} "))),
+                "no migration creates {table}"
+            );
+        }
     }
 
     #[test]

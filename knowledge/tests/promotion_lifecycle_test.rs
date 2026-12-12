@@ -1280,9 +1280,11 @@ async fn e2e_partial_promotion_preserves_residual_specialization() {
         .get("variant_role")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    // Enums serialise as their variant names (`KnowledgeVariantRole`
+    // has no serde rename), like every other knowledge enum on the wire.
     assert_eq!(
-        role, "specialization",
-        "12.10.2: residual item must carry variant_role=specialization"
+        role, "Specialization",
+        "12.10.2: residual item must carry variant_role=Specialization"
     );
 }
 

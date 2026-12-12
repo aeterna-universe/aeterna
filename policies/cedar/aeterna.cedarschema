@@ -18,9 +18,11 @@ namespace Aeterna {
         // URL-friendly identifier
         "slug": String,
         // Governance mode: "permissive", "standard", "strict"
-        "governance_mode": String,
+        "governance_mode"?: String,
         // Whether approval is required by default
-        "approval_required": Bool,
+        "approval_required"?: Bool,
+        // Status: "active", "inactive"
+        "status"?: String,
     };
 
     // Organization: Division within a tenant
@@ -136,14 +138,6 @@ namespace Aeterna {
         // Who submitted the request
         "submitted_by_user"?: User,
         "submitted_by_agent"?: Agent,
-    };
-
-    // Tenant: Tenant resource for tenant-scoped operations
-    entity Tenant = {
-        "name": String,
-        "slug": String,
-        // Status: "active", "inactive"
-        "status": String,
     };
 
     // Session: User or agent session

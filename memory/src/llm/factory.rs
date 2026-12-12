@@ -51,6 +51,7 @@ pub enum LlmProviderType {
     Openai,
     Google,
     Bedrock,
+    Anthropic,
     #[default]
     None,
 }
@@ -61,6 +62,7 @@ impl std::fmt::Display for LlmProviderType {
             LlmProviderType::Openai => write!(f, "openai"),
             LlmProviderType::Google => write!(f, "google"),
             LlmProviderType::Bedrock => write!(f, "bedrock"),
+            LlmProviderType::Anthropic => write!(f, "anthropic"),
             LlmProviderType::None => write!(f, "none"),
         }
     }
@@ -76,9 +78,10 @@ impl std::str::FromStr for LlmProviderType {
                 Ok(LlmProviderType::Google)
             }
             "bedrock" | "aws_bedrock" | "aws-bedrock" => Ok(LlmProviderType::Bedrock),
+            "anthropic" | "claude" => Ok(LlmProviderType::Anthropic),
             "none" => Ok(LlmProviderType::None),
             _ => Err(LlmFactoryError::Configuration(format!(
-                "Unknown LLM provider: {s}. Valid options: openai, google, bedrock, none"
+                "Unknown LLM provider: {s}. Valid options: openai, google, bedrock, anthropic, none"
             ))),
         }
     }
@@ -152,12 +155,59 @@ impl BedrockLlmConfig {
     }
 }
 
+/// Anthropic Messages API settings (platform default from env, or a
+/// tenant's `llm_provider = anthropic`).
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AnthropicLlmConfig {
+    pub api_key: String,
+    /// Model id; empty means the provider default (the current Haiku).
+    pub model: String,
+    /// API base URL override (`AETERNA_ANTHROPIC_BASE_URL`), for gateways
+    /// and test stubs.
+    pub base_url: Option<String>,
+    /// `max_tokens` override (`AETERNA_ANTHROPIC_MAX_TOKENS`).
+    pub max_tokens: Option<u32>,
+    /// `output_config.effort` override (`AETERNA_ANTHROPIC_EFFORT`);
+    /// `Some("")` omits the field and uses the model default.
+    pub effort: Option<String>,
+}
+
+impl AnthropicLlmConfig {
+    pub fn from_env() -> Result<Self, LlmFactoryError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Same as [`Self::from_env`] with an injectable variable lookup.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, LlmFactoryError> {
+        let api_key = get("ANTHROPIC_API_KEY")
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| LlmFactoryError::Configuration("ANTHROPIC_API_KEY not set".into()))?;
+        let max_tokens = match get("AETERNA_ANTHROPIC_MAX_TOKENS").filter(|v| !v.is_empty()) {
+            Some(v) => Some(v.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                LlmFactoryError::Configuration(format!(
+                    "AETERNA_ANTHROPIC_MAX_TOKENS must be a positive integer, got {v:?}"
+                ))
+            })?),
+            None => None,
+        };
+        Ok(Self {
+            api_key,
+            model: get("AETERNA_ANTHROPIC_MODEL").unwrap_or_default(),
+            base_url: get("AETERNA_ANTHROPIC_BASE_URL").filter(|s| !s.is_empty()),
+            max_tokens,
+            effort: get("AETERNA_ANTHROPIC_EFFORT"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct LlmProviderConfig {
     pub provider_type: LlmProviderType,
     pub openai: Option<OpenAiLlmConfig>,
     pub google: Option<GoogleLlmConfig>,
     pub bedrock: Option<BedrockLlmConfig>,
+    #[serde(default)]
+    pub anthropic: Option<AnthropicLlmConfig>,
 }
 
 impl LlmProviderConfig {
@@ -176,6 +226,9 @@ impl LlmProviderConfig {
                 .transpose()?,
             bedrock: matches!(provider_type, LlmProviderType::Bedrock)
                 .then(BedrockLlmConfig::from_env)
+                .transpose()?,
+            anthropic: matches!(provider_type, LlmProviderType::Anthropic)
+                .then(AnthropicLlmConfig::from_env)
                 .transpose()?,
         })
     }
@@ -265,6 +318,40 @@ pub fn create_llm_service(
                 ));
             }
         }
+        LlmProviderType::Anthropic => {
+            let anthropic = config.anthropic.ok_or_else(|| {
+                LlmFactoryError::Configuration("Anthropic LLM config missing".into())
+            })?;
+
+            #[cfg(feature = "anthropic-provider")]
+            {
+                use super::anthropic::{AnthropicConfig, AnthropicLlmService};
+                let mut c = AnthropicConfig::new(anthropic.api_key);
+                if !anthropic.model.trim().is_empty() {
+                    c.model = anthropic.model;
+                }
+                if let Some(url) = anthropic.base_url {
+                    c.base_url = url;
+                }
+                if let Some(n) = anthropic.max_tokens {
+                    c.max_tokens = n;
+                }
+                if let Some(effort) = anthropic.effort {
+                    c.effort = Some(effort).filter(|e| !e.trim().is_empty());
+                }
+                let service = AnthropicLlmService::new(c)
+                    .map_err(|e| LlmFactoryError::Configuration(e.to_string()))?;
+                Ok(Some(Arc::new(service)))
+            }
+
+            #[cfg(not(feature = "anthropic-provider"))]
+            {
+                let _ = anthropic;
+                return Err(LlmFactoryError::Unavailable(
+                    "anthropic support requires the anthropic-provider feature".into(),
+                ));
+            }
+        }
     }
 }
 
@@ -290,6 +377,83 @@ mod tests {
             "none".parse::<LlmProviderType>().unwrap(),
             LlmProviderType::None
         );
+        assert_eq!(
+            "anthropic".parse::<LlmProviderType>().unwrap(),
+            LlmProviderType::Anthropic
+        );
+        assert_eq!(
+            "Claude".parse::<LlmProviderType>().unwrap(),
+            LlmProviderType::Anthropic
+        );
+        assert_eq!(LlmProviderType::Anthropic.to_string(), "anthropic");
+    }
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn anthropic_config_requires_a_key() {
+        let err = AnthropicLlmConfig::from_lookup(lookup(&[])).unwrap_err();
+        assert!(err.to_string().contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn anthropic_config_reads_overrides() {
+        let cfg = AnthropicLlmConfig::from_lookup(lookup(&[
+            ("ANTHROPIC_API_KEY", "sk-ant-test"),
+            ("AETERNA_ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+            ("AETERNA_ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+            ("AETERNA_ANTHROPIC_MAX_TOKENS", "2048"),
+            ("AETERNA_ANTHROPIC_EFFORT", ""),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.api_key, "sk-ant-test");
+        assert_eq!(cfg.model, "claude-sonnet-5-5");
+        assert_eq!(cfg.base_url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(cfg.max_tokens, Some(2048));
+        assert_eq!(cfg.effort.as_deref(), Some(""));
+        let bad = AnthropicLlmConfig::from_lookup(lookup(&[
+            ("ANTHROPIC_API_KEY", "k"),
+            ("AETERNA_ANTHROPIC_MAX_TOKENS", "0"),
+        ]));
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "anthropic-provider")]
+    fn anthropic_provider_is_constructed_when_feature_enabled() {
+        let config = LlmProviderConfig {
+            provider_type: LlmProviderType::Anthropic,
+            anthropic: Some(AnthropicLlmConfig {
+                api_key: "sk-ant-test".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(create_llm_service(config).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(not(feature = "anthropic-provider"))]
+    fn anthropic_provider_is_explicitly_unavailable_without_feature() {
+        let config = LlmProviderConfig {
+            provider_type: LlmProviderType::Anthropic,
+            anthropic: Some(AnthropicLlmConfig {
+                api_key: "sk-ant-test".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = match create_llm_service(config) {
+            Ok(_) => panic!("expected anthropic provider to be unavailable"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("anthropic"));
     }
 
     #[test]
@@ -305,6 +469,7 @@ mod tests {
             openai: None,
             google: None,
             bedrock: None,
+            anthropic: None,
         };
 
         let service = create_llm_service(config).unwrap();
@@ -323,6 +488,7 @@ mod tests {
                 model: "gemini-2.5-flash".into(),
             }),
             bedrock: None,
+            anthropic: None,
         };
 
         let err = match create_llm_service(config) {
@@ -344,6 +510,7 @@ mod tests {
                 model: "gemini-2.5-flash".into(),
             }),
             bedrock: None,
+            anthropic: None,
         };
 
         let service = create_llm_service(config).unwrap();
@@ -361,6 +528,7 @@ mod tests {
                 region: "us-east-1".into(),
                 model_id: "anthropic.claude-3-5-haiku-20241022-v1:0".into(),
             }),
+            anthropic: None,
         };
 
         let err = match create_llm_service(config) {
@@ -381,6 +549,7 @@ mod tests {
                 region: "us-east-1".into(),
                 model_id: "anthropic.claude-3-5-haiku-20241022-v1:0".into(),
             }),
+            anthropic: None,
         };
 
         let service = create_llm_service(config).unwrap();

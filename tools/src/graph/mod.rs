@@ -8,6 +8,25 @@ use std::sync::Arc;
 
 pub type DbHandle = Arc<Mutex<Connection>>;
 
+/// The tenant a graph tool acts in: the caller's, as the server resolved it
+/// ([`crate::tools::caller_context`], or the `tenantContext` the dispatcher
+/// injects). A `tenant_id` argument is never read.
+fn graph_tenant(params: &Value) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let payload = params
+        .get("tenantContext")
+        .or_else(|| params.get("tenant_context"))
+        .and_then(|v| serde_json::from_value::<mk_core::types::TenantContext>(v.clone()).ok());
+    crate::tools::caller_context(payload)
+        .map(|ctx| ctx.tenant_id.as_str().to_string())
+        .ok_or_else(|| "graph tools need the caller's tenant context".into())
+}
+
+/// A storage failure, logged in full and reported without its details.
+fn storage_failure<E: std::fmt::Display>(err: E) -> Box<dyn std::error::Error + Send + Sync> {
+    tracing::error!(error = %err, "graph tool storage failure");
+    "graph query failed".into()
+}
+
 #[derive(Clone)]
 pub struct GraphLinkTool {
     db: DbHandle,
@@ -21,6 +40,10 @@ impl GraphLinkTool {
 
 #[async_trait]
 impl Tool for GraphLinkTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "graph_link"
     }
@@ -54,10 +77,6 @@ impl Tool for GraphLinkTool {
                 "properties": {
                     "type": "object",
                     "description": "Optional JSON properties for the edge"
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             },
             "required": ["source_id", "target_id", "edge_type"]
@@ -79,10 +98,7 @@ impl Tool for GraphLinkTool {
             .to_string();
         let confidence = params["confidence"].as_f64().unwrap_or(1.0);
         let properties = params.get("properties").cloned().unwrap_or(json!({}));
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let edge_id = format!("{tenant_id}:{edge_type}:{source_id}:{target_id}");
         let props_str = serde_json::to_string(&properties)?;
@@ -98,7 +114,8 @@ impl Tool for GraphLinkTool {
             )?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -120,6 +137,10 @@ impl GraphUnlinkTool {
 
 #[async_trait]
 impl Tool for GraphUnlinkTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Developer
+    }
+
     fn name(&self) -> &str {
         "graph_unlink"
     }
@@ -143,10 +164,6 @@ impl Tool for GraphUnlinkTool {
                 "target_id": {
                     "type": "string",
                     "description": "Target node ID (used with source_id)"
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             }
         })
@@ -156,10 +173,7 @@ impl Tool for GraphUnlinkTool {
         let edge_id = params["edge_id"].as_str().map(String::from);
         let source_id = params["source_id"].as_str().map(String::from);
         let target_id = params["target_id"].as_str().map(String::from);
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let db = self.db.clone();
 
@@ -181,7 +195,8 @@ impl Tool for GraphUnlinkTool {
                 ))
             }
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -203,6 +218,10 @@ impl GraphTraverseTool {
 
 #[async_trait]
 impl Tool for GraphTraverseTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_traverse"
     }
@@ -235,10 +254,6 @@ impl Tool for GraphTraverseTool {
                     "description": "Maximum BFS depth (default: 3)",
                     "minimum": 1,
                     "maximum": 10
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             },
             "required": ["node_id"]
@@ -255,10 +270,7 @@ impl Tool for GraphTraverseTool {
             .and_then(|v| serde_json::from_value(v.clone()).ok());
         let direction = params["direction"].as_str().unwrap_or("both").to_string();
         let max_depth = params["max_depth"].as_u64().unwrap_or(3) as usize;
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let db = self.db.clone();
 
@@ -407,7 +419,8 @@ impl Tool for GraphTraverseTool {
 
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((result_nodes, result_edges))
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -430,6 +443,10 @@ impl GraphFindPathTool {
 
 #[async_trait]
 impl Tool for GraphFindPathTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_find_path"
     }
@@ -455,10 +472,6 @@ impl Tool for GraphFindPathTool {
                     "description": "Maximum search depth (default: 5)",
                     "minimum": 1,
                     "maximum": 20
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             },
             "required": ["start_id", "end_id"]
@@ -475,10 +488,7 @@ impl Tool for GraphFindPathTool {
             .ok_or("end_id is required")?
             .to_string();
         let max_depth = params["max_depth"].as_u64().unwrap_or(5) as usize;
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let db = self.db.clone();
 
@@ -540,7 +550,8 @@ impl Tool for GraphFindPathTool {
                 Ok(None)
             }
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         match path {
             Some(p) => {
@@ -573,6 +584,10 @@ impl GraphViolationsTool {
 
 #[async_trait]
 impl Tool for GraphViolationsTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_violations"
     }
@@ -585,10 +600,6 @@ impl Tool for GraphViolationsTool {
         json!({
             "type": "object",
             "properties": {
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
-                },
                 "node_type": {
                     "type": "string",
                     "description": "Optional filter by source node type"
@@ -598,10 +609,7 @@ impl Tool for GraphViolationsTool {
     }
 
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
         let _node_type = params["node_type"].as_str().map(String::from);
 
         let db = self.db.clone();
@@ -627,7 +635,8 @@ impl Tool for GraphViolationsTool {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -649,6 +658,10 @@ impl GraphImplementationsTool {
 
 #[async_trait]
 impl Tool for GraphImplementationsTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_implementations"
     }
@@ -664,10 +677,6 @@ impl Tool for GraphImplementationsTool {
                 "knowledge_id": {
                     "type": "string",
                     "description": "Knowledge node identifier to find implementations for"
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             },
             "required": ["knowledge_id"]
@@ -679,10 +688,7 @@ impl Tool for GraphImplementationsTool {
             .as_str()
             .ok_or("knowledge_id is required")?
             .to_string();
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let db = self.db.clone();
 
@@ -702,7 +708,8 @@ impl Tool for GraphImplementationsTool {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -724,6 +731,10 @@ impl GraphContextTool {
 
 #[async_trait]
 impl Tool for GraphContextTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_context"
     }
@@ -740,10 +751,6 @@ impl Tool for GraphContextTool {
                 "file_path": {
                     "type": "string",
                     "description": "File path to look up in the graph"
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             },
             "required": ["file_path"]
@@ -755,10 +762,7 @@ impl Tool for GraphContextTool {
             .as_str()
             .ok_or("file_path is required")?
             .to_string();
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let db = self.db.clone();
 
@@ -813,7 +817,8 @@ impl Tool for GraphContextTool {
 
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((file_node, related))
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -836,6 +841,10 @@ impl GraphRelatedTool {
 
 #[async_trait]
 impl Tool for GraphRelatedTool {
+    fn required_role(&self) -> crate::tools::RoleFloor {
+        crate::tools::RoleFloor::Member
+    }
+
     fn name(&self) -> &str {
         "graph_related"
     }
@@ -864,10 +873,6 @@ impl Tool for GraphRelatedTool {
                     "description": "Maximum number of results (default: 10)",
                     "minimum": 1,
                     "maximum": 100
-                },
-                "tenant_id": {
-                    "type": "string",
-                    "description": "Tenant identifier for isolation"
                 }
             },
             "required": ["node_id"]
@@ -881,10 +886,7 @@ impl Tool for GraphRelatedTool {
             .to_string();
         let threshold = params["threshold"].as_f64().unwrap_or(0.85);
         let max_results = params["max_results"].as_u64().unwrap_or(10) as usize;
-        let tenant_id = params["tenant_id"]
-            .as_str()
-            .unwrap_or("default")
-            .to_string();
+        let tenant_id = graph_tenant(&params)?;
 
         let db = self.db.clone();
 
@@ -910,7 +912,8 @@ impl Tool for GraphRelatedTool {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(rows)
         })
-        .await??;
+        .await?
+        .map_err(storage_failure)?;
 
         Ok(json!({
             "success": true,
@@ -921,6 +924,49 @@ impl Tool for GraphRelatedTool {
 
 #[cfg(test)]
 mod tests {
+    /// A serialised caller context of tenant `tenant`, as the dispatcher
+    /// injects it.
+    fn tctx(tenant: &str) -> Value {
+        serde_json::to_value(mk_core::types::TenantContext::new(
+            mk_core::types::TenantId::new(tenant.to_string()).expect("tenant"),
+            mk_core::types::UserId::new("u".to_string()).expect("user"),
+        ))
+        .expect("context")
+    }
+
+    #[tokio::test]
+    async fn a_tenant_id_argument_is_ignored() {
+        let db = test_db();
+        GraphLinkTool::new(db.clone())
+            .call(json!({
+                "source_id": "a", "target_id": "b", "edge_type": "depends_on",
+                "tenantContext": tctx("victim")
+            }))
+            .await
+            .unwrap();
+        let result = GraphTraverseTool::new(db)
+            .call(json!({
+                "node_id": "a", "tenant_id": "victim",
+                "tenantContext": tctx("attacker")
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !result.to_string().contains("\"b\""),
+            "the attacker reached the victim's edge: {result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_errors_are_not_passed_through() {
+        let db = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        let err = GraphViolationsTool::new(db)
+            .call(json!({ "tenantContext": tctx("t") }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "graph query failed");
+    }
+
     use super::*;
 
     fn test_db() -> DbHandle {
@@ -1016,6 +1062,43 @@ mod tests {
         assert!(!tool.description().is_empty());
     }
 
+    /// The tools work on the store the server builds (they used tables
+    /// nobody created, so every call failed with "graph query failed"), and
+    /// a tenant reads only its own edges there.
+    #[tokio::test]
+    async fn the_tools_work_on_the_server_graph_store() {
+        let store = storage::graph_duckdb::DuckDbGraphStore::new(
+            storage::graph_duckdb::DuckDbGraphConfig::default(),
+        )
+        .expect("store");
+        let db = store.db_handle();
+        let link = GraphLinkTool::new(db.clone());
+        let result = link
+            .call(json!({
+                "source_id": "a", "target_id": "b", "edge_type": "violates",
+                "tenantContext": tctx("t1")
+            }))
+            .await
+            .expect("link");
+        assert_eq!(result["success"], true);
+        let traverse = GraphTraverseTool::new(db.clone());
+        let mine = traverse
+            .call(json!({"node_id": "a", "tenantContext": tctx("t1")}))
+            .await
+            .expect("traverse");
+        assert!(mine.to_string().contains("\"b\""), "{mine}");
+        let theirs = traverse
+            .call(json!({"node_id": "a", "tenantContext": tctx("t2")}))
+            .await
+            .expect("traverse");
+        assert!(!theirs.to_string().contains("\"b\""), "{theirs}");
+        let violations = GraphViolationsTool::new(db)
+            .call(json!({"tenantContext": tctx("t1")}))
+            .await
+            .expect("violations");
+        assert!(violations.to_string().contains("\"a\""), "{violations}");
+    }
+
     #[tokio::test]
     async fn test_graph_link_and_unlink() {
         let db = test_db();
@@ -1027,7 +1110,7 @@ mod tests {
                 "target_id": "node_b",
                 "edge_type": "depends_on",
                 "confidence": 0.95,
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();
@@ -1039,7 +1122,7 @@ mod tests {
             .call(json!({
                 "source_id": "node_a",
                 "target_id": "node_b",
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();
@@ -1053,7 +1136,7 @@ mod tests {
         let result = tool
             .call(json!({
                 "node_id": "nonexistent",
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();
@@ -1069,7 +1152,7 @@ mod tests {
             .call(json!({
                 "start_id": "a",
                 "end_id": "z",
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();
@@ -1081,7 +1164,10 @@ mod tests {
     async fn test_graph_violations_empty() {
         let db = test_db();
         let tool = GraphViolationsTool::new(db);
-        let result = tool.call(json!({ "tenant_id": "test" })).await.unwrap();
+        let result = tool
+            .call(json!({ "tenantContext": tctx("test") }))
+            .await
+            .unwrap();
         assert_eq!(result["success"], true);
         assert_eq!(result["violations"].as_array().unwrap().len(), 0);
     }
@@ -1093,7 +1179,7 @@ mod tests {
         let result = tool
             .call(json!({
                 "knowledge_id": "k1",
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();
@@ -1108,7 +1194,7 @@ mod tests {
         let result = tool
             .call(json!({
                 "file_path": "src/main.rs",
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();
@@ -1123,7 +1209,7 @@ mod tests {
         let result = tool
             .call(json!({
                 "node_id": "n1",
-                "tenant_id": "test"
+                "tenantContext": tctx("test")
             }))
             .await
             .unwrap();

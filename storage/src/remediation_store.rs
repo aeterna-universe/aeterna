@@ -1,8 +1,9 @@
-//! In-memory store (V1) for remediation requests.
+//! Remediation requests created by the lifecycle manager.
 //!
-//! Provides CRUD operations and lifecycle management for remediation requests
-//! created by the lifecycle manager. Can be upgraded to PostgreSQL in a future
-//! iteration.
+//! The server uses [`shared`]: Redis-backed ([`RedisRemediationStore`]) once
+//! [`install_shared_redis`] ran at startup, so every replica sees and
+//! reviews the same requests; the in-memory [`RemediationStore`] only for a
+//! single instance without Redis, and in tests.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -12,7 +13,159 @@ use mk_core::types::{RemediationRequest, RemediationStatus};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-static REMEDIATION_STORE: LazyLock<RemediationStore> = LazyLock::new(RemediationStore::new);
+/// The store of a single instance without Redis (see [`shared`]).
+static LOCAL_STORE: LazyLock<RemediationStore> = LazyLock::new(RemediationStore::new);
+
+/// Redis connection of the shared store, set once at startup.
+static SHARED_REDIS: std::sync::OnceLock<std::sync::Arc<redis::aio::ConnectionManager>> =
+    std::sync::OnceLock::new();
+
+/// Keep remediation requests in Redis from now on (call once at startup,
+/// before the lifecycle tasks run). Later calls are ignored.
+pub fn install_shared_redis(conn: std::sync::Arc<redis::aio::ConnectionManager>) {
+    let _ = SHARED_REDIS.set(conn);
+}
+
+/// The remediation store of this process: Redis (shared by every replica)
+/// once [`install_shared_redis`] ran, otherwise the in-memory store of a
+/// single instance.
+#[must_use]
+pub fn shared() -> SharedRemediationStore {
+    match SHARED_REDIS.get() {
+        Some(conn) => SharedRemediationStore::Redis(RedisRemediationStore::new(conn.clone())),
+        None => SharedRemediationStore::Local(&LOCAL_STORE),
+    }
+}
+
+/// See [`shared`].
+pub enum SharedRemediationStore {
+    /// Shared by every replica.
+    Redis(RedisRemediationStore),
+    /// One process only (no Redis).
+    Local(&'static RemediationStore),
+}
+
+impl SharedRemediationStore {
+    /// See [`RemediationStore::create`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn create(&self, req: RemediationRequest) -> anyhow::Result<String> {
+        match self {
+            Self::Redis(s) => s.create(req).await,
+            Self::Local(s) => Ok(s.create(req).await),
+        }
+    }
+
+    /// See [`RemediationStore::get`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn get(&self, id: &str) -> anyhow::Result<Option<RemediationRequest>> {
+        match self {
+            Self::Redis(s) => s.get(id).await,
+            Self::Local(s) => Ok(s.get(id).await),
+        }
+    }
+
+    /// See [`RemediationStore::list_pending`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn list_pending(&self) -> anyhow::Result<Vec<RemediationRequest>> {
+        match self {
+            Self::Redis(s) => s.list_pending().await,
+            Self::Local(s) => Ok(s.list_pending().await),
+        }
+    }
+
+    /// See [`RemediationStore::list_all`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn list_all(&self) -> anyhow::Result<Vec<RemediationRequest>> {
+        match self {
+            Self::Redis(s) => s.list_all().await,
+            Self::Local(s) => Ok(s.list_all().await),
+        }
+    }
+
+    /// See [`RemediationStore::approve`].
+    ///
+    /// # Errors
+    /// Not found, not pending, or Redis failed.
+    pub async fn approve(
+        &self,
+        id: &str,
+        reviewer: &str,
+        notes: Option<String>,
+    ) -> Result<RemediationRequest, RemediationStoreError> {
+        match self {
+            Self::Redis(s) => s.approve(id, reviewer, notes).await,
+            Self::Local(s) => s.approve(id, reviewer, notes).await,
+        }
+    }
+
+    /// See [`RemediationStore::reject`].
+    ///
+    /// # Errors
+    /// Not found, not pending, or Redis failed.
+    pub async fn reject(
+        &self,
+        id: &str,
+        reviewer: &str,
+        reason: &str,
+    ) -> Result<RemediationRequest, RemediationStoreError> {
+        match self {
+            Self::Redis(s) => s.reject(id, reviewer, reason).await,
+            Self::Local(s) => s.reject(id, reviewer, reason).await,
+        }
+    }
+
+    /// See [`RemediationStore::mark_executed`].
+    ///
+    /// # Errors
+    /// Not found, not approved, or Redis failed.
+    pub async fn mark_executed(&self, id: &str) -> Result<(), RemediationStoreError> {
+        match self {
+            Self::Redis(s) => s.mark_executed(id).await,
+            Self::Local(s) => s.mark_executed(id).await,
+        }
+    }
+
+    /// See [`RemediationStore::mark_failed`].
+    ///
+    /// # Errors
+    /// Not found, or Redis failed.
+    pub async fn mark_failed(&self, id: &str, error: &str) -> Result<(), RemediationStoreError> {
+        match self {
+            Self::Redis(s) => s.mark_failed(id, error).await,
+            Self::Local(s) => s.mark_failed(id, error).await,
+        }
+    }
+
+    /// See [`RemediationStore::expire_stale`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn expire_stale(&self, max_age_secs: i64) -> anyhow::Result<usize> {
+        match self {
+            Self::Redis(s) => s.expire_stale(max_age_secs).await,
+            Self::Local(s) => Ok(s.expire_stale(max_age_secs).await),
+        }
+    }
+
+    /// See [`RemediationStore::cleanup_old`].
+    ///
+    /// # Errors
+    /// Redis failed.
+    pub async fn cleanup_old(&self, max_age_secs: i64) -> anyhow::Result<usize> {
+        match self {
+            Self::Redis(s) => s.cleanup_old(max_age_secs).await,
+            Self::Local(s) => Ok(s.cleanup_old(max_age_secs).await),
+        }
+    }
+}
 
 /// Errors from the remediation store.
 #[derive(Debug, thiserror::Error)]
@@ -25,10 +178,8 @@ pub enum RemediationStoreError {
     InvalidStatus(String),
 }
 
-/// In-memory remediation request store.
-///
-/// Thread-safe via `RwLock`. Designed for single-instance deployments; for HA
-/// deployments, swap to a Postgres-backed implementation.
+/// In-memory remediation request store: one process only (tests, and a
+/// single instance without Redis; see [`shared`]).
 pub struct RemediationStore {
     requests: RwLock<HashMap<String, RemediationRequest>>,
 }
@@ -39,11 +190,6 @@ impl RemediationStore {
         Self {
             requests: RwLock::new(HashMap::new()),
         }
-    }
-
-    /// Return the process-global singleton.
-    pub fn global() -> &'static Self {
-        &REMEDIATION_STORE
     }
 
     /// Insert a new remediation request. If the `id` field is empty, a UUID is
@@ -206,7 +352,6 @@ impl Default for RemediationStore {
 /// Redis-backed remediation store for HA / multi-instance deployments.
 ///
 /// Uses [`crate::redis_store::RedisStore`] with prefix `aeterna:remediations`.
-/// Falls back to in-memory [`RemediationStore`] if Redis is unavailable.
 pub struct RedisRemediationStore {
     store: crate::redis_store::RedisStore,
 }

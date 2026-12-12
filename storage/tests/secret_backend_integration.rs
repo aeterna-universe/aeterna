@@ -57,7 +57,7 @@ async fn put_then_get_roundtrips() {
         .put(tid, "llm_api_key", SecretBytes::from(plaintext.clone()))
         .await
         .expect("put");
-    let out = be.get(&r).await.expect("get");
+    let out = be.get(tid, &r).await.expect("get");
     assert_eq!(out.expose(), plaintext.as_slice());
 }
 
@@ -112,7 +112,7 @@ async fn put_same_name_bumps_generation_and_rotates_dek() {
         .unwrap();
     // Same reference id — upsert, not insert.
     assert_eq!(r1, r2);
-    let out = be.get(&r2).await.unwrap();
+    let out = be.get(tid, &r2).await.unwrap();
     assert_eq!(out.expose(), b"v2");
 
     let SecretReference::Postgres { secret_id } = r2 else {
@@ -136,7 +136,7 @@ async fn get_missing_returns_not_found() {
     let r = SecretReference::Postgres {
         secret_id: Uuid::new_v4(),
     };
-    let err = be.get(&r).await.unwrap_err();
+    let err = be.get(Uuid::new_v4(), &r).await.unwrap_err();
     assert!(matches!(err, SecretBackendError::NotFound(_)));
 }
 
@@ -151,9 +151,9 @@ async fn delete_is_idempotent() {
         .put(tid, "k", SecretBytes::from(b"v".to_vec()))
         .await
         .unwrap();
-    be.delete(&r).await.expect("first delete");
-    be.delete(&r).await.expect("second delete idempotent");
-    let err = be.get(&r).await.unwrap_err();
+    be.delete(tid, &r).await.expect("first delete");
+    be.delete(tid, &r).await.expect("second delete idempotent");
+    let err = be.get(tid, &r).await.unwrap_err();
     assert!(matches!(err, SecretBackendError::NotFound(_)));
 }
 
@@ -200,6 +200,31 @@ async fn tenant_delete_cascades_secrets() {
         .execute(&pool)
         .await
         .unwrap();
-    let err = be.get(&r).await.unwrap_err();
+    let err = be.get(tid, &r).await.unwrap_err();
     assert!(matches!(err, SecretBackendError::NotFound(_)));
+}
+
+/// A reference names a row of one tenant: another tenant can neither read
+/// nor delete it.
+#[tokio::test]
+async fn another_tenants_secret_is_neither_read_nor_deleted() {
+    let Some(pool) = fixture_pool().await else {
+        return;
+    };
+    let owner = insert_tenant(&pool, "sb-owner").await;
+    let intruder = insert_tenant(&pool, "sb-intruder").await;
+    let be = backend(pool);
+    let r = be
+        .put(
+            owner,
+            "llm_api_key",
+            SecretBytes::from(b"owner-key".to_vec()),
+        )
+        .await
+        .unwrap();
+    let err = be.get(intruder, &r).await.unwrap_err();
+    assert!(matches!(err, SecretBackendError::NotFound(_)), "{err:?}");
+    be.delete(intruder, &r).await.expect("delete is idempotent");
+    let out = be.get(owner, &r).await.expect("the owner's secret stays");
+    assert_eq!(out.expose(), b"owner-key");
 }

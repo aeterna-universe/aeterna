@@ -25,7 +25,7 @@ config.workspace = true
 errors.workspace = true
 utils.workspace = true
 storage.workspace = true
-memory = { workspace = true, features = ["llm-integration", "embedding-integration", "google-provider", "bedrock-provider", "vault"] }
+memory = { workspace = true, features = ["llm-integration", "embedding-integration", "google-provider", "bedrock-provider", "anthropic-provider", "vault"] }
 knowledge.workspace = true
 tools.workspace = true
 sync.workspace = true
@@ -63,6 +63,7 @@ jsonwebtoken.workspace = true
 reqwest.workspace = true
 redis.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 hex = "0.4"
 dashmap.workspace = true
 
@@ -74,15 +75,27 @@ dirs = "6.0"
 regex = "1.11"
 
 [dev-dependencies]
+# bench_smoke.rs drives the value benchmark library against a real server.
+aeterna-bench = { path = "../bench" }
+# MockLinkProposer / MockNeighbourSource / StaticBarrier for the graph linker worker tests.
+memory = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 serial_test.workspace = true
 assert_cmd = "2.0"
 predicates = "3.1"
 testing.workspace = true
+# e2e_product.rs — owns its Postgres/Redis/Qdrant containers per test.
+testcontainers.workspace = true
+testcontainers-modules = { version = "0.15", features = ["postgres", "redis"] }
 wiremock.workspace = true
 serde_json.workspace = true
+# e2e_authz.rs builds hostile backup archives.
+tar = "0.4"
+flate2 = "1.1"
 # #44.d §5.6 — deprecation log capture for ?tenant=all compat-warning test.
-tracing-test = "0.2"
+# The server logs under the `aeterna` crate and `compat` target; without
+# no-env-filter, `logs_contain` only sees events from the test crate.
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
 # B2 5.6 followup — in-process metrics recorder for emission-value assertions
 # (the production metric path uses `metrics::with_local_recorder` so tests can
 # scope a DebuggingRecorder without racing other tests' global recorder).

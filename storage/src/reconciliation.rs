@@ -377,7 +377,8 @@ impl Reconciler {
              WHERE ge.tenant_id = $1 \
                AND ge.event_type = 'knowledge_promotion_requested' \
                AND NOT EXISTS ( \
-                   SELECT 1 FROM memory_entries me WHERE me.id = ge.payload->>'source_memory_id' \
+                   SELECT 1 FROM memory_entries me WHERE me.tenant_id = ge.tenant_id \
+                     AND me.id = ge.payload->>'source_memory_id' \
                )",
         )
         .bind(tenant_id)

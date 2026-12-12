@@ -19,6 +19,10 @@ pub trait ActionExecutor: Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum DecompositionAction {
     SearchLayer {
+        /// Accepted in any letter case (`project`, `Project`): the action is
+        /// written by an LLM, which does not reliably keep the casing the
+        /// prompt shows.
+        #[serde(deserialize_with = "deserialize_layer_any_case")]
         layer: MemoryLayer,
         query: String,
     },
@@ -37,6 +41,27 @@ pub enum DecompositionAction {
         strategy: AggregationStrategy,
         results: Vec<String>,
     },
+}
+
+/// Deserializes a [`MemoryLayer`] from its variant name in any letter case.
+fn deserialize_layer_any_case<'de, D>(deserializer: D) -> Result<MemoryLayer, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const LAYERS: [MemoryLayer; 7] = [
+        MemoryLayer::Agent,
+        MemoryLayer::User,
+        MemoryLayer::Session,
+        MemoryLayer::Project,
+        MemoryLayer::Team,
+        MemoryLayer::Org,
+        MemoryLayer::Tenant,
+    ];
+    let name = String::deserialize(deserializer)?;
+    LAYERS
+        .into_iter()
+        .find(|layer| layer.to_string().eq_ignore_ascii_case(name.trim()))
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown memory layer `{name}`")))
 }
 
 /// Strategies for aggregating search results.
@@ -135,7 +160,13 @@ impl ActionExecutor for StrategyExecutor {
                 }
 
                 if let Some(graph) = &self.graph_store
-                    && let Ok(neighbors) = graph.get_neighbors(tenant.clone(), &memory_id).await
+                    && let Ok(neighbors) = graph
+                        .get_neighbors(
+                            tenant.clone(),
+                            &memory_id,
+                            storage::graph::TemporalFilter::current(),
+                        )
+                        .await
                     && !neighbors.is_empty()
                 {
                     output.push("\nRelated Entries (Graph):".to_string());
@@ -251,6 +282,35 @@ mod tests {
     use knowledge::repository::GitRepository;
     use mk_core::types::TenantContext;
     use std::sync::Arc;
+
+    #[test]
+    fn search_layer_accepts_any_layer_case_and_rejects_unknown_layers() {
+        for raw in ["project", "Project", "PROJECT", " project "] {
+            let json = format!(r#"{{"SearchLayer": {{"layer": "{raw}", "query": "q"}}}}"#);
+            let action: DecompositionAction = serde_json::from_str(&json).expect(raw);
+            assert_eq!(
+                action,
+                DecompositionAction::SearchLayer {
+                    layer: MemoryLayer::Project,
+                    query: "q".to_string(),
+                }
+            );
+        }
+        let serialized = serde_json::to_string(&DecompositionAction::SearchLayer {
+            layer: MemoryLayer::Org,
+            query: "q".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(serialized, r#"{"SearchLayer":{"layer":"Org","query":"q"}}"#);
+        let err = serde_json::from_str::<DecompositionAction>(
+            r#"{"SearchLayer": {"layer": "galaxy", "query": "q"}}"#,
+        )
+        .expect_err("unknown layer");
+        assert!(
+            err.to_string().contains("unknown memory layer `galaxy`"),
+            "{err}"
+        );
+    }
 
     #[tokio::test]
     async fn test_rlm_filter_action() {

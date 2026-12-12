@@ -1,5 +1,5 @@
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
@@ -7,10 +7,9 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tools::server::{JsonRpcRequest, McpServer};
+use tools::server::{JsonRpcRequest, McpCaller, McpServer};
 
 use super::AppState;
-use super::plugin_auth::validate_plugin_bearer;
 
 /// Combined state for MCP transport: MCP server + app config for auth enforcement.
 #[derive(Clone)]
@@ -48,27 +47,177 @@ async fn handle_message(
     headers: HeaderMap,
     Json(request): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    // Extract authenticated caller tenant from plugin bearer token (if plugin auth enabled).
-    // When auth is enabled and a valid bearer is present, pass the tenant as a constraint
-    // so the dispatcher can reject payloads that assert a broader scope.
-    let caller_tenant: Option<String> = if state.app.plugin_auth_state.config.enabled {
-        state
-            .app
-            .plugin_auth_state
-            .config
-            .jwt_secret
-            .as_deref()
-            .and_then(|secret| validate_plugin_bearer(&headers, secret))
-            .map(|identity| identity.tenant_id)
-    } else {
-        None
-    };
+    if request.method != "tools/call" {
+        return Json(state.server.handle_request(request).await);
+    }
+    match mcp_caller(&state.app, &headers, &request).await {
+        Ok(caller) => Json(state.server.handle_request_for(request, &caller).await),
+        Err(error) => Json(tools::server::JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: request.id,
+            result: None,
+            error: Some(error),
+        }),
+    }
+}
 
-    let response = state
-        .server
-        .handle_request_with_caller(request, caller_tenant.as_deref())
-        .await;
-    Json(response)
+/// The authenticated caller of a `tools/call`, resolved exactly as for the
+/// HTTP API ([`super::authenticated_tenant_context`]): the user from the
+/// credential, the tenant membership-checked, the roles the user holds in
+/// the tenant from the server's records. Nothing is taken from the payload
+/// except, without any auth provider (local development), the tenant and
+/// user it names when no `X-Tenant-ID` / `X-User-Id` header does.
+///
+/// The tenant is `X-Tenant-ID`, otherwise the payload's, otherwise the
+/// user's default or only tenant (never the token's tenant claim). A service token acts as its agent in its own
+/// tenant ([`super::memory_api::service_context`]) and may call only the
+/// tools of [`service_tool_capability`], with that capability.
+///
+/// The memory scope the arguments name (`projectId`, `projectName`,
+/// `sessionId`) is authorised with [`super::memory_api::apply_scope`].
+async fn mcp_caller(
+    app: &AppState,
+    headers: &HeaderMap,
+    request: &JsonRpcRequest,
+) -> Result<McpCaller, tools::server::JsonRpcError> {
+    // The memory scope the arguments name, authorised like HTTP.
+    let scope: super::memory_api::ScopeParams = request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("arguments"))
+        .filter(|a| a.is_object())
+        .map(|a| serde_json::from_value(a.clone()))
+        .transpose()
+        .map_err(|e| tools::server::JsonRpcError::invalid_params(e.to_string()))?
+        .unwrap_or_default();
+    let tool = request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let capability =
+        service_tool_capability(tool).map_or_else(|| format!("tool:{tool}"), str::to_string);
+    match super::memory_api::service_context(app, headers, &capability).await {
+        Ok(Some(ctx)) => {
+            let context = match super::memory_api::apply_scope(app, ctx, &scope).await {
+                Ok(ctx) => ctx,
+                Err(response) => return Err(rpc_error(response).await),
+            };
+            let mut tenant_names = vec![context.tenant_id.as_str().to_string()];
+            if let Ok(Some(record)) = app
+                .tenant_store
+                .get_tenant(context.tenant_id.as_str())
+                .await
+            {
+                tenant_names.push(record.slug);
+            }
+            return Ok(McpCaller {
+                context,
+                tenant_names,
+                agent_authenticated: true,
+            });
+        }
+        Ok(None) => {}
+        Err(response) => return Err(rpc_error(response).await),
+    }
+    let payload = request.params.as_ref().and_then(|p| p.get("tenantContext"));
+    let payload_field = |snake: &str, camel: &str| {
+        payload
+            .and_then(|ctx| ctx.get(snake).or_else(|| ctx.get(camel)))
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let any_provider = app.plugin_auth_state.config.enabled || app.k8s_auth_config.enabled;
+    let mut effective = headers.clone();
+    // The tenant the caller targets, as for HTTP: the `X-Tenant-ID` header,
+    // else the payload's tenant; else the shared resolution picks the
+    // user's default or only tenant. Membership in it is checked there. A
+    // token's tenant claim is never used: it is not a membership.
+    let hint = super::context::named_tenant(headers)
+        .map(str::to_string)
+        .or_else(|| payload_field("tenant_id", "tenantId"));
+    if let Some(hint) = &hint
+        && let Ok(value) = HeaderValue::from_str(hint)
+    {
+        effective.insert("x-tenant-id", value);
+    }
+    if !any_provider
+        && !headers.contains_key("x-user-id")
+        && let Some(user) = payload_field("user_id", "userId")
+        && let Ok(value) = HeaderValue::from_str(&user)
+    {
+        effective.insert("x-user-id", value);
+    }
+    let resolved = match super::authenticated_tenant_context(app, &effective).await {
+        Ok(ctx) => super::memory_api::apply_scope(app, ctx, &scope).await,
+        Err(response) => Err(response),
+    };
+    let mut context = match resolved {
+        Ok(ctx) => ctx,
+        Err(response) => return Err(rpc_error(response).await),
+    };
+    // The roles tool floors are checked on: as stored per unit, decided
+    // like every route (`mk_core::authz::Caller`), not a flattened list.
+    match super::authz::caller_of(app, &context).await {
+        Ok(caller) => context.roles = caller.effective_roles(),
+        Err(response) => return Err(rpc_error(response).await),
+    }
+    let mut tenant_names = vec![context.tenant_id.as_str().to_string()];
+    tenant_names.extend(hint);
+    if let Ok(Some(record)) = app
+        .tenant_store
+        .get_tenant(context.tenant_id.as_str())
+        .await
+    {
+        tenant_names.push(record.slug);
+    }
+    Ok(McpCaller {
+        context,
+        tenant_names,
+        agent_authenticated: false,
+    })
+}
+
+/// The capability a service token needs for an MCP tool, or `None` when
+/// service tokens may not call it.
+fn service_tool_capability(tool: &str) -> Option<&'static str> {
+    use super::memory_api::{MEMORY_DELETE, MEMORY_READ, MEMORY_WRITE};
+    match tool {
+        "memory_search" | "graph_query" | "graph_neighbors" | "graph_path" => Some(MEMORY_READ),
+        "memory_add" | "memory_feedback" => Some(MEMORY_WRITE),
+        "memory_delete" => Some(MEMORY_DELETE),
+        _ => None,
+    }
+}
+
+/// The JSON-RPC error for an HTTP error response of the shared auth and
+/// scope resolution: 401 and 403 are `unauthorized` (-32003), 404 is
+/// `not found` (-32004), 400 `invalid params`, anything else internal. The
+/// HTTP error code and status travel in `data`.
+async fn rpc_error(response: axum::response::Response) -> tools::server::JsonRpcError {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_default();
+    let message = body["message"]
+        .as_str()
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or("error"))
+        .to_string();
+    let code = match status.as_u16() {
+        401 | 403 => -32003,
+        404 => -32004,
+        400 => -32602,
+        _ => -32000,
+    };
+    tools::server::JsonRpcError {
+        code,
+        message,
+        data: Some(serde_json::json!({"status": status.as_u16(), "error": body["error"]})),
+    }
 }
 
 #[cfg(test)]
@@ -360,7 +509,6 @@ mod tests {
                 postgres: Some(postgres.clone()),
                 refresh_store: RefreshTokenStoreBackend::InMemory(RefreshTokenStore::new()),
             }),
-            revocation_cache: Default::default(),
             k8s_auth_config: config::KubernetesAuthConfig::default(),
             idp_config: None,
             idp_sync_service: None,

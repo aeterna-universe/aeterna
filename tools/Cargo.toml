@@ -30,7 +30,7 @@ regex.workspace = true
 flate2 = "1.0"
 parking_lot = "0.12"
 sha2.workspace = true
-duckdb = { version = "1.3", features = ["bundled"] }
+duckdb = { version = "1.3", features = ["bundled", "json", "parquet"] }
 
 [dev-dependencies]
 adapters = { path = "../adapters" }

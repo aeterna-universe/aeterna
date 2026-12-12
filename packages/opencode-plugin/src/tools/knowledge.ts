@@ -60,7 +60,7 @@ export const createKnowledgeTools = (client: AeternaClient): Record<string, Tool
         metadata: args.metadata,
       });
 
-      return `Knowledge proposed: ${result.id} (status: ${result.status}, type: ${result.type}) - awaiting governance approval`;
+      return `Knowledge proposed (awaiting governance approval):\n${JSON.stringify(result, null, 2)}`;
     },
   }),
 });

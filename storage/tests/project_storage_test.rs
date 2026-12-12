@@ -129,12 +129,13 @@ async fn test_assign_multiple_teams_to_project() {
         .unwrap();
     assignments.sort();
 
-    assert_eq!(assignments.len(), 2);
-    assert_eq!(
-        assignments[0],
-        (team2_id.clone(), "contributor".to_string())
-    );
-    assert_eq!(assignments[1], (team_id.clone(), "owner".to_string()));
+    // Both sides sorted: the order of the generated ids is not fixed.
+    let mut expected = vec![
+        (team_id.clone(), "owner".to_string()),
+        (team2_id.clone(), "contributor".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(assignments, expected);
 }
 
 #[tokio::test]
@@ -204,6 +205,12 @@ async fn test_get_effective_roles_at_scope_inherited_from_ancestor() {
     let (_, team_id, proj_id) = create_hierarchy(&storage, &tenant_id).await;
     let user_id = UserId::new(unique_id("user")).unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it):
+    // a role grant never creates membership (migration 064).
+    storage
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     storage
         .assign_role(&user_id, &tenant_id, &team_id, Role::TechLead.into())
         .await
@@ -228,6 +235,12 @@ async fn test_get_effective_roles_at_scope_multiple_roles_different_scopes() {
     let (org_id, team_id, proj_id) = create_hierarchy(&storage, &tenant_id).await;
     let user_id = UserId::new(unique_id("user")).unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it):
+    // a role grant never creates membership (migration 064).
+    storage
+        .admit_member_admin(tenant_id.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     storage
         .assign_role(&user_id, &tenant_id, &team_id, Role::Developer.into())
         .await
@@ -259,6 +272,12 @@ async fn test_get_effective_roles_at_scope_tenant_isolation() {
     let (_, team_id, proj_id) = create_hierarchy(&storage, &tenant_a).await;
     let user_id = UserId::new(unique_id("user")).unwrap();
 
+    // The user is a member of the tenant (as an IdP sync records it):
+    // a role grant never creates membership (migration 064).
+    storage
+        .admit_member_admin(tenant_a.as_str(), user_id.as_str(), "idp_sync")
+        .await
+        .unwrap();
     storage
         .assign_role(&user_id, &tenant_a, &team_id, Role::TechLead.into())
         .await
@@ -306,6 +325,7 @@ async fn test_tenant_context_smoke_for_pattern_parity() {
         agent_id: None,
         roles: Vec::new(),
         target_tenant_id: None,
+        scope: Default::default(),
     };
 
     let (_, _, proj_id) = create_hierarchy(&storage, &ctx.tenant_id).await;

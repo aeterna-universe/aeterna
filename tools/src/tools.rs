@@ -21,12 +21,16 @@ use std::sync::Arc;
 /// ```rust,no_run
 /// use async_trait::async_trait;
 /// use serde_json::Value;
-/// use tools::tools::Tool;
+/// use tools::tools::{RoleFloor, Tool};
 ///
 /// struct MyCustomTool;
 ///
 /// #[async_trait]
 /// impl Tool for MyCustomTool {
+///     fn required_role(&self) -> RoleFloor {
+///         RoleFloor::Member
+///     }
+///
 ///     fn name(&self) -> &str {
 ///         "my_custom_tool"
 ///     }
@@ -57,12 +61,100 @@ use std::sync::Arc;
 /// - `description`: Human-readable description of what the tool does
 /// - `input_schema`: JSON Schema defining valid input parameters
 /// - `call`: Async execution method that processes input and returns output
+/// The least role a caller must hold in the tenant to call a tool over
+/// MCP. Every tool declares one ([`Tool::required_role`], no default), and
+/// the server enforces it in code before the tool runs, whatever the
+/// policy backend decides. It is a floor: tools that act on a unit (role
+/// assignment, knowledge curation, shared-layer memory writes) also check
+/// the caller's role on that unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RoleFloor {
+    /// Any role in the tenant (Viewer and up).
+    Member,
+    /// Developer or above on some unit of the tenant.
+    Developer,
+    /// Admin of some unit of the tenant (or TenantAdmin).
+    Admin,
+    /// TenantAdmin of the tenant (or PlatformAdmin).
+    TenantAdmin,
+    /// PlatformAdmin.
+    PlatformAdmin,
+}
+
+impl RoleFloor {
+    /// The [`mk_core::authz::rank`] a role needs to meet the floor.
+    #[must_use]
+    pub fn min_rank(self) -> u8 {
+        use mk_core::types::Role;
+        let role = match self {
+            Self::Member => Role::Viewer,
+            Self::Developer => Role::Developer,
+            Self::Admin => Role::Admin,
+            Self::TenantAdmin => Role::TenantAdmin,
+            Self::PlatformAdmin => Role::PlatformAdmin,
+        };
+        mk_core::authz::rank(&role.into())
+    }
+
+    /// Whether a caller holding `roles` in the tenant meets the floor.
+    #[must_use]
+    pub fn is_met_by(self, roles: &[mk_core::types::RoleIdentifier]) -> bool {
+        roles
+            .iter()
+            .map(mk_core::authz::rank)
+            .max()
+            .is_some_and(|held| held >= self.min_rank())
+    }
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync + 'static {
+    /// The least role a caller needs to call this tool ([`RoleFloor`]).
+    /// Required: a tool without a declared floor does not compile.
+    fn required_role(&self) -> RoleFloor;
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn input_schema(&self) -> Value;
     async fn call(&self, params: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Call the tool on behalf of an authenticated caller.
+    ///
+    /// `ctx` is the caller's context as the server resolved it (tenant,
+    /// user, roles and agent from its own records, and the memory scope of
+    /// the request, which a serialised context cannot carry). For the
+    /// duration of the call [`caller_context`] returns `ctx`, so a tool acts
+    /// in it whatever `tenantContext` the payload holds.
+    async fn call_as(
+        &self,
+        ctx: &mk_core::types::TenantContext,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        CALLER.scope(ctx.clone(), self.call(params)).await
+    }
+}
+
+tokio::task_local! {
+    /// The caller of the tool call running on this task ([`Tool::call_as`]).
+    static CALLER: mk_core::types::TenantContext;
+}
+
+/// The context a tool acts in: the authenticated caller's when the tool runs
+/// through [`Tool::call_as`], else the payload's `tenantContext`.
+///
+/// Only the server sets the caller, so a payload can never supply the
+/// memory scope (project, session, team, org) or replace the caller.
+#[must_use]
+pub fn caller_context(
+    payload: Option<mk_core::types::TenantContext>,
+) -> Option<mk_core::types::TenantContext> {
+    CALLER.try_with(Clone::clone).ok().or_else(|| {
+        // A payload context carries no server-resolved scope or roles: it
+        // gets no shared-layer write rights (private layers only).
+        payload.map(|mut ctx| {
+            ctx.scope.write_grant = Some(mk_core::types::WriteGrant::default());
+            ctx
+        })
+    })
 }
 
 /// Error codes for tool execution failures.
@@ -208,7 +300,7 @@ impl ToolError {
 ///
 /// ## Usage
 /// ```rust,no_run
-/// use tools::tools::{ToolRegistry, Tool, ToolDefinition};
+/// use tools::tools::{RoleFloor, ToolRegistry, Tool, ToolDefinition};
 /// use async_trait::async_trait;
 /// use serde_json::{json, Value};
 /// use std::error::Error;
@@ -217,6 +309,10 @@ impl ToolError {
 ///
 /// #[async_trait]
 /// impl Tool for MyTool {
+///     fn required_role(&self) -> RoleFloor {
+///         RoleFloor::Member
+///     }
+///
 ///     fn name(&self) -> &str { "my_tool" }
 ///     fn description(&self) -> &str { "My example tool" }
 ///     fn input_schema(&self) -> Value { json!({}) }
@@ -287,6 +383,39 @@ impl ToolRegistry {
         tool.call(params).await
     }
 
+    /// [`Self::call`] on behalf of an authenticated caller ([`Tool::call_as`]).
+    pub async fn call_as(
+        &self,
+        name: &str,
+        ctx: &mk_core::types::TenantContext,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or(format!("Tool {} not found", name))?;
+        tool.call_as(ctx, params).await
+    }
+
+    /// The role floor of the tool `name`, or `None` when no such tool is
+    /// registered.
+    #[must_use]
+    pub fn required_role(&self, name: &str) -> Option<RoleFloor> {
+        self.tools.get(name).map(|t| t.required_role())
+    }
+
+    /// Every registered tool's name and role floor, sorted by name.
+    #[must_use]
+    pub fn role_floors(&self) -> Vec<(String, RoleFloor)> {
+        let mut floors: Vec<_> = self
+            .tools
+            .values()
+            .map(|t| (t.name().to_string(), t.required_role()))
+            .collect();
+        floors.sort();
+        floors
+    }
+
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
         self.tools
             .values()
@@ -346,6 +475,10 @@ mod tests {
 
     #[async_trait]
     impl Tool for TestTool {
+        fn required_role(&self) -> crate::tools::RoleFloor {
+            crate::tools::RoleFloor::Member
+        }
+
         fn name(&self) -> &str {
             &self.name
         }

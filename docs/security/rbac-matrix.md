@@ -225,7 +225,7 @@
 | governance_role_revoke | AssignRoles |
 | governance_role_list | ViewGovernanceRequest |
 | aeterna_policy_propose | EditPolicy |
-| aeterna_policy_list_pending | ViewGovernance |
+| aeterna_policy_list_pending | ViewGovernanceRequest |
 | codesearch_search | InvokeMcpTool |
 | codesearch_trace_callers | InvokeMcpTool |
 | codesearch_trace_callees | InvokeMcpTool |
