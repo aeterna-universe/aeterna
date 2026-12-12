@@ -49,6 +49,9 @@ on:
 
 permissions:
   contents: read
+  # The watchdog publishes progress as a commit status, the one place the
+  # REST API can read it while the job is still running.
+  statuses: write
 
 concurrency:
   group: memory-benchmark
@@ -242,6 +245,8 @@ jobs:
           AETERNA_HINDSIGHT_REPLAY_ENABLED: 'false'
           AETERNA_REWARD_PROPOSAL_ENABLED: 'false'
           HOSTNAME: bench-runner
+          # Without this the server logs errors only, and a hang leaves an empty log.
+          RUST_LOG: info
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/server"
@@ -266,7 +271,14 @@ jobs:
           IN_ANSWER_MODEL: ${{ inputs.answer_model || 'claude-haiku-5-5' }}
           IN_JUDGE_MODEL: ${{ inputs.judge_model || 'claude-sonnet-5-5' }}
           IN_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens || '100000000' }}
+          PGPASSWORD: bench-only
+          PG_DSN_ARGS: -h 127.0.0.1 -U aeterna -d aeterna_bench
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -uo pipefail
+          mkdir -p bench-results
+          bench_log="${RUNNER_TEMP}/bench.log"
+          : > "${bench_log}"
           ./target/release/aeterna-bench \
             --server-url http://127.0.0.1:8080 \
             --metrics-url http://127.0.0.1:9090/metrics \
@@ -281,7 +293,31 @@ jobs:
             --max-llm-calls "${MAX_LLM_CALLS}" \
             --compaction-min-age-secs "${COMPACTION_MIN_AGE_SECS}" \
             --concurrency 4 \
-            --out-dir bench-results
+            --out-dir bench-results > >(tee "${bench_log}") 2>&1 &
+          bench_pid=$!
+          echo "${bench_pid}" > "${RUNNER_TEMP}/bench.pid"
+          # Stops the run within minutes when the server hangs or the link
+          # queue stalls, and prints the server's thread stacks when it does.
+          ./scripts/bench-watchdog.sh "${RUNNER_TEMP}/server/pid" "${RUNNER_TEMP}/bench.pid" \
+            "${bench_log}" "${RUNNER_TEMP}/server/server.log" &
+          watchdog_pid=$!
+          wait "${bench_pid}"
+          code=$?
+          kill "${watchdog_pid}" 2>/dev/null || true
+          exit "${code}"
+
+      - name: Close the progress status
+        # A status left pending would show on every pull request at this commit.
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          state=failure
+          if [ "${OUTCOME}" = "success" ]; then state=success; fi
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -f state="${state}" -f context="memory-benchmark/progress" \
+            -f description="run ended: ${OUTCOME}" >/dev/null || true
 
       - name: Job summary
         if: always()
@@ -312,6 +348,9 @@ jobs:
           q "SELECT job_kind, sum(calls) AS calls, count(DISTINCT tenant_id) AS tenants FROM llm_job_budget GROUP BY 1 ORDER BY 2 DESC"
           log="${RUNNER_TEMP}/server/server.log"
           if [ -f "${log}" ]; then
+            echo "## Server log size (bytes) and last lines"
+            wc -c < "${log}"
+            tail -n 80 "${log}" | cut -c1-400
             echo "## Server log lines by level"
             sed -E 's/\x1b\[[0-9;]*m//g' "${log}" | grep -oE '(TRACE|DEBUG|INFO|WARN|ERROR)' | sort | uniq -c
             echo "## Most frequent WARN and ERROR messages"
