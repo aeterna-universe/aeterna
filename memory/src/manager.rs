@@ -46,6 +46,29 @@ fn hit_similarity(e: &MemoryEntry) -> f64 {
         .clamp(0.0, 1.0)
 }
 
+/// Vector candidates fetched per requested result when a graph mode re-ranks
+/// the search. With exactly `limit` candidates the graph can only reorder
+/// what vector search already returned; a wider pool lets a memory that is
+/// well connected to the best hits, but just below the vector cut, win a
+/// place.
+pub const GRAPH_CANDIDATE_FACTOR: usize = 3;
+
+/// How many vector hits to fetch for a search returning `limit` results.
+///
+/// ```
+/// use memory::manager::{vector_fetch_limit, GRAPH_CANDIDATE_FACTOR};
+/// assert_eq!(vector_fetch_limit(10, false), 10);
+/// assert_eq!(vector_fetch_limit(10, true), 10 * GRAPH_CANDIDATE_FACTOR);
+/// ```
+#[must_use]
+pub fn vector_fetch_limit(limit: usize, graph_rerank: bool) -> usize {
+    if graph_rerank {
+        limit.saturating_mul(GRAPH_CANDIDATE_FACTOR)
+    } else {
+        limit
+    }
+}
+
 /// Sort key of the plain search: the importance score, with a missing or
 /// non-finite (NaN, infinite) score ranked as `0.0`, so the sort is a total
 /// order and never panics.
@@ -996,6 +1019,10 @@ impl MemoryManager {
             (query_text.to_string(), None, limit)
         };
 
+        let mode = graph_mode.unwrap_or_else(|| self.graph_retrieval.default_mode.into());
+        let graph_rerank = mode != GraphRetrievalMode::Off && self.graph_store.is_some();
+        let fetch_limit = vector_fetch_limit(adjusted_limit, graph_rerank);
+
         let vector = embedding_service.embed(&effective_query).await?;
         let providers = self.providers.read().await;
         let mut all_results = Vec::new();
@@ -1012,7 +1039,7 @@ impl MemoryManager {
             }
 
             let results = provider
-                .search(ctx.clone(), vector.clone(), adjusted_limit, filters.clone())
+                .search(ctx.clone(), vector.clone(), fetch_limit, filters.clone())
                 .await?;
             all_results.extend(results);
         }
@@ -1022,10 +1049,8 @@ impl MemoryManager {
 
         drop(providers);
 
-        let mode = graph_mode.unwrap_or_else(|| self.graph_retrieval.default_mode.into());
         let mut reranked = None;
-        if mode != GraphRetrievalMode::Off && self.graph_store.is_some() && !all_results.is_empty()
-        {
+        if graph_rerank && !all_results.is_empty() {
             reranked = self
                 .rerank_with_graph(
                     &ctx,
@@ -2693,6 +2718,47 @@ pub mod tests {
         assert_eq!(gold.metadata["graph"]["viaGraph"], true);
         assert_eq!(gold.metadata["graph"]["mode"], "ppr");
         assert_eq!(results[0].metadata["graph"]["viaGraph"], false);
+    }
+
+    #[test]
+    fn a_graph_rerank_fetches_more_vector_candidates_than_it_returns() {
+        assert_eq!(vector_fetch_limit(10, false), 10);
+        assert_eq!(vector_fetch_limit(10, true), 10 * GRAPH_CANDIDATE_FACTOR);
+        assert_eq!(vector_fetch_limit(0, true), 0);
+        assert_eq!(vector_fetch_limit(usize::MAX, true), usize::MAX);
+    }
+
+    /// The first LongMemEval runs: with only `limit` vector hits as anchors,
+    /// `ppr` returned the vector hits reordered and never anything else. A
+    /// graph-connected candidate below the vector cut must be able to win.
+    #[tokio::test]
+    async fn graph_mode_ppr_can_promote_a_candidate_below_the_vector_cut() {
+        let m = graph_manager().await;
+        // Two vector hits more similar than `a`, with no graph links.
+        for (id, score) in [("h1", 0.99), ("h2", 0.98)] {
+            m.add_to_layer(
+                test_ctx(),
+                MemoryLayer::Project,
+                graph_entry(id, "hit", Some(score)),
+            )
+            .await
+            .unwrap();
+        }
+        let (results, _) = m
+            .search_text_with_graph(
+                test_ctx(),
+                "query words here",
+                1,
+                0.0,
+                hit_filter(),
+                None,
+                Some(GraphRetrievalMode::Ppr),
+                None,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = results.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["a"]);
     }
 
     /// Design D5 on graph retrieval: a node the caller may not see is not
