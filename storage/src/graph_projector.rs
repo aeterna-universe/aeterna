@@ -998,6 +998,28 @@ impl GraphProjector {
         self.tenants.lock().contains_key(tenant_id)
     }
 
+    /// Apply `events` on the writer connection, then record the new position
+    /// in `tenants`. The writer is released before `tenants` is locked:
+    /// [`Self::start_tenant`] holds `tenants` while it takes the writer, so
+    /// holding both here in the other order deadlocks, and since both are
+    /// blocking locks taken on runtime threads, the whole server stops.
+    fn apply_and_record(
+        writer: &Mutex<Connection>,
+        tenants: &Mutex<HashMap<String, TenantProjectorState>>,
+        tenant_id: &str,
+        from_seq: i64,
+        events: &[GraphEvent],
+    ) -> Result<i64, GraphError> {
+        let batch = {
+            let conn = writer.lock();
+            Self::apply_batch(&conn, tenant_id, from_seq, events, Self::apply_event)?
+        };
+        if let Some(state) = tenants.lock().get_mut(tenant_id) {
+            state.last_applied_seq = batch.last_applied_seq;
+        }
+        Ok(batch.last_applied_seq)
+    }
+
     pub fn start_tenant(&self, tenant_id: String) {
         let mut tenants = self.tenants.lock();
         if tenants.contains_key(&tenant_id) {
@@ -1036,14 +1058,8 @@ impl GraphProjector {
                     _ = time::sleep(wait) => {
                         match event_log.tail(&tid, current_seq, config.batch_size).await {
                             Ok(events) if !events.is_empty() => {
-                                let conn = writer.lock();
-                                match Self::apply_batch(&conn, &tid, current_seq, &events, Self::apply_event) {
-                                    Ok(batch) => {
-                                        current_seq = batch.last_applied_seq;
-                                        if let Some(state) = tenants_map.lock().get_mut(&tid) {
-                                            state.last_applied_seq = current_seq;
-                                        }
-                                    }
+                                match Self::apply_and_record(&writer, &tenants_map, &tid, current_seq, &events) {
+                                    Ok(seq) => current_seq = seq,
                                     Err(e) => {
                                         error!("Failed to persist projector position for tenant {}: {}", tid, e);
                                     }
@@ -1163,6 +1179,43 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Three runtime threads of a benchmark server were found parked: one in
+    /// `start_tenant` (holding `tenants`, waiting for the writer), one in a
+    /// projector task (holding the writer, waiting for `tenants`), one in
+    /// `is_running`. A batch must let go of the writer before it records its
+    /// position.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projector_batch_releases_the_writer_before_it_records_its_position() {
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).unwrap();
+        let writer = store.db_handle();
+        GraphProjector::ensure_projector_state_table(&writer.lock()).unwrap();
+        let tenants: Arc<Mutex<HashMap<String, TenantProjectorState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        tenants.lock().insert(
+            T.to_string(),
+            TenantProjectorState {
+                last_applied_seq: 0,
+                _task_handle: tokio::spawn(async {}),
+            },
+        );
+
+        // Hold `tenants` as `start_tenant` does, and let a batch run meanwhile.
+        let held = tenants.lock();
+        let (w, t) = (Arc::clone(&writer), Arc::clone(&tenants));
+        let batch = std::thread::spawn(move || {
+            GraphProjector::apply_and_record(&w, &t, T, 0, &[add_edge_v2(1, "e1", "depends_on")])
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        // `start_tenant` next takes the writer: it must not be held by the batch.
+        assert!(
+            writer.try_lock_for(Duration::from_secs(2)).is_some(),
+            "the batch still holds the writer while it waits for `tenants`"
+        );
+        drop(held);
+        assert_eq!(batch.join().unwrap().unwrap(), 1);
+        assert_eq!(tenants.lock()[T].last_applied_seq, 1);
     }
 
     #[test]
