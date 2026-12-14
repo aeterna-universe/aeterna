@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::git_provider::{GitProvider, GovernanceBranch, PullRequestInfo};
+use crate::git_provider::{GitProvider, GitProviderError, GovernanceBranch, PullRequestInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalInfo {
@@ -64,6 +64,85 @@ impl PrProposalStorage {
             branch_name: branch.name,
             file_path,
         })
+    }
+
+    /// Idempotent variant of [`Self::propose`] for callers that decide the
+    /// branch name themselves and may retry after a crash.
+    ///
+    /// * The branch is created from the default branch; when it already
+    ///   exists (`GitProviderError::BranchExists`) it is reused.
+    /// * The file is committed unless the branch already holds exactly
+    ///   `content` at the target path (compared by git blob SHA through
+    ///   [`GitProvider::file_blob_sha`]). A provider that cannot look files
+    ///   up reports "unknown" and the commit is made.
+    ///
+    /// The file lands at `<tenant_id>/<layer>/<path>`, like `propose`.
+    pub async fn propose_on_branch(
+        &self,
+        branch_name: &str,
+        tenant_id: &str,
+        layer: &str,
+        path: &str,
+        content: &str,
+        message: &str,
+    ) -> Result<ProposalInfo, ProposalError> {
+        let base_sha = self
+            .git_provider
+            .get_default_branch_sha()
+            .await
+            .map_err(|e| ProposalError::Provider(e.to_string()))?;
+
+        match self
+            .git_provider
+            .create_branch(branch_name, &base_sha)
+            .await
+        {
+            Ok(()) | Err(GitProviderError::BranchExists(_)) => {}
+            Err(e) => return Err(ProposalError::Provider(e.to_string())),
+        }
+
+        let file_path = format!("{tenant_id}/{layer}/{path}");
+        let existing = self
+            .git_provider
+            .file_blob_sha(branch_name, &file_path)
+            .await
+            .map_err(|e| ProposalError::Provider(e.to_string()))?;
+        let wanted = git2::Oid::hash_object(git2::ObjectType::Blob, content.as_bytes())
+            .map_err(|e| ProposalError::Provider(format!("hash content: {e}")))?
+            .to_string();
+        if existing.as_deref() != Some(wanted.as_str()) {
+            self.git_provider
+                .commit_to_branch(branch_name, &file_path, content.as_bytes(), message)
+                .await
+                .map_err(|e| ProposalError::Provider(e.to_string()))?;
+        }
+
+        Ok(ProposalInfo {
+            branch_name: branch_name.to_string(),
+            file_path,
+        })
+    }
+
+    /// Like [`Self::submit`], but returns the already open PR whose head is
+    /// `proposal.branch_name` instead of opening a second one.
+    pub async fn submit_once(
+        &self,
+        proposal: &ProposalInfo,
+        title: &str,
+        description: Option<&str>,
+    ) -> Result<PullRequestInfo, ProposalError> {
+        let open = self
+            .git_provider
+            .list_open_prs(Some(&proposal.branch_name))
+            .await
+            .map_err(|e| ProposalError::Provider(e.to_string()))?;
+        if let Some(existing) = open
+            .into_iter()
+            .find(|pr| pr.head_branch == proposal.branch_name)
+        {
+            return Ok(existing);
+        }
+        self.submit(proposal, title, description).await
     }
 
     pub async fn submit(
@@ -140,9 +219,11 @@ mod tests {
     #[async_trait]
     impl GitProvider for MockGitProvider {
         async fn create_branch(&self, name: &str, from_sha: &str) -> Result<(), GitProviderError> {
-            self.state
-                .lock()
-                .expect("lock")
+            let mut state = self.state.lock().expect("lock");
+            if state.branches.iter().any(|(b, _)| b == name) {
+                return Err(GitProviderError::BranchExists(name.to_string()));
+            }
+            state
                 .branches
                 .push((name.to_string(), from_sha.to_string()));
             Ok(())
@@ -234,6 +315,24 @@ mod tests {
 
         async fn get_installation_token(&self) -> Result<String, GitProviderError> {
             Ok("mock-token".to_string())
+        }
+
+        async fn file_blob_sha(
+            &self,
+            branch: &str,
+            path: &str,
+        ) -> Result<Option<String>, GitProviderError> {
+            let state = self.state.lock().expect("lock");
+            Ok(state
+                .commits
+                .iter()
+                .rev()
+                .find(|(b, p, _, _)| b == branch && p == path)
+                .map(|(_, _, content, _)| {
+                    git2::Oid::hash_object(git2::ObjectType::Blob, content)
+                        .expect("hash")
+                        .to_string()
+                }))
         }
     }
 
@@ -344,5 +443,164 @@ mod tests {
             .await
             .expect("submit should succeed");
         assert!(pr.body.is_none());
+    }
+
+    const BRANCH: &str = "governance/propose-memory-m1-20260101";
+
+    #[tokio::test]
+    async fn propose_on_branch_uses_the_given_branch_and_target_path() {
+        let provider = Arc::new(MockGitProvider::new("base-sha", vec![]));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+
+        let info = storage
+            .propose_on_branch(
+                BRANCH,
+                "tenant-a",
+                "team",
+                "memory-proposals/m1.md",
+                "# m1",
+                "msg",
+            )
+            .await
+            .expect("propose_on_branch should succeed");
+
+        assert_eq!(info.branch_name, BRANCH);
+        assert_eq!(info.file_path, "tenant-a/team/memory-proposals/m1.md");
+        let state = provider.state.lock().expect("lock");
+        assert_eq!(
+            state.branches,
+            vec![(BRANCH.to_string(), "base-sha".to_string())]
+        );
+        assert_eq!(state.commits.len(), 1);
+        assert_eq!(state.commits[0].0, BRANCH);
+        assert_eq!(state.commits[0].2, b"# m1".to_vec());
+    }
+
+    #[tokio::test]
+    async fn second_propose_on_same_branch_neither_fails_nor_duplicates_the_commit() {
+        let provider = Arc::new(MockGitProvider::new("base-sha", vec![]));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+
+        let first = storage
+            .propose_on_branch(BRANCH, "t", "team", "p.md", "same content", "msg")
+            .await
+            .expect("first");
+        let second = storage
+            .propose_on_branch(BRANCH, "t", "team", "p.md", "same content", "msg")
+            .await
+            .expect("second must not fail on the existing branch");
+
+        assert_eq!(first, second);
+        let state = provider.state.lock().expect("lock");
+        assert_eq!(state.branches.len(), 1, "branch reused");
+        assert_eq!(
+            state.commits.len(),
+            1,
+            "identical content is not committed twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_on_branch_commits_again_when_content_changed() {
+        let provider = Arc::new(MockGitProvider::new("base-sha", vec![]));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+
+        storage
+            .propose_on_branch(BRANCH, "t", "team", "p.md", "v1", "msg")
+            .await
+            .expect("v1");
+        storage
+            .propose_on_branch(BRANCH, "t", "team", "p.md", "v2", "msg")
+            .await
+            .expect("v2");
+
+        let state = provider.state.lock().expect("lock");
+        assert_eq!(state.commits.len(), 2);
+        assert_eq!(state.commits[1].2, b"v2".to_vec());
+    }
+
+    #[tokio::test]
+    async fn propose_on_branch_resumes_after_a_crash_between_branch_and_commit() {
+        // The branch exists but holds no commit (the previous attempt died).
+        let provider = Arc::new(MockGitProvider::new("base-sha", vec![]));
+        provider
+            .state
+            .lock()
+            .expect("lock")
+            .branches
+            .push((BRANCH.to_string(), "base-sha".to_string()));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+
+        storage
+            .propose_on_branch(BRANCH, "t", "team", "p.md", "content", "msg")
+            .await
+            .expect("resume");
+
+        let state = provider.state.lock().expect("lock");
+        assert_eq!(state.branches.len(), 1);
+        assert_eq!(state.commits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_once_opens_a_pr_when_none_exists() {
+        let provider = Arc::new(MockGitProvider::new(
+            "base-sha",
+            vec![pr(1, "governance/other")],
+        ));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+        let proposal = ProposalInfo {
+            branch_name: BRANCH.to_string(),
+            file_path: "t/team/p.md".to_string(),
+        };
+
+        let opened = storage
+            .submit_once(&proposal, "Title", Some("body"))
+            .await
+            .expect("submit_once");
+
+        assert_eq!(opened.head_branch, BRANCH);
+        assert_eq!(provider.state.lock().expect("lock").prs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn submit_once_returns_the_existing_open_pr_instead_of_a_second_one() {
+        let provider = Arc::new(MockGitProvider::new("base-sha", vec![]));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+        let proposal = ProposalInfo {
+            branch_name: BRANCH.to_string(),
+            file_path: "t/team/p.md".to_string(),
+        };
+
+        let first = storage
+            .submit_once(&proposal, "Title", None)
+            .await
+            .expect("first");
+        let second = storage
+            .submit_once(&proposal, "Title", None)
+            .await
+            .expect("second");
+
+        assert_eq!(first.number, second.number);
+        assert_eq!(provider.state.lock().expect("lock").prs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_once_ignores_prs_whose_head_only_shares_the_prefix() {
+        // A longer branch name starts with BRANCH but is a different proposal.
+        let longer = format!("{BRANCH}-2");
+        let provider = Arc::new(MockGitProvider::new("base-sha", vec![pr(5, &longer)]));
+        let storage = PrProposalStorage::new(provider.clone(), "main".to_string());
+        let proposal = ProposalInfo {
+            branch_name: BRANCH.to_string(),
+            file_path: "t/team/p.md".to_string(),
+        };
+
+        let opened = storage
+            .submit_once(&proposal, "Title", None)
+            .await
+            .expect("submit_once");
+
+        assert_ne!(opened.number, 5);
+        assert_eq!(opened.head_branch, BRANCH);
     }
 }

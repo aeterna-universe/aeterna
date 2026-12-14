@@ -89,6 +89,10 @@ pub struct GdprDeleteResult {
     /// subject in the tenant.
     #[serde(default)]
     pub pseudonym: String,
+    /// Rows of `memory_trajectory_events` (the user's retrieval and reward
+    /// history) deleted.
+    #[serde(default)]
+    pub deleted_trajectory_event_count: u64,
     pub deleted_cache_key_count: u64,
 }
 
@@ -131,6 +135,9 @@ pub struct UserDataExport {
     /// Knowledge items whose `properties.created_by` (or `author`) is the
     /// user.
     pub knowledge_items: Vec<serde_json::Value>,
+    /// The user's retrieval and reward history (`memory_trajectory_events`).
+    #[serde(default)]
+    pub trajectory_events: Vec<serde_json::Value>,
     /// The user's role assignments in the tenant (`user_roles`).
     #[serde(default)]
     pub role_assignments: Vec<serde_json::Value>,
@@ -368,6 +375,17 @@ impl PostgresGdprStorage {
                 AND user_id = $3
                 AND NOT (properties->>'anonymized')::boolean IS TRUE
             "#,
+        )
+        .bind(&replacement)
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+
+        // The user's queries recorded in the trajectory history.
+        sqlx::query(
+            "UPDATE memory_trajectory_events SET query_text = $1, reasoning = NULL \
+             WHERE tenant_id = $2 AND user_id = $3 AND query_text IS NOT NULL",
         )
         .bind(&replacement)
         .bind(tenant_id)
@@ -769,6 +787,15 @@ impl PostgresGdprStorage {
         .await?
         .rows_affected();
 
+        let deleted_trajectory_event_count = sqlx::query(
+            "DELETE FROM memory_trajectory_events WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
         // Rows that exist only because of the subject, each by its owner
         // column, in this tenant: link jobs of the user's memories, the
         // hindsight notes and error signatures derived from the user's
@@ -875,6 +902,7 @@ impl PostgresGdprStorage {
             deleted_memory_count,
             reassigned_knowledge_count,
             pseudonym,
+            deleted_trajectory_event_count,
             deleted_cache_key_count,
         })
     }
@@ -917,6 +945,11 @@ impl GdprOperations for PostgresGdprStorage {
              ORDER BY created_at",
         )
         .await?;
+        let trajectory_events = rows(
+            "SELECT row_to_json(t)::jsonb FROM memory_trajectory_events t \
+             WHERE tenant_id = $1 AND user_id = $2 ORDER BY id",
+        )
+        .await?;
         let role_assignments = rows(
             "SELECT row_to_json(t)::jsonb FROM user_roles t \
              WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at",
@@ -937,6 +970,7 @@ impl GdprOperations for PostgresGdprStorage {
             exported_at: Utc::now(),
             memories,
             knowledge_items,
+            trajectory_events,
             role_assignments,
             vector_memories: Vec::new(),
             consents,
@@ -1139,6 +1173,7 @@ mod tests {
             exported_at: Utc::now(),
             memories: vec![],
             knowledge_items: vec![],
+            trajectory_events: vec![],
             role_assignments: vec![],
             vector_memories: vec![],
             consents: vec![],
@@ -1159,6 +1194,7 @@ mod tests {
             deleted_memory_count: 2,
             reassigned_knowledge_count: 1,
             pseudonym: "p".to_string(),
+            deleted_trajectory_event_count: 0,
             deleted_cache_key_count: 5,
         };
 

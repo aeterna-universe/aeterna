@@ -46,6 +46,17 @@ async fn seed(pool: &sqlx::PgPool, tenant: &str, user: &str, tag: &str) {
     .await
     .expect("seed knowledge");
     sqlx::query(
+        "INSERT INTO memory_trajectory_events (tenant_id, user_id, episode_id, memory_id, \
+         memory_layer, operation, query_text, created_at) \
+         VALUES ($1, $2, 'ep', $3, 'user', 'add', 'what did I say', 1)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(format!("mem-{tag}"))
+    .execute(pool)
+    .await
+    .expect("seed trajectory");
+    sqlx::query(
         "INSERT INTO user_roles (user_id, tenant_id, unit_id, role) VALUES ($1, $2, $2, 'developer')",
     )
     .bind(user)
@@ -80,6 +91,8 @@ async fn export_anonymise_and_erase_one_users_data() {
     assert_eq!(export.memories[0]["id"], format!("mem-{tag_a}"));
     assert_eq!(export.memories[0]["user_id"], alice.as_str());
     assert_eq!(export.knowledge_items.len(), 1);
+    assert_eq!(export.trajectory_events.len(), 1);
+    assert_eq!(export.trajectory_events[0]["query_text"], "what did I say");
     assert_eq!(export.role_assignments.len(), 1);
 
     gdpr.anonymize_user_data(&tenant, &alice, AnonymizationStrategy::Redact)
@@ -102,6 +115,13 @@ async fn export_anonymise_and_erase_one_users_data() {
         .await
         .expect("knowledge");
     assert_eq!(knowledge, "[REDACTED]");
+    let query: Option<String> =
+        sqlx::query_scalar("SELECT query_text FROM memory_trajectory_events WHERE memory_id = $1")
+            .bind(format!("mem-{tag_a}"))
+            .fetch_one(&pool)
+            .await
+            .expect("trajectory");
+    assert_eq!(query.as_deref(), Some("[REDACTED]"));
 
     let deleted = gdpr
         .delete_user_data(&tenant, &alice, None)
@@ -110,6 +130,7 @@ async fn export_anonymise_and_erase_one_users_data() {
     assert_eq!(deleted.deleted_memory_ids, vec![format!("mem-{tag_a}")]);
     assert_eq!(deleted.deleted_memory_count, 1);
     assert_eq!(deleted.reassigned_knowledge_count, 1);
+    assert_eq!(deleted.deleted_trajectory_event_count, 1);
 
     let remaining = |id: String| {
         let pool = pool.clone();
@@ -132,6 +153,16 @@ async fn export_anonymise_and_erase_one_users_data() {
         1,
         "alice's data of another tenant stays"
     );
+    let trajectories: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_trajectory_events WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&alice)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(trajectories, 0);
+
     let roles_in_other: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE tenant_id = $1 AND user_id = $2")
             .bind(&other_tenant)

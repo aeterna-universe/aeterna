@@ -433,6 +433,13 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `lifecycle_task_skipped_total` | Counter | Lock-required task ticks that did not run, by `task` and `reason` (`no_lock`, `held_elsewhere`, `lock_error`) |
 | `lifecycle_task_duration_seconds` | Histogram | Wall time of a lock-required task body, by `task` |
 | `lifecycle_task_deadline_hit_total` | Counter | Task runs stopped by the job deadline, by `task` |
+| `consolidation_items_total` | Counter | Consolidation items by `job` and `outcome` (`done`, `skipped`, `failed`, `already_handled`) |
+| `consolidation_budget_exhausted_total` | Counter | Consolidation items stopped by the LLM budget, by `job` |
+| `consolidation_proposals_total` | Counter | Reward proposals by `outcome` (`proposed`, `no_provider`, `provider_error`) |
+| `memory_compaction_sources_hidden_total` | Counter | Source memories marked as compacted |
+| `memory_zoom_in_total` | Counter | Zoom-in results by `outcome` (`expanded`, `kept_summary`, `timeout`, `error`) |
+| `memory_zoom_in_latency_ms` | Histogram | Zoom-in latency |
+| `memory_trajectory_record_failures_total` | Counter | Trajectory writes that failed (the user operation still succeeds) |
 
 ### Key Modules
 
@@ -492,3 +499,34 @@ Phase 2 of `optimize-duckdb-graph-store` adds event-sourced write coordination a
 | `AETERNA_ANTHROPIC_EFFORT` | `low` | `output_config.effort` of Anthropic calls; empty = model default |
 | `AETERNA_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic API base URL override (gateways, test stubs) |
 | `AETERNA_OPENAI_EMBEDDING_DIMENSION` | table by model, else `1536` | Vector size of an OpenAI-compatible embedding endpoint (e.g. `384` for `BAAI/bge-small-en-v1.5`) |
+| `AETERNA_CONSOLIDATION_ENABLED` | `false` | Master switch for the consolidation job schedules |
+| `AETERNA_CONSOLIDATION_DEADLINE_FRACTION` | `0.8` | Share of the interval a consolidation run may use |
+| `AETERNA_CONSOLIDATION_LEASE_SECS` | `600` | Consolidation ledger lease length |
+| `AETERNA_HINDSIGHT_REPLAY_ENABLED` | `true` | Enable `hindsight_replay` |
+| `AETERNA_HINDSIGHT_REPLAY_INTERVAL_SECS` | `3600` | Replay job interval |
+| `AETERNA_HINDSIGHT_REPLAY_EPISODE_IDLE_SECS` | `1800` | Idle time before an episode counts as closed |
+| `AETERNA_HINDSIGHT_REPLAY_LOOKBACK_SECS` | `604800` | How far back replay reads episodes |
+| `AETERNA_HINDSIGHT_REPLAY_MIN_NEGATIVE` | `2` | Negative rewards that mark an episode failed |
+| `AETERNA_HINDSIGHT_REPLAY_MAX_REWARD_SUM` | `-0.5` | Reward sum at or below which an episode counts as failed |
+| `AETERNA_HINDSIGHT_REPLAY_LLM_CALLS_PER_HOUR` | `20` | Replay LLM budget per tenant per hour |
+| `AETERNA_TRAJECTORY_EPISODE_WINDOW_SECS` | `3600` | Window for agent and user episode ids |
+| `AETERNA_TRAJECTORY_RETENTION_DAYS` | `90` | Trajectory event retention |
+| `AETERNA_COMPACTION_ENABLED` | `true` | Enable `memory_compaction` |
+| `AETERNA_COMPACTION_INTERVAL_SECS` | `86400` | Compaction job interval |
+| `AETERNA_COMPACTION_MIN_AGE_SECS` | `604800` | Minimum age of a compaction candidate |
+| `AETERNA_COMPACTION_MAX_IMPORTANCE` | `0.5` | Importance below which a memory is a candidate |
+| `AETERNA_COMPACTION_SIMILARITY` | `0.85` | Neighbour similarity threshold for clusters |
+| `AETERNA_COMPACTION_MIN_CLUSTER` | `3` | Minimum cluster size |
+| `AETERNA_COMPACTION_MAX_CLUSTER` | `20` | Maximum cluster size |
+| `AETERNA_COMPACTION_MAX_CLUSTERS_PER_TENANT` | `50` | Clusters processed per tenant per run |
+| `AETERNA_COMPACTION_LLM_CALLS_PER_HOUR` | `30` | Compaction LLM budget per tenant per hour |
+| `AETERNA_ZOOM_IN_THRESHOLD` | `0.6` | Summary score below which zoom-in runs |
+| `AETERNA_ZOOM_IN_MAX_SOURCES` | `10` | Sources fetched per zoom-in |
+| `AETERNA_ZOOM_IN_TIMEOUT_MS` | `50` | Zoom-in time bound |
+| `AETERNA_REWARD_PROPOSAL_ENABLED` | `true` | Enable `reward_proposal_drafting` |
+| `AETERNA_REWARD_PROPOSAL_INTERVAL_SECS` | `21600` | Reward proposal job interval |
+| `AETERNA_REWARD_PROPOSAL_MIN_IMPORTANCE` | `0.85` | Minimum importance for a proposal candidate |
+| `AETERNA_REWARD_PROPOSAL_MIN_POSITIVE` | `3` | Positive rewards required for a proposal candidate |
+| `AETERNA_REWARD_PROPOSAL_LOOKBACK_SECS` | `2592000` | Reward lookback for proposal candidates |
+| `AETERNA_REWARD_PROPOSAL_MAX_PER_TENANT` | `20` | Proposal candidates per tenant per run |
+| `AETERNA_REWARD_PROPOSAL_BASE_BRANCH` | `main` | Branch the proposal pull requests target |

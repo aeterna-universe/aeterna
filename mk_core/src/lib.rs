@@ -22,6 +22,7 @@ pub mod hints;
 pub mod secret;
 pub mod traits;
 pub mod types;
+pub mod untrusted;
 pub mod visibility;
 
 // Re-export commonly used types for convenience

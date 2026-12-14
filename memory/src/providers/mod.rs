@@ -171,13 +171,20 @@ impl MemoryProviderAdapter for MockProvider {
         filters: HashMap<String, serde_json::Value>,
     ) -> Result<Vec<MemoryEntry>, Self::Error> {
         let entries = self.entries.read().await;
+        let with_compacted = include_compacted(&filters);
         let results: Vec<MemoryEntry> = entries
             .values()
             .filter(|entry| {
                 if !crate::scope::is_visible(entry, &ctx) {
                     return false;
                 }
+                if !with_compacted && is_compacted(entry) {
+                    return false;
+                }
                 for (key, val) in &filters {
+                    if key == INCLUDE_COMPACTED_FILTER {
+                        continue;
+                    }
                     if entry.metadata.get(key) != Some(val) {
                         return false;
                     }
@@ -460,6 +467,47 @@ mod tests {
             updated_at: 0,
         };
         assert!(provider.update(ctx, entry).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_hides_compacted_unless_included() {
+        let provider = MockProvider::new();
+        let ctx = test_ctx();
+        let mut hidden = MemoryEntry {
+            id: "hidden".to_string(),
+            ..MemoryEntry::default()
+        };
+        hidden
+            .metadata
+            .insert(COMPACTED_INTO_KEY.to_string(), serde_json::json!("cmp_x"));
+        let visible = MemoryEntry {
+            id: "visible".to_string(),
+            ..MemoryEntry::default()
+        };
+        provider.add(ctx.clone(), hidden).await.unwrap();
+        provider.add(ctx.clone(), visible).await.unwrap();
+
+        let default = provider
+            .search(ctx.clone(), vec![], 10, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].id, "visible");
+
+        let all = provider
+            .search(
+                ctx.clone(),
+                vec![],
+                10,
+                HashMap::from([(
+                    INCLUDE_COMPACTED_FILTER.to_string(),
+                    serde_json::json!(true),
+                )]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(provider.get(ctx, "hidden").await.unwrap().is_some());
     }
 
     #[tokio::test]
