@@ -119,6 +119,7 @@ version = "0.8.0-rc.12"
 dependencies = [
  "adapters",
  "aeterna-backup",
+ "aeterna-bench",
  "agent-a2a",
  "anyhow",
  "assert_cmd",
@@ -205,6 +206,30 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aeterna-bench"
+version = "0.8.0-rc.12"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "jsonwebtoken",
+ "memory",
+ "reqwest 0.13.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

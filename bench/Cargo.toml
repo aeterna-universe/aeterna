@@ -1,0 +1,39 @@
+[package]
+name = "aeterna-bench"
+version.workspace = true
+edition = "2024"
+publish = false
+description = "Value benchmark: does graph-aware retrieval answer better than vector search? (LongMemEval)"
+license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aeterna-bench"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+memory = { workspace = true, features = ["anthropic-provider"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex = "0.4"
+jsonwebtoken.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+
+[dev-dependencies]
+wiremock.workspace = true
+tempfile.workspace = true

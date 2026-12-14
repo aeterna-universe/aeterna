@@ -75,6 +75,8 @@ dirs = "6.0"
 regex = "1.11"
 
 [dev-dependencies]
+# bench_smoke.rs drives the value benchmark library against a real server.
+aeterna-bench = { path = "../bench" }
 # MockLinkProposer / MockNeighbourSource / StaticBarrier for the graph linker worker tests.
 memory = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

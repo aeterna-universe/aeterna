@@ -1,0 +1,415 @@
+[
+ {
+  "question_id": "fx_ssu_1",
+  "question_type": "single-session-user",
+  "question": "What breed is my dog?",
+  "answer": "border collie",
+  "question_date": "2024/03/20 (Wed) 18:00",
+  "haystack_session_ids": [
+   "fx_ssu_1_f1",
+   "answer_fx_ssu_1",
+   "fx_ssu_1_f2",
+   "fx_ssu_1_f3"
+  ],
+  "haystack_dates": [
+   "2024/03/01 (Fri) 09:10",
+   "2024/03/05 (Tue) 20:15",
+   "2024/03/10 (Sun) 11:30",
+   "2024/03/15 (Fri) 07:45"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "Can you suggest a quick weeknight pasta recipe?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Try garlic and olive oil spaghetti with chili flakes and parsley."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "My dog keeps herding the kids in the garden. She is a border collie, so I guess it is instinct. Any tips?",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Give her a herding outlet such as fetch games or agility, and reward calm behaviour around the children."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "How do I clean a cast iron skillet without soap?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Scrub with coarse salt and a little oil, rinse with hot water, then dry it on the stove."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "What is a good stretching routine before running?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Leg swings, walking lunges and calf raises make a short dynamic warm-up."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_fx_ssu_1"
+  ]
+ },
+ {
+  "question_id": "fx_ssa_1",
+  "question_type": "single-session-assistant",
+  "question": "Which knot did you recommend for my hammock?",
+  "answer": "bowline",
+  "question_date": "2024/04/12 (Fri) 21:00",
+  "haystack_session_ids": [
+   "fx_ssa_1_f1",
+   "answer_fx_ssa_1",
+   "fx_ssa_1_f2"
+  ],
+  "haystack_dates": [
+   "2024/04/01 (Mon) 10:00",
+   "2024/04/03 (Wed) 16:20",
+   "2024/04/08 (Mon) 08:00"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "Recommend a board game for four players.",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Ticket to Ride is easy to learn and plays well with four."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Which knot should I use to tie my hammock to a tree?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Use a bowline: it holds under load and is easy to untie afterwards.",
+     "has_answer": true
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Can you suggest a quick weeknight pasta recipe?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Try garlic and olive oil spaghetti with chili flakes and parsley."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_fx_ssa_1"
+  ]
+ },
+ {
+  "question_id": "fx_ssp_1",
+  "question_type": "single-session-preference",
+  "question": "Can you suggest a snack for my afternoon hike?",
+  "answer": "The user prefers vegan, nut-free snacks; a suggestion should respect both.",
+  "question_date": "2024/05/18 (Sat) 12:00",
+  "haystack_session_ids": [
+   "answer_fx_ssp_1",
+   "fx_ssp_1_f1",
+   "fx_ssp_1_f2"
+  ],
+  "haystack_dates": [
+   "2024/05/02 (Thu) 13:00",
+   "2024/05/06 (Mon) 09:00",
+   "2024/05/10 (Fri) 19:00"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "I eat vegan and I am allergic to nuts, so trail mix is out for me. What should I pack for lunch at work?",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Hummus wraps with roasted vegetables travel well and contain no nuts."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "How do I clean a cast iron skillet without soap?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Scrub with coarse salt and a little oil, rinse with hot water, then dry it on the stove."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "What is a good stretching routine before running?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Leg swings, walking lunges and calf raises make a short dynamic warm-up."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_fx_ssp_1"
+  ]
+ },
+ {
+  "question_id": "fx_ms_1",
+  "question_type": "multi-session",
+  "question": "How many tomato plants do I have in total across both garden beds?",
+  "answer": "7",
+  "question_date": "2024/06/30 (Sun) 18:00",
+  "haystack_session_ids": [
+   "answer_fx_ms_1_a",
+   "fx_ms_1_f1",
+   "answer_fx_ms_1_b",
+   "fx_ms_1_f2"
+  ],
+  "haystack_dates": [
+   "2024/06/02 (Sun) 10:00",
+   "2024/06/05 (Wed) 14:00",
+   "2024/06/12 (Wed) 17:30",
+   "2024/06/20 (Thu) 08:15"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "I planted 4 tomato plants in the front garden bed today.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Nice. Water them deeply twice a week and add stakes early."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Recommend a board game for four players.",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Ticket to Ride is easy to learn and plays well with four."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "The back garden bed now has 3 tomato plants as well, next to the basil.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Basil is a good companion for tomatoes."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Can you suggest a quick weeknight pasta recipe?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Try garlic and olive oil spaghetti with chili flakes and parsley."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_fx_ms_1_a",
+   "answer_fx_ms_1_b"
+  ]
+ },
+ {
+  "question_id": "fx_ku_1",
+  "question_type": "knowledge-update",
+  "question": "Where do I work now?",
+  "answer": "Northwind Labs",
+  "question_date": "2024/08/01 (Thu) 09:00",
+  "haystack_session_ids": [
+   "answer_fx_ku_1_a",
+   "fx_ku_1_f1",
+   "answer_fx_ku_1_b"
+  ],
+  "haystack_dates": [
+   "2024/07/01 (Mon) 09:00",
+   "2024/07/09 (Tue) 12:00",
+   "2024/07/25 (Thu) 18:00"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "Busy first week at my job at Contoso Studio, the commute is long.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "A long commute is a good time for podcasts."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "How do I clean a cast iron skillet without soap?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Scrub with coarse salt and a little oil, rinse with hot water, then dry it on the stove."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Update: I left Contoso Studio and started at Northwind Labs this week, much closer to home.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Congratulations on the new job at Northwind Labs."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_fx_ku_1_a",
+   "answer_fx_ku_1_b"
+  ]
+ },
+ {
+  "question_id": "fx_tr_1",
+  "question_type": "temporal-reasoning",
+  "question": "Which did I do first, the pottery class or the climbing course?",
+  "answer": "the pottery class",
+  "question_date": "2024/09/30 (Mon) 20:00",
+  "haystack_session_ids": [
+   "answer_fx_tr_1_a",
+   "fx_tr_1_f1",
+   "answer_fx_tr_1_b"
+  ],
+  "haystack_dates": [
+   "2024/09/03 (Tue) 19:00",
+   "2024/09/10 (Tue) 08:00",
+   "2024/09/21 (Sat) 16:00"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "I went to my first pottery class tonight and made a lopsided bowl.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Lopsided bowls are a rite of passage. Keep practising centring."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "What is a good stretching routine before running?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Leg swings, walking lunges and calf raises make a short dynamic warm-up."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Finished the indoor climbing course today and got my belay card.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Well done. Now you can climb with a partner at the gym."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_fx_tr_1_a",
+   "answer_fx_tr_1_b"
+  ]
+ },
+ {
+  "question_id": "fx_ms_2_abs",
+  "question_type": "multi-session",
+  "question": "How many cello lessons have I taken?",
+  "answer": "The history never mentions cello lessons; the user only discussed tomato plants and cooking.",
+  "question_date": "2024/10/10 (Thu) 10:00",
+  "haystack_session_ids": [
+   "fx_ms_2_abs_f1",
+   "fx_ms_2_abs_f2",
+   "fx_ms_2_abs_f3"
+  ],
+  "haystack_dates": [
+   "2024/10/01 (Tue) 09:00",
+   "2024/10/02 (Wed) 09:00",
+   "2024/10/05 (Sat) 09:00"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "Can you suggest a quick weeknight pasta recipe?",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Try garlic and olive oil spaghetti with chili flakes and parsley."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "I harvested the first tomatoes from my garden bed.",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Enjoy them in a fresh salad."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Recommend a board game for four players.",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Ticket to Ride is easy to learn and plays well with four."
+    }
+   ]
+  ],
+  "answer_session_ids": []
+ }
+]
