@@ -1431,26 +1431,29 @@ struct PluginWsTokenValidator {
 impl PluginWsTokenValidator {
     /// The tenant a socket of `user_id` acts in: the token's tenant when
     /// the user is a member of it, else the user's only tenant. A token's
-    /// tenant claim alone is not a membership.
-    async fn member_tenant(&self, user_id: &str, claimed: &str) -> Option<String> {
+    /// tenant claim alone is not a membership. `Err` when a store did not
+    /// answer, which is not a refusal.
+    async fn member_tenant(&self, user_id: &str, claimed: &str) -> Result<Option<String>, ()> {
         let memberships = self
             .postgres
             .get_user_tenant_ids_bootstrap(user_id)
             .await
-            .ok()?;
-        let claimed_id = match self.tenant_store.get_tenant(claimed).await {
-            Ok(Some(record)) => Some(record.id.as_str().to_string()),
-            _ => None,
-        };
+            .map_err(|_| ())?;
+        let claimed_id = self
+            .tenant_store
+            .get_tenant(claimed)
+            .await
+            .map_err(|_| ())?
+            .map(|record| record.id.as_str().to_string());
         if let Some(id) = claimed_id
             && memberships.contains(&id)
         {
-            return Some(id);
+            return Ok(Some(id));
         }
-        match memberships.as_slice() {
+        Ok(match memberships.as_slice() {
             [only] => Some(only.clone()),
             _ => None,
-        }
+        })
     }
 }
 
@@ -1466,11 +1469,16 @@ impl TokenValidator for PluginWsTokenValidator {
         }
         // The same checks as every request: an active, provisioned user, a
         // token not revoked, and the tenant from stored membership.
+        // A store that does not answer is not a refusal: an open socket is
+        // kept for a short grace time and asked again; a new connection is
+        // not accepted on it.
+        let unavailable =
+            |what: &str| sync::websocket::WsError::ValidatorUnavailable(what.to_string());
         if self
             .postgres
             .is_any_access_token_revoked(&identity.revocation_keys())
             .await
-            .unwrap_or(true)
+            .map_err(|_| unavailable("revocation lookup failed"))?
         {
             return Err(refused());
         }
@@ -1478,12 +1486,12 @@ impl TokenValidator for PluginWsTokenValidator {
             .postgres
             .resolve_user_id_by_idp_bootstrap(&identity.idp_provider, &identity.github_login)
             .await
-            .ok()
-            .flatten()
+            .map_err(|_| unavailable("user lookup failed"))?
             .ok_or_else(refused)?;
         let tenant_id = self
             .member_tenant(&user_id, &identity.tenant_id)
             .await
+            .map_err(|()| unavailable("membership lookup failed"))?
             .ok_or_else(refused)?;
         Ok(AuthToken {
             user_id,
