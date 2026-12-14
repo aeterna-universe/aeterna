@@ -152,6 +152,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install gdb for the watchdog
+        # The watchdog prints the server's thread stacks when it hangs. Installing
+        # gdb at that moment failed silently (no apt index), so do it up front.
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -y -q gdb >/dev/null
+          gdb --version | head -1
+
       - name: Build server and benchmark
         run: cargo build --release -p aeterna -p aeterna-bench
 
