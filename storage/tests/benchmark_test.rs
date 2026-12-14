@@ -8,6 +8,7 @@
 use mk_core::types::{TenantContext, TenantId, UserId};
 use serde_json::json;
 use std::time::Instant;
+use storage::graph::{EdgeRelation, TemporalFilter};
 use storage::graph::{GraphEdge, GraphNode, GraphStore};
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
 
@@ -30,22 +31,16 @@ fn create_test_node(id: &str, tenant_id: &str) -> GraphNode {
         label: format!("node-{}", id),
         properties: json!({"key": "value", "index": id}),
         tenant_id: tenant_id.to_string(),
+        memory_id: None,
     }
 }
 
 fn create_test_edge(id: &str, source: &str, target: &str, tenant_id: &str) -> GraphEdge {
-    GraphEdge {
-        id: id.to_string(),
-        source_id: source.to_string(),
-        target_id: target.to_string(),
-        relation: "related_to".to_string(),
-        properties: json!({}),
-        tenant_id: tenant_id.to_string(),
-    }
+    GraphEdge::new(id, source, target, EdgeRelation::RelatedTo, tenant_id)
 }
 
-#[test]
-fn bench_batch_node_insert() {
+#[tokio::test]
+async fn bench_batch_node_insert() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-batch");
 
@@ -58,6 +53,7 @@ fn bench_batch_node_insert() {
     let start = Instant::now();
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-batch", nodes, edges)
+        .await
         .unwrap();
     let elapsed = start.elapsed();
 
@@ -73,8 +69,8 @@ fn bench_batch_node_insert() {
     );
 }
 
-#[test]
-fn bench_find_related_small_graph() {
+#[tokio::test]
+async fn bench_find_related_small_graph() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-small");
 
@@ -95,13 +91,16 @@ fn bench_find_related_small_graph() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-small", nodes, edges)
+        .await
         .unwrap();
 
     let iterations = 20;
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.find_related(ctx.clone(), "s-node-0", 2).unwrap();
+        let _ = store
+            .find_related(ctx.clone(), "s-node-0", 2, TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -118,8 +117,8 @@ fn bench_find_related_small_graph() {
     );
 }
 
-#[test]
-fn bench_find_related_medium_graph() {
+#[tokio::test]
+async fn bench_find_related_medium_graph() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-medium");
 
@@ -141,13 +140,16 @@ fn bench_find_related_medium_graph() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-medium", nodes, edges)
+        .await
         .unwrap();
 
     let iterations = 10;
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.find_related(ctx.clone(), "m-node-50", 3).unwrap();
+        let _ = store
+            .find_related(ctx.clone(), "m-node-50", 3, TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -164,8 +166,8 @@ fn bench_find_related_medium_graph() {
     );
 }
 
-#[test]
-fn bench_shortest_path() {
+#[tokio::test]
+async fn bench_shortest_path() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-path");
 
@@ -187,6 +189,7 @@ fn bench_shortest_path() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-path", nodes, edges)
+        .await
         .unwrap();
 
     let iterations = 10;
@@ -194,7 +197,13 @@ fn bench_shortest_path() {
 
     for _ in 0..iterations {
         let _ = store
-            .shortest_path(ctx.clone(), "p-node-0", "p-node-50", None)
+            .shortest_path(
+                ctx.clone(),
+                "p-node-0",
+                "p-node-50",
+                None,
+                TemporalFilter::current(),
+            )
             .unwrap();
     }
 
@@ -212,8 +221,8 @@ fn bench_shortest_path() {
     );
 }
 
-#[test]
-fn bench_get_stats() {
+#[tokio::test]
+async fn bench_get_stats() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-stats");
 
@@ -235,13 +244,16 @@ fn bench_get_stats() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-stats", nodes, edges)
+        .await
         .unwrap();
 
     let iterations = 50;
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.get_stats(ctx.clone()).unwrap();
+        let _ = store
+            .get_stats(ctx.clone(), TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -258,8 +270,8 @@ fn bench_get_stats() {
     );
 }
 
-#[test]
-fn bench_tenant_isolation_query() {
+#[tokio::test]
+async fn bench_tenant_isolation_query() {
     let store = create_store();
 
     for tenant_num in 0..5 {
@@ -272,6 +284,7 @@ fn bench_tenant_isolation_query() {
 
         store
             .add_nodes_and_edges_atomic(&ctx, &tenant_id, nodes, vec![])
+            .await
             .unwrap();
     }
 
@@ -280,7 +293,7 @@ fn bench_tenant_isolation_query() {
 
     for _ in 0..iterations {
         let ctx = create_tenant_context("tenant-iso-2");
-        let _ = store.get_stats(ctx).unwrap();
+        let _ = store.get_stats(ctx, TemporalFilter::current()).unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -298,8 +311,8 @@ fn bench_tenant_isolation_query() {
     );
 }
 
-#[test]
-fn bench_index_usage_verification() {
+#[tokio::test]
+async fn bench_index_usage_verification() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-idx");
 
@@ -309,10 +322,13 @@ fn bench_index_usage_verification() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-idx", nodes, vec![])
+        .await
         .unwrap();
 
     let start = Instant::now();
-    let stats = store.get_stats(ctx.clone()).unwrap();
+    let stats = store
+        .get_stats(ctx.clone(), TemporalFilter::current())
+        .unwrap();
     let indexed_query_time = start.elapsed();
 
     assert_eq!(stats.node_count, 1000);
@@ -328,8 +344,8 @@ fn bench_index_usage_verification() {
     );
 }
 
-#[test]
-fn bench_concurrent_reads() {
+#[tokio::test]
+async fn bench_concurrent_reads() {
     use std::sync::Arc;
     use std::thread;
 
@@ -343,6 +359,7 @@ fn bench_concurrent_reads() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, vec![])
+        .await
         .unwrap();
 
     let thread_count = 4;
@@ -356,7 +373,7 @@ fn bench_concurrent_reads() {
             thread::spawn(move || {
                 for _ in 0..iterations_per_thread {
                     let ctx = create_tenant_context(&tid);
-                    let _ = store.get_stats(ctx).unwrap();
+                    let _ = store.get_stats(ctx, TemporalFilter::current()).unwrap();
                 }
             })
         })
@@ -431,8 +448,8 @@ fn bench_readiness_check_latency() {
     );
 }
 
-#[test]
-fn bench_atomic_transaction() {
+#[tokio::test]
+async fn bench_atomic_transaction() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-atomic");
 
@@ -476,6 +493,7 @@ fn bench_atomic_transaction() {
 
         store
             .add_nodes_and_edges_atomic(&ctx, "tenant-atomic", batch_nodes, batch_edges)
+            .await
             .unwrap();
     }
 
@@ -487,7 +505,7 @@ fn bench_atomic_transaction() {
         iterations, elapsed, avg_ms
     );
 
-    let stats = store.get_stats(ctx).unwrap();
+    let stats = store.get_stats(ctx, TemporalFilter::current()).unwrap();
     assert_eq!(stats.node_count, 50 * iterations);
     assert_eq!(stats.edge_count, 49 * iterations);
 
@@ -497,8 +515,8 @@ fn bench_atomic_transaction() {
     );
 }
 
-#[test]
-fn bench_soft_removal_performance() {
+#[tokio::test]
+async fn bench_soft_removal_performance() {
     let store = create_store();
     let ctx = create_tenant_context("tenantrem");
 
@@ -512,13 +530,16 @@ fn bench_soft_removal_performance() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenantrem", nodes, vec![])
+        .await
         .unwrap();
 
     let iterations = 10;
     let start = Instant::now();
 
     for i in 0..iterations {
-        let _ = store.soft_delete_node(ctx.clone(), &format!("rem-node-{}", i));
+        let _ = store
+            .soft_delete_node(ctx.clone(), &format!("rem-node-{}", i))
+            .await;
     }
 
     let elapsed = start.elapsed();
@@ -535,8 +556,8 @@ fn bench_soft_removal_performance() {
     );
 }
 
-#[test]
-fn bench_large_graph_traversal() {
+#[tokio::test]
+async fn bench_large_graph_traversal() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-large");
 
@@ -567,13 +588,16 @@ fn bench_large_graph_traversal() {
 
     store
         .add_nodes_and_edges_atomic(&ctx, "tenant-large", nodes, edges)
+        .await
         .unwrap();
 
     let iterations = 5;
     let start = Instant::now();
 
     for _ in 0..iterations {
-        let _ = store.find_related(ctx.clone(), "lg-node-0", 4).unwrap();
+        let _ = store
+            .find_related(ctx.clone(), "lg-node-0", 4, TemporalFilter::current())
+            .unwrap();
     }
 
     let elapsed = start.elapsed();
@@ -590,8 +614,8 @@ fn bench_large_graph_traversal() {
     );
 }
 
-#[test]
-fn bench_phase1_indexed_neighbor_and_label_lookup() {
+#[tokio::test]
+async fn bench_phase1_indexed_neighbor_and_label_lookup() {
     let store = create_store();
     let ctx = create_tenant_context("tenant-phase1-index");
     let tenant_id = "tenant-phase1-index";
@@ -608,28 +632,36 @@ fn bench_phase1_indexed_neighbor_and_label_lookup() {
             },
             properties: json!({"i": i}),
             tenant_id: tenant_id.to_string(),
+            memory_id: None,
         })
         .collect();
 
     // All edges use valid node IDs to pass referential integrity.
     let edges: Vec<GraphEdge> = (0..(node_count - 1))
-        .map(|i| GraphEdge {
-            id: format!("edge-{i}"),
-            source_id: format!("node-{i}"),
-            target_id: format!("node-{}", i + 1),
-            relation: "related_to".to_string(),
-            properties: json!({}),
-            tenant_id: tenant_id.to_string(),
+        .map(|i| {
+            GraphEdge::new(
+                format!("edge-{i}"),
+                format!("node-{i}"),
+                format!("node-{}", i + 1),
+                "related_to".parse().unwrap(),
+                tenant_id.to_string(),
+            )
         })
         .collect();
 
     store
         .add_nodes_and_edges_atomic(&ctx, tenant_id, nodes, edges)
+        .await
         .unwrap();
 
     let start = Instant::now();
     let related = store
-        .find_related(ctx.clone(), &format!("node-{needle_idx}"), 1)
+        .find_related(
+            ctx.clone(),
+            &format!("node-{needle_idx}"),
+            1,
+            TemporalFilter::current(),
+        )
         .unwrap();
     let neighbor_elapsed = start.elapsed();
 

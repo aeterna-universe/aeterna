@@ -36,6 +36,9 @@ use storage::git_provider_connection_store::{
 };
 use storage::governance::GovernanceStorage;
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore, SnapshotPolicy};
+use storage::graph_event_log::{GraphEventLog, GraphEventStore};
+use storage::graph_link_queue::PgGraphLinkQueue;
+use storage::graph_projector::{GraphProjector, ProjectorConfig};
 use storage::postgres::PostgresBackend;
 use storage::secret_provider::build_secret_provider_from_env;
 use storage::tenant_config_provider::KubernetesTenantConfigProvider;
@@ -338,7 +341,8 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         .clone()
         .unwrap_or_else(|| Arc::new(NoopReflectiveReasoner) as Arc<dyn ReflectiveReasoner>);
 
-    let graph_store = create_graph_store(&config)?;
+    let graph_runtime = create_graph_store(&config, Some(postgres.pool()))?;
+    let graph_store = graph_runtime.as_ref().map(|r| r.store.clone());
 
     let mut memory_config = config.memory.clone();
     if !features.rlm {
@@ -473,7 +477,18 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
     }
 
     if let Some(graph_store) = graph_store.clone() {
-        memory_manager = memory_manager.with_graph_store(graph_store.clone());
+        memory_manager = memory_manager
+            .with_graph_store(graph_store.clone())
+            .with_graph_retrieval(
+                config.providers.graph.retrieval.clone(),
+                config.providers.graph.ppr.clone(),
+            );
+        // The link queue lives in Postgres and is shared by every replica;
+        // `add` enqueues best-effort, the worker (below) drains it.
+        if config.providers.graph.linker.enabled {
+            memory_manager = memory_manager
+                .with_link_queue(Arc::new(PgGraphLinkQueue::new(postgres.pool().clone())));
+        }
     }
 
     {
@@ -564,7 +579,7 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         config.deployment.clone(),
     ));
 
-    let mcp_server = Arc::new(McpServer::new(
+    let mcp_server = McpServer::new(
         memory_manager.clone(),
         sync_manager.clone(),
         knowledge_manager.clone(),
@@ -576,7 +591,16 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         None,
         graph_store.clone().map(|g| g as Arc<DuckDbGraphStore>),
         governance_storage.clone(),
-    ));
+    );
+    // The tool graph (`graph_link`, `graph_traverse`, ...) lives in Postgres,
+    // shared by every replica; the tools are offered with the graph feature.
+    let mcp_server = Arc::new(if config.providers.graph.enabled {
+        mcp_server.with_tool_graph_store(Arc::new(storage::tool_graph::PgToolGraphStore::new(
+            postgres.pool().clone(),
+        )))
+    } else {
+        mcp_server
+    });
 
     let a2a_config = Arc::new(if features.radkit {
         A2aConfig::from_env().unwrap_or_default()
@@ -721,7 +745,10 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
         )
         .with_connection_registry(git_provider_connection_registry.clone()),
     );
-    Ok(Arc::new(AppState {
+    let linker_config = config.providers.graph.linker.clone();
+    let worker_memory_manager = memory_manager.clone();
+    let worker_pool = postgres.pool().clone();
+    let state = Arc::new(AppState {
         config,
         postgres,
         memory_manager,
@@ -767,7 +794,70 @@ pub async fn bootstrap() -> anyhow::Result<Arc<AppState>> {
             bootstrap_tracker.mark_ready();
             bootstrap_tracker
         },
-    }))
+    });
+
+    // Graph event sourcing (task 8.1): keep one projector per tenant with
+    // events running on every replica, then (task 8.3) start the linker
+    // worker, which also runs on every replica.
+    let event_sourcing = graph_runtime
+        .as_ref()
+        .and_then(|r| r.event_log.clone().zip(r.projector.clone()));
+    if let Some((event_log, projector)) = &event_sourcing {
+        let tenant_store = state.tenant_store.clone();
+        let event_log = event_log.clone();
+        let running = projector.clone();
+        spawn_graph_projector_discovery(
+            projector.clone(),
+            GRAPH_PROJECTOR_DISCOVERY_INTERVAL,
+            state.shutdown_tx.subscribe(),
+            move || {
+                let tenant_store = tenant_store.clone();
+                let event_log = event_log.clone();
+                let running = running.clone();
+                async move {
+                    let tenants = tenant_store
+                        .list_tenants(false)
+                        .await
+                        .context("Failed to list tenants")?
+                        .into_iter()
+                        .map(|t| t.id.as_str().to_string())
+                        .collect();
+                    Ok(tenants_with_graph_events(
+                        tenants,
+                        |t| running.is_running(t),
+                        |t| {
+                            let event_log = event_log.clone();
+                            async move { event_log.head_seq(&t).await.map_err(anyhow::Error::from) }
+                        },
+                    )
+                    .await)
+                }
+            },
+        );
+    }
+    if linker_config.enabled {
+        match graph_runtime.as_ref() {
+            Some(runtime) => {
+                super::graph_linker_worker::spawn_graph_linker_worker(
+                    &linker_config,
+                    event_sourcing,
+                    worker_memory_manager,
+                    runtime.store.clone(),
+                    Arc::new(PgGraphLinkQueue::new(worker_pool)),
+                    state.shutdown_tx.subscribe(),
+                );
+            }
+            None => {
+                metrics::gauge!(super::graph_linker_worker::WORKER_ENABLED_GAUGE).set(0.0);
+                tracing::error!(
+                    "providers.graph.linker.enabled is set but providers.graph.enabled is false; \
+                     the graph linker worker is not started"
+                );
+            }
+        }
+    }
+
+    Ok(state)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -966,12 +1056,34 @@ async fn vault_marker_self_test(registry: &TenantProviderRegistry) {
     }
 }
 
-fn create_graph_store(config: &config::Config) -> anyhow::Result<Option<Arc<DuckDbGraphStore>>> {
+/// How often the projector discovery loop looks for tenants that have graph
+/// events (written by this or any other replica).
+const GRAPH_PROJECTOR_DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The graph store plus the event-sourcing pieces that must stay alive for as
+/// long as the server runs.
+pub(crate) struct GraphRuntime {
+    pub store: Arc<DuckDbGraphStore>,
+    /// Present when `providers.graph.event_sourcing_enabled` is on.
+    pub event_log: Option<Arc<dyn GraphEventStore>>,
+    /// Present when `providers.graph.event_sourcing_enabled` is on.
+    pub projector: Option<Arc<GraphProjector>>,
+}
+
+/// Build the DuckDB graph store.
+///
+/// With `providers.graph.event_sourcing_enabled`, every write goes through
+/// the shared Postgres event log and is projected into this pod's DuckDB, so
+/// `pool` is required in that case.
+fn create_graph_store(
+    config: &config::Config,
+    pool: Option<&sqlx::PgPool>,
+) -> anyhow::Result<Option<GraphRuntime>> {
     if !config.providers.graph.enabled {
         return Ok(None);
     }
 
-    let graph = DuckDbGraphStore::new(DuckDbGraphConfig {
+    let mut graph = DuckDbGraphStore::new(DuckDbGraphConfig {
         path: config.providers.graph.database_path.clone(),
         s3_bucket: config.providers.graph.s3_bucket.clone(),
         s3_prefix: config.providers.graph.s3_prefix.clone(),
@@ -985,7 +1097,110 @@ fn create_graph_store(config: &config::Config) -> anyhow::Result<Option<Arc<Duck
         ..Default::default()
     })?;
 
-    Ok(Some(Arc::new(graph)))
+    let (event_log, projector) = if config.providers.graph.event_sourcing_enabled {
+        let pool = pool.context(
+            "providers.graph.event_sourcing_enabled requires a PostgreSQL pool for the event log",
+        )?;
+        let event_log: Arc<dyn GraphEventStore> = Arc::new(GraphEventLog::new(pool.clone()));
+        let projector = Arc::new(
+            GraphProjector::new(
+                event_log.clone(),
+                graph.db_handle(),
+                ProjectorConfig {
+                    poll_interval: std::time::Duration::from_millis(
+                        config.providers.graph.projector_poll_interval_ms,
+                    ),
+                    ..ProjectorConfig::default()
+                },
+            )
+            .context("Failed to initialise the graph projector")?,
+        );
+        graph.enable_event_sourcing(event_log.clone(), projector.clone());
+        tracing::info!("Graph event sourcing enabled (Postgres event log + local projector)");
+        (Some(event_log), Some(projector))
+    } else {
+        (None, None)
+    };
+
+    Ok(Some(GraphRuntime {
+        store: Arc::new(graph),
+        event_log,
+        projector,
+    }))
+}
+
+/// Keep a projector running for every tenant that has graph events.
+///
+/// Every replica must project every tenant's log into its own DuckDB, including
+/// tenants whose writes only ever happen on other replicas, so the tenant list
+/// is re-read periodically (`GraphProjector::start_tenant` is idempotent).
+/// `list_tenants` is injected so the loop is testable without Postgres.
+/// Stops the projector when `shutdown` fires.
+fn spawn_graph_projector_discovery<F, Fut>(
+    projector: Arc<GraphProjector>,
+    interval: std::time::Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    list_tenants: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<String>>> + Send,
+{
+    tokio::spawn(async move {
+        loop {
+            match list_tenants().await {
+                Ok(tenants) => {
+                    for tenant in tenants {
+                        projector.start_tenant(tenant);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "graph projector tenant discovery failed"),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        projector.stop();
+    })
+}
+
+/// Tenants among `tenants` (from the tenants table, like the other
+/// scheduled per-tenant jobs) whose projector is not running yet and that
+/// have at least one graph event.
+///
+/// Replaces `SELECT DISTINCT tenant_id FROM graph_events`, which scanned the
+/// whole, never-truncated log on every pod every 30 s and returned nothing
+/// under the NOBYPASSRLS application role (`graph_events` has RLS). Each
+/// probe is a tenant-scoped `MAX(seq)` on the `(tenant_id, seq)` index, and
+/// only for tenants not already projected. A failed probe is logged and the
+/// tenant is retried on the next round.
+async fn tenants_with_graph_events<R, H, Fut>(
+    tenants: Vec<String>,
+    is_running: R,
+    head_seq: H,
+) -> Vec<String>
+where
+    R: Fn(&str) -> bool,
+    H: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<i64>>,
+{
+    let mut out = Vec::new();
+    for tenant in tenants {
+        if is_running(&tenant) {
+            continue;
+        }
+        match head_seq(tenant.clone()).await {
+            Ok(seq) if seq > 0 => out.push(tenant),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(tenant_id = %tenant, error = %e, "graph event probe failed"),
+        }
+    }
+    out
 }
 
 fn build_governance_engine(
@@ -2078,7 +2293,7 @@ mod tests {
         let mut config = config::Config::default();
         config.providers.graph.enabled = false;
 
-        let graph_store = create_graph_store(&config).unwrap();
+        let graph_store = create_graph_store(&config, None).unwrap();
         assert!(graph_store.is_none());
     }
 
@@ -2089,12 +2304,152 @@ mod tests {
         config.providers.graph.snapshot_full_interval_secs = 1234;
         config.providers.graph.snapshot_delta_interval_secs = 56;
 
-        let graph_store = create_graph_store(&config)
+        let graph_store = create_graph_store(&config, None)
             .unwrap()
-            .expect("graph store should be enabled");
+            .expect("graph store should be enabled")
+            .store;
 
         assert_eq!(graph_store.snapshot_policy().full_interval_secs, 1234);
         assert_eq!(graph_store.snapshot_policy().delta_interval_secs, 56);
+    }
+
+    fn lazy_pool() -> sqlx::PgPool {
+        // Never connects: the test only builds objects that hold the pool.
+        sqlx::PgPool::connect_lazy("postgres://svc:example-password@localhost:1/aeterna")
+            .expect("lazy pool")
+    }
+
+    #[tokio::test]
+    async fn create_graph_store_without_event_sourcing_has_no_event_log() {
+        let mut config = config::Config::default();
+        config.providers.graph.database_path = ":memory:".to_string();
+        config.providers.graph.event_sourcing_enabled = false;
+
+        let pool = lazy_pool();
+        let runtime = create_graph_store(&config, Some(&pool))
+            .unwrap()
+            .expect("graph store should be enabled");
+
+        assert!(!runtime.store.has_event_sourcing());
+        assert!(runtime.event_log.is_none());
+        assert!(runtime.projector.is_none());
+    }
+
+    #[tokio::test]
+    async fn create_graph_store_with_event_sourcing_attaches_event_log_and_projector() {
+        let mut config = config::Config::default();
+        config.providers.graph.database_path = ":memory:".to_string();
+        config.providers.graph.event_sourcing_enabled = true;
+
+        let pool = lazy_pool();
+        let runtime = create_graph_store(&config, Some(&pool))
+            .unwrap()
+            .expect("graph store should be enabled");
+
+        assert!(runtime.store.has_event_sourcing());
+        assert!(runtime.event_log.is_some());
+        assert!(runtime.projector.is_some());
+    }
+
+    #[test]
+    fn create_graph_store_with_event_sourcing_requires_a_postgres_pool() {
+        let mut config = config::Config::default();
+        config.providers.graph.database_path = ":memory:".to_string();
+        config.providers.graph.event_sourcing_enabled = true;
+
+        let err = create_graph_store(&config, None)
+            .err()
+            .expect("must fail without a pool");
+        assert!(err.to_string().contains("event_sourcing_enabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn discovery_probes_only_new_tenants_and_keeps_those_with_events() {
+        use std::sync::Mutex;
+        let probed = Arc::new(Mutex::new(Vec::new()));
+        let p = probed.clone();
+        let found = tenants_with_graph_events(
+            vec![
+                "running".into(),
+                "empty".into(),
+                "busy".into(),
+                "broken".into(),
+            ],
+            |t| t == "running",
+            move |t: String| {
+                p.lock().expect("lock").push(t.clone());
+                async move {
+                    match t.as_str() {
+                        "busy" => Ok(7),
+                        "broken" => Err(anyhow::anyhow!("db down")),
+                        _ => Ok(0),
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(found, vec!["busy".to_string()]);
+        assert_eq!(
+            *probed.lock().expect("lock"),
+            vec![
+                "empty".to_string(),
+                "busy".to_string(),
+                "broken".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn projector_discovery_starts_new_tenants_and_stops_on_shutdown() {
+        use std::sync::Mutex;
+        use storage::graph_event_log::InMemoryGraphEventLog;
+
+        let store = DuckDbGraphStore::new(DuckDbGraphConfig::default()).expect("store");
+        let projector = Arc::new(
+            GraphProjector::new(
+                Arc::new(InMemoryGraphEventLog::new()),
+                store.db_handle(),
+                ProjectorConfig::default(),
+            )
+            .expect("projector"),
+        );
+        let tenants = Arc::new(Mutex::new(vec!["t1".to_string()]));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let listed = tenants.clone();
+        let handle = spawn_graph_projector_discovery(
+            projector.clone(),
+            std::time::Duration::from_millis(10),
+            rx,
+            move || {
+                let listed = listed.clone();
+                async move { Ok(listed.lock().expect("lock").clone()) }
+            },
+        );
+
+        async fn wait_for_count(projector: &GraphProjector, n: usize) {
+            for _ in 0..300 {
+                if projector.active_tenant_count() == n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!(
+                "expected {n} active tenants, got {}",
+                projector.active_tenant_count()
+            );
+        }
+
+        wait_for_count(&projector, 1).await;
+        // A tenant that first appears later (written by another replica) is
+        // picked up; already-running tenants are not duplicated.
+        tenants.lock().expect("lock").push("t2".to_string());
+        wait_for_count(&projector, 2).await;
+
+        tx.send(true).expect("shutdown");
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("discovery loop stops on shutdown")
+            .expect("join");
     }
 
     fn ctx_with(role: Role) -> TenantContext {

@@ -73,9 +73,14 @@ url = "2"
 testcontainers.workspace = true
 testcontainers-modules = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
+proptest = "1.4"
 
 [[bench]]
 name = "graph_pool_bench"
+harness = false
+
+[[bench]]
+name = "graph_ppr_bench"
 harness = false
 
 [features]

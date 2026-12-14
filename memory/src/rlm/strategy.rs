@@ -160,7 +160,13 @@ impl ActionExecutor for StrategyExecutor {
                 }
 
                 if let Some(graph) = &self.graph_store
-                    && let Ok(neighbors) = graph.get_neighbors(tenant.clone(), &memory_id).await
+                    && let Ok(neighbors) = graph
+                        .get_neighbors(
+                            tenant.clone(),
+                            &memory_id,
+                            storage::graph::TemporalFilter::current(),
+                        )
+                        .await
                     && !neighbors.is_empty()
                 {
                     output.push("\nRelated Entries (Graph):".to_string());

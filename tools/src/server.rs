@@ -158,16 +158,6 @@ impl McpServer {
             registry.register(Box::new(GraphQueryTool::new(graph.clone())));
             registry.register(Box::new(GraphNeighborsTool::new(graph.clone())));
             registry.register(Box::new(GraphPathTool::new(graph.clone())));
-
-            let db = graph.db_handle();
-            registry.register(Box::new(GraphLinkTool::new(db.clone())));
-            registry.register(Box::new(GraphUnlinkTool::new(db.clone())));
-            registry.register(Box::new(GraphTraverseTool::new(db.clone())));
-            registry.register(Box::new(GraphFindPathTool::new(db.clone())));
-            registry.register(Box::new(GraphViolationsTool::new(db.clone())));
-            registry.register(Box::new(GraphImplementationsTool::new(db.clone())));
-            registry.register(Box::new(GraphContextTool::new(db.clone())));
-            registry.register(Box::new(GraphRelatedTool::new(db)));
         }
 
         registry.register(Box::new(KnowledgeGetTool::new(
@@ -290,6 +280,39 @@ impl McpServer {
             timeout_duration: Duration::from_secs(30),
             _governance_storage: governance_storage,
         }
+    }
+
+    /// Register the tool-graph tools (`graph_link`, `graph_unlink`,
+    /// `graph_traverse`, `graph_find_path`, `graph_violations`,
+    /// `graph_implementations`, `graph_context`, `graph_related`) on
+    /// `store`. A server passes the store every replica shares
+    /// ([`storage::tool_graph::PgToolGraphStore`]): the tools keep no graph
+    /// of their own.
+    ///
+    /// # Panics
+    /// When called twice (duplicate tool registration).
+    #[must_use]
+    pub fn with_tool_graph_store(
+        mut self,
+        store: Arc<dyn storage::tool_graph::ToolGraphStore>,
+    ) -> Self {
+        self.registry
+            .register(Box::new(GraphLinkTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphUnlinkTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphTraverseTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphFindPathTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphViolationsTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphImplementationsTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphContextTool::new(store.clone())));
+        self.registry
+            .register(Box::new(GraphRelatedTool::new(store)));
+        self
     }
 
     pub fn with_extension_executor(

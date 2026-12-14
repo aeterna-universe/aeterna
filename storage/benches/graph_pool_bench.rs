@@ -3,6 +3,7 @@ use mk_core::types::{TenantContext, TenantId, UserId};
 use serde_json::json;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use storage::graph::TemporalFilter;
 use storage::graph::{GraphNode, GraphStore};
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
 use tempfile::tempdir;
@@ -21,6 +22,7 @@ fn node(id: String, tenant_id: String) -> GraphNode {
         label: id,
         properties: json!({}),
         tenant_id,
+        memory_id: None,
     }
 }
 
@@ -47,7 +49,13 @@ fn single_reader_get_stats(c: &mut Criterion) {
     seed_nodes(&rt, &store, &ctx, "t", 500);
 
     c.bench_function("bench_single_reader_get_stats", |b| {
-        b.iter(|| black_box(store.get_stats(ctx.clone()).unwrap()))
+        b.iter(|| {
+            black_box(
+                store
+                    .get_stats(ctx.clone(), TemporalFilter::current())
+                    .unwrap(),
+            )
+        })
     });
 }
 
@@ -74,7 +82,7 @@ fn concurrent_readers_get_stats(c: &mut Criterion) {
                     let ctx = ctx.clone();
                     thread::spawn(move || {
                         barrier.wait();
-                        black_box(store.get_stats(ctx).unwrap())
+                        black_box(store.get_stats(ctx, TemporalFilter::current()).unwrap())
                     })
                 })
                 .collect();

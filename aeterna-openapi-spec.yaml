@@ -394,6 +394,32 @@ paths:
                   items: { type: array, items: { $ref: '#/components/schemas/MemoryEntry' } }
                   total: { type: integer }
 
+  /memory/link-status:
+    get:
+      summary: Graph-linker job counts for the caller's tenant
+      description: >
+        Linking of the memories a client wrote has finished when `open` is 0
+        and `total` is at least the number of memories added (jobs are
+        enqueued asynchronously after each add).
+      tags: [Memory]
+      responses:
+        '200':
+          description: Job counts by status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tenantId: { type: string }
+                  linkerEnabled: { type: boolean }
+                  pending: { type: integer }
+                  leased: { type: integer }
+                  done: { type: integer }
+                  skipped: { type: integer }
+                  dead: { type: integer }
+                  open: { type: integer }
+                  total: { type: integer }
+
   /memory/{id}/feedback:
     post:
       summary: Submit feedback for a memory entry

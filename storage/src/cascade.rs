@@ -84,17 +84,30 @@ pub struct TenantPurgeReport {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
-/// Tenant-scoped feature tables that a tenant purge empties for the tenant.
-/// They have row-level security on `app.tenant_id`, so the delete runs in a
-/// transaction that sets it. `graph_events` holds node properties, i.e.
-/// content.
-pub const CONSOLIDATION_TENANT_TABLES: &[&str] = &["graph_events"];
+/// Tenant-scoped tables written by the sleep-consolidation and graph
+/// features. A tenant purge deletes every row of the tenant from each of
+/// them. Most have row-level security on `app.tenant_id`, so the delete
+/// runs in a transaction that sets it (harmless for the two control-plane
+/// tables without RLS, `graph_link_jobs` and `llm_job_budget`).
+/// `graph_events` holds node properties and linker rationales, i.e. content,
+/// and so do the tool graph tables (`tool_graph_edges`, `tool_graph_nodes`).
+pub const CONSOLIDATION_TENANT_TABLES: &[&str] = &[
+    "graph_link_jobs",
+    "llm_job_budget",
+    "graph_events",
+    "tool_graph_edges",
+    "tool_graph_nodes",
+];
 
 /// `DELETE` statement for one of [`CONSOLIDATION_TENANT_TABLES`]. Static
 /// strings only: the query text is never built from data.
 fn consolidation_delete_sql(table: &str) -> Option<&'static str> {
     match table {
+        "graph_link_jobs" => Some("DELETE FROM graph_link_jobs WHERE tenant_id = $1"),
+        "llm_job_budget" => Some("DELETE FROM llm_job_budget WHERE tenant_id = $1"),
         "graph_events" => Some("DELETE FROM graph_events WHERE tenant_id = $1"),
+        "tool_graph_edges" => Some("DELETE FROM tool_graph_edges WHERE tenant_id = $1"),
+        "tool_graph_nodes" => Some("DELETE FROM tool_graph_nodes WHERE tenant_id = $1"),
         _ => None,
     }
 }
@@ -188,7 +201,7 @@ impl CascadeDeleter {
                         continue;
                     }
                 };
-                match graph.soft_delete_nodes_by_source_memory_id(ctx, id) {
+                match graph.soft_delete_nodes_by_source_memory_id(ctx, id).await {
                     Ok(n) => report.graph_deleted += n as u64,
                     Err(e) => report.record_error(format!("Graph delete {id}: {e}")),
                 }
@@ -951,7 +964,7 @@ mod tests {
     fn test_tenant_purge_covers_every_consolidation_table() {
         // Tenant deletion must remove the data of the sleep-consolidation
         // feature: trajectories, compaction membership and the ledger.
-        for table in ["graph_events"] {
+        for table in ["graph_link_jobs", "llm_job_budget", "graph_events"] {
             assert!(
                 CONSOLIDATION_TENANT_TABLES.contains(&table),
                 "{table} missing from the tenant purge list"

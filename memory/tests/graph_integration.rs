@@ -1,9 +1,9 @@
-#[cfg(feature = "llm-integration")]
 use memory::manager::MemoryManager;
 use mk_core::types::{MemoryEntry, MemoryLayer, TenantContext, TenantId, UserId};
 use std::collections::HashMap;
 use std::sync::Arc;
 use storage::graph::GraphStore;
+use storage::graph::{GraphEdge, TemporalFilter};
 use storage::graph_duckdb::{DuckDbGraphConfig, DuckDbGraphStore};
 #[cfg(feature = "postgres-graph")]
 use storage::postgres::PostgresBackend;
@@ -120,18 +120,21 @@ async fn test_duckdb_graph_entity_extraction_and_traversal()
         label: "Language".to_string(),
         properties: serde_json::json!({"source_memory_id": "mem_1"}),
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
     let node_borrow = storage::graph::GraphNode {
         id: "BorrowChecker".to_string(),
         label: "Feature".to_string(),
         properties: serde_json::json!({"source_memory_id": "mem_1"}),
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
     let node_safety = storage::graph::GraphNode {
         id: "MemorySafety".to_string(),
         label: "Concept".to_string(),
         properties: serde_json::json!({"source_memory_id": "mem_2"}),
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
 
     graph_store.add_node(ctx.clone(), node_rust).await?;
@@ -139,20 +142,24 @@ async fn test_duckdb_graph_entity_extraction_and_traversal()
     graph_store.add_node(ctx.clone(), node_safety).await?;
 
     let edge_has = storage::graph::GraphEdge {
-        id: "rust_has_borrow".to_string(),
-        source_id: "Rust".to_string(),
-        target_id: "BorrowChecker".to_string(),
-        relation: "HAS_FEATURE".to_string(),
         properties: serde_json::Value::Null,
-        tenant_id: tenant_id.clone(),
+        ..GraphEdge::new(
+            "rust_has_borrow".to_string(),
+            "Rust".to_string(),
+            "BorrowChecker".to_string(),
+            "has_feature".parse().unwrap(),
+            tenant_id.clone(),
+        )
     };
     let edge_provides = storage::graph::GraphEdge {
-        id: "borrow_provides_safety".to_string(),
-        source_id: "BorrowChecker".to_string(),
-        target_id: "MemorySafety".to_string(),
-        relation: "PROVIDES".to_string(),
         properties: serde_json::Value::Null,
-        tenant_id: tenant_id.clone(),
+        ..GraphEdge::new(
+            "borrow_provides_safety".to_string(),
+            "BorrowChecker".to_string(),
+            "MemorySafety".to_string(),
+            "provides".parse().unwrap(),
+            tenant_id.clone(),
+        )
     };
 
     graph_store.add_edge(ctx.clone(), edge_has).await?;
@@ -164,13 +171,21 @@ async fn test_duckdb_graph_entity_extraction_and_traversal()
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].id, "Rust");
 
-    let neighbors = graph_store.get_neighbors(ctx.clone(), "Rust").await?;
+    let neighbors = graph_store
+        .get_neighbors(ctx.clone(), "Rust", TemporalFilter::current())
+        .await?;
     assert_eq!(neighbors.len(), 1);
     assert_eq!(neighbors[0].1.id, "BorrowChecker");
-    assert_eq!(neighbors[0].0.relation, "HAS_FEATURE");
+    assert_eq!(neighbors[0].0.relation.as_str(), "has_feature");
 
     let path = graph_store
-        .find_path(ctx.clone(), "Rust", "MemorySafety", 3)
+        .find_path(
+            ctx.clone(),
+            "Rust",
+            "MemorySafety",
+            3,
+            TemporalFilter::current(),
+        )
         .await?;
     assert_eq!(path.len(), 2);
     assert_eq!(path[0].source_id, "Rust");
@@ -206,6 +221,7 @@ async fn test_duckdb_graph_multi_hop_reasoning()
             label: label.to_string(),
             properties: serde_json::json!({"source_memory_id": "architecture_doc"}),
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         graph_store.add_node(ctx.clone(), node).await?;
     }
@@ -219,28 +235,37 @@ async fn test_duckdb_graph_multi_hop_reasoning()
 
     for (i, (src, tgt, rel)) in edges.iter().enumerate() {
         let edge = storage::graph::GraphEdge {
-            id: format!("edge_{}", i),
-            source_id: src.to_string(),
-            target_id: tgt.to_string(),
-            relation: rel.to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                format!("edge_{}", i),
+                src.to_string(),
+                tgt.to_string(),
+                rel.to_string().to_lowercase().parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         graph_store.add_edge(ctx.clone(), edge).await?;
     }
 
-    let related = graph_store.find_related(ctx.clone(), "OrdersService", 2)?;
+    let related =
+        graph_store.find_related(ctx.clone(), "OrdersService", 2, TemporalFilter::current())?;
     let related_ids: Vec<&str> = related.iter().map(|(_, n)| n.id.as_str()).collect();
 
     assert!(related_ids.contains(&"PaymentsService"));
     assert!(related_ids.contains(&"OrdersDB"));
 
     let path = graph_store
-        .find_path(ctx.clone(), "OrdersService", "StripeAPI", 5)
+        .find_path(
+            ctx.clone(),
+            "OrdersService",
+            "StripeAPI",
+            5,
+            TemporalFilter::current(),
+        )
         .await?;
     assert_eq!(path.len(), 2);
-    assert_eq!(path[0].relation.clone(), "DEPENDS_ON");
-    assert_eq!(path[1].relation.clone(), "CALLS");
+    assert_eq!(path[0].relation.as_str(), "depends_on");
+    assert_eq!(path[1].relation.as_str(), "calls");
 
     Ok(())
 }
@@ -264,18 +289,21 @@ async fn test_duckdb_graph_memory_deletion_cleanup()
         label: "TestEntity".to_string(),
         properties: serde_json::json!({"source_memory_id": mem_to_delete.clone()}),
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
     let node2 = storage::graph::GraphNode {
         id: "Entity2".to_string(),
         label: "TestEntity".to_string(),
         properties: serde_json::json!({"source_memory_id": mem_to_delete.clone()}),
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
     let node3 = storage::graph::GraphNode {
         id: "UnrelatedEntity".to_string(),
         label: "TestEntity".to_string(),
         properties: serde_json::json!({"source_memory_id": other_mem}),
         tenant_id: tenant_id.clone(),
+        memory_id: None,
     };
 
     graph_store.add_node(ctx.clone(), node1).await?;
@@ -283,12 +311,14 @@ async fn test_duckdb_graph_memory_deletion_cleanup()
     graph_store.add_node(ctx.clone(), node3).await?;
 
     let edge = storage::graph::GraphEdge {
-        id: "edge_1_2".to_string(),
-        source_id: "Entity1".to_string(),
-        target_id: "Entity2".to_string(),
-        relation: "RELATED".to_string(),
         properties: serde_json::Value::Null,
-        tenant_id: tenant_id.clone(),
+        ..GraphEdge::new(
+            "edge_1_2".to_string(),
+            "Entity1".to_string(),
+            "Entity2".to_string(),
+            "related".parse().unwrap(),
+            tenant_id.clone(),
+        )
     };
     graph_store.add_edge(ctx.clone(), edge).await?;
 
@@ -331,6 +361,7 @@ async fn test_duckdb_graph_community_detection()
             label: "ClusterA".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         graph_store.add_node(ctx.clone(), node).await?;
     }
@@ -341,6 +372,7 @@ async fn test_duckdb_graph_community_detection()
             label: "ClusterB".to_string(),
             properties: serde_json::Value::Null,
             tenant_id: tenant_id.clone(),
+            memory_id: None,
         };
         graph_store.add_node(ctx.clone(), node).await?;
     }
@@ -353,12 +385,14 @@ async fn test_duckdb_graph_community_detection()
     ];
     for (i, (src, tgt)) in cluster_a_edges.iter().enumerate() {
         let edge = storage::graph::GraphEdge {
-            id: format!("a_edge_{}", i),
-            source_id: src.to_string(),
-            target_id: tgt.to_string(),
-            relation: "CONNECTED".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                format!("a_edge_{}", i),
+                src.to_string(),
+                tgt.to_string(),
+                "connected".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         graph_store.add_edge(ctx.clone(), edge).await?;
     }
@@ -369,17 +403,19 @@ async fn test_duckdb_graph_community_detection()
     ];
     for (i, (src, tgt)) in cluster_b_edges.iter().enumerate() {
         let edge = storage::graph::GraphEdge {
-            id: format!("b_edge_{}", i),
-            source_id: src.to_string(),
-            target_id: tgt.to_string(),
-            relation: "CONNECTED".to_string(),
             properties: serde_json::Value::Null,
-            tenant_id: tenant_id.clone(),
+            ..GraphEdge::new(
+                format!("b_edge_{}", i),
+                src.to_string(),
+                tgt.to_string(),
+                "connected".parse().unwrap(),
+                tenant_id.clone(),
+            )
         };
         graph_store.add_edge(ctx.clone(), edge).await?;
     }
 
-    let communities = graph_store.detect_communities(ctx.clone(), 2)?;
+    let communities = graph_store.detect_communities(ctx.clone(), 2, TemporalFilter::current())?;
     assert_eq!(communities.len(), 2);
 
     let sizes: Vec<usize> = communities
