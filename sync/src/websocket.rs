@@ -23,6 +23,10 @@ pub type Room = String;
 pub enum WsError {
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
+    /// The validator could not decide (its store did not answer). This is
+    /// not a refusal: see [`WsServer::with_unavailable_grace`].
+    #[error("Token validation unavailable: {0}")]
+    ValidatorUnavailable(String),
     #[error("Connection closed")]
     ConnectionClosed,
     #[error("Room not found: {0}")]
@@ -133,10 +137,36 @@ pub struct WsServer {
     client_senders: Arc<DashMap<ClientId, mpsc::Sender<WsServerMessage>>>,
     shutdown: Arc<RwLock<bool>>,
     recheck_interval: std::time::Duration,
+    auth_cache_ttl: std::time::Duration,
+    unavailable_grace: std::time::Duration,
+}
+
+/// How long a passed check of an open socket covers its next client
+/// messages, by default. A revocation takes effect on a socket's messages
+/// within this time.
+pub const DEFAULT_AUTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an open socket stays open while the validator cannot decide
+/// ([`WsError::ValidatorUnavailable`]), by default, counted from its last
+/// passed check. Every message and periodic check in that time asks again.
+pub const DEFAULT_UNAVAILABLE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What an open socket knows about its own authorization.
+struct SocketAuth {
+    /// When the validator last confirmed the token for this socket.
+    confirmed_at: tokio::time::Instant,
+}
+
+impl SocketAuth {
+    fn confirmed_now() -> Self {
+        Self {
+            confirmed_at: tokio::time::Instant::now(),
+        }
+    }
 }
 
 /// How often an open socket's token and membership are checked again, by
-/// default (besides before every client message).
+/// default (besides before a client message, see [`DEFAULT_AUTH_CACHE_TTL`]).
 pub const DEFAULT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl WsServer {
@@ -148,10 +178,40 @@ impl WsServer {
         self
     }
 
+    /// Let a passed check of an open socket cover its client messages for
+    /// `ttl` (zero: validate before every message).
+    #[must_use]
+    pub fn with_auth_cache_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.auth_cache_ttl = ttl;
+        self
+    }
+
+    /// Keep an open socket for `grace` after its last passed check while
+    /// the validator cannot decide (zero: close at once).
+    #[must_use]
+    pub fn with_unavailable_grace(mut self, grace: std::time::Duration) -> Self {
+        self.unavailable_grace = grace;
+        self
+    }
+
     /// Whether the socket of `client_id`, opened with `token`, may stay
     /// open: the token still validates (not revoked or expired, the user
     /// still active and a member) for the same user and tenant.
-    async fn still_authorized(&self, client_id: ClientId, token: &str) -> bool {
+    ///
+    /// Before a client message (`for_message`), a check passed within the
+    /// cache time is taken as still valid. A refusal always closes the
+    /// socket. When the validator cannot decide, the socket stays open
+    /// until the grace time since its last passed check is over.
+    async fn still_authorized(
+        &self,
+        client_id: ClientId,
+        token: &str,
+        auth: &mut SocketAuth,
+        for_message: bool,
+    ) -> bool {
+        if for_message && auth.confirmed_at.elapsed() < self.auth_cache_ttl {
+            return true;
+        }
         let Some((user, tenant)) = self
             .clients
             .get(&client_id)
@@ -160,10 +220,24 @@ impl WsServer {
             return false;
         };
         match self.token_validator.validate(token).await {
-            Ok(auth) => {
-                auth.user_id == user
-                    && auth.tenant_id == tenant
-                    && auth.expires_at > chrono::Utc::now().timestamp()
+            Ok(checked) => {
+                let valid = checked.user_id == user
+                    && checked.tenant_id == tenant
+                    && checked.expires_at > chrono::Utc::now().timestamp();
+                if valid {
+                    auth.confirmed_at = tokio::time::Instant::now();
+                }
+                valid
+            }
+            Err(WsError::ValidatorUnavailable(reason)) => {
+                let keep = auth.confirmed_at.elapsed() < self.unavailable_grace;
+                tracing::warn!(
+                    %client_id,
+                    %reason,
+                    keep,
+                    "token validation unavailable for an open socket"
+                );
+                keep
             }
             Err(_) => false,
         }
@@ -177,6 +251,8 @@ impl WsServer {
             client_senders: Arc::new(DashMap::new()),
             shutdown: Arc::new(RwLock::new(false)),
             recheck_interval: DEFAULT_RECHECK_INTERVAL,
+            auth_cache_ttl: DEFAULT_AUTH_CACHE_TTL,
+            unavailable_grace: DEFAULT_UNAVAILABLE_GRACE,
         }
     }
 
@@ -271,11 +347,12 @@ impl WsServer {
         let server = Arc::clone(self);
         let mut recheck = tokio::time::interval(self.recheck_interval);
         recheck.tick().await;
+        let mut socket_auth = SocketAuth::confirmed_now();
         let result: WsResult<()> = async {
             loop {
                 tokio::select! {
                     _ = recheck.tick() => {
-                        if !server.still_authorized(client_id, &token).await {
+                        if !server.still_authorized(client_id, &token, &mut socket_auth, false).await {
                             let _ = ws_sender.send(Message::Close(None)).await;
                             break;
                         }
@@ -283,7 +360,7 @@ impl WsServer {
                     incoming = ws_receiver.next() => {
                         match incoming {
                             Some(Ok(Message::Text(text))) => {
-                                if !server.still_authorized(client_id, &token).await {
+                                if !server.still_authorized(client_id, &token, &mut socket_auth, true).await {
                                     let _ = ws_sender.send(Message::Close(None)).await;
                                     break;
                                 }
@@ -515,11 +592,12 @@ impl WsServer {
         let server = Arc::clone(&self);
         let mut recheck = tokio::time::interval(self.recheck_interval);
         recheck.tick().await;
+        let mut socket_auth = SocketAuth::confirmed_now();
         let result: WsResult<()> = async {
             loop {
                 tokio::select! {
                     _ = recheck.tick() => {
-                        if !server.still_authorized(client_id, &token).await {
+                        if !server.still_authorized(client_id, &token, &mut socket_auth, false).await {
                             let _ = ws_sender.send(AxumWsMessage::Close(None)).await;
                             break;
                         }
@@ -527,7 +605,7 @@ impl WsServer {
                     incoming = ws_receiver.next() => {
                         match incoming {
                             Some(Ok(AxumWsMessage::Text(text))) => {
-                                if !server.still_authorized(client_id, &token).await {
+                                if !server.still_authorized(client_id, &token, &mut socket_auth, true).await {
                                     let _ = ws_sender.send(AxumWsMessage::Close(None)).await;
                                     break;
                                 }
@@ -595,12 +673,16 @@ mod tests {
 
     struct MockValidator {
         should_fail: AtomicBool,
+        unavailable: AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl MockValidator {
         fn new(should_fail: bool) -> Self {
             Self {
                 should_fail: AtomicBool::new(should_fail),
+                unavailable: AtomicBool::new(false),
+                calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -608,6 +690,10 @@ mod tests {
     #[async_trait::async_trait]
     impl TokenValidator for MockValidator {
         async fn validate(&self, token: &str) -> WsResult<AuthToken> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.unavailable.load(Ordering::Relaxed) {
+                return Err(WsError::ValidatorUnavailable("store down".into()));
+            }
             if self.should_fail.load(Ordering::Relaxed) {
                 return Err(WsError::AuthFailed("Invalid token".into()));
             }
@@ -664,14 +750,85 @@ mod tests {
     #[tokio::test]
     async fn a_revoked_token_ends_the_socket_at_the_next_message() {
         let validator = Arc::new(MockValidator::new(false));
-        let server = Arc::new(WsServer::new(validator.clone()));
+        let server = Arc::new(
+            WsServer::new(validator.clone())
+                .with_auth_cache_ttl(std::time::Duration::from_millis(50)),
+        );
         let mut ws = connected_client(server).await;
         validator.should_fail.store(true, Ordering::Relaxed);
+        // Older than the cache time: the next message is validated again.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap();
         ws.send(Message::Text(ping.into())).await.unwrap();
         assert!(
             closed_within(&mut ws, std::time::Duration::from_secs(2)).await,
             "the socket outlived its token"
+        );
+    }
+
+    /// A passed check covers the messages of the cache time: a burst of
+    /// messages does not cost one validation each.
+    #[tokio::test]
+    async fn a_burst_of_messages_is_validated_once() {
+        let validator = Arc::new(MockValidator::new(false));
+        let server = Arc::new(WsServer::new(validator.clone()));
+        let mut ws = connected_client(server).await;
+        let after_connect = validator.calls.load(Ordering::Relaxed);
+        let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap();
+        for _ in 0..20 {
+            ws.send(Message::Text(ping.clone().into())).await.unwrap();
+            let pong = ws.next().await.unwrap().unwrap();
+            assert!(pong.to_string().to_lowercase().contains("pong"), "{pong}");
+        }
+        assert_eq!(
+            validator.calls.load(Ordering::Relaxed),
+            after_connect,
+            "messages within the cache time were validated again"
+        );
+    }
+
+    /// A validator that cannot decide (its store is down) is not a refusal:
+    /// the socket stays open and is asked again, and a refusal after the
+    /// store is back still closes it.
+    #[tokio::test]
+    async fn a_validator_outage_does_not_close_the_socket() {
+        let validator = Arc::new(MockValidator::new(false));
+        let server = Arc::new(
+            WsServer::new(validator.clone())
+                .with_recheck_interval(std::time::Duration::from_millis(50))
+                .with_auth_cache_ttl(std::time::Duration::ZERO),
+        );
+        let mut ws = connected_client(server).await;
+        validator.unavailable.store(true, Ordering::Relaxed);
+        let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap();
+        ws.send(Message::Text(ping.into())).await.unwrap();
+        assert!(
+            !closed_within(&mut ws, std::time::Duration::from_millis(400)).await,
+            "a validator outage closed the socket"
+        );
+        validator.unavailable.store(false, Ordering::Relaxed);
+        validator.should_fail.store(true, Ordering::Relaxed);
+        assert!(
+            closed_within(&mut ws, std::time::Duration::from_secs(2)).await,
+            "the socket outlived its token after the outage"
+        );
+    }
+
+    /// An outage keeps a socket only for the grace time since its last
+    /// passed check: an unconfirmed socket does not stay open for ever.
+    #[tokio::test]
+    async fn a_long_validator_outage_closes_the_socket() {
+        let validator = Arc::new(MockValidator::new(false));
+        let server = Arc::new(
+            WsServer::new(validator.clone())
+                .with_recheck_interval(std::time::Duration::from_millis(50))
+                .with_unavailable_grace(std::time::Duration::from_millis(200)),
+        );
+        let mut ws = connected_client(server).await;
+        validator.unavailable.store(true, Ordering::Relaxed);
+        assert!(
+            closed_within(&mut ws, std::time::Duration::from_secs(2)).await,
+            "the socket stayed open through an outage longer than the grace time"
         );
     }
 
