@@ -381,7 +381,7 @@ Keys use the `GR_` prefix and map to `providers.graph.*` in `config/src/config.r
 
 | Key                                                   | Env                                  | Default                 |
 | ----------------------------------------------------- | ------------------------------------ | ----------------------- |
-| `providers.graph.event_sourcing_enabled`              | `GR_EVENT_SOURCING_ENABLED`          | `false`                 |
+| `providers.graph.event_sourcing_enabled`              | `GR_EVENT_SOURCING_ENABLED`          | on with PostgreSQL     |
 | `providers.graph.retrieval.default_mode`              | `GR_RETRIEVAL_DEFAULT_MODE`          | `anchor_intersection`   |
 | `providers.graph.ppr.anchors`                         | `GR_PPR_ANCHORS`                     | `10`                    |
 | `providers.graph.ppr.max_hops`                        | `GR_PPR_MAX_HOPS`                    | `3`                     |
