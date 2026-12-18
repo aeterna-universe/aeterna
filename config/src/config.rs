@@ -801,11 +801,15 @@ pub struct GraphConfig {
     #[validate(range(min = 1, max = 31536000))]
     pub snapshot_delta_interval_secs: u64,
 
-    /// Enable event-sourced WAL coordination across pods (Phase 2).
-    /// When OFF (default): writes go directly to local DuckDB only.
-    /// When ON: writes are dual-written to Postgres event log + local DuckDB.
+    /// Event-sourced coordination of the graph across replicas.
+    /// When ON: writes go to the Postgres event log and are projected into
+    /// each replica's DuckDB, so every replica sees them.
+    /// When OFF: writes go to the local DuckDB only, which is correct for a
+    /// single replica only.
+    /// When unset (default): ON whenever a PostgreSQL pool is configured,
+    /// see [`GraphConfig::event_sourcing`].
     #[serde(default)]
-    pub event_sourcing_enabled: bool,
+    pub event_sourcing_enabled: Option<bool>,
 
     /// How often each per-tenant graph projector polls the event log, in
     /// milliseconds (env `GR_PROJECTOR_POLL_INTERVAL_MS`). Every replica runs
@@ -1184,6 +1188,27 @@ fn default_graph_snapshot_delta_interval_secs() -> u64 {
     300
 }
 
+impl GraphConfig {
+    /// Whether graph writes go through the shared event log.
+    ///
+    /// An explicit `event_sourcing_enabled` wins. Unset, it is on exactly
+    /// when the server has a PostgreSQL pool for the event log
+    /// (`postgres_configured`): Aeterna runs as several replicas, and with
+    /// it off each replica keeps a graph of its own.
+    ///
+    /// ```
+    /// let mut graph = config::GraphConfig::default();
+    /// assert!(graph.event_sourcing(true));
+    /// assert!(!graph.event_sourcing(false));
+    /// graph.event_sourcing_enabled = Some(false);
+    /// assert!(!graph.event_sourcing(true));
+    /// ```
+    #[must_use]
+    pub fn event_sourcing(&self, postgres_configured: bool) -> bool {
+        self.event_sourcing_enabled.unwrap_or(postgres_configured)
+    }
+}
+
 impl Default for GraphConfig {
     fn default() -> Self {
         Self {
@@ -1196,7 +1221,7 @@ impl Default for GraphConfig {
             reader_pool_size: None,
             snapshot_full_interval_secs: default_graph_snapshot_full_interval_secs(),
             snapshot_delta_interval_secs: default_graph_snapshot_delta_interval_secs(),
-            event_sourcing_enabled: false,
+            event_sourcing_enabled: None,
             projector_poll_interval_ms: default_graph_projector_poll_interval_ms(),
             contention_alerts: ContentionAlertConfig::default(),
             retrieval: GraphRetrievalConfig::default(),

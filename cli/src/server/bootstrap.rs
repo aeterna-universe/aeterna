@@ -1072,9 +1072,10 @@ pub(crate) struct GraphRuntime {
 
 /// Build the DuckDB graph store.
 ///
-/// With `providers.graph.event_sourcing_enabled`, every write goes through
-/// the shared Postgres event log and is projected into this pod's DuckDB, so
-/// `pool` is required in that case.
+/// With event sourcing, every write goes through the shared Postgres event
+/// log and is projected into this pod's DuckDB. It is on by default when
+/// `pool` is given (`providers.graph.event_sourcing_enabled` unset), and
+/// `pool` is required when the setting is `true`.
 fn create_graph_store(
     config: &config::Config,
     pool: Option<&sqlx::PgPool>,
@@ -1097,7 +1098,9 @@ fn create_graph_store(
         ..Default::default()
     })?;
 
-    let (event_log, projector) = if config.providers.graph.event_sourcing_enabled {
+    // Unset, event sourcing follows the pool: on with PostgreSQL, off
+    // without. Set to true without a pool, it is a configuration error.
+    let (event_log, projector) = if config.providers.graph.event_sourcing(pool.is_some()) {
         let pool = pool.context(
             "providers.graph.event_sourcing_enabled requires a PostgreSQL pool for the event log",
         )?;
@@ -2323,7 +2326,7 @@ mod tests {
     async fn create_graph_store_without_event_sourcing_has_no_event_log() {
         let mut config = config::Config::default();
         config.providers.graph.database_path = ":memory:".to_string();
-        config.providers.graph.event_sourcing_enabled = false;
+        config.providers.graph.event_sourcing_enabled = Some(false);
 
         let pool = lazy_pool();
         let runtime = create_graph_store(&config, Some(&pool))
@@ -2339,7 +2342,7 @@ mod tests {
     async fn create_graph_store_with_event_sourcing_attaches_event_log_and_projector() {
         let mut config = config::Config::default();
         config.providers.graph.database_path = ":memory:".to_string();
-        config.providers.graph.event_sourcing_enabled = true;
+        config.providers.graph.event_sourcing_enabled = Some(true);
 
         let pool = lazy_pool();
         let runtime = create_graph_store(&config, Some(&pool))
@@ -2351,11 +2354,34 @@ mod tests {
         assert!(runtime.projector.is_some());
     }
 
+    /// The multi-replica rule: with the setting left unset, a server that
+    /// has PostgreSQL shares its graph writes; without a pool (single
+    /// process tools and tests) the graph stays local.
+    #[tokio::test]
+    async fn event_sourcing_is_on_by_default_exactly_when_postgres_is_configured() {
+        let mut config = config::Config::default();
+        config.providers.graph.database_path = ":memory:".to_string();
+        assert_eq!(config.providers.graph.event_sourcing_enabled, None);
+
+        let pool = lazy_pool();
+        let with_pool = create_graph_store(&config, Some(&pool))
+            .unwrap()
+            .expect("graph store should be enabled");
+        assert!(with_pool.store.has_event_sourcing());
+        assert!(with_pool.event_log.is_some());
+
+        let without_pool = create_graph_store(&config, None)
+            .unwrap()
+            .expect("graph store should be enabled");
+        assert!(!without_pool.store.has_event_sourcing());
+        assert!(without_pool.event_log.is_none());
+    }
+
     #[test]
     fn create_graph_store_with_event_sourcing_requires_a_postgres_pool() {
         let mut config = config::Config::default();
         config.providers.graph.database_path = ":memory:".to_string();
-        config.providers.graph.event_sourcing_enabled = true;
+        config.providers.graph.event_sourcing_enabled = Some(true);
 
         let err = create_graph_store(&config, None)
             .err()
